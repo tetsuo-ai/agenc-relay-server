@@ -1,40 +1,38 @@
-//! Edge-side dialing of the coordinator over a literal TCP endpoint or a Tor
-//! onion service, and the full-jitter reconnect delay.
+//! How an edge connects to its coordinator, directly or through Tor, and how long it waits before
+//! it tries again.
 
-use std::io;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use agenc_relay_config::{PeerEndpoint, SocksEndpoint};
-use agenc_relay_transport::{ClientTlsStream, FEDERATION_ALPN, TlsHandshakeError};
+use agenc_relay_transport::{
+    Carrier, FEDERATION_ALPN, TlsHandshakeError, TlsStream, connect_through_tor,
+};
 use agenc_relay_types::EntropySource;
 use rustls::ClientConfig;
 use rustls::pki_types::ServerName;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
+use tokio::net::UnixStream;
+use tokio::time::timeout;
 
 use crate::federation::PeerIdentity;
 use crate::listener::socket::connect;
-use crate::tor_client::{ProxyStream, TorConnectError, connect_federation_hostname};
 
-/// The smallest reconnect delay.
+/// The shortest wait before another attempt.
 pub const RECONNECT_MIN: Duration = Duration::from_secs(1);
-/// The fixed largest reconnect delay.
+/// The longest wait before another attempt.
 pub const RECONNECT_MAX: Duration = Duration::from_secs(60);
 
-/// Why a dial attempt failed; every value is safe to log.
+/// Why there is no connection to the coordinator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DialError {
     /// The TCP connect failed.
     Connect,
-    /// The connect deadline expired.
+    /// Connecting has taken too long.
     Timeout,
     /// The TLS handshake or peer identity check failed.
     Tls(TlsHandshakeError),
-    /// The Tor proxy path failed.
-    Tor(TorConnectError),
+    /// The way through Tor failed.
+    Tor,
     /// The configured name could not be used as a TLS server name.
     ServerName,
 }
@@ -46,80 +44,23 @@ impl DialError {
         match self {
             Self::Connect => "connect",
             Self::Timeout => "connect_timeout",
+            Self::Tls(TlsHandshakeError::Certificate(_)) => "tls_key",
             Self::Tls(_) | Self::ServerName => "tls",
-            Self::Tor(_) => "tor",
+            Self::Tor => "tor",
         }
     }
 }
 
-/// An established, authenticated client transport to the coordinator.
-pub enum DialedStream {
-    /// A direct TCP transport.
-    Tcp(ClientTlsStream<TcpStream>),
-    /// A transport through the local Tor proxy.
-    Onion(ClientTlsStream<ProxyStream>),
-}
+/// A connection to the coordinator after its TLS handshake.
+pub type DialedStream = TlsStream<Box<dyn Carrier>>;
 
-impl DialedStream {
-    /// Derives the federation exporter for this connection.
-    pub fn exporter(&self, label: &[u8], context: &[u8]) -> Result<[u8; 32], TlsHandshakeError> {
-        let mut output = [0_u8; 32];
-        match self {
-            Self::Tcp(stream) => stream.export_keying_material(&mut output, label, context),
-            Self::Onion(stream) => stream.export_keying_material(&mut output, label, context),
-        }
-        .map_err(|_| TlsHandshakeError::Protocol)?;
-        Ok(output)
-    }
-}
-
-impl AsyncRead for DialedStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Tcp(stream) => Pin::new(stream).poll_read(context, buffer),
-            Self::Onion(stream) => Pin::new(stream).poll_read(context, buffer),
-        }
-    }
-}
-
-impl AsyncWrite for DialedStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        context: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            Self::Tcp(stream) => Pin::new(stream).poll_write(context, bytes),
-            Self::Onion(stream) => Pin::new(stream).poll_write(context, bytes),
-        }
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Tcp(stream) => Pin::new(stream).poll_flush(context),
-            Self::Onion(stream) => Pin::new(stream).poll_flush(context),
-        }
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            Self::Tcp(stream) => Pin::new(stream).poll_shutdown(context),
-            Self::Onion(stream) => Pin::new(stream).poll_shutdown(context),
-        }
-    }
-}
-
-/// Everything one dial attempt needs.
+/// What an attempt to connect needs.
 pub struct DialPlan<'a> {
     /// The configured endpoint.
     pub endpoint: &'a PeerEndpoint,
-    /// The coordinator's expectation.
+    /// What the configuration says about the coordinator.
     pub peer: &'a PeerIdentity,
-    /// The federation client configuration bound to that peer.
+    /// The TLS configuration, which accepts only the key of the coordinator.
     pub tls: Arc<ClientConfig>,
     /// The configured connect timeout.
     pub connect_timeout: Duration,
@@ -127,54 +68,57 @@ pub struct DialPlan<'a> {
     pub tor_proxy: Option<&'a SocksEndpoint>,
 }
 
-/// Connects and completes TLS to one endpoint, never falling back between
-/// endpoint kinds and never resolving a name.
+/// Connects to one endpoint and does the TLS handshake. Each of the two has the configured time.
 pub async fn dial<E: EntropySource>(
     plan: DialPlan<'_>,
     entropy: &mut E,
 ) -> Result<DialedStream, DialError> {
     let server_name = ServerName::try_from(plan.peer.server_name().to_owned())
         .map_err(|_| DialError::ServerName)?;
+    let stream = timeout(plan.connect_timeout, reach(&plan, entropy))
+        .await
+        .map_err(|_| DialError::Timeout)??;
+    let handshake = TlsStream::connect(stream, plan.tls, server_name, FEDERATION_ALPN);
+    timeout(plan.connect_timeout, handshake)
+        .await
+        .map_err(|_| DialError::Timeout)?
+        .map_err(DialError::Tls)
+}
+
+/// Connects to the endpoint. It never tries another kind of endpoint and never looks up a name.
+async fn reach<E: EntropySource>(
+    plan: &DialPlan<'_>,
+    entropy: &mut E,
+) -> Result<Box<dyn Carrier>, DialError> {
     match plan.endpoint {
         PeerEndpoint::Tcp(address) => {
-            let stream = tokio::time::timeout(plan.connect_timeout, connect(*address))
-                .await
-                .map_err(|_| DialError::Timeout)?
-                .map_err(|_| DialError::Connect)?;
-            let tls = tokio::time::timeout(
-                plan.connect_timeout,
-                ClientTlsStream::handshake(stream, plan.tls, server_name, FEDERATION_ALPN),
-            )
-            .await
-            .map_err(|_| DialError::Timeout)?
-            .map_err(DialError::Tls)?;
-            Ok(DialedStream::Tcp(tls))
+            let stream = connect(*address).await.map_err(|_| DialError::Connect)?;
+            Ok(Box::new(stream))
         }
         PeerEndpoint::Onion { address, port } => {
-            let proxy = plan
-                .tor_proxy
-                .ok_or(DialError::Tor(TorConnectError::ResourceUnavailable))?;
-            let stream = tokio::time::timeout(
-                plan.connect_timeout,
-                connect_federation_hostname(proxy, entropy, address.as_str(), *port),
-            )
-            .await
-            .map_err(|_| DialError::Timeout)?
-            .map_err(DialError::Tor)?;
-            let tls = tokio::time::timeout(
-                plan.connect_timeout,
-                ClientTlsStream::handshake(stream, plan.tls, server_name, FEDERATION_ALPN),
-            )
-            .await
-            .map_err(|_| DialError::Timeout)?
-            .map_err(DialError::Tls)?;
-            Ok(DialedStream::Onion(tls))
+            let mut stream = connect_to_tor(plan.tor_proxy.ok_or(DialError::Tor)?).await?;
+            connect_through_tor(&mut stream, entropy, address.as_str(), *port)
+                .await
+                .map_err(|_| DialError::Tor)?;
+            Ok(stream)
         }
     }
 }
 
-/// Draws one full-jitter reconnect delay in `[1 s, cap]` where the cap
-/// doubles per attempt up to the fixed maximum.
+async fn connect_to_tor(proxy: &SocksEndpoint) -> Result<Box<dyn Carrier>, DialError> {
+    Ok(match proxy {
+        SocksEndpoint::Loopback(address) => {
+            Box::new(connect(*address).await.map_err(|_| DialError::Tor)?)
+        }
+        SocksEndpoint::Unix(path) => {
+            let stream = UnixStream::connect(path).await;
+            Box::new(stream.map_err(|_| DialError::Tor)?)
+        }
+    })
+}
+
+/// Draws the wait before the next attempt, at least [`RECONNECT_MIN`]. The longest that can be
+/// drawn doubles with every attempt up to [`RECONNECT_MAX`].
 pub fn reconnect_delay(attempt: u32, entropy: &mut dyn EntropySource) -> Duration {
     let cap_secs = RECONNECT_MIN
         .as_secs()
@@ -192,7 +136,43 @@ pub fn reconnect_delay(attempt: u32, entropy: &mut dyn EntropySource) -> Duratio
 
 #[cfg(test)]
 mod tests {
+    use agenc_relay_client_support::endpoint::OnionAddress;
+    use agenc_relay_transport::{ServerTrust, client_config};
+    use agenc_relay_types::ServerId;
+    use tokio::net::TcpSocket;
+
     use super::*;
+    use crate::test_support::{TestDirectory, TestResult};
+
+    /// A coordinator is never called at another place than the one in the configuration.
+    #[tokio::test]
+    async fn without_tor_there_is_no_connection_to_an_onion_address() -> TestResult {
+        let endpoint = PeerEndpoint::Onion {
+            address: OnionAddress::parse(&format!("{}.onion", "a".repeat(56)))?,
+            port: 6697,
+        };
+        let peer = PeerIdentity::new(ServerId::from_bytes([1; 16]), "a.example", [2; 32], [3; 32]);
+        let tls = client_config(ServerTrust::Key([3; 32]), FEDERATION_ALPN, None)?;
+        let directory = TestDirectory::create()?;
+        // Nobody listens at this port, and nobody else gets it.
+        let closed = TcpSocket::new_v4()?;
+        closed.bind("127.0.0.1:0".parse()?)?;
+        for tor in [
+            SocksEndpoint::Loopback(closed.local_addr()?),
+            SocksEndpoint::Unix(directory.0.join("tor")),
+        ] {
+            let plan = DialPlan {
+                endpoint: &endpoint,
+                peer: &peer,
+                tls: Arc::clone(&tls),
+                connect_timeout: Duration::from_secs(60),
+                tor_proxy: Some(&tor),
+            };
+            let error = dial(plan, &mut FixedEntropy(1)).await.err();
+            assert_eq!(error.map(DialError::label), Some("tor"), "{tor:?}");
+        }
+        Ok(())
+    }
 
     struct FixedEntropy(u8);
 

@@ -2,21 +2,23 @@
 //! gather rows.
 #![forbid(unsafe_code)]
 
+use agenc_relay_storage::StorageError;
+
 use super::declared_together::linked;
 use super::retention::{ask, held, visit, write};
 use super::stepped_relay::SteppedRelay;
 use super::*;
 
-/// The rows of results, and how many results and identities of requests the memory knows.
-type Results = ((usize, usize), usize, usize);
+/// The rows of results, and how many results the memory knows.
+type Results = ((usize, usize), usize);
 
 fn results(relay: &mut SteppedRelay) -> TestResult<Results> {
     let held = held(relay, &[])?;
-    Ok((held.result_rows, held.results, held.request_ids))
+    Ok((held.result_rows, held.results))
 }
 
 const fn all(count: usize) -> Results {
-    ((count, count), count, count)
+    ((count, count), count)
 }
 
 /// A client that has joined its channel and written to it once.
@@ -70,6 +72,14 @@ impl Talker {
     /// Writes a message when the edge has all results so far.
     async fn write_next(&mut self) -> TestResult {
         self.write(self.origin.sequence).await
+    }
+
+    /// Sends the next message with this ID, when the edge has all results so far.
+    async fn write_as(&mut self, id: RequestId) -> TestResult {
+        self.origin.first_unanswered = self.origin.sequence;
+        let operation = said(self.session, "PRIVMSG #room-60 :hello");
+        request_as(&mut self.edge, &self.origin, id, &operation).await?;
+        self.relay.settle().await
     }
 
     /// Sends a request again, as the edge has sent it. The answer is the same.
@@ -143,13 +153,65 @@ async fn a_result_stays_until_the_edge_has_it() -> TestResult {
     assert_eq!(results(&mut talker.relay)?, all(2));
     talker.repeat(4, 2).await?;
 
-    // An edge that asks for a result that it had loses the connection.
+    // If the edge asks for a result that it had, the connection ends, and with it the session.
     let refused = talker.ask(3, 2).await?.arm;
     assert!(matches!(
         refused,
         ResultArm::Failed(PublicErrorCode::ORIGINEXPIRED)
     ));
+    let (_, user) = talker.origin.session.ok_or("session")?;
+    assert!(!talker.relay.has_session(user)?);
     Ok(())
+}
+
+#[tokio::test]
+async fn the_id_of_a_request_can_be_used_again_when_its_result_is_gone() -> TestResult {
+    let mut talker = Box::pin(Talker::start()).await?;
+    talker.write_next().await?;
+    let id = talker.origin.request_id(talker.origin.sequence - 1);
+    // The result goes with the next request.
+    talker.write_next().await?;
+    talker.write_as(id).await?;
+    assert!(answer(&mut talker.edge, &mut Vec::new()).await?.is_silent());
+    talker.origin.sequence += 1;
+
+    // The result of the request that has the ID now is still there, also after a start.
+    for _ in 0..2 {
+        talker.write_as(id).await?;
+        talker.edge.expect_closed().await?;
+        let reason = LinkCloseReason::Violation(Violation::Origin);
+        assert_eq!(talker.edge.queue.ended().await, reason);
+        talker.relay.restart()?;
+        talker.relay.settle().await?;
+        talker.link_again().await?;
+    }
+    talker.write_next().await
+}
+
+/// The fault is not the edge's. It gets the result over the next link.
+#[tokio::test]
+async fn a_result_that_the_storage_cannot_read_ends_the_link() -> TestResult {
+    let mut talker = Box::pin(Talker::start()).await?;
+    talker.write_next().await?;
+    let last = talker.origin.sequence - 1;
+    let mut origin = Origin {
+        sequence: last,
+        first_unanswered: last,
+        ..talker.origin
+    };
+    let operation = said(talker.session, "PRIVMSG #room-60 :hello");
+    request(&mut talker.edge, &mut origin, &operation).await?;
+    let relay = &mut talker.relay;
+    relay.take_in()?;
+    let mut read = relay.core.next_storage_read().await?;
+    read.result = Err(StorageError::Unavailable);
+    let context = relay.core.context_mut()?;
+    relay.coordinator.storage_read_completed(context, read);
+    let reason = LinkCloseReason::Violation(Violation::Ceiling);
+    assert_eq!(talker.edge.queue.ended().await, reason);
+
+    talker.link_again().await?;
+    talker.repeat(last, last).await
 }
 
 #[tokio::test]

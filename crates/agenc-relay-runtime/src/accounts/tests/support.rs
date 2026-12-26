@@ -276,7 +276,7 @@ impl Desk {
                 let expected = AcceptedLogin {
                     account_id,
                     device: None,
-                    generation: Generation::new(1)?,
+                    generation: Generation::new(1),
                 };
                 assert_eq!(login, expected);
                 Ok(Ok(account_id))

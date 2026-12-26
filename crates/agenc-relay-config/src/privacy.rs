@@ -20,7 +20,7 @@ pub(crate) const PRIVACY_KEYS: &[&str] = &[
     "whowas_records",
 ];
 
-/// The default history retention copied on explicit owner enable.
+/// How long a channel keeps its messages if its owner does not say.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum HistoryDefault {
     /// One hour.
@@ -43,22 +43,22 @@ impl HistoryDefault {
     }
 }
 
-/// The validated `[privacy]` table.
+/// The table `[privacy]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PrivacyConfig {
-    /// Operational log retention, 1..720 hours.
+    /// Hours until a log file is deleted.
     pub log_retention_hours: u64,
-    /// Whether the history capability is enabled at all.
+    /// Whether channels can keep messages.
     pub history_enabled: bool,
-    /// Default retention copied on explicit enable.
+    /// How long, if the owner of a channel does not say.
     pub history_default: HistoryDefault,
-    /// Secret-channel lookup timing floor, 1..50 milliseconds.
+    /// The answer about a channel that is secret or does not exist takes at least so long.
     pub secret_lookup_floor_milliseconds: u64,
-    /// WHOWAS record ceiling.
+    /// Most nicknames that `WHOWAS` remembers.
     pub whowas_records: u64,
-    /// Optional public MOTD text file.
+    /// File with the message of the day.
     pub motd_file: Option<PathBuf>,
-    /// Optional public ADMIN/INFO text file.
+    /// File with the answer to `INFO` and `ADMIN`.
     pub public_info_file: Option<PathBuf>,
 }
 

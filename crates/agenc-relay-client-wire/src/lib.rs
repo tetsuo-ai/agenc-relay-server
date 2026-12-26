@@ -1,16 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Bounded client framing, parsing, and rendering.
+//! What clients and the relay write to each other: lines with their tags, commands and answers, the
+//! registration, and the frames of a WebSocket. Nothing here reads or writes a socket.
 //!
-//! The wire behaviour here is independent of the transport. Socket ownership
-//! and network listeners belong to the runtime.
-//!
-//! The server-to-client direction a client reads is decoded by
-//! [`ServerStreamFramer`], [`parse_server_tags`] and [`parse_server_message`];
-//! the daemon itself never runs them. A decoding error of
-//! [`parse_server_tags`] or [`parse_server_message`] concerns that line only:
-//! the framer's stream stays in sync, and only a [`ServerStreamFramer`]
-//! failure ends the stream.
+//! A client reads the relay with [`ServerStreamFramer`] and [`parse_server_message`]. The relay
+//! itself does not use them. A line that cannot be read concerns only this line, but a failure of
+//! the framer ends the stream.
 
 mod answer;
 mod capability;
@@ -26,12 +21,12 @@ mod server_framing;
 mod server_message;
 mod server_tags;
 mod tags;
-mod text;
+mod time;
 mod unreadable;
 mod websocket;
 
 pub use answer::{Answer, MAX_SEMANTIC_REPLIES};
-pub use framing::{FrameProgress, FramedLine, FramingError, RefusedLine, StreamFramer};
+pub use framing::{FramedLine, FramingError, RefusedLine, StreamFramer};
 pub use limits::*;
 pub use message::{MessageParseError, ParsedMessage, parse_message};
 pub use payload::{InvalidPayload, PAYLOAD_CHUNK_CHARACTERS, PayloadJoiner, split_payload};
@@ -39,12 +34,11 @@ pub use registration::{
     AccessTokenPolicy, ConnectionEnd, KEEPALIVE_IDLE_MILLIS, KEEPALIVE_PONG_MILLIS,
     REGISTRATION_TIMEOUT_MILLIS, RegisteredCommandHandoff, RegisteredCommandKind,
     RegistrationAction, RegistrationError, RegistrationEvent, RegistrationOutcome,
-    RegistrationPhase, RegistrationState, SecretBytes, is_last_line,
+    RegistrationPhase, RegistrationState, is_last_line,
 };
 pub use registration_command::{
     AccountControlCommand, ChannelControlCommand, ChatHistoryCommand, LocalInformationCommand,
-    MonitorCommand, POST_REGISTRATION_COMMANDS, PostRegistrationCommand,
-    PostRegistrationCommandKind, RegistrationCapCommand, RegistrationCommand,
+    MonitorCommand, PostRegistrationCommandKind, RegistrationCapCommand, RegistrationCommand,
     RegistrationGrammarError, listed_nicknames, parse_registration_command,
     validate_post_registration_command,
 };
@@ -65,19 +59,18 @@ pub use server_tags::{
     unescape_server_tag_value, validate_batch_reference,
 };
 pub use tags::{
-    MessageTag, MessageTagRef, MessageTagSource, ParsedTagIter, ParsedTags, TagError,
-    parse_client_tags, render_tags,
+    MessageTag, MessageTagRef, ParsedTagIter, ParsedTags, TagError, parse_client_tags, render_tags,
 };
 
 pub use capability::{
     CapError, CapLine, CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState,
     split_capability_lines,
 };
-pub use text::{CanonicalBase64Url, TextCarrierError, parse_u64_decimal};
+pub use time::parse_time;
 pub use unreadable::read_line;
 pub use websocket::{
-    ClientWebSocketFrame, WebSocketClose, WebSocketEvent, WebSocketMessage, WebSocketOpcode,
-    WebSocketSubprotocol, WebSocketWire,
+    ClientWebSocketFrame, WebSocketClose, WebSocketEvent, WebSocketOpcode, WebSocketSubprotocol,
+    WebSocketWire,
 };
 
 pub mod websocket_transport;

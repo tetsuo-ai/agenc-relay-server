@@ -40,42 +40,6 @@ pub(super) struct SnapshotInstall {
     staged_end: Option<usize>,
 }
 
-/// Whether the snapshot install keeps the state owner off its safe point.
-///
-/// Before shutdown every install stage does, so a reload never activates
-/// across a generation change. After shutdown has begun only a staged
-/// install batch does: it is a local durable commit that must settle. The
-/// receiving stage and the ready-sent stage wait on the coordinator alone.
-pub(super) fn holds_safe_point(edge: &EdgeFederation) -> bool {
-    edge.snapshot
-        .as_ref()
-        .is_some_and(|snapshot| !edge.stopping || snapshot.staged_end.is_some())
-}
-
-/// Abandons the install stages a stopping edge must not wait for.
-///
-/// | Stage | Durable state | At shutdown |
-/// | --- | --- | --- |
-/// | receiving (unverified) | none | abandoned |
-/// | installing, batch staged | the batch | the batch settles (held by `staged_end`), the rest is abandoned in `continue_install` |
-/// | installing, between batches | rows of an unmarked generation | abandoned |
-/// | ready-sent | pending marker, peer `pending_generation`, every row | the wait is abandoned |
-/// | switching (`SnapshotActivated` staged) | the swap | finishes; held by `commit` |
-///
-/// Each abandonment leaves exactly what a crash at the same point leaves.
-/// Startup ignores the rows of a generation the peer record does not name,
-/// and restores a marked pending generation through `restore_pending`, after
-/// which `begin` sends READY again or drops it for a changed coordinator.
-pub(super) fn abandon_for_shutdown(edge: &mut EdgeFederation) {
-    if edge
-        .snapshot
-        .as_ref()
-        .is_some_and(|snapshot| snapshot.staged_end.is_none())
-    {
-        edge.snapshot = None;
-    }
-}
-
 /// Resumes the stream of events on a fresh link.
 pub(super) fn begin(edge: &mut EdgeFederation) {
     if let Some(snapshot) = edge
@@ -457,6 +421,8 @@ fn marker_row(
 
 /// ACTIVE authorizes a durable swap before any new-generation traffic. The
 /// events of the new generation begin with number 0, so there is no cursor.
+/// A relay that shuts down stores nothing more. Its next start takes the
+/// snapshot up again with [`restore_pending`].
 pub(super) fn snapshot_active(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
@@ -465,6 +431,9 @@ pub(super) fn snapshot_active(
     let snapshot = edge.snapshot.as_ref().ok_or(Violation::Phase)?;
     if !snapshot.ready_sent || snapshot.identity != identity {
         return Err(Violation::Consistency);
+    }
+    if context.is_quiescing() {
+        return Ok(());
     }
     if edge.commit.is_some() || context.is_storing() {
         return Err(Violation::Ceiling);
@@ -573,7 +542,7 @@ pub(super) fn continue_install(edge: &mut EdgeFederation, context: &mut StateCor
     if !is_installing(edge) || edge.commit.is_some() || context.is_storing() {
         return;
     }
-    if edge.stopping || context.is_quiescing() {
+    if context.is_quiescing() {
         edge.snapshot = None;
         return;
     }

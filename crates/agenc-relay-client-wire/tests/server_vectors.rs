@@ -66,10 +66,7 @@ fn rebuilt(message: &ServerMessage<'_>) -> String {
 fn decode(stream: &[u8]) -> Result<Outcome, Box<dyn Error>> {
     let mut framer = ServerStreamFramer::new()?;
     let mut lines = Vec::new();
-    let framed = framer
-        .feed(stream, |line| lines.push(line.as_str().to_owned()))
-        .and_then(|_| framer.finish());
-    if let Err(error) = framed {
+    if let Err(error) = framer.feed(stream, |line| lines.push(line.as_str().to_owned())) {
         return Ok(Outcome::Refused("framing", format!("{error:?}")));
     }
     let [line] = lines.as_slice() else {

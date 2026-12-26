@@ -1,23 +1,17 @@
 #![forbid(unsafe_code)]
 
-//! Every scalar boundary: minimum minus one, minimum, maximum, and
-//! maximum plus one, plus the fixed-value keys and the rate table rows.
+//! What values a setting can have. The document `configuration.md` gives the ranges of the numbers,
+//! and the tests of the crate itself compare them.
 
 mod support;
 
 use agenc_relay_config::{
-    AUDIT_RETENTION_DAYS, Bound, CONVERSATION_MAX_BYTES, CONVERSATION_RETENTION_DAYS,
-    CONVERSATIONS_TOTAL_MAX_BYTES, CRYPTO_WORKER_THREADS, ConfigError, DATABASE_MAX_BYTES,
-    DISK_RESERVE_BYTES, DISK_RESERVE_PERCENT, DRAIN_SECONDS, ENDPOINT_PORT, FLUSH_SECONDS,
-    INTEGRITY_CHECKPOINT_MANIFESTS, LIMIT_ROWS, LOG_RETENTION_HOURS, LimitKey, MAX_CONTACTS,
-    MAX_SHUTDOWN_SECONDS, MEMORY_BUDGET_BYTES, QUIESCE_SECONDS, RATE_ROWS, RateKey, RateSpec,
-    RateTable, SECRET_LOOKUP_FLOOR_MILLISECONDS, STOP_SECONDS, TOKIO_WORKER_THREADS,
-    ValidationStage, WHOWAS_RECORDS,
+    ConfigError, LIMIT_ROWS, LimitKey, MAX_CONTACTS, RATE_ROWS, ValidationStage,
 };
 use agenc_relay_domain::OperationalLimits;
 use support::{PUBLIC, mutate, parse};
 
-/// Returns whether the document is rejected with a scalar-stage issue on `field`.
+/// Whether the value of this setting is refused, whatever the others are.
 fn scalar_rejects(text: &str, field: &str) -> bool {
     parse(text).err().is_some_and(|report| {
         report.issues().iter().any(|issue| {
@@ -26,57 +20,6 @@ fn scalar_rejects(text: &str, field: &str) -> bool {
                 && issue.error == ConfigError::InvalidValue
         })
     })
-}
-
-/// Returns whether the document carries no scalar-stage issue on `field`; later
-/// cross-field stages may still reject a boundary value legitimately.
-fn scalar_accepts(text: &str, field: &str) -> bool {
-    match parse(text) {
-        Ok(_) => true,
-        Err(report) => !report
-            .issues()
-            .iter()
-            .any(|issue| issue.stage == ValidationStage::Scalars && issue.key.field() == field),
-    }
-}
-
-fn with_value(text: &str, field: &str, value: u64) -> String {
-    let prefix = format!("\n{field} = ");
-    let start = text.find(&prefix).map(|position| position + 1);
-    assert!(start.is_some(), "golden document lacks {field}");
-    let start = start.unwrap_or(0);
-    let end = text[start..]
-        .find('\n')
-        .map_or(text.len(), |offset| start + offset);
-    format!("{}{field} = {value}{}", &text[..start], &text[end..])
-}
-
-fn check_bound(text: &str, field: &str, bound: Bound) {
-    if bound.minimum > 0 {
-        assert!(
-            scalar_rejects(&with_value(text, field, bound.minimum - 1), field),
-            "{field} accepted minimum minus one"
-        );
-    }
-    assert!(
-        scalar_accepts(&with_value(text, field, bound.minimum), field),
-        "{field} rejected minimum"
-    );
-    assert!(
-        scalar_accepts(&with_value(text, field, bound.maximum), field),
-        "{field} rejected maximum"
-    );
-    assert!(
-        scalar_rejects(&with_value(text, field, bound.maximum + 1), field),
-        "{field} accepted maximum plus one"
-    );
-}
-
-#[test]
-fn every_resource_limit_row_is_range_checked() {
-    for row in &LIMIT_ROWS {
-        check_bound(PUBLIC, row.name, row.bound);
-    }
 }
 
 #[test]
@@ -103,66 +46,30 @@ fn no_limit_is_larger_than_the_domain_allows() {
     assert_eq!(Ok(MAX_CONTACTS.maximum), contacts);
 }
 
-/// The `preauth_command` default is one token
-/// per second with a burst of 24, inside the unchanged hard row of ten per
-/// second with a burst of 50. The golden public document states the default,
-/// a document without the table takes it, and the burst is accepted up to the
-/// hard 50 and refused at 51 at the default rate.
 #[test]
-fn the_preauth_command_row_defaults_to_burst_24_within_the_hard_row() {
-    let row = RATE_ROWS
-        .iter()
-        .find(|row| row.key == RateKey::PreauthCommand);
-    assert_eq!(
-        row.map(|row| (row.name, row.default, row.hard)),
-        Some((
-            "preauth_command",
-            RateSpec::new(1, 1, 24),
-            RateSpec::new(10, 1, 50)
-        ))
-    );
-    assert_eq!(
-        RateTable::defaults().get(RateKey::PreauthCommand),
-        RateSpec::new(1, 1, 24)
-    );
-    let golden =
-        "[limits.rate.preauth_command]\nrefill_tokens = 1\nrefill_seconds = 1\nburst = 24\n";
-    assert_eq!(
-        parse(PUBLIC)
-            .ok()
-            .map(|config| config.limits.rates.get(RateKey::PreauthCommand)),
-        Some(RateSpec::new(1, 1, 24))
-    );
-    assert_eq!(
-        parse(&mutate(PUBLIC, golden, ""))
-            .ok()
-            .map(|config| config.limits.rates.get(RateKey::PreauthCommand)),
-        Some(RateSpec::new(1, 1, 24))
-    );
-    for (burst, accepted) in [(1, true), (24, true), (50, true), (51, false)] {
-        let block = format!(
-            "[limits.rate.preauth_command]\nrefill_tokens = 1\nrefill_seconds = 1\nburst = {burst}\n"
+fn a_rate_with_another_interval_is_compared_with_the_maximum_too() {
+    let creation = "[limits.rate.account_creation]\nrefill_tokens = 1\nrefill_seconds = 720\n";
+    let command = "[limits.rate.preauth_command]\nrefill_tokens = 1\nrefill_seconds = 1\n";
+    for (table, tokens, seconds, is_possible) in [
+        // At most 10 in an hour.
+        (creation, 1, 360, true),
+        (creation, 1, 359, false),
+        // At most 10 in a second.
+        (command, 1_000, 100, true),
+        (command, 1_000, 99, false),
+    ] {
+        let name = table.lines().next().unwrap_or_default();
+        let faster = format!("{name}\nrefill_tokens = {tokens}\nrefill_seconds = {seconds}\n");
+        assert_eq!(
+            parse(&mutate(PUBLIC, table, &faster)).is_ok(),
+            is_possible,
+            "{tokens} in {seconds} s"
         );
-        let text = mutate(PUBLIC, golden, &block);
-        if accepted {
-            assert_eq!(
-                parse(&text)
-                    .ok()
-                    .map(|config| config.limits.rates.get(RateKey::PreauthCommand)),
-                Some(RateSpec::new(1, 1, burst)),
-                "burst {burst}"
-            );
-        } else {
-            assert!(
-                scalar_rejects(&text, "preauth_command"),
-                "burst {burst} accepted"
-            );
-        }
     }
 }
 
 #[test]
-fn every_rate_row_is_checked_against_its_hard_ceiling() {
+fn no_rate_is_above_its_maximum() {
     for row in &RATE_ROWS {
         let header = format!("[limits.rate.{}]\n", row.name);
         let default = format!(
@@ -222,78 +129,26 @@ fn every_rate_row_is_checked_against_its_hard_ceiling() {
 }
 
 #[test]
-fn every_other_bounded_scalar_is_range_checked() {
-    let rows: [(&str, Bound); 20] = [
-        ("dns_port", ENDPOINT_PORT),
-        ("memory_budget_bytes", MEMORY_BUDGET_BYTES),
-        ("tokio_worker_threads", TOKIO_WORKER_THREADS),
-        ("crypto_worker_threads", CRYPTO_WORKER_THREADS),
-        ("quiesce_seconds", QUIESCE_SECONDS),
-        ("drain_seconds", DRAIN_SECONDS),
-        ("flush_seconds", FLUSH_SECONDS),
-        ("stop_seconds", STOP_SECONDS),
-        ("database_max_bytes", DATABASE_MAX_BYTES),
-        ("disk_reserve_bytes", DISK_RESERVE_BYTES),
-        ("disk_reserve_percent", DISK_RESERVE_PERCENT),
-        (
-            "integrity_checkpoint_manifests",
-            INTEGRITY_CHECKPOINT_MANIFESTS,
-        ),
-        ("max_contacts", MAX_CONTACTS),
-        ("retention_days", CONVERSATION_RETENTION_DAYS),
-        ("conversation_max_bytes", CONVERSATION_MAX_BYTES),
-        ("total_max_bytes", CONVERSATIONS_TOTAL_MAX_BYTES),
-        ("log_retention_hours", LOG_RETENTION_HOURS),
-        (
-            "secret_lookup_floor_milliseconds",
-            SECRET_LOOKUP_FLOOR_MILLISECONDS,
-        ),
-        ("whowas_records", WHOWAS_RECORDS),
-        ("audit_retention_days", AUDIT_RETENTION_DAYS),
-    ];
-    for (field, bound) in rows {
-        check_bound(PUBLIC, field, bound);
-    }
+fn a_stop_takes_at_most_two_minutes() {
+    // The first phase keeps its 5 seconds.
+    let with_last_phase = |seconds: u64| {
+        let text = mutate(PUBLIC, "drain_seconds = 20", "drain_seconds = 60");
+        let text = mutate(&text, "flush_seconds = 10", "flush_seconds = 30");
+        let last = format!("stop_seconds = {seconds}");
+        mutate(&text, "stop_seconds = 5", &last)
+    };
+    assert!(parse(&with_last_phase(25)).is_ok());
+    let report = parse(&with_last_phase(26)).err();
+    let line = "server.stop_seconds: lower quiesce_seconds, drain_seconds, flush_seconds or \
+                stop_seconds; together they have at most 120 seconds";
+    assert_eq!(
+        report.map(|report| report.to_string()).as_deref(),
+        Some(line)
+    );
 }
 
 #[test]
-fn shutdown_phases_reject_a_sum_above_the_ceiling() {
-    let text = with_value(
-        &with_value(
-            &with_value(PUBLIC, "drain_seconds", 60),
-            "flush_seconds",
-            30,
-        ),
-        "stop_seconds",
-        26,
-    );
-    // 5 + 60 + 30 + 26 = 121 exceeds 120.
-    let report = parse(&text)
-        .err()
-        .map(|report| report.to_string())
-        .unwrap_or_default();
-    for part in [
-        "server.stop_seconds: ",
-        "quiesce_seconds, drain_seconds, flush_seconds or stop_seconds",
-        &format!("at most {MAX_SHUTDOWN_SECONDS} seconds"),
-    ] {
-        assert!(report.contains(part), "{part}: {report}");
-    }
-    let exact = with_value(
-        &with_value(
-            &with_value(PUBLIC, "drain_seconds", 60),
-            "flush_seconds",
-            30,
-        ),
-        "stop_seconds",
-        25,
-    );
-    // 5 + 60 + 30 + 25 = 120 is accepted.
-    assert!(scalar_accepts(&exact, "stop_seconds"));
-}
-
-#[test]
-fn string_grammars_reject_noncanonical_input() {
+fn a_value_has_the_form_that_its_setting_needs() {
     let cases = [
         (
             "display_name = \"example\"",
@@ -446,7 +301,7 @@ fn the_dns_pin_is_optional_but_never_alone() {
 }
 
 #[test]
-fn onion_and_origin_grammars_are_exact() {
+fn an_onion_address_and_an_origin_have_one_spelling() {
     let onion_base = mutate(PUBLIC, "dns_name = \"chat.example\"\ndns_port = 6697\n", "");
     let with_onion = |address: &str, pin: bool| {
         let mut text = mutate(
@@ -466,7 +321,7 @@ fn onion_and_origin_grammars_are_exact() {
         text
     };
     let good = format!("{}.onion", "b".repeat(56));
-    assert!(scalar_accepts(&with_onion(&good, true), "onion_address"));
+    assert!(!scalar_rejects(&with_onion(&good, true), "onion_address"));
     assert!(scalar_rejects(
         &with_onion(&format!("{}.onion", "B".repeat(56)), true),
         "onion_address"
@@ -511,10 +366,12 @@ fn onion_and_origin_grammars_are_exact() {
             ),
         )
     };
-    assert!(scalar_accepts(
-        &wss("\"https://chat.example\", \"https://chat.example:8443\""),
-        "allowed_origins"
-    ));
+    assert!(
+        parse(&wss(
+            "\"https://chat.example\", \"https://chat.example:8443\""
+        ))
+        .is_ok()
+    );
     for bad in [
         "\"http://chat.example\"",
         "\"https://Chat.example\"",

@@ -52,7 +52,7 @@ fn a_suspended_home_peer_refuses_execution_and_direct_targeting() -> Result<(), 
     let remote_user = remote.user_id;
     let remote_nickname = remote.nickname.clone();
     let state = &mut fixture.state;
-    state.apply_session(remote, Revision::new(1)?);
+    state.apply_session(remote, Revision::new(1));
     let local_home = ServerId::from_bytes(bytes(240));
     let direct = |nickname: &NicknameValue| -> Result<CanonicalCommand, DomainError> {
         Ok(CanonicalCommand::message(MessageCommand::new(

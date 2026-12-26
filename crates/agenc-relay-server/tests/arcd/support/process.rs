@@ -7,6 +7,8 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::process::{Pid, Signal, WaitOptions, kill_process, waitpid};
+
 use super::{AdminClient, NodeFixture, TestResult, failure};
 
 /// A daemon with live peers may take longer than its configured shutdown
@@ -96,8 +98,8 @@ impl DaemonProcess {
         self.child.is_some()
     }
 
-    pub(crate) fn pid(&mut self) -> TestResult<u32> {
-        Ok(self.child()?.id())
+    fn pid(&mut self) -> TestResult<Pid> {
+        Ok(Pid::from_child(self.child()?))
     }
 
     /// The status of a daemon that has already exited by itself.
@@ -120,25 +122,26 @@ impl DaemonProcess {
 
     /// Asks the daemon to stop with SIGTERM.
     pub(crate) fn terminate(&mut self) -> TestResult {
-        self.signal("-TERM")
+        self.signal(Signal::TERM)
+    }
+
+    /// Lets the daemon read its configuration again, without an answer.
+    pub(crate) fn hang_up(&mut self) -> TestResult {
+        self.signal(Signal::HUP)
     }
 
     /// Lets the daemon keep its connections and do nothing.
     pub(crate) fn pause(&mut self) -> TestResult {
-        self.signal("-STOP")
+        self.signal(Signal::STOP)?;
+        // On a busy computer it still works for a moment after the signal.
+        match waitpid(Some(self.pid()?), WaitOptions::UNTRACED)? {
+            Some((_, status)) if status.stopped() => Ok(()),
+            _ => Err(failure("the daemon has ended")),
+        }
     }
 
-    fn signal(&mut self, signal: &str) -> TestResult {
-        let pid = self.pid()?.to_string();
-        if Command::new("kill")
-            .args([signal, &pid])
-            .status()?
-            .success()
-        {
-            Ok(())
-        } else {
-            Err(failure("could not signal the daemon"))
-        }
+    fn signal(&mut self, signal: Signal) -> TestResult {
+        Ok(kill_process(self.pid()?, signal)?)
     }
 
     /// Stops the daemon with SIGTERM and waits for it.

@@ -99,9 +99,21 @@ fn two_new_relays_connect_with_the_records_that_they_print() -> TestResult {
 #[test]
 fn a_coordinator_without_a_listener_for_edges_leaves_its_address_open() -> TestResult {
     let root = TestRoot::create()?;
-    let text = describe_relay(&new_coordinator(&root, "relay")?)?.to_string();
-    assert!(peer_record(&text)?.contains("endpoints = [\"tcp:<address>:<port>\"]"));
+    let config_file = new_coordinator(&root, "relay")?;
+    let open = "endpoints = [\"tcp:<address>:<port>\"]";
+    let text = describe_relay(&config_file)?.to_string();
+    assert!(peer_record(&text)?.contains(open), "{text}");
+
+    listen_for_edges(&config_file, "192.0.2.7:7000")?;
+    switch_off(&config_file, "federation")?;
+    let text = describe_relay(&config_file)?.to_string();
+    assert!(peer_record(&text)?.contains(open), "{text}");
     Ok(())
+}
+
+fn switch_off(config_file: &Path, listener: &str) -> TestResult {
+    let line = |enabled: bool| format!("name = \"{listener}\"\nenabled = {enabled}");
+    edit(config_file, &line(true), &line(false))
 }
 
 #[test]

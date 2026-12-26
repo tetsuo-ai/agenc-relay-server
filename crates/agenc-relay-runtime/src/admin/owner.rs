@@ -16,7 +16,6 @@ use super::audit::{AuditAuthority, is_full};
 use super::backup::AdminBackups;
 use super::connection::{AdminInbox, AdminMessage, AdminOutput};
 use super::lifecycle::{AdminLifecycleInbox, AdminProcessAction};
-use super::reload::Activation;
 use super::{blocking, is_busy};
 use crate::RuntimeError;
 use crate::budget::MemoryBudget;
@@ -26,12 +25,12 @@ use crate::federation::owner::FederationControl;
 use crate::observe::adapter::RuntimeObserver;
 use crate::observe::health::{Liveness, ReadinessGate};
 use crate::purpose::ListenerPurpose;
-use crate::runtime_config::{ReloadPreparationPort, RuntimeConfigHandle};
+use crate::runtime_config::{ReloadControl, RuntimeConfigHandle};
 use crate::state_core::inbox::CloseReason;
 use crate::state_core::{AdminCoreFailure, AdminCorePort};
 use crate::sync::Arc;
 
-/// How often the owner looks for audit events that are too old.
+/// How often the owner looks whether something is missing in the audit log or too old.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// When it looks again after it could not delete all of them.
 const SWEEP_PAUSE: Duration = Duration::from_secs(60);
@@ -42,7 +41,7 @@ pub(crate) struct AdminServices {
     pub(crate) relay: RelayIdentity,
     pub(crate) core: AdminCorePort,
     pub(crate) config: RuntimeConfigHandle,
-    pub(crate) reload: ReloadPreparationPort,
+    pub(crate) reload: ReloadControl,
     pub(crate) storage: StoragePort,
     pub(crate) backups: AdminBackups,
     /// When the backup was made from which the database of this relay was restored.
@@ -65,8 +64,8 @@ pub(crate) struct AdminOwner {
     pub(super) services: AdminServices,
     operators: OperatorRegistry,
     pub(super) sessions: BTreeMap<ConnectionGeneration, Connected>,
-    /// The part of a reload that has to come to its end.
-    pub(super) activation: Option<Activation>,
+    /// How the last action went, as long as the log does not say it.
+    pub(super) outcome: Option<bool>,
 }
 
 /// One connected operator.
@@ -83,7 +82,7 @@ impl AdminOwner {
             operators: services.config.load().operators().clone(),
             services,
             sessions: BTreeMap::new(),
-            activation: None,
+            outcome: None,
         }
     }
 
@@ -103,11 +102,6 @@ impl AdminOwner {
         let Some(quiesced) = quiesced else {
             return Ok(());
         };
-        tokio::select! {
-            biased;
-            () = token.cancelled() => return Ok(()),
-            () = self.finish_activation() => {}
-        }
         let _told = quiesced.send(());
         let drained = tokio::select! {
             biased;
@@ -233,7 +227,7 @@ impl AdminOwner {
         }
     }
 
-    fn send(&mut self, generation: ConnectionGeneration, lines: Vec<String>) {
+    pub(super) fn send(&mut self, generation: ConnectionGeneration, lines: Vec<String>) {
         let output = AdminOutput {
             lines,
             memory: None,
@@ -260,8 +254,10 @@ impl AdminOwner {
         });
     }
 
-    /// Puts a checkpoint in the place of the events that are too old. Returns when to look again.
+    /// Adds the outcome of the last action if it is missing in the log, and puts a checkpoint in
+    /// the place of the events that are too old. Returns when to look again.
     async fn sweep(&mut self) -> Result<Duration, RuntimeError> {
+        self.try_to_complete_log().await?;
         let Ok(now) = self.services.wall.utc_now() else {
             return Ok(SWEEP_INTERVAL);
         };

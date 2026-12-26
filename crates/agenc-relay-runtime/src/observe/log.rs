@@ -1,134 +1,55 @@
-//! The bounded log writer.
+//! Writes the log, one file for every hour, and deletes the old ones.
 //!
-//! Emitters never block: an event that finds the queue full or cannot be
-//! written is counted, and the count is reported later as its own closed
-//! event. The writer opens one segment per coarse UTC hour with an atomic
-//! create, retires segments older than the retention window in bounded
-//! sweeps, and never enables debug output for a public listener.
+//! Nobody waits for the log. An event that finds no room in the queue, or that cannot be written,
+//! is missing, and a later line says how many are.
 
-use std::fs::{DirBuilder, File, OpenOptions, ReadDir};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{
+    DirBuilderExt as _, FileExt as _, OpenOptionsExt as _, PermissionsExt as _,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use agenc_relay_config::{FileFault, check_own_directory, check_private_directory};
 use agenc_relay_types::{ServerId, UtcSecond};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::RuntimeError;
 use crate::observe::events::{
     CorrelationSource, CountBucket, LogEvent, LogEventCode, LogSubject, Severity,
 };
-use crate::purpose::ListenerPurpose;
 use crate::sync::Arc;
 
-/// Events queued ahead of the writer task.
-pub const LOG_QUEUE_CAPACITY: usize = 1_024;
+/// How many events can wait to be written.
+const LOG_QUEUE_CAPACITY: usize = 1_024;
 /// How many lines of one minute may say the same. Strangers can cause lines as fast as they can
 /// connect, and must not fill the disk with them.
-pub const MAX_SAME_LINES_PER_MINUTE: u32 = 1_000;
-/// Default retention, 24 hours.
-pub const DEFAULT_LOG_RETENTION_HOURS: u64 = 24;
-/// Hard maximum retention, 30 days.
-pub const MAX_LOG_RETENTION_HOURS: u64 = 720;
-/// Seconds in one coarse UTC hour, the segment unit.
+const MAX_SAME_LINES_PER_MINUTE: u32 = 1_000;
+/// There is one file for so much time.
 pub const SECONDS_PER_HOUR: u64 = 3_600;
-/// Segments deleted by one retention sweep.
-pub const MAX_SEGMENT_DELETIONS_PER_SWEEP: usize = 64;
-/// Directory entries examined by one retention sweep. Unrelated entries
-/// cannot turn rotation into an unbounded blocking operation.
-pub const MAX_DIRECTORY_ENTRIES_PER_SWEEP: usize = 4_096;
-/// Segment file prefix under the log directory.
-pub const SEGMENT_PREFIX: &str = "arcd-";
-/// Segment file suffix.
-pub const SEGMENT_SUFFIX: &str = ".log";
-/// The mode with which the log directory is created.
+const SEGMENT_PREFIX: &str = "arcd-";
+const SEGMENT_SUFFIX: &str = ".log";
+/// The modes with which the log directory and its files are created.
 const LOG_DIRECTORY_MODE: u32 = 0o700;
-/// Exact private mode of each log segment.
-pub const LOG_SEGMENT_MODE: u32 = 0o600;
-/// The operating-system name of the joined blocking log owner.
-pub const LOG_OWNER_THREAD_NAME: &str = "arcd-log";
-/// The operating-system name of the helper that joins the blocking log owner.
-pub const LOG_SHUTDOWN_THREAD_NAME: &str = "arcd-log-shutdown";
+const LOG_SEGMENT_MODE: u32 = 0o600;
+const LOG_OWNER_THREAD_NAME: &str = "arcd-log";
 
-/// Retention in whole hours, 1..=720.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LogRetention(u64);
-
-impl LogRetention {
-    /// The 24-hour default.
-    pub const DEFAULT: Self = Self(DEFAULT_LOG_RETENTION_HOURS);
-
-    /// Validates a retention window in hours.
-    pub const fn hours(hours: u64) -> Result<Self, RuntimeError> {
-        if hours == 0 || hours > MAX_LOG_RETENTION_HOURS {
-            return Err(RuntimeError::InvalidValue);
-        }
-        Ok(Self(hours))
-    }
-
-    /// Returns the window in hours.
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-}
-
-/// Which events reach the queue.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct LogFilter {
-    minimum: Severity,
-}
-
-impl LogFilter {
-    /// Admits `minimum` and above.
-    #[must_use]
-    pub const fn new(minimum: Severity) -> Self {
-        Self { minimum }
-    }
-
-    /// Returns whether the event is written.
-    ///
-    /// Debug output is never admitted for a public listener purpose,
-    /// whatever the configured minimum.
-    #[must_use]
-    pub fn admits(self, event: &LogEvent) -> bool {
-        if event.severity() < self.minimum {
-            return false;
-        }
-        !(event.severity() == Severity::Debug && event.purpose().is_some_and(is_public))
-    }
-}
-
-const fn is_public(purpose: ListenerPurpose) -> bool {
-    matches!(
-        purpose,
-        ListenerPurpose::ClientTls
-            | ListenerPurpose::ClientWss
-            | ListenerPurpose::ClientOnion
-            | ListenerPurpose::Federation
-    )
-}
-
-/// The cloneable emitter handed to every owner.
+/// With this, the parts of the relay write to the log.
 #[derive(Clone)]
 pub struct LogHandle {
     sender: mpsc::Sender<LogQueueItem>,
+    /// How many events have found no room in the queue.
     dropped: Arc<AtomicU64>,
+    /// For how many hours a file is kept.
     retention: Arc<AtomicU64>,
-    filter: LogFilter,
 }
 
 impl LogHandle {
-    /// Queues an event without blocking; returns whether it was queued.
-    ///
-    /// A filtered event is not counted as dropped; a full queue is.
+    /// Hands an event over, and says whether there was room for it.
     pub fn try_emit(&self, event: LogEvent) -> bool {
-        if !self.filter.admits(&event) {
-            return false;
-        }
         let queued = self.sender.try_send(LogQueueItem::Event(event));
         if matches!(queued, Err(mpsc::error::TrySendError::Full(_))) {
             self.dropped.fetch_add(1, Ordering::AcqRel);
@@ -136,49 +57,52 @@ impl LogHandle {
         queued.is_ok()
     }
 
-    /// Publishes a validated retention window for the blocking owner.
-    pub fn set_retention(&self, retention: LogRetention) {
-        self.retention.store(retention.get(), Ordering::Release);
+    /// Changes for how many hours a file is kept.
+    pub fn set_retention(&self, hours: u64) {
+        self.retention.store(hours, Ordering::Release);
+    }
+
+    /// Says how late it is, for what the log has to do also if nothing happens.
+    pub fn tell_time(&self, now: UtcSecond) {
+        // If there is no room, the events in the queue say it too.
+        let _is_queued = self.sender.try_send(LogQueueItem::Time(now));
     }
 }
 
 enum LogQueueItem {
     Event(LogEvent),
-    ContinueRetention,
-    Flush(std::sync::mpsc::SyncSender<()>),
-    Stop(std::sync::mpsc::SyncSender<()>),
+    Time(UtcSecond),
+    /// Wants to hear when everything before it is written.
+    Flush(oneshot::Sender<()>),
+    /// Nothing comes after this.
+    Stop,
 }
 
-/// Where segments are written.
+/// Where the lines go.
 pub trait LogTarget: Send {
-    /// Opens the segment for `hour` atomically, creating it if absent.
+    /// Goes on with the file of this hour, or creates it.
     fn open_segment(&mut self, hour: u64) -> io::Result<()>;
 
-    /// Appends one line to the open segment, or nothing if it fails.
+    /// Adds a line to the open file, or nothing if that fails.
     fn write_line(&mut self, line: &str) -> io::Result<()>;
 
-    /// Examines and deletes one bounded slice of segments strictly older than
-    /// `hour`, returning whether the complete directory pass finished.
-    fn retire_before(&mut self, hour: u64, limit: usize) -> io::Result<bool>;
+    /// Deletes the files of all hours before this one.
+    fn delete_before(&mut self, hour: u64);
 }
 
-/// The writer task state.
+/// Turns the events in the queue into lines.
 pub struct LogWriter<T: LogTarget> {
     receiver: mpsc::Receiver<LogQueueItem>,
-    maintenance: mpsc::WeakSender<LogQueueItem>,
     target: T,
     retention: Arc<AtomicU64>,
-    applied_retention: u64,
-    retention_pending: bool,
-    retention_retry_ready: bool,
-    retention_queued: bool,
+    /// The hour and the retention for which the old files have been deleted.
+    deleted_for: Option<(u64, u64)>,
     current_hour: Option<u64>,
     dropped: Arc<AtomicU64>,
-    reported_dropped: u64,
+    /// Events that are not in the log, as long as it does not say so.
+    missing: u64,
     server_id: ServerId,
     correlation: Arc<CorrelationSource>,
-    /// Events that are not in the log, as long as it does not say so.
-    unwritten: u64,
     /// When the last event happened, and how often each line came in its minute.
     last_second: UtcSecond,
     lines: Vec<(LogSubject, u32)>,
@@ -187,39 +111,32 @@ pub struct LogWriter<T: LogTarget> {
 }
 
 impl<T: LogTarget> LogWriter<T> {
-    /// Creates the writer and its emitter handle.
+    /// Creates the writer, and what the others write with. Files are kept for so many hours.
     #[must_use]
     pub fn start(
         target: T,
-        retention: LogRetention,
-        filter: LogFilter,
+        retention: u64,
         server_id: ServerId,
         correlation: Arc<CorrelationSource>,
     ) -> (Self, LogHandle) {
         let (sender, receiver) = mpsc::channel(LOG_QUEUE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
-        let retention_hours = Arc::new(AtomicU64::new(retention.get()));
+        let retention = Arc::new(AtomicU64::new(retention));
         let handle = LogHandle {
             sender,
             dropped: Arc::clone(&dropped),
-            retention: Arc::clone(&retention_hours),
-            filter,
+            retention: Arc::clone(&retention),
         };
         let writer = Self {
             receiver,
-            maintenance: handle.sender.downgrade(),
             target,
-            retention: retention_hours,
-            applied_retention: retention.get(),
-            retention_pending: false,
-            retention_retry_ready: false,
-            retention_queued: false,
+            retention,
+            deleted_for: None,
             current_hour: None,
             dropped,
-            reported_dropped: 0,
+            missing: 0,
             server_id,
             correlation,
-            unwritten: 0,
             last_second: UtcSecond::from_unix_seconds(0),
             lines: Vec::new(),
             reported_minute: None,
@@ -227,76 +144,51 @@ impl<T: LogTarget> LogWriter<T> {
         (writer, handle)
     }
 
-    /// Test-only async driver for in-memory targets. Production uses only
-    /// the named blocking owner below.
-    #[cfg(test)]
-    pub(crate) async fn run(mut self) -> (T, u64) {
-        while let Some(item) = self.receiver.recv().await {
-            if self.handle_item(item) {
-                break;
-            }
-        }
-        (self.target, self.unwritten)
-    }
-
+    /// Writes until the relay stops.
     fn run_blocking(mut self) {
         while let Some(item) = self.receiver.blocking_recv() {
-            if self.handle_item(item) {
-                break;
-            }
+            self.handle_item(item);
         }
+        self.finish();
     }
 
-    fn handle_item(&mut self, item: LogQueueItem) -> bool {
-        let stopped = match item {
+    /// Writes until nobody has the handle any more, and returns what is written.
+    #[cfg(test)]
+    pub(crate) async fn run(mut self) -> T {
+        while let Some(item) = self.receiver.recv().await {
+            self.handle_item(item);
+        }
+        self.finish();
+        self.target
+    }
+
+    fn handle_item(&mut self, item: LogQueueItem) {
+        match item {
             LogQueueItem::Event(event) => {
                 self.write(&event);
                 self.report_missing(event.utc_second());
-                false
             }
-            LogQueueItem::ContinueRetention => {
-                self.retention_queued = false;
-                self.continue_retention();
-                false
+            LogQueueItem::Time(now) => {
+                self.delete_old_files(hour_of(now));
+                self.report_missing(now);
             }
-            LogQueueItem::Flush(reply) => {
-                let _sent = reply.send(());
-                false
+            LogQueueItem::Flush(waiter) => {
+                let _is_heard = waiter.send(());
             }
-            LogQueueItem::Stop(reply) => {
-                self.receiver.close();
-                while let Ok(item) = self.receiver.try_recv() {
-                    match item {
-                        LogQueueItem::Event(event) => {
-                            self.write(&event);
-                            self.report_missing(event.utc_second());
-                        }
-                        LogQueueItem::ContinueRetention => {
-                            self.retention_queued = false;
-                            self.continue_retention();
-                        }
-                        LogQueueItem::Flush(waiter) | LogQueueItem::Stop(waiter) => {
-                            let _sent = waiter.send(());
-                        }
-                    }
-                }
-                // No other line comes that could say it later.
-                self.reported_minute = None;
-                self.report_missing(self.last_second);
-                let _sent = reply.send(());
-                true
-            }
-        };
-        if !stopped {
-            self.schedule_retention();
+            // What is in the queue already is still written.
+            LogQueueItem::Stop => self.receiver.close(),
         }
-        stopped
     }
 
-    /// Writes one event synchronously; segments roll at hour boundaries.
-    pub fn write(&mut self, event: &LogEvent) {
+    /// No other line comes that could say later how many events are missing.
+    fn finish(&mut self) {
+        self.reported_minute = None;
+        self.report_missing(self.last_second);
+    }
+
+    fn write(&mut self, event: &LogEvent) {
         if self.comes_too_often(event) || self.try_write(event).is_err() {
-            self.unwritten = self.unwritten.saturating_add(1);
+            self.missing = self.missing.saturating_add(1);
         }
     }
 
@@ -319,87 +211,34 @@ impl<T: LogTarget> LogWriter<T> {
         }
     }
 
+    /// Old files go first, because a full disk may have no room for a new one.
     fn try_write(&mut self, event: &LogEvent) -> io::Result<()> {
-        let hour = event.utc_second().get() / SECONDS_PER_HOUR;
+        let hour = hour_of(event.utc_second());
+        self.delete_old_files(hour);
         if self.current_hour != Some(hour) {
-            self.roll(hour)?;
-            self.advance_retention(hour);
-        } else if !self.retention_queued
-            && (self.retention_pending
-                || self.retention.load(Ordering::Acquire) != self.applied_retention)
-        {
-            self.advance_retention(hour);
+            self.target.open_segment(hour)?;
+            self.current_hour = Some(hour);
         }
         self.target.write_line(&event.to_string())
     }
 
-    fn roll(&mut self, hour: u64) -> io::Result<()> {
-        self.target.open_segment(hour)?;
-        self.current_hour = Some(hour);
-        Ok(())
-    }
-
-    fn sweep(&mut self, hour: u64, retention: u64) -> io::Result<bool> {
-        let oldest_kept = hour.saturating_sub(retention.saturating_sub(1));
-        self.target
-            .retire_before(oldest_kept, MAX_SEGMENT_DELETIONS_PER_SWEEP)
-    }
-
-    fn advance_retention(&mut self, hour: u64) {
+    /// Does this once in every hour, and again if the operator has changed the retention.
+    fn delete_old_files(&mut self, hour: u64) {
         let retention = self.retention.load(Ordering::Acquire);
-        match self.sweep(hour, retention) {
-            Ok(true) => {
-                self.applied_retention = retention;
-                self.retention_pending = false;
-                self.retention_retry_ready = false;
-            }
-            Ok(false) => {
-                self.retention_pending = true;
-                self.retention_retry_ready = true;
-            }
-            Err(_) => {
-                self.retention_pending = true;
-                self.retention_retry_ready = false;
-            }
-        }
-    }
-
-    fn continue_retention(&mut self) {
-        let Some(hour) = self.current_hour else {
-            self.retention_pending = false;
-            self.retention_retry_ready = false;
-            return;
-        };
-        if !self.retention_pending
-            && self.retention.load(Ordering::Acquire) == self.applied_retention
-        {
-            self.retention_retry_ready = false;
-            return;
-        }
-        self.advance_retention(hour);
-    }
-
-    fn schedule_retention(&mut self) {
-        if !self.retention_pending || !self.retention_retry_ready || self.retention_queued {
-            return;
-        }
-        let Some(sender) = self.maintenance.upgrade() else {
-            return;
-        };
-        if sender.try_send(LogQueueItem::ContinueRetention).is_ok() {
-            self.retention_queued = true;
+        if self.deleted_for != Some((hour, retention)) {
+            self.deleted_for = Some((hour, retention));
+            self.target
+                .delete_before(hour.saturating_sub(retention.saturating_sub(1)));
         }
     }
 
     /// Says how many events are missing, at most once a minute. If this cannot be written either,
     /// the next report does.
     fn report_missing(&mut self, utc_second: UtcSecond) {
+        let dropped = self.dropped.swap(0, Ordering::AcqRel);
+        self.missing = self.missing.saturating_add(dropped);
         let minute = Some(minute_of(utc_second));
-        let dropped = self.dropped.load(Ordering::Acquire);
-        let missing = dropped
-            .saturating_sub(self.reported_dropped)
-            .saturating_add(self.unwritten);
-        if missing == 0 || self.reported_minute == minute {
+        if self.missing == 0 || self.reported_minute == minute {
             return;
         }
         let event = LogEvent::new(
@@ -409,10 +248,9 @@ impl<T: LogTarget> LogWriter<T> {
             self.server_id,
             self.correlation.next(),
         )
-        .with_count(CountBucket::from_count(missing));
+        .with_count(CountBucket::from_count(self.missing));
         if self.try_write(&event).is_ok() {
-            self.reported_dropped = dropped;
-            self.unwritten = 0;
+            self.missing = 0;
             self.reported_minute = minute;
         }
     }
@@ -422,27 +260,21 @@ fn minute_of(utc_second: UtcSecond) -> u64 {
     utc_second.get() / 60
 }
 
-/// Segments as hourly files under one directory.
-pub struct FileLogTarget {
-    directory: PathBuf,
-    open: Option<File>,
-    retention_cursor: Option<RetentionCursor>,
+fn hour_of(utc_second: UtcSecond) -> u64 {
+    utc_second.get() / SECONDS_PER_HOUR
 }
 
-struct RetentionCursor {
-    oldest_kept: u64,
-    entries: ReadDir,
+/// The files of the log in their directory.
+struct FileLogTarget {
+    directory: PathBuf,
+    open: Option<File>,
 }
 
 impl FileLogTarget {
-    /// Writes under `directory`, which must already exist with the
-    /// operator's permissions.
-    #[must_use]
-    pub fn new(directory: PathBuf) -> Self {
+    const fn new(directory: PathBuf) -> Self {
         Self {
             directory,
             open: None,
-            retention_cursor: None,
         }
     }
 
@@ -452,256 +284,71 @@ impl FileLogTarget {
     }
 }
 
-/// Cloneable control path for the joined blocking log owner.
+/// Waits for the log.
 #[derive(Clone)]
 pub struct FileLogControl {
     sender: mpsc::Sender<LogQueueItem>,
 }
 
 impl FileLogControl {
-    fn send_blocking(&self, mut item: LogQueueItem) -> Result<(), RuntimeError> {
-        loop {
-            match self.sender.try_send(item) {
-                Ok(()) => return Ok(()),
-                Err(mpsc::error::TrySendError::Full(returned)) => {
-                    item = returned;
-                    thread::yield_now();
-                }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    return Err(RuntimeError::Cancelled);
-                }
-            }
-        }
-    }
-
-    fn flush_blocking(&self) -> Result<(), RuntimeError> {
-        let (reply, response) = std::sync::mpsc::sync_channel(0);
-        self.send_blocking(LogQueueItem::Flush(reply))?;
-        response.recv().map_err(|_| RuntimeError::Cancelled)
-    }
-
-    fn stop_blocking(&self) -> Result<(), RuntimeError> {
-        let (reply, response) = std::sync::mpsc::sync_channel(0);
-        self.send_blocking(LogQueueItem::Stop(reply))?;
-        response.recv().map_err(|_| RuntimeError::Cancelled)
-    }
-
-    /// Waits until every event queued before this call has reached the file
-    /// owner. The wait itself runs on Tokio's blocking pool.
+    /// Waits until everything that the log has been told so far is written.
     pub async fn flush(&self) -> Result<(), RuntimeError> {
-        let control = self.clone();
-        tokio::task::spawn_blocking(move || control.flush_blocking())
-            .await
-            .map_err(|_| RuntimeError::Cancelled)??;
-        Ok(())
+        let (waiter, written) = oneshot::channel();
+        let queued = self.sender.send(LogQueueItem::Flush(waiter)).await;
+        queued.map_err(|_| RuntimeError::Cancelled)?;
+        written.await.map_err(|_| RuntimeError::Cancelled)
     }
 }
 
-/// The named filesystem owner. The thread is joined explicitly during the
-/// runtime stop phase; no filesystem operation runs on an async worker.
+/// The thread that writes the log files.
 pub struct FileLogOwner {
-    control: FileLogControl,
-    thread: Option<JoinHandle<()>>,
-    shutdown_sender: Option<std::sync::mpsc::SyncSender<FileLogShutdownWork>>,
-    shutdown_thread: Option<JoinHandle<Result<(), RuntimeError>>>,
-}
-
-struct FileLogShutdownWork {
     control: FileLogControl,
     thread: JoinHandle<()>,
 }
 
-impl FileLogShutdownWork {
-    fn run(self) -> Result<(), RuntimeError> {
-        let stop_result = self.control.stop_blocking();
-        let join_result = self.thread.join().map_err(|_| RuntimeError::Cancelled);
-        stop_result?;
-        join_result
-    }
-}
-
-/// Pollable ownership of the log thread prepared for bounded shutdown.
-///
-/// The named helper is created before the log owner starts, so shutdown never
-/// needs to create an operating-system thread while resources are low.
-pub struct FileLogShutdown {
-    work: Option<FileLogShutdownWork>,
-    sender: Option<std::sync::mpsc::SyncSender<FileLogShutdownWork>>,
-    thread: Option<JoinHandle<Result<(), RuntimeError>>>,
-    result: Option<Result<(), RuntimeError>>,
-}
-
-impl FileLogShutdown {
-    /// Starts the blocking owner close on its named helper thread.
-    pub fn start(&mut self) -> Result<(), RuntimeError> {
-        if self.work.is_none() {
-            return self.result.unwrap_or(Ok(()));
-        }
-        let work = self.work.take().ok_or(RuntimeError::Cancelled)?;
-        let Some(sender) = self.sender.take() else {
-            self.work = Some(work);
-            return Err(RuntimeError::Cancelled);
-        };
-        match sender.try_send(work) {
-            Ok(()) => {
-                drop(sender);
-                Ok(())
-            }
-            Err(
-                std::sync::mpsc::TrySendError::Full(work)
-                | std::sync::mpsc::TrySendError::Disconnected(work),
-            ) => {
-                self.work = Some(work);
-                Err(RuntimeError::Cancelled)
-            }
-        }
-    }
-
-    /// Polls once, joining only after the helper reports it has finished.
-    pub fn try_complete(&mut self) -> Option<Result<(), RuntimeError>> {
-        if let Some(result) = self.result {
-            return Some(result);
-        }
-        let thread = self.thread.as_ref()?;
-        if !thread.is_finished() {
-            return None;
-        }
-        let result = self
-            .thread
-            .take()
-            .and_then(|thread| thread.join().ok())
-            .unwrap_or(Err(RuntimeError::Cancelled));
-        self.result = Some(result);
-        Some(result)
-    }
-
-    fn wait(mut self) -> Result<(), RuntimeError> {
-        if let Err(start_error) = self.start() {
-            let cleanup = self.work.take().ok_or(RuntimeError::Cancelled)?.run();
-            drop(self.sender.take());
-            let helper = self
-                .thread
-                .take()
-                .map(|thread| thread.join().map_err(|_| RuntimeError::Cancelled))
-                .transpose()?;
-            cleanup?;
-            if let Some(result) = helper {
-                result?;
-            }
-            return Err(start_error);
-        }
-        if let Some(result) = self.result {
-            return result;
-        }
-        self.thread
-            .take()
-            .ok_or(RuntimeError::Cancelled)?
-            .join()
-            .map_err(|_| RuntimeError::Cancelled)?
-    }
-}
-
 impl FileLogOwner {
-    /// Starts the bounded writer in a directory that [`prepare_log_directory`] has checked.
+    /// Starts the thread. [`prepare_log_directory`] has checked the directory.
     pub fn start(
         directory: PathBuf,
-        retention: LogRetention,
-        filter: LogFilter,
+        retention: u64,
         server_id: ServerId,
         correlation: Arc<CorrelationSource>,
     ) -> io::Result<(Self, LogHandle)> {
-        let (writer, handle) = LogWriter::start(
-            FileLogTarget::new(directory),
-            retention,
-            filter,
-            server_id,
-            correlation,
-        );
+        let target = FileLogTarget::new(directory);
+        let (writer, handle) = LogWriter::start(target, retention, server_id, correlation);
         let control = FileLogControl {
             sender: handle.sender.clone(),
         };
-        let (shutdown_sender, shutdown_receiver) = std::sync::mpsc::sync_channel(1);
-        let shutdown_thread = thread::Builder::new()
-            .name(LOG_SHUTDOWN_THREAD_NAME.to_owned())
-            .spawn(move || match shutdown_receiver.recv() {
-                Ok(work) => FileLogShutdownWork::run(work),
-                Err(_) => Err(RuntimeError::Cancelled),
-            })?;
-        let thread = match thread::Builder::new()
+        let thread = thread::Builder::new()
             .name(LOG_OWNER_THREAD_NAME.to_owned())
-            .spawn(move || writer.run_blocking())
-        {
-            Ok(thread) => thread,
-            Err(error) => {
-                drop(shutdown_sender);
-                let _ = shutdown_thread.join();
-                return Err(error);
-            }
-        };
-        Ok((
-            Self {
-                control,
-                thread: Some(thread),
-                shutdown_sender: Some(shutdown_sender),
-                shutdown_thread: Some(shutdown_thread),
-            },
-            handle,
-        ))
+            .spawn(move || writer.run_blocking())?;
+        Ok((Self { control, thread }, handle))
     }
 
-    /// Returns the flush authority retained by shutdown composition.
+    /// Returns what the shutdown waits with.
     #[must_use]
     pub fn control(&self) -> FileLogControl {
         self.control.clone()
     }
 
-    /// Returns the fixed operating-system thread name while it is live.
-    #[must_use]
-    pub fn thread_name(&self) -> Option<&str> {
-        self.thread
-            .as_ref()
-            .and_then(|thread| thread.thread().name())
-    }
-
-    /// Transfers the owner into a pollable shutdown value without blocking.
-    #[must_use]
-    pub fn into_shutdown(mut self) -> FileLogShutdown {
-        let work = self.thread.take().map(|thread| FileLogShutdownWork {
-            control: self.control.clone(),
-            thread,
-        });
-        FileLogShutdown {
-            result: (work.is_none() && self.shutdown_thread.is_none()).then_some(Ok(())),
-            work,
-            sender: self.shutdown_sender.take(),
-            thread: self.shutdown_thread.take(),
+    /// Tells the thread to end, and says whether it has. The caller asks again until then,
+    /// because the disk can take its time.
+    pub fn try_stop(&self) -> bool {
+        let has_ended = self.thread.is_finished();
+        if !has_ended {
+            // If there is no room, the next call has some.
+            let _is_told = self.control.sender.try_send(LogQueueItem::Stop);
         }
-    }
-
-    /// Stops and joins the named thread on Tokio's blocking pool.
-    pub async fn shutdown(self) -> Result<(), RuntimeError> {
-        tokio::task::spawn_blocking(move || self.into_shutdown().wait())
-            .await
-            .map_err(|_| RuntimeError::Cancelled)?
+        has_ended
     }
 }
 
 impl Drop for FileLogOwner {
+    /// When a start fails, what the log has been told until then is still written.
     fn drop(&mut self) {
-        let work = self.thread.take().map(|thread| FileLogShutdownWork {
-            control: self.control.clone(),
-            thread,
-        });
-        if work.is_none() && self.shutdown_thread.is_none() {
-            return;
+        while !self.try_stop() {
+            thread::sleep(Duration::from_millis(1));
         }
-        let shutdown = FileLogShutdown {
-            result: None,
-            work,
-            sender: self.shutdown_sender.take(),
-            thread: self.shutdown_thread.take(),
-        };
-        let _result = shutdown.wait();
     }
 }
 
@@ -731,24 +378,20 @@ pub fn prepare_log_directory(directory: &Path) -> Result<(), FileFault> {
     }
 }
 
-/// Parses the hour of one segment file name.
-#[must_use]
-pub fn segment_hour(name: &str) -> Option<u64> {
+/// The hour in the name of a log file. Other files have none.
+fn segment_hour(name: &str) -> Option<u64> {
     let digits = name
         .strip_prefix(SEGMENT_PREFIX)?
         .strip_suffix(SEGMENT_SUFFIX)?;
-    if digits.is_empty() || digits.len() > 20 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok()
+    let is_number = digits.bytes().all(|byte| byte.is_ascii_digit());
+    digits.parse().ok().filter(|_| is_number)
 }
 
 impl LogTarget for FileLogTarget {
     fn open_segment(&mut self, hour: u64) -> io::Result<()> {
-        // A restart inside the same hour appends; a fresh hour creates
-        // atomically so a rotation is never observable half-done.
         let path = self.segment_path(hour);
         let file = OpenOptions::new()
+            .read(true)
             .append(true)
             .create(true)
             .mode(LOG_SEGMENT_MODE)
@@ -762,6 +405,7 @@ impl LogTarget for FileLogTarget {
                 "log segment is not a private regular file",
             ));
         }
+        file.set_len(complete_lines(&file)?)?;
         self.open = Some(file);
         Ok(())
     }
@@ -780,69 +424,35 @@ impl LogTarget for FileLogTarget {
         written
     }
 
-    fn retire_before(&mut self, hour: u64, limit: usize) -> io::Result<bool> {
-        self.retire_before_bounded(hour, limit, MAX_DIRECTORY_ENTRIES_PER_SWEEP)
+    fn delete_before(&mut self, hour: u64) {
+        let Ok(entries) = std::fs::read_dir(&self.directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let age = entry.file_name().to_str().and_then(segment_hour);
+            if age.is_some_and(|age| age < hour) {
+                // What stays is tried again in an hour.
+                let _is_deleted = std::fs::remove_file(entry.path());
+            }
+        }
     }
 }
 
-impl FileLogTarget {
-    fn retire_before_bounded(
-        &mut self,
-        hour: u64,
-        deletion_limit: usize,
-        entry_limit: usize,
-    ) -> io::Result<bool> {
-        if self
-            .retention_cursor
-            .as_ref()
-            .is_none_or(|cursor| cursor.oldest_kept != hour)
-        {
-            self.retention_cursor = Some(RetentionCursor {
-                oldest_kept: hour,
-                entries: std::fs::read_dir(&self.directory)?,
-            });
+/// How many bytes the lines of a file have that are complete. If the power has failed, the file can
+/// end with a part of a line, or with zeros in the place of the last ones.
+fn complete_lines(file: &File) -> io::Result<u64> {
+    const PIECE: u64 = 4_096;
+    let mut end = file.metadata()?.len();
+    while end > 0 {
+        let start = end.saturating_sub(PIECE);
+        let mut piece = vec![0; usize::try_from(end - start).unwrap_or(0)];
+        file.read_exact_at(&mut piece, start)?;
+        if let Some(last) = piece.iter().rposition(|byte| *byte == b'\n') {
+            return Ok(start + last as u64 + 1);
         }
-        let result = match self.retention_cursor.as_mut() {
-            Some(cursor) => scan_retention_cursor(cursor, deletion_limit, entry_limit),
-            None => Ok(true),
-        };
-        if !matches!(&result, Ok(false)) {
-            self.retention_cursor = None;
-        }
-        result
+        end = start;
     }
-}
-
-fn scan_retention_cursor(
-    cursor: &mut RetentionCursor,
-    deletion_limit: usize,
-    entry_limit: usize,
-) -> io::Result<bool> {
-    let mut deleted = 0_usize;
-    let mut examined = 0_usize;
-    while deleted < deletion_limit && examined < entry_limit {
-        let Some(entry) = cursor.entries.next() else {
-            return Ok(true);
-        };
-        let entry = entry?;
-        examined = examined.saturating_add(1);
-        let name = entry.file_name();
-        let Some(segment) = name.to_str().and_then(segment_hour) else {
-            continue;
-        };
-        if segment < cursor.oldest_kept && remove_segment(&entry.path())? {
-            deleted = deleted.saturating_add(1);
-        }
-    }
-    Ok(false)
-}
-
-fn remove_segment(path: &Path) -> io::Result<bool> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -851,6 +461,7 @@ mod tests {
 
     use super::*;
     use crate::observe::events::{AccountRefusalReason, PublicErrorCode};
+    use crate::purpose::ListenerPurpose;
 
     struct MemoryTarget {
         segments: BTreeMap<u64, Vec<String>>,
@@ -889,18 +500,8 @@ mod tests {
             Ok(())
         }
 
-        fn retire_before(&mut self, hour: u64, limit: usize) -> io::Result<bool> {
-            let victims: Vec<u64> = self
-                .segments
-                .keys()
-                .copied()
-                .filter(|segment| *segment < hour)
-                .take(limit)
-                .collect();
-            for victim in &victims {
-                self.segments.remove(victim);
-            }
-            Ok(!self.segments.keys().any(|segment| *segment < hour))
+        fn delete_before(&mut self, hour: u64) {
+            self.segments.retain(|segment, _| *segment >= hour);
         }
     }
 
@@ -919,46 +520,12 @@ mod tests {
     }
 
     fn writer(target: MemoryTarget, retention: u64) -> (LogWriter<MemoryTarget>, LogHandle) {
-        LogWriter::start(
-            target,
-            LogRetention::hours(retention).unwrap_or(LogRetention::DEFAULT),
-            LogFilter::new(Severity::Debug),
-            server_id(),
-            Arc::new(CorrelationSource::new(100)),
-        )
-    }
-
-    #[test]
-    fn retention_validates_and_the_filter_never_admits_public_debug() {
-        assert_eq!(
-            LogRetention::hours(0).err(),
-            Some(RuntimeError::InvalidValue)
-        );
-        assert_eq!(
-            LogRetention::hours(721).err(),
-            Some(RuntimeError::InvalidValue)
-        );
-        assert_eq!(LogRetention::hours(720).map(LogRetention::get), Ok(720));
-        assert_eq!(LogRetention::DEFAULT.get(), 24);
-        let filter = LogFilter::new(Severity::Debug);
-        let public_debug = event(LogEventCode::ConnectionClosed, Severity::Debug, 0)
-            .with_purpose(ListenerPurpose::ClientTls);
-        assert!(!filter.admits(&public_debug));
-        let onion_debug = event(LogEventCode::ConnectionClosed, Severity::Debug, 0)
-            .with_purpose(ListenerPurpose::ClientOnion);
-        assert!(!filter.admits(&onion_debug));
-        let admin_debug = event(LogEventCode::AdminAuthenticated, Severity::Debug, 0)
-            .with_purpose(ListenerPurpose::AdminLocal);
-        assert!(filter.admits(&admin_debug));
-        let bare_debug = event(LogEventCode::ProcessStarted, Severity::Debug, 0);
-        assert!(filter.admits(&bare_debug));
-        let strict = LogFilter::new(Severity::Warning);
-        assert!(!strict.admits(&event(LogEventCode::ProcessStarted, Severity::Info, 0)));
-        assert!(strict.admits(&event(LogEventCode::Crash, Severity::Critical, 0)));
+        let correlation = Arc::new(CorrelationSource::new(100));
+        LogWriter::start(target, retention, server_id(), correlation)
     }
 
     #[tokio::test]
-    async fn the_writer_rolls_segments_by_hour_and_retires_beyond_retention() {
+    async fn every_hour_has_a_file_that_is_deleted_when_it_is_too_old() {
         let (writer, handle) = writer(MemoryTarget::new(), 2);
         assert!(handle.try_emit(event(LogEventCode::ProcessStarted, Severity::Info, 10)));
         assert!(handle.try_emit(event(LogEventCode::ListenerOpened, Severity::Info, 3_599)));
@@ -966,8 +533,7 @@ mod tests {
         assert!(handle.try_emit(event(LogEventCode::ListenerClosed, Severity::Info, 7_200)));
         assert!(handle.try_emit(event(LogEventCode::ShutdownStop, Severity::Info, 10_800)));
         drop(handle);
-        let (target, unwritten) = writer.run().await;
-        assert_eq!(unwritten, 0);
+        let target = writer.run().await;
         assert_eq!(
             target.segments.keys().copied().collect::<Vec<_>>(),
             vec![2, 3]
@@ -985,38 +551,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropped_events_are_counted_and_reported_once_as_a_closed_event() {
-        let (mut writer, handle) = writer(MemoryTarget::new(), 24);
+    async fn events_that_find_no_room_are_counted_and_the_log_says_so_once() {
+        let (writer, handle) = writer(MemoryTarget::new(), 24);
+        let admitted = |second| event(LogEventCode::ConnectionAdmitted, Severity::Info, second);
         for second in 0..LOG_QUEUE_CAPACITY as u64 {
-            assert!(handle.try_emit(event(
-                LogEventCode::ConnectionAdmitted,
-                Severity::Info,
-                second
-            )));
+            assert!(handle.try_emit(admitted(second)));
         }
-        assert!(!handle.try_emit(event(LogEventCode::ConnectionAdmitted, Severity::Info, 1)));
-        assert!(!handle.try_emit(event(LogEventCode::ConnectionAdmitted, Severity::Info, 2)));
-        assert_eq!(handle.dropped.load(Ordering::Acquire), 2);
-        let filtered = event(LogEventCode::ConnectionAdmitted, Severity::Debug, 3)
-            .with_purpose(ListenerPurpose::ClientTls);
-        assert!(!handle.try_emit(filtered));
-        let dropped = handle.dropped.load(Ordering::Acquire);
-        assert_eq!(dropped, 2, "a filtered event is not a drop");
-        let first = writer.receiver.recv().await;
-        assert!(matches!(first, Some(LogQueueItem::Event(_))));
-        writer.write(&event(LogEventCode::ConnectionAdmitted, Severity::Info, 0));
-        writer.report_missing(UtcSecond::from_unix_seconds(5));
-        writer.report_missing(UtcSecond::from_unix_seconds(6));
-        let lines = writer.target.segments.get(&0).cloned().unwrap_or_default();
-        assert_eq!(lines.len(), 2);
-        let dropped = lines.get(1).cloned().unwrap_or_default();
-        assert!(dropped.contains("event=log_dropped severity=warning"));
-        assert!(dropped.contains("count=le_10"));
-        assert!(dropped.contains("utc=5"));
+        assert!(!handle.try_emit(admitted(2_000)));
+        assert!(!handle.try_emit(admitted(2_000)));
+        drop(handle);
+        let target = writer.run().await;
+        let lines = target.segments.get(&0).cloned().unwrap_or_default();
+        let dropped = lines.iter().filter(|line| line.contains("log_dropped"));
+        let dropped = dropped.collect::<Vec<_>>();
+        assert_eq!(dropped.len(), 1, "{dropped:?}");
+        assert!(dropped[0].starts_with("event=log_dropped severity=warning utc=0 "));
+        assert!(dropped[0].contains(" count=le_10 "));
     }
 
     #[test]
-    fn a_closed_writer_is_not_counted_as_queue_saturation() {
+    fn an_event_after_the_end_of_the_log_is_not_counted() {
         let (writer, handle) = writer(MemoryTarget::new(), 24);
         drop(writer);
         assert!(!handle.try_emit(event(LogEventCode::ConnectionAdmitted, Severity::Info, 1,)));
@@ -1108,14 +662,38 @@ mod tests {
         let (mut writer, _handle) = writer(MemoryTarget::new(), 24);
         for _ in 0..MAX_SAME_LINES_PER_MINUTE + 3 {
             let refused = event(LogEventCode::ConnectionRefused, Severity::Warning, 7);
-            assert!(!writer.handle_item(LogQueueItem::Event(refused)));
+            writer.handle_item(LogQueueItem::Event(refused));
         }
-        let (reply, _answer) = std::sync::mpsc::sync_channel(1);
-        assert!(writer.handle_item(LogQueueItem::Stop(reply)));
+        writer.finish();
         let lines = writer.target.segments.get(&0).cloned().unwrap_or_default();
         let dropped = lines.iter().filter(|line| line.contains("log_dropped"));
         let counts = dropped.map(|line| line.contains(" utc=7 ") && line.contains(" count=le_10 "));
         assert_eq!(counts.collect::<Vec<_>>(), [false, true]);
+    }
+
+    /// Otherwise the log would say too little until something else happens, perhaps for days.
+    #[test]
+    fn the_log_says_within_a_minute_how_many_lines_are_missing() {
+        let (mut writer, _handle) = writer(MemoryTarget::new(), 24);
+        for _ in 0..MAX_SAME_LINES_PER_MINUTE + 3 {
+            let refused = event(LogEventCode::ConnectionRefused, Severity::Warning, 7);
+            writer.handle_item(LogQueueItem::Event(refused));
+        }
+        for second in [59, 67, 127] {
+            writer.handle_item(LogQueueItem::Time(UtcSecond::from_unix_seconds(second)));
+        }
+        let lines = writer.target.segments.get(&0).cloned().unwrap_or_default();
+        let dropped = lines.iter().filter(|line| line.contains("log_dropped"));
+        let counts = dropped.map(|line| {
+            let fields = line.split(' ');
+            let told =
+                fields.filter(|field| field.starts_with("utc=") || field.starts_with("count="));
+            told.collect::<Vec<_>>().join(" ")
+        });
+        assert_eq!(
+            counts.collect::<Vec<_>>(),
+            ["utc=7 count=le_1", "utc=67 count=le_10"]
+        );
     }
 
     #[test]
@@ -1152,28 +730,20 @@ mod tests {
     }
 
     #[test]
-    fn segment_names_parse_only_canonical_hours() {
+    fn only_the_name_of_a_log_file_has_an_hour() {
         assert_eq!(segment_hour("arcd-17.log"), Some(17));
         assert_eq!(segment_hour("arcd-0.log"), Some(0));
         assert_eq!(segment_hour("arcd-.log"), None);
         assert_eq!(segment_hour("arcd-1a.log"), None);
+        assert_eq!(segment_hour("arcd-+1.log"), None);
         assert_eq!(segment_hour("other-1.log"), None);
         assert_eq!(segment_hour("arcd-1.txt"), None);
-        assert_eq!(
-            segment_hour("arcd-999999999999999999999.log"),
-            None,
-            "21 digits never fit u64"
-        );
+        assert_eq!(segment_hour("arcd-18446744073709551616.log"), None);
     }
 
     #[test]
     fn the_file_target_appends_within_an_hour_and_retires_older_segments() -> io::Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "arcd-log-target-{}-{}",
-            std::process::id(),
-            CorrelationSource::new(7).next().get()
-        ));
-        std::fs::create_dir_all(&directory)?;
+        let directory = scratch_directory("target")?;
         let mut target = FileLogTarget::new(directory.clone());
         assert!(
             target.write_line("early").is_err(),
@@ -1186,77 +756,42 @@ mod tests {
         target.open_segment(2)?;
         target.write_line("three")?;
         std::fs::write(directory.join("unrelated.txt"), b"keep")?;
-        assert!(target.retire_before(2, 64)?);
-        assert!(target.retire_before(2, 64)?);
+        target.delete_before(2);
         let remaining = std::fs::read_to_string(directory.join("arcd-2.log"))?;
         assert_eq!(remaining, "three\n");
         assert!(!directory.join("arcd-1.log").exists());
         assert!(directory.join("unrelated.txt").exists());
-        assert!(remove_segment(&directory.join("arcd-9.log")).is_ok_and(|removed| !removed));
         std::fs::remove_dir_all(&directory)?;
         Ok(())
     }
 
     #[test]
-    fn file_retention_cursor_resumes_after_the_entry_bound() -> io::Result<()> {
-        let directory = std::env::temp_dir().join(format!(
-            "arcd-log-cursor-{}-{}",
-            std::process::id(),
-            CorrelationSource::new(8).next().get()
-        ));
-        std::fs::create_dir_all(&directory)?;
-        for hour in 0..3 {
-            std::fs::write(
-                directory.join(format!("{SEGMENT_PREFIX}{hour}{SEGMENT_SUFFIX}")),
-                b"old\n",
-            )?;
-        }
+    fn a_segment_goes_on_after_its_last_complete_line() -> io::Result<()> {
+        let directory = scratch_directory("end")?;
         let mut target = FileLogTarget::new(directory.clone());
-        assert!(!target.retire_before_bounded(3, 64, 2)?);
-        assert_eq!(std::fs::read_dir(&directory)?.count(), 1);
-        assert!(target.retire_before_bounded(3, 64, 2)?);
-        assert_eq!(std::fs::read_dir(&directory)?.count(), 0);
-        std::fs::remove_dir_all(&directory)?;
-        Ok(())
+        let zeros = "\0".repeat(10_000);
+        let long = format!("{}\n", "x".repeat(9_000));
+        for (hour, before, kept) in [
+            (1, "one\ntwo\n", "one\ntwo\n"),
+            (2, "one\nhalf of a li", "one\n"),
+            (3, &*format!("one\n{zeros}"), "one\n"),
+            (4, &*format!("{long}half{zeros}"), &*long),
+            (5, &*zeros, ""),
+            (6, "", ""),
+        ] {
+            let path = directory.join(format!("arcd-{hour}.log"));
+            target.open_segment(hour)?;
+            std::fs::write(&path, before)?;
+            target.open_segment(hour)?;
+            target.write_line("next")?;
+            let text = std::fs::read_to_string(&path)?;
+            assert_eq!(text, format!("{kept}next\n"), "{hour}");
+        }
+        std::fs::remove_dir_all(&directory)
     }
 
     #[test]
-    fn writer_schedules_bounded_retention_until_the_pass_completes() {
-        let mut target = MemoryTarget::new();
-        for hour in 0..130 {
-            target.segments.insert(hour, Vec::new());
-        }
-        let (mut writer, _handle) = writer(target, 1);
-        assert!(!writer.handle_item(LogQueueItem::Event(event(
-            LogEventCode::ProcessStarted,
-            Severity::Info,
-            200 * SECONDS_PER_HOUR,
-        ))));
-        assert_eq!(
-            writer
-                .target
-                .segments
-                .keys()
-                .filter(|hour| **hour < 200)
-                .count(),
-            66
-        );
-        let mut continuations = 0_usize;
-        while let Ok(item) = writer.receiver.try_recv() {
-            assert!(matches!(&item, LogQueueItem::ContinueRetention));
-            continuations = continuations.saturating_add(1);
-            assert!(!writer.handle_item(item));
-        }
-        assert_eq!(continuations, 2);
-        assert_eq!(
-            writer.target.segments.keys().copied().collect::<Vec<_>>(),
-            vec![200]
-        );
-        assert!(!writer.retention_pending);
-    }
-
-    #[test]
-    fn a_lowered_live_retention_is_applied_without_waiting_for_rotation() {
+    fn a_shorter_retention_takes_effect_at_once() {
         let (mut writer, handle) = writer(MemoryTarget::new(), 4);
         for hour in 0..4 {
             writer.write(&event(
@@ -1269,7 +804,7 @@ mod tests {
             writer.target.segments.keys().copied().collect::<Vec<_>>(),
             vec![0, 1, 2, 3]
         );
-        handle.set_retention(LogRetention::hours(2).unwrap_or(LogRetention::DEFAULT));
+        handle.set_retention(2);
         writer.write(&event(
             LogEventCode::ReloadApplied,
             Severity::Info,
@@ -1281,71 +816,45 @@ mod tests {
         );
     }
 
+    /// This makes room on a full disk.
+    #[test]
+    fn old_files_go_before_a_new_one_is_opened() {
+        let mut full = MemoryTarget::new();
+        full.segments.insert(1, Vec::new());
+        full.fail_open = true;
+        let (mut writer, _handle) = writer(full, 1);
+        let later = 2 * SECONDS_PER_HOUR;
+        writer.write(&event(LogEventCode::ProcessStarted, Severity::Info, later));
+        assert!(writer.target.segments.is_empty());
+    }
+
     #[tokio::test]
-    async fn the_named_file_owner_creates_private_paths_flushes_and_joins() -> io::Result<()> {
-        let data_directory = std::env::temp_dir().join(format!(
-            "arcd-log-owner-{}-{}",
-            std::process::id(),
-            CorrelationSource::new(19).next().get()
-        ));
-        let mut builder = DirBuilder::new();
-        builder.mode(LOG_DIRECTORY_MODE).create(&data_directory)?;
-        let correlation = Arc::new(CorrelationSource::new(20));
+    async fn the_thread_writes_private_files_until_it_has_to_end() -> io::Result<()> {
+        let data_directory = scratch_directory("owner")?;
         let log_directory = log_directory(&data_directory);
         prepare_log_directory(&log_directory).map_err(io::Error::other)?;
-        let (owner, handle) = FileLogOwner::start(
-            log_directory.clone(),
-            LogRetention::DEFAULT,
-            LogFilter::new(Severity::Info),
-            server_id(),
-            correlation,
-        )?;
-        assert_eq!(owner.thread_name(), Some(LOG_OWNER_THREAD_NAME));
-        let directory_mode = std::fs::metadata(&log_directory)?.permissions().mode() & 0o777;
-        assert_eq!(directory_mode, LOG_DIRECTORY_MODE);
-        assert!(handle.try_emit(event(
-            LogEventCode::ProcessStarted,
-            Severity::Info,
-            2 * SECONDS_PER_HOUR,
-        )));
-        owner
-            .control()
-            .flush()
-            .await
-            .map_err(|_| io::Error::other("flush failed"))?;
+        let correlation = Arc::new(CorrelationSource::new(20));
+        let (owner, handle) =
+            FileLogOwner::start(log_directory.clone(), 24, server_id(), correlation)?;
+        let happens = |code| event(code, Severity::Info, 2 * SECONDS_PER_HOUR);
         let segment = log_directory.join("arcd-2.log");
-        assert!(std::fs::read_to_string(&segment)?.contains("event=process_started"));
-        assert_eq!(
-            std::fs::metadata(&segment)?.permissions().mode() & 0o777,
-            LOG_SEGMENT_MODE
-        );
-        drop(handle);
-        let mut shutdown = owner.into_shutdown();
-        shutdown
-            .start()
-            .map_err(|_| io::Error::other("shutdown start failed"))?;
-        assert_eq!(
-            shutdown
-                .thread
-                .as_ref()
-                .and_then(|thread| thread.thread().name()),
-            Some(LOG_SHUTDOWN_THREAD_NAME)
-        );
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            loop {
-                if let Some(result) = shutdown.try_complete() {
-                    break result;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .map_err(|_| io::Error::other("shutdown timed out"))?
-        .map_err(|_| io::Error::other("shutdown failed"))?;
-        assert_eq!(shutdown.try_complete(), Some(Ok(())));
-        assert!(shutdown.start().is_ok(), "completed shutdown is idempotent");
-        std::fs::remove_dir_all(data_directory)?;
-        Ok(())
+        assert!(handle.try_emit(happens(LogEventCode::ProcessStarted)));
+        owner.control().flush().await.map_err(io::Error::other)?;
+        assert!(std::fs::read_to_string(&segment)?.starts_with("event=process_started "));
+        for (path, mode) in [
+            (&log_directory, LOG_DIRECTORY_MODE),
+            (&segment, LOG_SEGMENT_MODE),
+        ] {
+            let permissions = std::fs::metadata(path)?.permissions();
+            assert_eq!(permissions.mode() & 0o777, mode, "{path:?}");
+        }
+
+        // The last lines are written, although nobody waits for them.
+        assert!(handle.try_emit(happens(LogEventCode::ShutdownStop)));
+        drop(owner);
+        assert!(std::fs::read_to_string(&segment)?.contains("event=shutdown_stop "));
+        assert!(!handle.try_emit(happens(LogEventCode::Crash)));
+        std::fs::remove_dir_all(data_directory)
     }
 
     /// The check before a start says the same as the start, and creates nothing.
@@ -1411,22 +920,6 @@ mod tests {
             "a linked segment is refused"
         );
         target.open_segment(3)?;
-        std::fs::remove_dir_all(&directory)?;
-        Ok(())
-    }
-
-    #[test]
-    fn a_retention_scan_without_a_deletion_or_entry_budget_makes_no_progress() -> io::Result<()> {
-        let directory = scratch_directory("retention")?;
-        std::fs::File::create(directory.join("arcd-1.log"))?;
-        let mut cursor = RetentionCursor {
-            oldest_kept: 5,
-            entries: std::fs::read_dir(&directory)?,
-        };
-        assert!(!scan_retention_cursor(&mut cursor, 0, 10)?);
-        assert!(!scan_retention_cursor(&mut cursor, 10, 0)?);
-        assert!(scan_retention_cursor(&mut cursor, 10, 10)?);
-        assert!(!directory.join("arcd-1.log").exists());
         std::fs::remove_dir_all(&directory)?;
         Ok(())
     }

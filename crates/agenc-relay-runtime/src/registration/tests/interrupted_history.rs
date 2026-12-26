@@ -100,18 +100,17 @@ fn messages(lines: &[String]) -> TestResult<Vec<[&str; 3]>> {
 /// on running, or it starts again each time and trusts the clock.
 #[tokio::test]
 async fn a_message_never_has_an_earlier_time_than_the_one_before_it() -> TestResult {
-    let set_clock: ClockEdit =
-        |context, seconds| context.set_untrusted_wall_for_test(Some(seconds));
-    Box::pin(messages_while_the_clock_changes(set_clock)).await?;
-    Box::pin(messages_while_the_clock_changes(
-        StateCoreContext::set_wall_for_test,
-    ))
-    .await
+    for set_clock in [
+        StateCoreContext::set_untrusted_wall_milliseconds_for_test,
+        StateCoreContext::set_wall_milliseconds_for_test,
+    ] {
+        Box::pin(messages_while_the_clock_changes(set_clock)).await?;
+    }
+    Ok(())
 }
 
-type ClockEdit = fn(&mut StateCoreContext, u64);
-
-async fn messages_while_the_clock_changes(set_clock: ClockEdit) -> TestResult {
+/// A member of `#kept` who hears what it says itself, with the time.
+async fn writer() -> TestResult<(Harness, Arc<FrameSink>)> {
     let mut harness = Harness::with(Options {
         has_history: true,
         ..Options::role(Role::Plain)
@@ -122,10 +121,20 @@ async fn messages_while_the_clock_changes(set_clock: ClockEdit) -> TestResult {
     harness.line(1, "CAP REQ :batch draft/chathistory echo-message")?;
     harness.line(1, "JOIN #kept")?;
     harness.settle().await?;
-    let noon = 1_710_000_000;
-    for seconds in [noon, noon - 3_600, noon - 1, noon + 5] {
-        set_clock(harness.fixture.context_mut()?, seconds);
-        harness.line(1, &format!("PRIVMSG #kept :{seconds}"))?;
+    Ok((harness, sink))
+}
+
+/// A Saturday in March 2024, at four o'clock and a quarter of a second.
+const FOUR_OCLOCK: u64 = 1_710_000_000_250;
+
+type ClockEdit = fn(&mut StateCoreContext, u64);
+
+async fn messages_while_the_clock_changes(set_clock: ClockEdit) -> TestResult {
+    let (mut harness, sink) = writer().await?;
+    let [earlier, a_little_earlier] = [FOUR_OCLOCK - 3_600_000, FOUR_OCLOCK - 1];
+    for time in [FOUR_OCLOCK, earlier, a_little_earlier, FOUR_OCLOCK + 5] {
+        set_clock(harness.fixture.context_mut()?, time);
+        harness.line(1, &format!("PRIVMSG #kept :{time}"))?;
         harness.settle().await?;
     }
     let live = sink.lines();
@@ -133,9 +142,9 @@ async fn messages_while_the_clock_changes(set_clock: ClockEdit) -> TestResult {
     let [first, behind, still_behind, right] = live.as_slice() else {
         return Err(format!("four messages: {live:?}").into());
     };
-    assert_eq!([first[1], behind[1]], ["2024-03-09T16:00:00.000Z"; 2]);
+    assert_eq!([first[1], behind[1]], ["2024-03-09T16:00:00.250Z"; 2]);
     assert_eq!(still_behind[1], first[1]);
-    assert_eq!(right[1], "2024-03-09T16:00:05.000Z");
+    assert_eq!(right[1], "2024-03-09T16:00:00.255Z");
 
     let before = sink.lines().len();
     harness.line(1, "CHATHISTORY LATEST #kept * 100")?;
@@ -143,6 +152,31 @@ async fn messages_while_the_clock_changes(set_clock: ClockEdit) -> TestResult {
     deliver(&mut harness, read)?;
     let answer = sink.lines().split_off(before);
     assert_eq!(messages(&answer)?, live);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_message_can_be_read_until_its_time_is_over() -> TestResult {
+    let (mut harness, sink) = Box::pin(writer()).await?;
+    let context = harness.fixture.context_mut()?;
+    context.set_wall_milliseconds_for_test(FOUR_OCLOCK);
+    harness.line(1, "PRIVMSG #kept :hello")?;
+    harness.settle().await?;
+    // The channel keeps messages for an hour.
+    let end = FOUR_OCLOCK + 3_600_000;
+    for (time, is_there) in [(end - 1, true), (end, false)] {
+        let context = harness.fixture.context_mut()?;
+        context.set_wall_milliseconds_for_test(time);
+        let before = sink.lines().len();
+        harness.line(1, "CHATHISTORY LATEST #kept * 100")?;
+        if is_there {
+            let read = harness.fixture.next_storage_read().await?;
+            deliver(&mut harness, read)?;
+        }
+        let answer = sink.lines().split_off(before);
+        assert_eq!(commands(&answer).last(), Some(&"BATCH"), "{answer:?}");
+        assert_eq!(messages(&answer)?.len(), usize::from(is_there), "{time}");
+    }
     Ok(())
 }
 
@@ -268,8 +302,8 @@ async fn the_next_page_waits_until_the_client_has_read_enough() -> TestResult {
     let (mut harness, sink, before) = Box::pin(slow_reader()).await?;
     later(&mut harness, PAGE_DEADLINE_MILLIS - 100)?;
     assert!(
-        harness.router.reload_ready(),
-        "storage reads nothing, and a reload need not wait for the client"
+        harness.router.is_settled(),
+        "storage reads nothing, and a stop need not wait for the client"
     );
     sink.set_congested(false);
     later(&mut harness, 50)?;
@@ -389,7 +423,7 @@ async fn a_client_whose_turn_comes_too_late_is_answered_once() -> TestResult {
     let (mut harness, sinks) = Box::pin(many_readers()).await?;
     later(&mut harness, READ_DEADLINE_MILLIS)?;
     for _ in 0..MAX_STORAGE_READS / 2 {
-        assert!(!harness.router.reload_ready());
+        assert!(!harness.router.is_settled());
         let late = harness.fixture.next_storage_read().await?;
         deliver(&mut harness, late)?;
     }
@@ -397,6 +431,6 @@ async fn a_client_whose_turn_comes_too_late_is_answered_once() -> TestResult {
         let answer = labelled_answer(&sink.lines(), "read").ok_or("no answer")?;
         assert_eq!(commands(&answer), ["FAIL"]);
     }
-    assert!(harness.router.reload_ready(), "nobody reads any more");
+    assert!(harness.router.is_settled(), "nobody reads any more");
     Ok(())
 }

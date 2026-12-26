@@ -115,11 +115,11 @@ async fn a_conversation_that_is_over_stays_over() -> TestResult {
     log_in(&mut desk, phone).await?;
     let known = desk.context()?.conversations();
     assert!(known.get(id).is_none() && known.channel("#talk").is_none());
-    assert_eq!(known.closing(), Some((id, false)));
+    assert!(known.is_closing(id));
     // The name is free, but its ID not yet.
     desk.create(phone, &channel).await?;
     desk.settle().await?;
-    assert_eq!(desk.context()?.conversations().closing(), None);
+    assert!(!desk.context()?.conversations().is_closing(id));
     desk.check(false)
 }
 

@@ -1,13 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! A FORIGIN UPDATE can name a session or an account that the coordinator has
-//! removed in the meantime. It is refused for that origin alone: nothing is
-//! acknowledged, the origin ends at the generation and next sequence that it
-//! holds, with its sessions, the link stays up, and the edge's deletion with
-//! the refused generation is acknowledged.
-
-use agenc_relay_federation_wire::OriginAccount;
-use agenc_relay_types::{AccountId, AccountRandomId};
+//! A FORIGIN UPDATE can name a session that has ended in the meantime. It is
+//! refused for that origin alone: nothing is acknowledged, the origin ends at
+//! the generation and next sequence that it holds, the link stays up, and the
+//! edge's deletion with the refused generation is acknowledged.
 
 use super::*;
 
@@ -42,7 +38,7 @@ async fn send_declaration(edge: &mut Edge, record: &OriginRecord, update: bool) 
 
 /// Registers a session for `origin` and returns its identity, without
 /// declaring it.
-async fn register(
+pub(super) async fn register(
     edge: &mut Edge,
     origin: &mut Origin,
     nickname: &str,
@@ -133,47 +129,6 @@ async fn a_declaration_naming_a_removed_session_closes_only_its_origin() -> Test
         still_answers(&mut edge, 73).await?;
         delete_refused(&mut edge, &origin, origin.generation).await?;
         register(&mut edge, &mut other, "omar").await?;
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-async fn a_declaration_naming_an_account_its_session_lacks_closes_that_session() -> TestResult {
-    let identity = peer_identity(ServerId::from_bytes([52; 16]), "edge.example");
-    run_coordinator(&[identity], |inbox| async move {
-        let mut edge = Edge::new(inbox, 52);
-        let mut origin = Origin::new(74);
-        let mut other = Origin::new(75);
-        edge.establish().await?;
-        synchronize_ok(&mut edge, &mut [&mut origin, &mut other]).await?;
-        // The session is a guest's, and the declaration names an account.
-        origin.session = Some(register(&mut edge, &mut origin, "quinn").await?);
-        origin.advance_generation();
-        let mut record = origin.record(&edge);
-        record.account = Some(OriginAccount {
-            account_id: AccountId::from_random(AccountRandomId::from_bytes([76; 16])),
-            account_session_generation: 1,
-        });
-        send_declaration(&mut edge, &record, true).await?;
-        // The refusal closes the origin with the session it owns.
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let (_, event) = next_event(&mut edge).await?;
-                if let ProjectedEvent::SessionHidden { source, .. } = event
-                    && origin
-                        .session
-                        .is_some_and(|(_, user)| source.user_id == user)
-                {
-                    return Ok::<(), Box<dyn Error>>(());
-                }
-            }
-        })
-        .await
-        .map_err(|_| "the refused origin's session stayed visible")??;
-        still_answers(&mut edge, 79).await?;
-        delete_refused(&mut edge, &origin, origin.generation).await?;
-        register(&mut edge, &mut other, "rosa").await?;
         Ok(())
     })
     .await

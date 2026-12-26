@@ -1,11 +1,9 @@
-//! Federation link ownership: identities, transport, the authenticated hello,
-//! and the bounded reader and writer loops.
+//! The links between the relays of a network, and what both sides do with them.
 //!
-//! A link is one TLS connection between this node and one configured peer.
-//! The link task owns the socket, framing, fragment reassembly, and the
-//! keepalive; it hands complete typed frames and objects to the state owner
-//! through one bounded channel and takes rendered lines back through another.
-//! Nothing here executes protocol state: that is `StateCore`'s job.
+//! A link is a TLS connection between this relay and one that its configuration names. The task of
+//! a link owns the socket. It puts lines and objects together and keeps the link alive. The state
+//! owner gets whole frames and objects from it through one queue and gives it lines through
+//! another. What they mean is the business of `coordinator` and `edge`, which run there.
 
 pub(crate) mod codec;
 pub mod coordinator;
@@ -19,7 +17,7 @@ pub mod owner;
 
 use std::sync::Arc;
 
-use agenc_relay_config::{NodeRole, PeerConfig};
+use agenc_relay_config::PeerConfig;
 use agenc_relay_conversations::framing::FramingError;
 use agenc_relay_crypto::SigningKey;
 use agenc_relay_federation_wire::{
@@ -36,8 +34,7 @@ use tokio::sync::OwnedSemaphorePermit;
 use crate::RuntimeError;
 use crate::connection::Joined;
 
-/// The fixed ceiling on configured peers and therefore on simultaneously
-/// accepted federation sockets.
+/// The most edges of a network, and the most connections of edges that are served at once.
 pub const MAX_FEDERATION_PEERS: usize = 64;
 /// The most bytes that the entries of an edge's copy can have.
 pub(crate) const MAX_COPY_BYTES: usize = 536_870_912;
@@ -188,46 +185,38 @@ impl LocalIdentity {
     }
 }
 
-/// The static expectation of one configured peer.
+/// What the configuration says about a peer.
 #[derive(Clone)]
 pub struct PeerIdentity {
     server_id: ServerId,
     server_name: String,
-    role: FederationRole,
     signing_key_fingerprint: [u8; 32],
     tls_spki_sha256: [u8; 32],
 }
 
 impl PeerIdentity {
-    /// Builds the expectation from one validated peer record.
+    /// The peer of an entry of the configuration.
     #[must_use]
     pub fn from_config(peer: &PeerConfig) -> Self {
-        let role = match peer.role {
-            NodeRole::Coordinator => FederationRole::Coordinator,
-            NodeRole::Edge => FederationRole::Edge,
-        };
-        Self {
-            server_id: peer.server_id,
-            server_name: peer.server_name.as_str().to_owned(),
-            role,
-            signing_key_fingerprint: peer.signing_key_fingerprint,
-            tls_spki_sha256: peer.tls_spki_sha256,
-        }
+        Self::new(
+            peer.server_id,
+            peer.server_name.as_str(),
+            peer.signing_key_fingerprint,
+            peer.tls_spki_sha256,
+        )
     }
 
-    /// Builds the expectation from explicit values.
+    /// A peer with this ID, this name and these keys.
     #[must_use]
     pub fn new(
         server_id: ServerId,
         server_name: &str,
-        role: FederationRole,
         signing_key_fingerprint: [u8; 32],
         tls_spki_sha256: [u8; 32],
     ) -> Self {
         Self {
             server_id,
             server_name: server_name.to_owned(),
-            role,
             signing_key_fingerprint,
             tls_spki_sha256,
         }
@@ -245,12 +234,6 @@ impl PeerIdentity {
         &self.server_name
     }
 
-    /// Returns the peer's configured role.
-    #[must_use]
-    pub const fn role(&self) -> FederationRole {
-        self.role
-    }
-
     /// Returns the fingerprint of the key that signs the peer's hello.
     #[must_use]
     pub const fn signing_key_fingerprint(&self) -> &[u8; 32] {
@@ -264,7 +247,7 @@ impl PeerIdentity {
     }
 }
 
-/// The authenticated facts of one established link.
+/// What is known about a link whose greeting is done.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LinkSession {
     /// The link attempt.
@@ -366,8 +349,6 @@ pub enum LinkCloseReason {
     KeepaliveTimeout,
     /// The state owner has not taken what the peer has sent for too long.
     IngressStall,
-    /// The state owner has gone.
-    QueueClosed,
     /// The relay does not admit the peer any more.
     Refused,
     /// The state owner does not put up with the peer.
@@ -387,7 +368,6 @@ impl LinkCloseReason {
             Self::Assembly(_) | Self::ServiceObject(_) => "broken_object",
             Self::KeepaliveTimeout => "no_answer",
             Self::IngressStall => "overload",
-            Self::QueueClosed => "stopped",
             Self::Refused => "refused",
             Self::Violation(violation) => violation.label(),
         }
@@ -427,7 +407,7 @@ pub enum LinkEvent {
     Established {
         /// The authenticated link identity.
         session: LinkSession,
-        /// The bounded outbound queue of the link writer.
+        /// The queue of the lines that the link has yet to write.
         handle: crate::federation::link::LinkHandle,
     },
     /// A complete control frame.

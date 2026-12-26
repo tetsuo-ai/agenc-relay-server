@@ -70,7 +70,6 @@ dependencies = [
  "agenc-relay-crypto",
  "agenc-relay-types",
  "base64",
- "zeroize",
 ]
 
 [[package]]

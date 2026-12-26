@@ -7,7 +7,7 @@ use agenc_relay_auth::{
 };
 use agenc_relay_types::{AccountId, LoginMechanism, NormalizedLogin};
 
-use super::{ArcClient, NodeFixture, TestResult, failure};
+use super::{ArcClient, NodeFixture, TestResult, arcd, failure, printed};
 
 pub(crate) const ACCOUNT_LOGIN: &str = "live-account";
 pub(crate) const ACCOUNT_PASSWORD: &str = "live account password";
@@ -153,6 +153,13 @@ impl ArcClient {
         self.logged_in = is_logged_in;
         Ok(())
     }
+}
+
+/// The text with which an operator invites somebody to make an account.
+pub(crate) fn invitation_text(fixture: &NodeFixture) -> TestResult<String> {
+    let mut invite = arcd();
+    invite.args(["account-invite", "create", "--config"]);
+    printed(invite.arg(&fixture.config_path).output()?)
 }
 
 /// Creates an account without devices, where everybody can have one.

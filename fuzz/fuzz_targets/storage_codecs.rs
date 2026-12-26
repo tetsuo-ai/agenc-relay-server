@@ -1,6 +1,10 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
+//! What the storage writes beside its rows, and the parts of a backup. The first byte selects the
+//! kind. The keys are fixed, so that a seed can be genuine. Each kind has one encoding, so what is
+//! accepted is written again byte for byte.
+
 use agenc_relay_crypto::RollbackGuardRootKey;
 use agenc_relay_storage::{
     BackupRecord, DatabaseHeader, IntegrityCheckpoint, IntegrityManifest, LoginIndexKeyState,
@@ -9,7 +13,6 @@ use agenc_relay_storage::{
 };
 use libfuzzer_sys::fuzz_target;
 
-/// Every accepted unauthenticated frame must re-encode to exactly the accepted bytes.
 fn assert_canonical(reencoded: Result<Vec<u8>, StorageError>, encoded: &[u8]) {
     assert_eq!(
         reencoded.ok().as_deref(),
@@ -33,8 +36,6 @@ fuzz_target!(|data: &[u8]| {
     ) else {
         return;
     };
-    // Fixed public test keys allow valid authenticated seeds. Acceptance must
-    // preserve canonical bytes just as it does for unauthenticated frames.
     match selector % 10 {
         0 => {
             if let Ok(header) = DatabaseHeader::decode(encoded) {

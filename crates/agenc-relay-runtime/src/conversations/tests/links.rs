@@ -14,18 +14,13 @@ use super::*;
 use crate::test_support::FIXTURE_NETWORK;
 
 /// Has the first device of somebody approve a link. The result is the request for that.
-fn approve(
-    ann: &mut Member,
-    secret: &LinkSecret,
-    request: &LinkRequest,
-    now: u64,
-) -> TestResult<PutRoster> {
+fn approve(ann: &mut Member, secret: &LinkSecret, request: &LinkRequest, now: u64) -> PutRoster {
     let roster = ann.person.sign_roster(&ann.phones, now);
-    Ok(PutRoster {
+    PutRoster {
         roster: roster.as_bytes().to_vec(),
         replaces: 0,
         approved: Some(ann.person.approve(secret, request, &roster)),
-    })
+    }
 }
 
 /// What the relay knows of a link.
@@ -49,7 +44,7 @@ async fn a_new_device_gets_the_account_from_an_old_one() -> TestResult {
     secret.check_request(FIXTURE_NETWORK, &link.request, &link.request_mac)?;
     assert_eq!((&link.request, &link.approved), (&open.request, &None));
     ann.phones.push(phone);
-    let approval = approve(&mut ann, &secret, &link.request, desk.now())?;
+    let approval = approve(&mut ann, &secret, &link.request, desk.now());
     desk.take_notices();
     desk.ask(old, &approval).await??;
 
@@ -83,7 +78,7 @@ async fn both_sides_may_ask_again() -> TestResult {
     desk.ask(first, &open).await??;
     // The device has lost its connection and asks in another session.
     desk.ask(second, &open).await??;
-    let approval = approve(&mut ann, &secret, &open.request, desk.now())?;
+    let approval = approve(&mut ann, &secret, &open.request, desk.now());
     desk.take_notices();
     desk.ask(old, &approval).await??;
     let told: Vec<_> = desk.take_notices().into_keys().collect();
@@ -133,7 +128,7 @@ async fn a_link_ends() -> TestResult {
     assert_eq!(look(&mut desk, old, second.link).await?, not_found);
     // Then it cannot be approved any more, and the new device is not on the roster either.
     ann.phones.push(phone);
-    let approval = approve(&mut ann, &secrets[1], &second.request, desk.now())?;
+    let approval = approve(&mut ann, &secrets[1], &second.request, desk.now());
     let known = desk.ask(old, &Sync {}).await??.roster_number;
     assert_eq!(desk.ask(old, &approval).await?, Err(Failure::NotFound));
     assert_eq!(desk.ask(old, &Sync {}).await??.roster_number, known);
@@ -143,6 +138,35 @@ async fn a_link_ends() -> TestResult {
     desk.restart().await?;
     let guest = desk.log_in_without(None, "guest").await?;
     assert_eq!(look(&mut desk, guest, second.link).await?, not_found);
+    Ok(())
+}
+
+#[tokio::test]
+async fn without_its_link_a_new_device_does_not_get_on_the_roster() -> TestResult {
+    let mut desk = Desk::new()?;
+    let mut ann = desk.add_member(1, 1).await?;
+    let old = desk.user_of(&ann.phones[0])?;
+    let guest = desk.log_in_without(None, "guest").await?;
+    let phone = Phone::new(&ann.person, desk.now());
+    let secrets = [LinkSecret::generate()?, LinkSecret::generate()?];
+    let [(_, first), (_, second)] = [&secrets[0], &secrets[1]].map(|one| phone.open_link(one));
+    desk.ask(guest, &first).await??;
+    ann.phones.push(phone);
+    let approval = approve(&mut ann, &secrets[0], &first.request, desk.now());
+    let known = desk.ask(old, &Sync {}).await??.roster_number;
+
+    // While the relay checks the roster, the new device shows another code.
+    let number = desk.post(old, &Request::from(approval).encode()?)?;
+    while !desk.is_waiting() {
+        assert!(desk.step().await?);
+    }
+    desk.hold().await?;
+    desk.ask(guest, &second).await??;
+    desk.release()?;
+    desk.settle().await?;
+    let not_found = Failure::NotFound.encode()?;
+    assert_eq!(desk.take_answers(), [(number, not_found)]);
+    assert_eq!(desk.ask(old, &Sync {}).await??.roster_number, known);
     Ok(())
 }
 
@@ -191,7 +215,7 @@ async fn a_link_is_approved_only_together_with_the_roster() -> TestResult {
     let (_, open) = phone.open_link(&secret);
     desk.ask(guest, &open).await??;
     ann.phones.push(phone);
-    let approval = approve(&mut ann, &secret, &open.request, desk.now())?;
+    let approval = approve(&mut ann, &secret, &open.request, desk.now());
 
     // Storage does not take the roster.
     desk.post_as(&ann.phones[0], approval.clone())?;
@@ -204,8 +228,10 @@ async fn a_link_is_approved_only_together_with_the_roster() -> TestResult {
     assert_eq!(desk.take_answers()[0].1, busy.encode()?);
     let link = look(&mut desk, guest, secret.id()).await??;
     assert_eq!(link.approved, None);
+    assert_eq!(waiting(&mut desk)?, 1);
     assert!(desk.ask(old, &approval).await?.is_ok());
     let link = look(&mut desk, guest, secret.id()).await??;
     assert!(link.approved.is_some());
+    assert_eq!(waiting(&mut desk)?, 0);
     Ok(())
 }

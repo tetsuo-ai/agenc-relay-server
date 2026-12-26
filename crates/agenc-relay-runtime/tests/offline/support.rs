@@ -192,21 +192,22 @@ pub(crate) fn run_database(config_file: &Path) -> TestResult<StorageOwner> {
 }
 
 /// Makes a backup as the running relay does, and stops the relay.
-pub(crate) fn back_up(config_file: &Path) -> TestResult<PathBuf> {
+pub(crate) fn back_up(config_file: &Path, created_at: u64) -> TestResult<PathBuf> {
     let config = config(config_file)?;
     let owner = run_database(config_file)?;
     let directory = &config.storage.backup_dir;
+    let name = format!("{created_at}.backup");
     owner
         .port()
         .try_backup(
-            BackupDestination::new(directory, "test.backup")?,
+            BackupDestination::new(directory, &name)?,
             SecretSet::load(&config)?.backup_signing(),
-            1_800_000_000,
+            created_at,
             [5; 16],
         )?
         .wait()?;
     owner.shutdown()?;
-    Ok(directory.join("test.backup"))
+    Ok(directory.join(name))
 }
 
 /// The message of a command that has to fail before it writes anything.

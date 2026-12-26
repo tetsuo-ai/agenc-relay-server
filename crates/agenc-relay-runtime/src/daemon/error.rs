@@ -21,8 +21,8 @@ use crate::supervisor::{ShutdownFailure, ShutdownPhase};
 pub enum DaemonError {
     /// The configuration or a secret file is wrong.
     Configuration(ConfigReport),
-    /// The process could not be protected as the configuration asks.
-    HostControl(ConfigError),
+    /// The operating system does not let the relay forbid copies of its memory.
+    CoreDumps,
     /// The configuration requires locked memory, and the operating system limits it.
     UnlockedMemory,
     /// The listeners accept more connections than this process may open files.
@@ -46,13 +46,13 @@ pub enum DaemonError {
     Tls(String, TlsConfigError),
     /// The storage did not open or did not close.
     Storage(StorageError),
-    /// A bounded runtime invariant failed.
+    /// A clock before 1970, or something else that the relay cannot work with.
     Runtime(RuntimeError),
     /// A listener did not open. The error names the address and what the operating system says.
     Listener(ListenerError),
     /// The threads of the relay could not be started.
     RuntimeStart,
-    /// A supervised owner ended unexpectedly.
+    /// A part of the relay ended, although nobody had told it to.
     TaskFailed,
     /// The trust manifest does not allow the signing key of this setting to sign today.
     UntrustedSigner(&'static str, PathBuf),
@@ -60,12 +60,10 @@ pub enum DaemonError {
     Administration(RuntimeError),
     /// The state owner stopped on its own.
     StateCore(StateCoreExit),
-    /// The owners did not end in the configured time.
-    ShutdownTimeout,
-    /// One phase of the shutdown took longer than configured. Each phase waits for other owners,
-    /// so the phase tells the operator where to look.
+    /// One phase of the stop took longer than its setting allows. Each phase waits for something
+    /// else, so the phase tells the operator where to look.
     ShutdownPhaseTimeout(ShutdownPhase),
-    /// An owner failed in this phase of the shutdown.
+    /// Something failed in this phase of the stop.
     ShutdownFailed(ShutdownPhase, ShutdownFailure),
     /// A part of the start refused the state that the storage holds.
     Reconstruction(ReconstructionSurface, RuntimeError),
@@ -119,7 +117,10 @@ impl fmt::Display for DaemonError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Configuration(report) => fmt::Display::fmt(report, formatter),
-            Self::HostControl(error) => write!(formatter, "process hardening failed: {error}"),
+            Self::CoreDumps => formatter.write_str(
+                "the operating system does not let the relay switch off core dumps, which would \
+                 hold its keys",
+            ),
             Self::UnlockedMemory => formatter.write_str(
                 "server.require_locked_secrets: the operating system limits the memory that this \
                  process may lock; allow it without a limit (LimitMEMLOCK=infinity of the service)",
@@ -140,16 +141,17 @@ impl fmt::Display for DaemonError {
                 "this edge has no coordinator: name it in [[federation.peer]] and set federation.enabled = true",
             ),
             Self::Cryptography(error) => write!(formatter, "cryptographic startup failed: {error}"),
-            Self::Tls(endpoint, error) => {
-                write!(formatter, "TLS startup of \"{endpoint}\" failed: {error}")
-            }
+            Self::Tls(endpoint, error) => write!(
+                formatter,
+                "the TLS files of \"{endpoint}\" cannot be used: {error}"
+            ),
             Self::Storage(error) => write!(formatter, "storage owner failed: {error}"),
             Self::Runtime(error) => write!(formatter, "runtime startup failed: {error}"),
             Self::Listener(error) => write!(formatter, "listener startup failed: {error}"),
             Self::RuntimeStart => {
                 formatter.write_str("the operating system did not start the threads of the relay")
             }
-            Self::TaskFailed => formatter.write_str("a supervised daemon owner failed"),
+            Self::TaskFailed => formatter.write_str("a part of the relay has ended by itself"),
             Self::UntrustedSigner(setting, manifest) => write!(
                 formatter,
                 "{setting}: {} does not allow this key to sign today; add a [[key]] with the \
@@ -158,17 +160,16 @@ impl fmt::Display for DaemonError {
             ),
             Self::Administration(error) => write!(formatter, "the administration stopped: {error}"),
             Self::StateCore(exit) => write!(formatter, "the state owner stopped: {exit}"),
-            Self::ShutdownTimeout => formatter.write_str("daemon shutdown exceeded its deadline"),
             Self::ShutdownPhaseTimeout(phase) => write!(
                 formatter,
-                "daemon shutdown exceeded its deadline: phase={}",
+                "the relay did not stop in time: {}_seconds in [server] were not enough",
                 phase.label(),
             ),
             Self::ShutdownFailed(phase, failure) => write!(
                 formatter,
-                "daemon shutdown failed: phase={} owner={}",
+                "the relay did not stop in order: {} failed in the phase {}",
+                failed_part(*failure),
                 phase.label(),
-                owner_label(*failure),
             ),
             Self::Reconstruction(surface, error) => write!(
                 formatter,
@@ -178,13 +179,13 @@ impl fmt::Display for DaemonError {
     }
 }
 
-const fn owner_label(failure: ShutdownFailure) -> &'static str {
+const fn failed_part(failure: ShutdownFailure) -> &'static str {
     match failure {
-        ShutdownFailure::StateCore => "state_core",
-        ShutdownFailure::Writer => "writer",
-        ShutdownFailure::Administration => "administration",
-        ShutdownFailure::Storage => "storage",
-        ShutdownFailure::Join => "join",
+        ShutdownFailure::StateCore => "the state owner",
+        ShutdownFailure::Writer => "the log or a listener",
+        ShutdownFailure::Administration => "the administration",
+        ShutdownFailure::Storage => "the storage",
+        ShutdownFailure::Join => "a task",
     }
 }
 

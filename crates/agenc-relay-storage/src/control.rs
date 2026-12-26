@@ -1,15 +1,15 @@
 //! Canonical database identity, accounting, nonce reservation and rollback guard.
 //!
 //! A database changes in durable steps: a commit, or the reservation of a block of nonces. Every
-//! step first writes the control record [`NonceReservationState`] in the transaction of the step
-//! and then replaces the guard file next to the database. The guard names the control record by
-//! its hash, and the control record names the guard of the step before. An older copy of the
-//! database is noticed, because the guard next to it then names a later control record.
+//! step writes the control record [`NonceReservationState`] in its transaction. The guard is a file
+//! next to the database. It names a step that the database has reached, with its numbers and the
+//! hash of its control record. An older copy of the database is noticed, because it has not come
+//! as far as the guard says.
 
 use agenc_relay_crypto::{
     StorageAuthenticator, StorageDigest, StorageIntegrityKeys, authenticate_nonce_reservation,
     authenticate_rollback_guard, authenticate_state_meta, database_header_hash,
-    nonce_reservation_hash, rollback_guard_hash,
+    nonce_reservation_hash,
 };
 use agenc_relay_types::{DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation};
 
@@ -21,12 +21,12 @@ const GUARD_MAGIC: &[u8; 20] = b"AGENC-ARCD-GUARD-V1\0";
 const HEADER_TBS_BYTES: usize = 126;
 /// Exact encoded size of a complete database header.
 pub(crate) const DATABASE_HEADER_BYTES: usize = 158;
-const NONCE_RESERVATION_TBS_BYTES: usize = 130;
+const NONCE_RESERVATION_TBS_BYTES: usize = 98;
 /// Exact encoded size of the control record.
-pub(crate) const NONCE_RESERVATION_BYTES: usize = 162;
-const ROLLBACK_GUARD_TBS_BYTES: usize = 154;
+pub(crate) const NONCE_RESERVATION_BYTES: usize = 130;
+const ROLLBACK_GUARD_TBS_BYTES: usize = 162;
 /// Exact encoded size of the external rollback guard.
-pub const ROLLBACK_GUARD_BYTES: usize = 186;
+pub const ROLLBACK_GUARD_BYTES: usize = 194;
 const STATE_META_TBS_BYTES: usize = 122;
 /// Exact plaintext size of StateMeta.
 pub const STATE_META_BYTES: usize = 154;
@@ -185,8 +185,6 @@ pub struct NonceReservationTbs {
     pub database_header_hash: StorageDigest,
     /// Envelope identifier of the current StateMeta.
     pub state_meta_record_id: StorageDigest,
-    /// Hash of the guard of the step before, zero for a new database.
-    pub previous_guard_hash: StorageDigest,
 }
 
 impl NonceReservationTbs {
@@ -202,7 +200,6 @@ impl NonceReservationTbs {
         encoder.put_u64(self.storage_commit_sequence)?;
         encoder.put_fixed(self.database_header_hash.as_bytes())?;
         encoder.put_fixed(self.state_meta_record_id.as_bytes())?;
-        encoder.put_fixed(self.previous_guard_hash.as_bytes())?;
         Ok(encoder.finish())
     }
 
@@ -216,7 +213,6 @@ impl NonceReservationTbs {
             storage_commit_sequence: decoder.u64()?,
             database_header_hash: StorageDigest::from_bytes(decoder.array()?),
             state_meta_record_id: StorageDigest::from_bytes(decoder.array()?),
-            previous_guard_hash: StorageDigest::from_bytes(decoder.array()?),
         })
     }
 }
@@ -294,14 +290,16 @@ pub struct RollbackGuardTbs {
     pub schema_generation: u64,
     /// Recovery lineage.
     pub recovery_epoch: RecoveryEpoch,
-    /// Commit sequence of the last step.
+    /// Commit sequence at the step that the guard names.
     pub storage_commit_sequence: u64,
-    /// Hash of the control record of the last step.
+    /// Number of nonces reserved at this step.
+    pub nonces_reserved: u64,
+    /// Hash of the control record of this step.
     pub nonce_reservation_state_hash: StorageDigest,
 }
 
 impl RollbackGuardTbs {
-    /// Names the control record that belongs to this header.
+    /// Names the step at which the database with this header and this control record is.
     pub fn new(
         header: &DatabaseHeader,
         reservation: &NonceReservationState,
@@ -315,6 +313,7 @@ impl RollbackGuardTbs {
             schema_generation: identity.schema_generation,
             recovery_epoch: identity.recovery_epoch,
             storage_commit_sequence: reservation.tbs().storage_commit_sequence,
+            nonces_reserved: reservation.tbs().nonces_reserved,
             nonce_reservation_state_hash: reservation.complete_hash()?,
         })
     }
@@ -334,6 +333,7 @@ impl RollbackGuardTbs {
         encoder.put_u64(self.schema_generation)?;
         encoder.put_fixed(self.recovery_epoch.as_bytes())?;
         encoder.put_u64(self.storage_commit_sequence)?;
+        encoder.put_u64(self.nonces_reserved)?;
         encoder.put_fixed(self.nonce_reservation_state_hash.as_bytes())?;
         Ok(encoder.finish())
     }
@@ -350,6 +350,7 @@ impl RollbackGuardTbs {
             schema_generation: decoder.u64()?,
             recovery_epoch: RecoveryEpoch::from_bytes(decoder.array()?),
             storage_commit_sequence: decoder.u64()?,
+            nonces_reserved: decoder.u64()?,
             nonce_reservation_state_hash: StorageDigest::from_bytes(decoder.array()?),
         };
         let _ = value.encode()?;
@@ -419,11 +420,6 @@ impl RollbackGuard {
         encoder.put_fixed(&self.tbs.encode()?)?;
         encoder.put_fixed(self.authenticator.expose_for_storage())?;
         Ok(encoder.finish())
-    }
-
-    /// Hashes the complete authenticated guard.
-    pub fn complete_hash(&self) -> Result<StorageDigest, StorageError> {
-        rollback_guard_hash(&self.encode()?).map_err(StorageError::from)
     }
 
     /// Returns the authenticated guard fields.
@@ -550,23 +546,6 @@ impl StateMeta {
     }
 }
 
-/// Requires that the control record belongs to this header and that the guard names it.
-///
-/// The control record is durable before the guard is replaced, so after a crash the guard may
-/// still name the record before. `classify_recovery_state` recognizes that case; every other
-/// difference means that the files do not belong together.
-pub(crate) fn verify_guard_pair(
-    header: &DatabaseHeader,
-    reservation: &NonceReservationState,
-    guard: &RollbackGuard,
-) -> Result<(), StorageError> {
-    verify_header_binding(header, reservation)?;
-    if *guard.tbs() != RollbackGuardTbs::new(header, reservation)? {
-        return Err(StorageError::StaleState);
-    }
-    Ok(())
-}
-
 /// Requires that the control record belongs to this header.
 pub(crate) fn verify_header_binding(
     header: &DatabaseHeader,
@@ -578,71 +557,4 @@ pub(crate) fn verify_header_binding(
         return Err(StorageError::StaleState);
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use agenc_relay_crypto::{
-        RollbackGuardRootKey, StorageIntegrityContext, derive_storage_integrity_keys,
-    };
-
-    use super::*;
-
-    #[test]
-    fn a_guard_names_one_header_and_one_control_record() -> Result<(), StorageError> {
-        let digest = |byte| StorageDigest::from_bytes([byte; 32]);
-        let network = NetworkId::from_bytes([80; 32]);
-        let server = ServerId::from_bytes([81; 16]);
-        let database = DatabaseId::from_bytes([82; 16]);
-        let header = DatabaseHeader::new(
-            DatabaseHeaderTbs::new(
-                network,
-                server,
-                ServerIncarnation::from_bytes([83; 16]),
-                database,
-                1,
-                SCHEMA_GENERATION,
-                RecoveryEpoch::from_bytes([84; 16]),
-            )?,
-            digest(85),
-        );
-        let keys = derive_storage_integrity_keys(
-            &RollbackGuardRootKey::from_bytes([86; 32]),
-            StorageIntegrityContext::new(network, server, database),
-        )?;
-        let step = NonceReservationTbs {
-            database_instance_id: database,
-            nonces_reserved: 10,
-            storage_commit_sequence: 3,
-            database_header_hash: header.complete_hash()?,
-            state_meta_record_id: digest(87),
-            previous_guard_hash: digest(88),
-        };
-        let reservation = NonceReservationState::authenticate(step, &keys)?;
-        let named = RollbackGuardTbs::new(&header, &reservation)?;
-        let verify = |guard| {
-            verify_guard_pair(
-                &header,
-                &reservation,
-                &RollbackGuard::authenticate(guard, &keys)?,
-            )
-        };
-        verify(named)?;
-
-        let changes: [fn(&mut RollbackGuardTbs); 7] = [
-            |guard| guard.network_id = NetworkId::from_bytes([90; 32]),
-            |guard| guard.server_id = ServerId::from_bytes([91; 16]),
-            |guard| guard.database_instance_id = DatabaseId::from_bytes([92; 16]),
-            |guard| guard.storage_key_generation = 2,
-            |guard| guard.recovery_epoch = RecoveryEpoch::from_bytes([93; 16]),
-            |guard| guard.storage_commit_sequence = 4,
-            |guard| guard.nonce_reservation_state_hash = StorageDigest::from_bytes([94; 32]),
-        ];
-        for change in changes {
-            let mut other = named;
-            change(&mut other);
-            assert_eq!(verify(other), Err(StorageError::StaleState));
-        }
-        Ok(())
-    }
 }

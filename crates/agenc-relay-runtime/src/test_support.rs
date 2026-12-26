@@ -17,9 +17,12 @@ mod stored;
 mod working_time;
 
 use std::fs;
+use std::future::poll_fn;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use std::collections::BTreeMap;
@@ -28,12 +31,13 @@ use agenc_relay_auth::{
     CHANNEL_KEY_HASH_BYTES, CHANNEL_KEY_SALT_BYTES, OpaqueRecord, OpaqueServer,
 };
 use agenc_relay_client_wire::{
-    CapRequestReply, CapabilityState, ParsedMessage, StreamFramer, read_line,
+    CapRequestReply, CapabilityState, ParsedMessage, ServerStreamFramer, StreamFramer,
+    parse_server_message, read_line,
 };
-use agenc_relay_config::RegistrationPolicy;
+use agenc_relay_config::{RATE_ROWS, RateSpec, RateTable, RegistrationPolicy};
 use agenc_relay_conversations::login::ChannelBinding;
 use agenc_relay_crypto::{
-    CryptoWorkerConfig, InvitationKey, LoginIndexDigest, LoginIndexKey, OpaqueFakeCredentialKey,
+    CryptoWorkerConfig, InvitationKey, LoginIndexKey, OpaqueFakeCredentialKey,
     RollbackGuardRootKey, SealingKey, StorageMasterKey,
 };
 use agenc_relay_domain::{DirectMessagePolicy, GuestDirectMessagePolicy, PresencePolicy};
@@ -42,7 +46,7 @@ use agenc_relay_storage::{
     LoginIndexKeyState, LoginIndexStoredKey, LoginIndexValue, LoginIndexValueKind,
     PersistentRecordValue, ReadPlan, RecordReference, SCHEMA_GENERATION, StateDirectory,
     StorageEngineLimits, StorageFaultInjector, StorageInitializationConfig,
-    StorageInitializationOutcome, StorageOpenConfig, StorageOwner, StoredKey, TableId,
+    StorageInitializationOutcome, StorageOpenConfig, StorageOwner, StoragePort, StoredKey, TableId,
     initialize_storage,
 };
 use agenc_relay_testkit::{
@@ -56,7 +60,6 @@ use agenc_relay_types::{
 use crate::RuntimeError;
 use crate::StateCoreSeed;
 use crate::accounts::AccountServiceConfig;
-use crate::admission::{BucketKind, RateLimits};
 use crate::bridge::MAX_STORAGE_READS;
 use crate::bridge::crypto::{ChannelKeyVerifier, ChannelKeyVerifierRecord, CryptoBridge};
 use crate::bridge::storage::StorageBridge;
@@ -64,8 +67,8 @@ use crate::budget::{BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort as _, M
 use crate::channels::RegisteredCommandExecutor;
 use crate::connection::{
     BoundedSharedClientFrames, ClientQueueDemand, ClientQueueReservation, ClientQueueSnapshot,
-    ClientSink, ConnectionGeneration, FlushAcknowledgement, QueueAllocationError,
-    QueueReservationLedger, ServiceObject, SinkReserveError, TentativeClientQueueReservation,
+    ClientSink, ConnectionGeneration, QueueAllocationError, QueueReservationLedger, ServiceObject,
+    SinkReserveError, TentativeClientQueueReservation,
 };
 use crate::conversations::KeepLimits;
 use crate::federation::coordinator::{
@@ -73,11 +76,11 @@ use crate::federation::coordinator::{
 };
 use crate::observe::health::Liveness;
 use crate::registration::{RegistrationConfig, RegistrationRouter};
-use crate::runtime_config::AccountRuntimePolicy;
+use crate::runtime_config::{AccountRuntimePolicy, RuntimeResourceLimits};
 use crate::state_core::durable::{AccountingCeilings, KeyDeriver, RecordWrite};
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::inbox::{
-    CloseReason, ConnectionClosePort, ConnectionStatePermit, PhysicalCloseNotice, SourceAddressKey,
+    CloseReason, ConnectionClosePort, PhysicalCloseNotice, SourceAddressKey,
 };
 use crate::state_core::projector::FederationProjector;
 use crate::state_core::reconstruct::{AccountServiceReconstruction, reconstruct};
@@ -99,6 +102,15 @@ pub(crate) use self::working_time::WorkingTime;
 
 /// Boxed error alias for fixture construction and test bodies.
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn core::error::Error>>;
+
+/// Lets a future begin, which has to wait, and returns it to wait for its end.
+pub(crate) async fn begun<T>(future: impl Future<Output = T>) -> Pin<Box<impl Future<Output = T>>> {
+    let mut future = Box::pin(future);
+    let is_waiting =
+        poll_fn(|context| Poll::Ready(future.as_mut().poll(context).is_pending())).await;
+    assert!(is_waiting);
+    future
+}
 
 static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static NEXT_CHANNEL_SEED: AtomicU64 = AtomicU64::new(100);
@@ -323,23 +335,24 @@ fn compose_test_state(
     // Two edges may set the key of a channel at the same time.
     let (crypto_bridge, crypto_completions) =
         CryptoBridge::start(CryptoWorkerConfig::new(2, 1, 1)?)?;
-    let storage_limit_writer = owner.take_limit_writer()?;
     // Scripted sessions send many commands within one second, so the actor
     // fixture lifts every bucket far above the production defaults.
-    let mut rate_limits = RateLimits::defaults();
+    let mut rates = RateTable::defaults();
     if real_clocks {
-        for kind in BucketKind::ALL {
-            rate_limits.set(kind, kind.hard_rate())?;
+        for row in RATE_ROWS {
+            rates = rates.with(row.key, row.hard);
         }
     }
     let state = StateCore::new(StateCoreInputs {
         config: StateCoreConfig {
             server_prefix: name.to_owned(),
-            rate_limits,
+            rate_limits: rates,
             ceilings: AccountingCeilings {
                 database_max_bytes: TEST_STORAGE_LIMITS.database_max_bytes,
                 backup_max_bytes: TEST_STORAGE_LIMITS.backup_max_bytes,
             },
+            resource_limits: RuntimeResourceLimits::HARD_MAX,
+            whowas_records: 10_000,
             conversation_limits: TEST_CONVERSATION_LIMITS,
             motd: None,
             public_info: None,
@@ -367,7 +380,7 @@ fn compose_test_state(
         },
         entropy: Box::new(ScriptedEntropy::new(entropy)?),
         router,
-        storage_limit_writer,
+        storage_control: owner.control(),
         history: None,
         projector,
         observer: None,
@@ -395,6 +408,15 @@ fn account_service_config(
         login_index_key: login_index_key(),
         previous_login_index_key: None,
         stored: stored.hand_over(),
+    })
+}
+
+/// Rates that no script of a test exhausts.
+pub(crate) fn generous_rates() -> RateTable {
+    let rate = RateSpec::new(1_000, 1, 1_000);
+    let rows = RATE_ROWS.iter();
+    rows.fold(RateTable::defaults(), |rates, row| {
+        rates.with(row.key, rate)
     })
 }
 
@@ -559,9 +581,7 @@ impl StateCoreFixture {
         registration: bool,
         faults: StorageFaultInjector,
     ) -> TestResult {
-        drop(self.state.take());
-        drop(self.storage_receivers.take());
-        drop(self.crypto_completions.take());
+        self.end_state();
         let owner = self.owner.take().ok_or("storage owner")?;
         owner.shutdown()?;
         let mut owner = open_storage_with_faults(&self.identity, &self._directory, faults)?;
@@ -586,6 +606,14 @@ impl StateCoreFixture {
         self.storage_receivers = Some(composed.storage_receivers);
         self.crypto_completions = Some(composed.crypto_completions);
         Ok(())
+    }
+
+    /// Ends the state core. Its bridges wait for somebody who takes their results as long as the
+    /// other ends of the channels are there, so these go first.
+    fn end_state(&mut self) {
+        drop(self.storage_receivers.take());
+        drop(self.crypto_completions.take());
+        drop(self.state.take());
     }
 
     /// The account service over this fixture's storage, for a test that owns the router itself.
@@ -685,11 +713,12 @@ impl StateCoreFixture {
 
     pub(crate) fn stored_row_exists(&self, table: TableId, key: StoredKey) -> TestResult<bool> {
         let owner = self.owner.as_ref().ok_or("storage owner")?;
-        let result = crate::bridge::storage::read_blocking(
-            &owner.port(),
-            agenc_relay_storage::ReadPlan::exact(table, key),
-        )?;
-        Ok(!result.records.is_empty())
+        let plan = agenc_relay_storage::ReadPlan::exact(table, key);
+        Ok(!owner.port().read(plan)?.records.is_empty())
+    }
+
+    pub(crate) fn storage_port(&self) -> TestResult<StoragePort> {
+        Ok(self.owner.as_ref().ok_or("storage owner")?.port())
     }
 
     /// Reads one plan through the fixture's live storage port.
@@ -698,7 +727,7 @@ impl StateCoreFixture {
         plan: agenc_relay_storage::ReadPlan,
     ) -> TestResult<agenc_relay_storage::ReadResult> {
         let owner = self.owner.as_ref().ok_or("storage owner")?;
-        Ok(crate::bridge::storage::read_blocking(&owner.port(), plan)?)
+        Ok(owner.port().read(plan)?)
     }
 
     /// How many rows about entries and events the storage has for each projection generation.
@@ -979,6 +1008,14 @@ impl StateCoreFixture {
         state.commit_fixture_batch(storage).await
     }
 
+    /// Installs the integrity checkpoint for which storage reads the rows.
+    pub(crate) async fn install_checkpoint(&mut self) -> TestResult {
+        let state = self.state.as_mut().ok_or("state")?;
+        let (_, _, checkpoints) = self.storage_receivers.as_mut().ok_or("storage receivers")?;
+        let installed = state.install_fixture_checkpoint(checkpoints);
+        tokio::time::timeout(WORKER_PATIENCE, installed).await?
+    }
+
     /// Stores and applies one plan.
     pub(crate) async fn store_plan(
         &mut self,
@@ -993,7 +1030,7 @@ impl StateCoreFixture {
 
 impl Drop for StateCoreFixture {
     fn drop(&mut self) {
-        drop(self.state.take());
+        self.end_state();
         if let Some(owner) = self.owner.take() {
             let _shutdown = owner.shutdown();
         }
@@ -1021,6 +1058,16 @@ pub(crate) fn opaque_record() -> Vec<u8> {
     record
 }
 
+/// The key of a login in the login index.
+pub(crate) fn login_key(
+    generation: u32,
+    seed: u8,
+) -> Result<LoginIndexStoredKey, agenc_relay_storage::StorageError> {
+    let mut key = generation.to_be_bytes().to_vec();
+    key.extend([seed; 32]);
+    LoginIndexStoredKey::decode(&key)
+}
+
 /// The rows that the account service stores with a new account: its login and its password.
 /// `revision` is the one that the plan for the account results in.
 pub(crate) fn login_rows(
@@ -1029,7 +1076,7 @@ pub(crate) fn login_rows(
     generation: Generation,
     seed: u8,
 ) -> TestResult<Vec<RecordWrite>> {
-    let login = LoginIndexStoredKey::new(1, LoginIndexDigest::from_storage_key([seed; 32]))?;
+    let login = login_key(1, seed)?;
     let kind = LoginIndexValueKind::Live {
         account_id: account,
         opaque_credential_id: OpaqueCredentialId::from_bytes([seed; 32]),
@@ -1053,8 +1100,8 @@ pub(crate) fn login_rows(
 
 /// Deletes the login that [`login_rows`] made with this seed.
 pub(crate) fn login_deletion(seed: u8) -> TestResult<RecordWrite> {
-    let login = LoginIndexStoredKey::new(1, LoginIndexDigest::from_storage_key([seed; 32]))?;
-    Ok(RecordWrite::delete(TableId::LoginIndex, login.encode()?)?)
+    let key = login_key(1, seed)?.encode()?;
+    Ok(RecordWrite::delete(TableId::LoginIndex, key)?)
 }
 
 /// Creates one account in the live domain.
@@ -1064,7 +1111,7 @@ pub(crate) fn seed_account(
     account_generation: u64,
 ) -> TestResult<(AccountId, Generation)> {
     let account = agenc_relay_testkit::account_id(seed);
-    let account_generation = agenc_relay_testkit::generation(account_generation)?;
+    let account_generation = agenc_relay_types::Generation::new(account_generation);
     let plan = context
         .domain()
         .plan_account_created(agenc_relay_domain::AccountState::new(
@@ -1126,7 +1173,7 @@ pub(crate) fn seed_session(
 ) -> TestResult<DomainTestIdentity> {
     let (account_id, account_session_generation) = match account {
         Some((account_id, account_generation)) => (Some(account_id), account_generation),
-        None => (None, agenc_relay_testkit::generation(0)?),
+        None => (None, agenc_relay_types::Generation::new(0)),
     };
     let identity = DomainTestIdentity {
         session_id: SessionId::from_bytes(agenc_relay_testkit::bytes(seed)),
@@ -1177,7 +1224,7 @@ pub(crate) fn remote_session_seed(
         home_server_id: home,
         account_id: None,
         device: None,
-        account_session_generation: agenc_relay_testkit::generation(0)?,
+        account_session_generation: agenc_relay_types::Generation::new(0),
         nickname: agenc_relay_domain::NicknameValue::parse(nickname)?,
         display_name: agenc_relay_domain::DisplayNameValue::prepare(nickname)?,
         public_cloak: agenc_relay_testkit::deterministic_cloak(seed)?,
@@ -1203,12 +1250,9 @@ pub(crate) fn negotiated_capabilities(names: &[&str]) -> TestResult<CapabilitySt
         true,
     )?;
     let mut capabilities = CapabilityState::default();
-    let _listed = capabilities.ls(true, &profile)?;
-    if names.is_empty() {
-        return Ok(capabilities);
-    }
+    capabilities.ls(true, &profile);
     if !matches!(
-        capabilities.request(&names.join(" "), &profile)?,
+        capabilities.request(&names.join(" "), &profile),
         CapRequestReply::Ack(_)
     ) {
         return Err("capability request was refused".into());
@@ -1376,7 +1420,7 @@ impl FrameSink {
         self.channel_binding.get_or_init(|| binding);
     }
 
-    /// Makes the sink report a queue above half its capacity, or drained again.
+    /// Says whether more than half of the queue is taken.
     pub(crate) fn set_congested(&self, congested: bool) {
         self.congested.store(congested, Ordering::SeqCst);
     }
@@ -1445,8 +1489,7 @@ impl ClientSink for FrameSink {
             && let Ok(mut lines) = self.lines.lock()
         {
             for frame in frames.into_frames() {
-                let text = String::from_utf8_lossy(frame.as_bytes());
-                lines.push(text.trim_end_matches("\r\n").to_owned());
+                lines.push(read_by_client(frame.as_bytes()));
             }
         }
         reservation.into_transfer().discard();
@@ -1456,18 +1499,16 @@ impl ClientSink for FrameSink {
         self.closed.get_or_init(|| reason);
     }
 
-    fn close_after_flush(&self, reason: CloseReason) -> FlushAcknowledgement {
+    fn close_after_flush(&self, reason: CloseReason) {
         self.closed.get_or_init(|| reason);
-        FlushAcknowledgement::complete()
     }
 
     fn queue_snapshot(&self) -> ClientQueueSnapshot {
-        // Recorded frames have already drained from this nonblocking test sink,
-        // unless a test holds it congested to keep a continuation waiting.
-        if self.congested.load(Ordering::SeqCst) {
-            return ClientQueueSnapshot::new(1_000_000, 1_048_576);
-        }
         ClientQueueSnapshot::new(0, 1_048_576)
+    }
+
+    fn is_below_half(&self) -> bool {
+        !self.congested.load(Ordering::SeqCst)
     }
 
     fn request_silence(&self) -> Option<Duration> {
@@ -1489,6 +1530,20 @@ impl ClientSink for FrameSink {
     fn notice(&self, bytes: Arc<[u8]>) {
         self.note(|objects| objects.notices.push(bytes));
     }
+}
+
+/// The line that a client reads. The relay sends nothing that a client cannot read.
+fn read_by_client(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    let read = ServerStreamFramer::new().and_then(|mut framer| {
+        framer.feed(bytes, |line| {
+            let read = parse_server_message(line);
+            assert!(read.is_ok(), "{read:?}: {}", line.as_str());
+            line.as_str().clone_into(&mut text);
+        })
+    });
+    assert!(read.is_ok() && !text.is_empty(), "{read:?}: {bytes:?}");
+    text
 }
 
 /// What StateCore gets for a line of a client.
@@ -1576,13 +1631,11 @@ pub(crate) fn close_notice(
     let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(1)])?;
     let mut permits = budget.try_acquire_batch(charges)?;
     let permit = permits.split_exact(1).ok_or("no state permit")?;
-    let (return_permit, _returned) = tokio::sync::oneshot::channel();
     Ok(PhysicalCloseNotice {
         generation,
         reason,
-        closed_at: None,
         final_line_sequence: lines,
-        state_permit: ConnectionStatePermit::new(permit, return_permit),
+        state_permit: permit,
     })
 }
 
@@ -1646,7 +1699,6 @@ pub(crate) fn golden_parts(
             default_direct_messages: DirectMessagePolicy::Contacts,
             ..open_policy()
         },
-        rates: RateLimits::defaults(),
         operational_limits: OperationalLimits::new(OperationalLimitValues {
             sessions_per_account: 8,
             channels_per_session: 64,
@@ -1670,7 +1722,6 @@ pub(crate) fn golden_snapshot(
 ) -> TestResult<Arc<crate::runtime_config::RuntimeConfigSnapshot>> {
     Ok(Arc::new(
         crate::runtime_config::RuntimeConfigSnapshot::from_parts(
-            crate::runtime_config::ConfigRevision::INITIAL,
             golden_config()?,
             golden_parts(display_name, motd)?,
         ),
@@ -1683,7 +1734,7 @@ impl StateCoreFixture {
         &mut self,
     ) -> TestResult<crate::state_core::admin::AdminCorePort> {
         let (port, inbox) = crate::state_core::admin::admin_core_channel();
-        self.state_mut()?.install_admin_inbox(inbox)?;
+        self.state_mut()?.install_admin_inbox(inbox);
         Ok(port)
     }
 
@@ -1701,9 +1752,9 @@ impl StateCoreFixture {
             1,
             Arc::new(MemoryBudget::new(64 * 1_024 * 1_024)),
             Box::new(crate::clock::SystemMonotonicClock::start()),
-        )?);
+        ));
         let (port, inbox) = crate::runtime_config::reload_channel(handle, Arc::clone(&admission));
-        self.state_mut()?.install_reload_inbox(inbox)?;
+        self.state_mut()?.install_reload_inbox(inbox);
         Ok((port, admission))
     }
 }

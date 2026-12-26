@@ -19,7 +19,7 @@ use crate::budget::{BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort as _, M
 use crate::cancel::CancellationToken;
 use crate::connection::{ConnectionGeneration, ConnectionResources};
 use crate::purpose::ListenerPurpose;
-use crate::runtime_config::ReloadPreparationInbox;
+use crate::runtime_config::ReloadOrder;
 use crate::state_core::StateCoreExit;
 use crate::state_core::inbox::{
     CloseReason, ConnectionClosePort, LifecycleControl, StateCoreMessage, connection_close_channel,
@@ -86,7 +86,8 @@ pub(super) struct Running {
     pub(super) control: AdminLifecycleControl,
     /// What the owner wants of the process.
     pub(super) orders: AdminProcessInbox,
-    pub(super) reloads: ReloadPreparationInbox,
+    /// The daemon gets the reloads that operators ask for.
+    pub(super) reloads: mpsc::Receiver<ReloadOrder>,
     pub(super) observed: Observed,
     pub(super) tap: Tap,
     pub(super) owner: JoinHandle<Result<(), RuntimeError>>,

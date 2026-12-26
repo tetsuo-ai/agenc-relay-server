@@ -1,10 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Bounded adapters for the cryptographic suites fixed by the protocol.
-//!
-//! This crate owns algorithm selection, domain separation, secret lifetimes,
-//! and the blocking-worker boundary. It does not implement cryptographic
-//! primitives.
+//! The cryptography of the relay: which algorithm is used for what, with which label, and the
+//! threads that do the slow part of it. The algorithms themselves come from other libraries.
 
 mod entropy;
 mod error;
@@ -44,12 +41,11 @@ pub use storage_integrity::{
     authenticate_query_cursor, authenticate_rollback_guard, authenticate_state_meta,
     database_header_hash, database_key_check, derive_storage_integrity_keys,
     integrity_checkpoint_hash, integrity_manifest_hash, maintenance_audit_event_hash,
-    nonce_reservation_hash, rollback_guard_hash, sealed_record_id, storage_operation_id,
-    tracked_record_commitment, tracked_state_digest,
+    nonce_reservation_hash, sealed_record_id, storage_operation_id, tracked_record_commitment,
+    tracked_state_digest,
 };
 pub use websocket::websocket_accept_digest;
 pub use worker::{
-    BoundedCryptoPool, CRYPTO_QUEUE_SLOTS_PER_WORKER, CRYPTO_WORKER_RESERVED_BYTES, CryptoJob,
-    CryptoPoolShutdown, CryptoPort, CryptoSubmissionError, CryptoWorkerConfig,
-    JobCancellationToken, JobClass, JobHandle,
+    BoundedCryptoPool, CRYPTO_WORKER_RESERVED_BYTES, CryptoJob, CryptoPoolShutdown,
+    CryptoWorkerConfig, JobCancellationToken, JobClass, JobHandle,
 };

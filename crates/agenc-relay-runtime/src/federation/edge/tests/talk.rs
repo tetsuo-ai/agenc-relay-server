@@ -12,13 +12,15 @@ use crate::test_support::WorkingTime;
 const SPEAKERS: u64 = 10;
 /// The time from one message to the next.
 const PAUSE: Duration = Duration::from_millis(20);
-/// So often everybody shows that they are still there.
-const SIGN_OF_LIFE: Duration = Duration::from_secs(30);
+/// So often everybody shows that they are still there. A relay waits longer for the answer to its
+/// `PING`.
+const SIGN_OF_LIFE: Duration = Duration::from_secs(15);
 /// A relay that stores nothing during so many messages has nothing left to do.
 const QUIET: usize = 10;
 
 /// Lets everybody show that they are still there, if it is time. A relay ends a connection that is
-/// silent for long. A `PONG` asks for nothing, so no answer to it gets among the others.
+/// silent for long or does not answer its `PING`. A `PONG` asks for nothing, so no answer to it
+/// gets among the others.
 pub(crate) async fn stay<'a>(
     seen: &mut Instant,
     clients: impl IntoIterator<Item = &'a mut Client>,
@@ -28,7 +30,13 @@ pub(crate) async fn stay<'a>(
     }
     *seen = Instant::now();
     for client in clients {
-        client.line("PONG :here").await?;
+        let lines = client.sink.lines();
+        let asked = lines
+            .iter()
+            .rev()
+            .find_map(|line| line.split_once("PING :"));
+        let token = asked.map_or("here", |(_, token)| token);
+        client.line(&format!("PONG :{token}")).await?;
     }
     Ok(())
 }
@@ -148,21 +156,20 @@ pub(crate) struct Meter {
 }
 
 impl Meter {
-    /// Some of the figures that an administrator sees.
-    async fn figures(&self, about: StatsSelector) -> TestResult<Vec<u64>> {
-        let answer = self.port.snapshot().await;
-        let answer = answer.map_err(|error| format!("no statistics: {error:?}"))?;
-        Ok(answer.values(about).to_vec())
+    /// One of the figures that an administrator sees.
+    async fn figure(&self, about: StatsSelector, name: &str) -> TestResult<u64> {
+        let shown = self.port.snapshot().await;
+        let shown = shown.map_err(|error| format!("no statistics: {error:?}"))?;
+        shown.figure(about, name)
     }
 
     async fn batches(&self) -> TestResult<u64> {
-        let figures = self.figures(StatsSelector::Storage).await?;
-        Ok(figures.get(8).copied().ok_or("no commit sequence")?)
+        self.figure(StatsSelector::Storage, "storage_commit_sequence")
+            .await
     }
 
     async fn channels(&self) -> TestResult<u64> {
-        let figures = self.figures(StatsSelector::Runtime).await?;
-        Ok(figures.get(5..=6).ok_or("no channels")?.iter().sum())
+        self.figure(StatsSelector::Runtime, "channels").await
     }
 
     pub(crate) async fn measure<T>(

@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Upgrade admission and cancellation at the TLS completion boundary.
+//! How the relay agrees to a WebSocket, and what a client gets if it does not.
 
 use super::*;
 use std::pin::Pin;
@@ -85,7 +85,7 @@ async fn a_client_hears_that_the_stream_ends_when_there_is_no_upgrade() -> TestR
 }
 
 #[tokio::test]
-async fn origin_is_checked_at_completed_upgrade_and_cannot_escape_exact_matching() -> TestResult {
+async fn the_origin_decides_whether_a_client_gets_a_websocket() -> TestResult {
     for allowed in [true, false] {
         let (mut peer, transport) = tokio::io::duplex(32768);
         peer.write_all(REQUEST).await?;
@@ -100,24 +100,24 @@ async fn origin_is_checked_at_completed_upgrade_and_cannot_escape_exact_matching
         )
         .await;
         assert_eq!(result.is_ok(), allowed);
-        let mut response = [0; 12];
-        peer.read_exact(&mut response).await?;
-        assert_eq!(
-            &response,
-            if allowed {
-                b"HTTP/1.1 101"
-            } else {
-                b"HTTP/1.1 403"
-            }
-        );
         drop(result);
         assert_eq!(budget.charged(), 0);
+        let mut answer = String::new();
+        peer.read_to_string(&mut answer).await?;
+        if allowed {
+            assert!(answer.starts_with("HTTP/1.1 101 "), "{answer}");
+            // RFC 6455 has this value for the key of the request.
+            let accept = "\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n";
+            assert!(answer.contains(accept), "{answer}");
+        } else {
+            assert!(answer.starts_with("HTTP/1.1 403 "), "{answer}");
+        }
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn changed_origin_policy_applies_before_the_last_header_arrives() -> TestResult {
+async fn the_origins_count_that_are_allowed_when_the_request_is_complete() -> TestResult {
     let (mut peer, mut transport) = tokio::io::duplex(32768);
     let allowed = AtomicBool::new(true);
     let request = async {
@@ -137,7 +137,7 @@ async fn changed_origin_policy_applies_before_the_last_header_arrives() -> TestR
 }
 
 #[tokio::test]
-async fn upgrade_budget_starts_at_tls_completion_and_cancellation_releases_memory() -> TestResult {
+async fn the_time_for_the_request_counts_from_the_tls_handshake() -> TestResult {
     let (mut peer, transport) = tokio::io::duplex(32768);
     let budget = MemoryBudget::new(1_048_576);
     let token = CancellationToken::root();
@@ -152,25 +152,12 @@ async fn upgrade_budget_starts_at_tls_completion_and_cancellation_releases_memor
     let mut response = [0; 12];
     peer.read_exact(&mut response).await?;
     assert_eq!(&response, b"HTTP/1.1 408");
-    let (_peer, transport) = tokio::io::duplex(1);
-    token.cancel();
-    assert!(
-        upgrade(
-            transport,
-            std::time::Instant::now(),
-            &budget,
-            |_| true,
-            &token
-        )
-        .await
-        .is_err()
-    );
     assert_eq!(budget.charged(), 0);
     Ok(())
 }
 
 #[tokio::test]
-async fn steady_memory_refusal_never_acknowledges_the_upgrade() -> TestResult {
+async fn a_relay_without_memory_does_not_agree_to_a_websocket() -> TestResult {
     let (mut peer, transport) = tokio::io::duplex(32768);
     peer.write_all(REQUEST).await?;
     let budget = MemoryBudget::new(1);

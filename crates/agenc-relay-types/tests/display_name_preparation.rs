@@ -51,7 +51,7 @@ fn prepared_form_problem(input: &str, prepared: &str) -> Option<&'static str> {
 }
 
 #[test]
-fn every_generated_display_name_is_prepared_or_refused() -> TestResult {
+fn every_generated_display_name_is_prepared_or_refused() {
     let mut visited = 0_usize;
     let mut prepared_count = 0_usize;
     let mut problems = Vec::new();
@@ -72,7 +72,6 @@ fn every_generated_display_name_is_prepared_or_refused() -> TestResult {
     problems.truncate(20);
     assert!(problems.is_empty(), "{problems:#?}");
     assert!(visited > 3_000_000 && prepared_count > 400_000);
-    Ok(())
 }
 
 #[test]

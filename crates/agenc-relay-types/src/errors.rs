@@ -3,10 +3,10 @@
 use std::error::Error;
 use std::fmt;
 
-/// Closed failures from an operating-system entropy authority.
+/// The operating system has no random bytes for the relay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EntropyError {
-    /// The authority could not fill the complete destination.
+    /// Not all bytes could be had.
     Unavailable,
 }
 
@@ -18,10 +18,10 @@ impl fmt::Display for EntropyError {
 
 impl Error for EntropyError {}
 
-/// Closed failures from a UTC wall-clock authority.
+/// The relay does not know the time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClockError {
-    /// The wall clock could not be read.
+    /// The clock cannot be read, or it shows a time before 1970.
     Unavailable,
 }
 
@@ -33,40 +33,36 @@ impl fmt::Display for ClockError {
 
 impl Error for ClockError {}
 
-/// Closed failures raised while constructing foundational values.
+/// What is wrong with a value. It says nothing about the value itself.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ValidationError {
-    /// A required value was empty.
+    /// There is nothing.
     Empty,
-    /// A value was shorter than its domain minimum.
+    /// It is too short.
     TooShort,
-    /// A value exceeded its domain maximum.
+    /// It is too long.
     TooLong,
-    /// Input was not valid UTF-8.
+    /// It is not UTF-8.
     InvalidUtf8,
-    /// Input contained a forbidden NUL byte.
+    /// It has a NUL.
     Nul,
-    /// Input contained a forbidden control character.
+    /// It has a control character that it may not have.
     Control,
-    /// Input contained a character outside its closed grammar.
+    /// It has a character that it may not have.
     InvalidCharacter,
-    /// Input used a valid but noncanonical representation.
+    /// It can be understood, but it is not written in the one way that is allowed.
     NonCanonical,
-    /// A checked calculation overflowed.
+    /// A number would become too large.
     Overflow,
-    /// A checked calculation underflowed.
-    Underflow,
-    /// A value was outside a numeric domain.
-    OutOfRange,
-    /// Allocation admission failed before construction completed.
+    /// There is no memory for a copy.
     AllocationFailed,
-    /// A name did not satisfy its pinned PRECIS profile.
+    /// It is a name that the rules of PRECIS do not allow.
     PrecisRejected,
-    /// A typed name or mask used the wrong prefix.
+    /// It does not begin as it has to.
     InvalidPrefix,
-    /// A typed mask had an invalid or recursive shape.
+    /// It is a mask in another mask.
     InvalidMask,
-    /// A fixed-size identifier had the wrong decoded length.
+    /// It is an identifier of another length.
     IdentifierLength,
 }
 
@@ -82,8 +78,6 @@ impl fmt::Display for ValidationError {
             Self::InvalidCharacter => "value contains an invalid character",
             Self::NonCanonical => "value is not canonical",
             Self::Overflow => "checked calculation overflowed",
-            Self::Underflow => "checked calculation underflowed",
-            Self::OutOfRange => "value is outside its domain",
             Self::AllocationFailed => "bounded allocation failed",
             Self::PrecisRejected => "value is rejected by its PRECIS profile",
             Self::InvalidPrefix => "value has an invalid type prefix",

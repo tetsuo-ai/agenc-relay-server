@@ -1,6 +1,5 @@
-//! One reservation covers query preparation, retained pages, and their receipt.
-
-#![forbid(unsafe_code)]
+//! The memory of an answer that is given page by page. It is reserved once and given back when the
+//! last page and the rest of the answer are gone.
 
 use super::*;
 use crate::budget::{MemoryCharge, MemoryPermit};
@@ -9,13 +8,13 @@ use crate::state_core::local_join::kept_bytes;
 use crate::state_core::query_usage::QueryUsageLease;
 use crate::sync::Arc;
 
-/// The immutable snapshot has one quota lease even while two pages own backing.
+/// The memory that an answer takes, and its share of what one user may have waiting.
 pub(super) struct DirectoryQueryReservation {
     _backing: MemoryPermit,
     _usage: QueryUsageLease,
 }
 
-/// Root leaves remain allocated after the last cursor or retained page is removed.
+/// The memory of the two tables of [`Queries`]. A table keeps its first node when it is empty.
 pub(super) struct CursorRootReservation {
     _retained: MemoryPermit,
     _cursors: MemoryPermit,
@@ -52,7 +51,8 @@ fn root_backing_bytes<Value>() -> Result<usize, DomainError> {
         .ok_or(DomainError::ServerBusy)
 }
 
-/// A receipt can retire only the successor made by this exact reservation.
+/// Belongs to a page whose result is not stored yet. If it never is, the rest of the answer is
+/// dropped as well.
 pub(in super::super) struct QueryReceipt {
     pub(super) successor: Option<[u8; 32]>,
     pub(super) owner: Arc<DirectoryQueryReservation>,

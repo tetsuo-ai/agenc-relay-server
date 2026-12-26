@@ -5,30 +5,25 @@ use std::mem::replace;
 use std::sync::mpsc::sync_channel;
 use std::time::Duration;
 
-use agenc_relay_types::MonotonicClock as _;
+use agenc_relay_config::SchemaKey;
+use agenc_relay_types::MonotonicTick;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 
 use super::log::{Log, logged_events, logged_lines};
-use super::relay::Start;
-use super::reload::told_by;
+use super::reload::{NAME, OTHER_NAME, state_owner, use_next};
 use super::*;
 use crate::RuntimeError;
 use crate::admin::{AdminProcessAction, admin_process_channel};
-use crate::admission::{RateLimits, TransportAdmission};
 use crate::clock::SystemMonotonicClock;
-use crate::daemon::watch::{
-    ShutdownTrigger, ShutdownWaitInputs, ShutdownWaitResult, wait_for_shutdown,
-};
+use crate::daemon::reload::Reloads;
+use crate::daemon::watch::{ShutdownTrigger, ShutdownWaitInputs, wait_for_shutdown};
 use crate::observe::health::{Liveness, SUPERVISOR_STALE_MILLIS};
-use crate::runtime_config::{
-    ConfigRevision, PreparedReload, ReloadCoreRequest, ReloadOutcome, ReloadPreparationPort,
-    ReloadPrepareFailure, ReloadRejection, RuntimeConfigHandle, RuntimeConfigSnapshot,
-    reload_channel, reload_preparation_channel,
-};
+use crate::runtime_config::{ReloadControl, ReloadInbox, ReloadRefusal, Reloaded, reload_orders};
 use crate::state_core::{CorruptionCause, IndeterminateCause, StateCoreExit};
 use crate::supervisor::{SIGNAL_EVENT_CAPACITY, SignalEvent};
 use crate::sync::Arc;
+use crate::test_support::begun;
 
 /// Longer than anything here takes, however much the computer has to do.
 const PATIENCE: Duration = Duration::from_secs(120);
@@ -37,9 +32,8 @@ const PATIENCE: Duration = Duration::from_secs(120);
 struct Parts {
     signals: mpsc::Sender<SignalEvent>,
     operators: mpsc::Sender<AdminProcessAction>,
-    reload: Option<ReloadPreparationPort>,
-    /// The state owner gets the configurations that it shall use from now on.
-    state_core: mpsc::Receiver<ReloadCoreRequest>,
+    reload: ReloadControl,
+    state_core: ReloadInbox,
     admin: oneshot::Sender<Result<(), RuntimeError>>,
     maintenance: oneshot::Sender<Result<(), RuntimeError>>,
     state: oneshot::Sender<StateCoreExit>,
@@ -53,35 +47,15 @@ impl Parts {
         Ok(self.signals.send(signal).await?)
     }
 
-    /// Asks for the changed configuration, as an operator does.
-    async fn prepare(&self) -> TestResult<PreparedReload> {
-        let port = self.reload.as_ref().ok_or("no administration")?;
-        Ok(port.prepare().await?)
-    }
-
-    /// How often the one who watches has shown that it is not stuck.
-    fn progress(&self) -> u64 {
-        let now = SystemMonotonicClock::start().now();
-        self.liveness.snapshot(now).supervisor_progress
+    /// Whether the one who watches has taken all signals.
+    fn is_every_signal_taken(&self) -> bool {
+        self.signals.capacity() == SIGNAL_EVENT_CAPACITY
     }
 
     /// Waits until this many events are in the log.
     async fn await_events(&self, number: usize) -> TestResult {
         while self.log.events().await?.len() < number {}
         Ok(())
-    }
-
-    /// Waits for the next configuration that the state owner gets, and answers.
-    async fn use_next(&mut self, outcome: ReloadOutcome) -> TestResult<Arc<RuntimeConfigSnapshot>> {
-        match self.state_core.recv().await {
-            Some(ReloadCoreRequest::ActivateSignal { prepared, reply }) => {
-                let configuration = prepared.candidate();
-                drop(prepared);
-                reply.send(outcome).map_err(|_| "nobody waits")?;
-                Ok(configuration)
-            }
-            _ => Err("something else than a configuration".into()),
-        }
     }
 }
 
@@ -96,20 +70,14 @@ fn vanish<T>(part: &mut oneshot::Sender<T>) {
     *part = oneshot::channel().0;
 }
 
-/// Watches the parts of this relay while something happens to them, until the run ends.
+/// Watches the parts of this relay while something happens to them, until the run ends, and
+/// returns why it ended.
 async fn watch(
     relay: &Relay,
     happens: impl AsyncFnOnce(&mut Parts) -> TestResult,
-) -> TestResult<ShutdownWaitResult> {
-    let config = relay.config()?;
-    let start = Start::new(&config)?;
-    let storage = start.open_storage()?;
-    let runtime_config = RuntimeConfigHandle::new(Arc::new(start.snapshot()?));
-    let clock = SystemMonotonicClock::start();
-    let budget = Arc::clone(&storage.budget);
-    let admission = TransportAdmission::new(RateLimits::defaults(), 8, budget, Box::new(clock))?;
-    let (port, state_core) = reload_channel(runtime_config.clone(), Arc::new(admission));
-    let (reload, mut reload_preparation) = reload_preparation_channel(port.clone());
+) -> TestResult<Result<ShutdownTrigger, DaemonError>> {
+    let (port, state_core) = state_owner(relay)?;
+    let (reload, orders) = reload_orders();
     let (signals, mut signal_inbox) = mpsc::channel(SIGNAL_EVENT_CAPACITY);
     let (operators, mut admin_process) = admin_process_channel();
     let (admin, mut admin_exited) = oneshot::channel();
@@ -119,30 +87,32 @@ async fn watch(
     let mut parts = Parts {
         signals,
         operators,
-        reload: Some(reload),
-        state_core: state_core.into_parts().0,
+        reload,
+        state_core,
         admin,
         maintenance,
         state,
         listeners,
         liveness: Arc::new(Liveness::new()),
-        log: Log::start(&config)?,
+        log: Log::start(&relay.config()?)?,
     };
-    let storage_port = storage.owner.port();
+    let reloads = Reloads {
+        config_path: relay.config_file().to_owned(),
+        config: parts.state_core.handle.clone(),
+        state: port,
+        orders,
+        observer: Arc::clone(&parts.log.observer),
+    };
     let watched = wait_for_shutdown(ShutdownWaitInputs {
-        config_path: relay.config_file(),
-        runtime_config: &runtime_config,
-        reload: &port,
-        reload_preparation: &mut reload_preparation,
+        reloads,
         admin_exited: &mut admin_exited,
         admin_process: &mut admin_process,
-        storage: &storage_port,
         signals: &mut signal_inbox,
         maintenance_exited: &mut maintenance_exited,
         state_exited: &mut state_exited,
         listener_exited: &mut listener_exited,
         liveness: Arc::clone(&parts.liveness),
-        monotonic: clock,
+        monotonic: SystemMonotonicClock::start(),
         observer: Arc::clone(&parts.log.observer),
     });
     let watched = async { TestResult::Ok(watched.await) };
@@ -150,24 +120,29 @@ async fn watch(
     Ok(timeout(PATIENCE, both).await??.0)
 }
 
-/// Why the run ended.
+/// Watches a relay of its own.
 async fn end_of_run(
     happens: impl AsyncFnOnce(&mut Parts) -> TestResult,
 ) -> TestResult<Result<ShutdownTrigger, DaemonError>> {
-    Ok(watch(&Relay::new()?, happens).await?.trigger)
+    watch(&Relay::new()?, happens).await
 }
 
 #[tokio::test]
 async fn a_signal_or_an_operator_ends_the_run() -> TestResult {
     for signal in [SignalEvent::Terminate, SignalEvent::Interrupt] {
         let end = end_of_run(async |parts| parts.signal(signal).await).await?;
-        assert!(matches!(end, Ok(ShutdownTrigger::Signal)));
+        assert_eq!(end?, ShutdownTrigger::Signal);
     }
-    let end = end_of_run(async |parts| Ok(parts.operators.send(AdminProcessAction::Die).await?));
-    assert!(matches!(end.await?, Ok(ShutdownTrigger::CommittedDie)));
-    let end =
-        end_of_run(async |parts| Ok(parts.operators.send(AdminProcessAction::Restart).await?));
-    assert!(matches!(end.await?, Ok(ShutdownTrigger::CommittedRestart)));
+    for (action, trigger) in [
+        (AdminProcessAction::Die, ShutdownTrigger::CommittedDie),
+        (
+            AdminProcessAction::Restart,
+            ShutdownTrigger::CommittedRestart,
+        ),
+    ] {
+        let end = end_of_run(async |parts| Ok(parts.operators.send(action).await?));
+        assert_eq!(end.await??, trigger);
+    }
     Ok(())
 }
 
@@ -194,7 +169,7 @@ async fn the_run_ends_with_any_part_of_the_daemon() -> TestResult {
         failure(|parts| end(&mut parts.state, exit)).await?,
         DaemonError::StateCore(reason) if reason == exit
     ));
-    let others: [fn(&mut Parts); 10] = [
+    let others: [fn(&mut Parts); 9] = [
         |parts| end(&mut parts.admin, Ok(())),
         |parts| vanish(&mut parts.admin),
         |parts| vanish(&mut parts.state),
@@ -204,7 +179,6 @@ async fn the_run_ends_with_any_part_of_the_daemon() -> TestResult {
         |parts| vanish(&mut parts.listeners),
         |parts| parts.signals = mpsc::channel(1).0,
         |parts| parts.operators = mpsc::channel(1).0,
-        |parts| parts.reload = None,
     ];
     for happens in others {
         assert!(matches!(failure(happens).await?, DaemonError::TaskFailed));
@@ -222,7 +196,7 @@ async fn a_change_that_may_not_be_stored_is_logged_before_the_run_ends() -> Test
             end(&mut parts.state, exit);
             Ok(())
         });
-        assert!(watched.await?.trigger.is_err());
+        assert!(watched.await?.is_err());
         assert_eq!(logged_events(&relay.config()?)?, events);
     }
     Ok(())
@@ -234,52 +208,55 @@ async fn the_run_goes_on_when_the_maintenance_has_ended_in_order() -> TestResult
         end(&mut parts.maintenance, Ok(()));
         // An answer shows that somebody is still there, also after the end was seen.
         for _ in 0..2 {
-            parts.prepare().await?;
+            assert_eq!(parts.reload.reload().await, Ok(Reloaded::Unchanged));
         }
         parts.signal(SignalEvent::Terminate).await
     });
-    assert!(matches!(end.await?, Ok(ShutdownTrigger::Signal)));
+    assert_eq!(end.await??, ShutdownTrigger::Signal);
     Ok(())
 }
 
 #[tokio::test]
 async fn the_one_who_watches_shows_often_enough_that_it_is_not_stuck() -> TestResult {
     let end = end_of_run(async |parts| {
-        parts.prepare().await?;
-        let before = parts.progress();
-        assert!(before >= 1);
+        // The one who watches writes down when it moves, in the place of this.
+        let never = MonotonicTick::from_ticks(u64::MAX);
+        parts.liveness.record_state_core(never);
+        parts.liveness.record_supervisor(never);
+        assert!(parts.liveness.is_live(never));
         tokio::time::pause();
         tokio::time::sleep(Duration::from_millis(SUPERVISOR_STALE_MILLIS / 2)).await;
         tokio::time::resume();
-        assert!(parts.progress() > before);
+        assert!(!parts.liveness.is_live(never));
         parts.signal(SignalEvent::Terminate).await
     });
     end.await?.map(|_| ()).map_err(Into::into)
 }
 
-const APPLIED: ReloadOutcome = ReloadOutcome::Applied(ConfigRevision::INITIAL);
-const NAME: &str = r#"display_name = "Example""#;
-const OTHER_NAME: &str = r#"display_name = "Elsewhere""#;
+/// Why a state owner refuses a configuration.
+fn below_use() -> ReloadRefusal {
+    ReloadRefusal::BelowUse(SchemaKey::new("storage", "database_max_bytes"))
+}
 
+/// A signal can do what an operator can do, and raise a limit too.
 #[tokio::test]
 async fn a_hangup_makes_the_relay_use_the_changed_configuration() -> TestResult {
-    let rejected = ReloadOutcome::Rejected(ReloadRejection::CurrentUse);
-    let unchanged = ReloadOutcome::NoChange(ConfigRevision::INITIAL);
-    for (outcome, event) in [
-        (APPLIED, "reload_applied"),
-        (unchanged, "reload_applied"),
-        (rejected, "reload_rejected"),
+    for (answer, event) in [
+        (Ok(()), "reload_applied"),
+        (Err(below_use()), "reload_rejected"),
     ] {
         let relay = Relay::new()?;
         let watched = watch(&relay, async |parts| {
             relay.edit(NAME, OTHER_NAME)?;
+            relay.edit("[limits]\n", "[limits]\nchannels_per_session = 65\n")?;
             parts.signal(SignalEvent::Reload).await?;
-            let used = parts.use_next(outcome).await?;
-            assert_eq!(used.display_name(), "Elsewhere".into());
+            let next = use_next(&mut parts.state_core, answer).await?;
+            assert_eq!(&*next.display_name(), "Elsewhere");
+            assert_eq!(next.operational_limits().values().channels_per_session, 65);
             parts.await_events(1).await?;
             parts.signal(SignalEvent::Terminate).await
         });
-        watched.await?.trigger?;
+        watched.await??;
         assert_eq!(logged_events(&relay.config()?)?, [event]);
     }
     Ok(())
@@ -287,24 +264,16 @@ async fn a_hangup_makes_the_relay_use_the_changed_configuration() -> TestResult 
 
 #[tokio::test]
 async fn a_hangup_that_cannot_be_followed_is_only_logged() -> TestResult {
-    for (before, after, reason, may_an_operator) in [
+    for (before, after, reason) in [
         (
-            "[limits]",
-            "[limits]\nchannels_per_session = 65",
-            "limit_raised setting=limits.channels_per_session",
-            true,
-        ),
-        (
-            "whowas_records = 10000",
-            "whowas_records = 9999",
-            "restart_required setting=privacy.whowas_records",
-            false,
+            "connect_timeout_seconds = 10",
+            "connect_timeout_seconds = 9",
+            "restart_required setting=federation.connect_timeout_seconds",
         ),
         (
             NAME,
             "display_name = 7",
             "invalid_config setting=network.display_name",
-            false,
         ),
     ] {
         let relay = Relay::new()?;
@@ -312,17 +281,18 @@ async fn a_hangup_that_cannot_be_followed_is_only_logged() -> TestResult {
             relay.edit(before, after)?;
             parts.signal(SignalEvent::Reload).await?;
             parts.await_events(1).await?;
-            assert!(parts.state_core.try_recv().is_err());
-            assert_eq!(parts.prepare().await.is_ok(), may_an_operator);
+            assert!(parts.reload.reload().await.is_err());
             parts.signal(SignalEvent::Terminate).await
         });
-        watched.await?.trigger?;
+        watched.await??;
         relay.edit(after, before)?;
-        let [line] = &logged_lines(&relay.config()?)?[..] else {
-            return Err("not exactly one line".into());
-        };
-        assert!(line.starts_with("event=reload_rejected "), "{line}");
-        assert!(line.contains(&format!(" reason={reason} ")), "{line}");
+        let lines = logged_lines(&relay.config()?)?;
+        // The second line is about the operator, who has read the reason as well.
+        assert_eq!(lines.len(), 2);
+        for line in lines {
+            assert!(line.starts_with("event=reload_rejected "), "{line}");
+            assert!(line.contains(&format!(" reason={reason} ")), "{line}");
+        }
     }
     Ok(())
 }
@@ -331,116 +301,87 @@ async fn a_hangup_that_cannot_be_followed_is_only_logged() -> TestResult {
 async fn hangups_during_a_reload_cause_a_single_further_one() -> TestResult {
     let relay = Relay::new()?;
     let watched = watch(&relay, async |parts| {
-        for _ in 0..4 {
+        relay.edit(NAME, OTHER_NAME)?;
+        parts.signal(SignalEvent::Reload).await?;
+        let first = parts.state_core.requests.recv().await;
+        let first = first.ok_or("nobody asks")?;
+        for _ in 0..3 {
             parts.signal(SignalEvent::Reload).await?;
         }
-        parts.use_next(APPLIED).await?;
-        parts.use_next(APPLIED).await?;
+        assert!(first.reply.send(Ok(())).is_ok());
+        use_next(&mut parts.state_core, Ok(())).await?;
         parts.await_events(2).await?;
-        // Nothing else is under way.
-        parts.prepare().await?;
+        // This is the third one, and no other was waiting.
+        assert_eq!(parts.reload.reload().await, Ok(Reloaded::Unchanged));
         parts.signal(SignalEvent::Terminate).await
     });
-    watched.await?.trigger?;
+    watched.await??;
+    assert_eq!(logged_events(&relay.config()?)?, ["reload_applied"; 3]);
+    Ok(())
+}
+
+/// The files may have changed again since the other reload has read them.
+#[tokio::test]
+async fn an_operator_gets_a_reload_of_their_own_after_the_one_that_is_under_way() -> TestResult {
+    let relay = Relay::new()?;
+    let watched = watch(&relay, async |parts| {
+        relay.edit(NAME, OTHER_NAME)?;
+        parts.signal(SignalEvent::Reload).await?;
+        let of_the_signal = parts.state_core.requests.recv().await;
+        let of_the_signal = of_the_signal.ok_or("nobody asks")?;
+        relay.edit(OTHER_NAME, r#"display_name = "Nowhere""#)?;
+        let answer = begun(parts.reload.reload()).await;
+        assert!(of_the_signal.reply.send(Err(below_use())).is_ok());
+        let (answer, next) = tokio::join!(answer, use_next(&mut parts.state_core, Ok(())));
+        assert_eq!(answer, Ok(Reloaded::Changed));
+        assert_eq!(&*next?.display_name(), "Nowhere");
+        parts.signal(SignalEvent::Terminate).await
+    });
+    watched.await??;
     assert_eq!(
         logged_events(&relay.config()?)?,
-        ["reload_applied", "reload_applied"]
+        ["reload_rejected", "reload_applied"]
     );
     Ok(())
 }
 
+/// The next start reads the configuration anyway. Nobody waits for the state owner, which has
+/// other things to do now.
 #[tokio::test]
-async fn a_hangup_waits_until_the_reload_of_an_operator_is_over() -> TestResult {
+async fn a_relay_that_stops_gives_up_a_reload_that_is_not_in_effect() -> TestResult {
     let relay = Relay::new()?;
     let watched = watch(&relay, async |parts| {
-        let of_an_operator = parts.prepare().await?;
         relay.edit(NAME, OTHER_NAME)?;
-        parts.signal(SignalEvent::Reload).await?;
-        // The one who watches has seen that the hangup has to wait.
-        while parts.prepare().await.is_ok() {}
-        assert!(parts.state_core.try_recv().is_err());
-        drop(of_an_operator);
-        let used = parts.use_next(APPLIED).await?;
-        assert_eq!(used.display_name(), "Elsewhere".into());
-        parts.await_events(1).await?;
-        parts.signal(SignalEvent::Terminate).await
+        let answer = begun(parts.reload.reload()).await;
+        let request = parts.state_core.requests.recv().await;
+        let mut request = request.ok_or("nobody asks")?;
+        parts.signals.send(SignalEvent::Terminate).await?;
+        request.reply.closed().await;
+        // Whoever has asked is stopped too, and hears nothing.
+        let _unanswered = begun(answer).await;
+        Ok(())
     });
-    watched.await?.trigger?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn an_operator_learns_that_another_reload_is_under_way() -> TestResult {
-    let end = end_of_run(async |parts| {
-        parts.signal(SignalEvent::Reload).await?;
-        let request = parts.state_core.recv().await;
-        let refused = parts.prepare().await.err().ok_or("not refused")?;
-        assert_eq!(
-            refused.downcast_ref(),
-            Some(&ReloadPrepareFailure::Busy),
-            "{refused}"
-        );
-        drop(request);
-        parts.await_events(1).await?;
-        parts.prepare().await?;
-        parts.signal(SignalEvent::Terminate).await
-    });
-    end.await?.map(|_| ()).map_err(Into::into)
-}
-
-#[tokio::test]
-async fn a_reload_that_is_under_way_goes_to_the_shutdown() -> TestResult {
-    // It was still reading the configuration.
-    let relay = Relay::new()?;
-    let ended = watch(&relay, async |parts| {
-        parts.signal(SignalEvent::Reload).await?;
-        parts.signal(SignalEvent::Terminate).await
-    })
-    .await?;
-    assert_eq!(told_by(ended.pending_reload).await?, ["reload_rejected"]);
-
-    // The state owner had not answered yet.
-    let mut request = None;
-    let ended = watch(&relay, async |parts| {
-        parts.signal(SignalEvent::Reload).await?;
-        request = parts.state_core.recv().await;
-        parts.signal(SignalEvent::Terminate).await
-    })
-    .await?;
-    let Some(ReloadCoreRequest::ActivateSignal { reply, .. }) = request else {
-        return Err("no configuration".into());
-    };
-    assert!(reply.send(APPLIED).is_ok());
-    assert_eq!(told_by(ended.pending_reload).await?, ["reload_applied"]);
+    assert_eq!(watched.await??, ShutdownTrigger::Signal);
+    assert_eq!(logged_events(&relay.config()?)?, [""; 0]);
     Ok(())
 }
 
 #[test]
-fn an_operator_gets_no_reload_from_a_relay_that_stops() -> TestResult {
+fn a_relay_that_stops_does_not_wait_for_files() -> TestResult {
     let mut runtime = tokio::runtime::Builder::new_current_thread();
     let runtime = runtime.enable_all().max_blocking_threads(1).build()?;
     runtime.block_on(async {
-        let relay = Relay::new()?;
         // While the only thread for files is busy, no configuration can be read.
         let (release, busy) = sync_channel::<()>(0);
-        let ended = watch(&relay, async |parts| {
+        let end = end_of_run(async |parts| {
             let _busy = tokio::task::spawn_blocking(move || busy.recv());
-            let port = parts.reload.clone().ok_or("no administration")?;
-            let answer = tokio::spawn(async move { port.prepare().await.err() });
-            while parts.progress() == 0 {
+            parts.signal(SignalEvent::Reload).await?;
+            while !parts.is_every_signal_taken() {
                 tokio::task::yield_now().await;
             }
-            // Whoever watches hears the question before the signal.
-            for _ in 0..10 {
-                tokio::task::yield_now().await;
-            }
-            parts.signal(SignalEvent::Terminate).await?;
-            assert_eq!(answer.await?, Some(ReloadPrepareFailure::Unavailable));
-            Ok(())
-        })
-        .await?;
-        release.send(())?;
-        assert_eq!(told_by(ended.pending_reload).await?, [""; 0]);
-        Ok(())
+            parts.signal(SignalEvent::Terminate).await
+        });
+        assert_eq!(end.await??, ShutdownTrigger::Signal);
+        Ok(release.send(())?)
     })
 }

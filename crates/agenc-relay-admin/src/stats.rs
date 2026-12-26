@@ -128,6 +128,7 @@ impl StatsSelector {
                 "authentication_started_60s",
                 "authentication_rejected_60s",
                 "operator_commands_rejected_60s",
+                "batches_stored_60s",
             ],
         }
     }
@@ -173,7 +174,7 @@ mod tests {
             (StatsSelector::Federation, "FEDERATION", 6),
             (StatsSelector::Queues, "QUEUES", 11),
             (StatsSelector::Conversations, "CONVERSATIONS", 11),
-            (StatsSelector::Rates, "RATES", 10),
+            (StatsSelector::Rates, "RATES", 11),
         ] {
             assert_eq!(selector.as_str(), name);
             assert_eq!(StatsSelector::parse(name), Ok(selector));

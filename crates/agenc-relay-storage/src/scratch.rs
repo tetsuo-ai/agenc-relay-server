@@ -14,15 +14,17 @@
 //! The scratch lives in the daemon's private mode-0700 state directory, on the filesystem the
 //! reserve is measured on, so its bytes count against the same reserve, and it is removed through
 //! the retained directory descriptor; inspection uses an anonymous inode on the same filesystem.
-//! Nothing in a scratch is trusted across a restart, and its close persists nothing: the allocator
-//! state is offered a zero allowance on purpose, so redb's drop cannot run its unmetered close
-//! transaction and the file is unlinked as it stands.
+//! Nothing in a scratch is trusted across a restart. So the disk is never flushed for it, and its
+//! close persists nothing: the allocator state is offered a zero allowance on purpose, so redb's
+//! drop cannot run its unmetered close transaction and the file is unlinked as it stands.
 
 use std::fs::File;
+use std::io::Error as IoError;
+use std::os::unix::fs::FileExt as _;
 
 use redb::{
     AllocationAllowance, BoundedWriteTransaction, CommitError, Database, Error as RedbError,
-    ReadTransaction, ReadableDatabase as _, TableDefinition, TransactionError,
+    ReadTransaction, ReadableDatabase as _, StorageBackend, TableDefinition, TransactionError,
 };
 use rustix::fs::{AtFlags, unlinkat};
 
@@ -94,6 +96,32 @@ pub(crate) enum ScratchLocation {
     },
 }
 
+/// The file of a scratch database. Nobody needs it after a restart, so nobody waits for the disk.
+#[derive(Debug)]
+struct ScratchFile(File);
+
+impl StorageBackend for ScratchFile {
+    fn len(&self) -> Result<u64, IoError> {
+        self.0.metadata().map(|metadata| metadata.len())
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), IoError> {
+        self.0.read_exact_at(out, offset)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), IoError> {
+        self.0.set_len(len)
+    }
+
+    fn sync_data(&self) -> Result<(), IoError> {
+        Ok(())
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), IoError> {
+        self.0.write_all_at(data, offset)
+    }
+}
+
 /// Metered disk and memory ownership of one scratch database.
 ///
 /// Every field is an observation of the real scratch, not of its logical row bytes: the charges
@@ -161,7 +189,7 @@ impl<'a> ScratchDatabase<'a> {
         allowance: AllocationAllowance,
     ) -> Result<Self, StorageError> {
         Self::create_opened(location, admission, tables, allowance, |builder, file| {
-            builder.create_file(file)
+            builder.create_with_backend(ScratchFile(file))
         })
     }
 
@@ -242,9 +270,6 @@ impl<'a> ScratchDatabase<'a> {
     }
 
     /// Admits and begins one bounded write transaction.
-    ///
-    /// The transaction is single-phase: nothing in a scratch survives a restart, so it needs no
-    /// second header flush.
     pub(crate) fn begin(&mut self) -> Result<BoundedWriteTransaction, StorageError> {
         self.admit_window()?;
         self.database()?
@@ -345,7 +370,7 @@ impl<'a> ScratchDatabase<'a> {
         if let Some(database) = self.database.take() {
             // Nothing in the scratch survives, so its allocator state is never written: the zero
             // allowance refuses the close transaction before it allocates, and after that redb's
-            // drop only flushes and closes the descriptor instead of running its unmetered close.
+            // drop only closes the descriptor instead of running its unmetered close.
             let _ = database.persist_allocator_state_bounded(AllocationAllowance::new(0));
             let _ = self.observe_file_length();
             drop(database);
@@ -376,13 +401,11 @@ fn commit_failure(error: CommitError) -> StorageError {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, File, OpenOptions};
-    use std::io::Error as IoError;
-    use std::os::unix::fs::FileExt as _;
+    use std::fs::{self, OpenOptions};
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use redb::{ReadableTableMetadata as _, StorageBackend};
+    use redb::ReadableTableMetadata as _;
     use rustix::fs::{CWD, Mode, OFlags, openat};
 
     use super::*;
@@ -507,14 +530,14 @@ mod tests {
     /// failure, which is never an allowance refusal.
     #[derive(Debug)]
     struct FailingBackend {
-        file: File,
+        file: ScratchFile,
         writes_left: AtomicU64,
     }
 
     impl FailingBackend {
         fn new(file: File, writes_left: u64) -> Self {
             Self {
-                file,
+                file: ScratchFile(file),
                 writes_left: AtomicU64::new(writes_left),
             }
         }
@@ -522,11 +545,11 @@ mod tests {
 
     impl StorageBackend for FailingBackend {
         fn len(&self) -> Result<u64, IoError> {
-            self.file.metadata().map(|metadata| metadata.len())
+            self.file.len()
         }
 
         fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), IoError> {
-            self.file.read_exact_at(out, offset)
+            self.file.read(offset, out)
         }
 
         fn set_len(&self, len: u64) -> Result<(), IoError> {
@@ -547,7 +570,7 @@ mod tests {
             if !admitted {
                 return Err(IoError::other("injected scratch write failure"));
             }
-            self.file.write_all_at(data, offset)
+            self.file.write(offset, data)
         }
     }
 

@@ -8,7 +8,7 @@ use super::stepped_relay::SteppedRelay;
 use super::*;
 
 /// Sends lines to the edge until its link has no room. Returns their number.
-fn fill(relay: &mut SteppedRelay, edge: &Edge) -> TestResult<usize> {
+pub(super) fn fill(relay: &mut SteppedRelay, edge: &Edge) -> TestResult<usize> {
     let line = FederationFrame::OriginReady {
         edge_server_id: edge.server_id,
         server_incarnation: edge.incarnation,

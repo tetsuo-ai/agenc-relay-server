@@ -564,7 +564,10 @@ fn a_relay_that_wants_an_access_token_says_so_to_whoever_has_none() -> TestResul
     stranger.send("USER stranger 0 * :Stranger")?;
     let lines = stranger.shutdown_lines()?;
     let told: Vec<&str> = lines.iter().map(|line| content(line)).collect();
-    let refusal = ["464 * :Password incorrect", "ERROR :Access token rejected"];
+    let refusal = [
+        "464 stranger :Password incorrect",
+        "ERROR :Access token rejected",
+    ];
     assert_eq!(told, refusal);
 
     let mut guest = ArcClient::connect(&node)?;

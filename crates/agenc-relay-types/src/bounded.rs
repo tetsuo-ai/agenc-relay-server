@@ -1,13 +1,10 @@
-//! Text of a bounded length.
+//! Text with a smallest and a largest length.
 
 use crate::ValidationError;
 
 fn validate_length<const MIN: usize, const MAX: usize>(
     length: usize,
 ) -> Result<(), ValidationError> {
-    if MIN > MAX {
-        return Err(ValidationError::OutOfRange);
-    }
     if length < MIN {
         return Err(if length == 0 {
             ValidationError::Empty
@@ -21,23 +18,23 @@ fn validate_length<const MIN: usize, const MAX: usize>(
     Ok(())
 }
 
-/// Field-level control-character policy for bounded UTF-8.
+/// Which control characters a text may have.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ControlPolicy {
-    /// Reject every Unicode control character.
+    /// None.
     RejectAll,
-    /// Permit horizontal tab while rejecting every other control character.
+    /// Only the tab.
     PermitHorizontalTab,
 }
 
-/// UTF-8 whose byte bounds, NUL rule, and control policy are retained.
+/// A text of `MIN` to `MAX` bytes without forbidden control characters.
 #[derive(Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BoundedUtf8<const MIN: usize, const MAX: usize> {
     text: String,
 }
 
 impl<const MIN: usize, const MAX: usize> BoundedUtf8<MIN, MAX> {
-    /// Validates text before performing a bounded copy.
+    /// Checks a text and copies it.
     pub fn try_from_str(input: &str, controls: ControlPolicy) -> Result<Self, ValidationError> {
         validate_length::<MIN, MAX>(input.len())?;
         for character in input.chars() {
@@ -57,27 +54,15 @@ impl<const MIN: usize, const MAX: usize> BoundedUtf8<MIN, MAX> {
         Ok(Self { text })
     }
 
-    /// Borrows the validated text.
+    /// Borrows the text.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.text
     }
 
-    /// Returns the exact validated UTF-8 byte length.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.text.len()
-    }
-
-    /// Reports whether this domain permits and contains an empty value.
+    /// Whether it has no characters.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
-    }
-
-    /// Transfers ownership of the validated UTF-8.
-    #[must_use]
-    pub fn into_string(self) -> String {
-        self.text
     }
 }

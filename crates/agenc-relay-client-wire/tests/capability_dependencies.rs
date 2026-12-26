@@ -1,125 +1,71 @@
 #![forbid(unsafe_code)]
 
-//! Capability dependencies.
-
-use std::error::Error;
+//! Which capabilities need others.
 
 use agenc_relay_client_wire::{
     CapError, CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState,
 };
+use agenc_relay_types::CAPABILITIES;
 
-const PARSER_BACKED_CAPABILITIES: &[&str] = &["account-tag", "server-time", "message-ids", "batch"];
-
-#[test]
-fn parser_backed_capabilities_negotiate_independently() -> Result<(), Box<dyn Error>> {
-    for capability in PARSER_BACKED_CAPABILITIES {
-        let advertised = profile(&[capability])?;
-        let mut state = CapabilityState::default();
-        assert!(matches!(
-            state.request(capability, &advertised)?,
-            CapRequestReply::Ack(_)
-        ));
-        assert_eq!(state.list()?, [capability.to_string()]);
-    }
-    Ok(())
-}
-
-#[test]
-fn composed_capabilities_require_their_dependencies() -> Result<(), Box<dyn Error>> {
-    assert_invalid(&["message-tags", "labeled-response"])?;
-    profile(&["message-tags", "batch", "labeled-response"])?;
-
-    assert_invalid(&[
-        "message-tags",
-        "server-time",
-        "message-ids",
+const NEEDS: [(&str, &[&str]); 2] = [
+    ("labeled-response", &["batch"]),
+    (
         "draft/chathistory",
-    ])?;
-    assert_invalid(&["message-tags", "batch", "message-ids", "draft/chathistory"])?;
-    assert_invalid(&["message-tags", "batch", "server-time", "draft/chathistory"])?;
-    profile(&[
-        "message-tags",
-        "batch",
-        "server-time",
-        "message-ids",
-        "draft/chathistory",
-    ])?;
-    Ok(())
-}
+        &["batch", "server-time", "message-ids"],
+    ),
+];
 
 #[test]
-fn extended_join_is_enabled_without_account_notify() -> Result<(), Box<dyn Error>> {
-    let advertised = profile(&["account-notify", "extended-join"])?;
-    let mut state = CapabilityState::default();
-    assert!(matches!(
-        state.request("extended-join", &advertised)?,
-        CapRequestReply::Ack(_)
-    ));
-    assert_eq!(state.list()?, ["extended-join"]);
-    assert!(matches!(
-        state.request("account-notify", &advertised)?,
-        CapRequestReply::Ack(_)
-    ));
-    assert!(matches!(
-        state.request("-account-notify", &advertised)?,
-        CapRequestReply::Ack(_)
-    ));
-    assert_eq!(state.list()?, ["extended-join"]);
-    Ok(())
-}
-
-#[test]
-fn standalone_capabilities_have_no_graph_dependencies() -> Result<(), Box<dyn Error>> {
-    for capability in [
-        "account-notify",
-        "away-notify",
-        "cap-notify",
-        "echo-message",
-        "extended-join",
-        "invite-notify",
-        "message-tags",
-        "multi-prefix",
-        "sasl",
-        "setname",
-        "standard-replies",
-        "userhost-in-names",
-        "utf8only",
-        "agenc.ag/privacy",
-        "agenc.ag/account-controls",
-        "agenc.ag/channel-controls",
-        "agenc.ag/e2ee",
-        "sts",
-    ] {
-        profile(&[capability])?;
+fn every_other_capability_can_be_enabled_alone() -> Result<(), CapError> {
+    let needs_none = |name: &&&str| NEEDS.iter().all(|(needing, _)| needing != *name);
+    for name in CAPABILITIES.iter().filter(needs_none) {
+        let offer = offer(&[name])?;
+        let mut client = CapabilityState::default();
+        let reply = client.request(name, &offer);
+        assert_eq!(reply, CapRequestReply::Ack(vec![(*name).to_owned()]));
+        assert_eq!(client.enabled_names(), [*name]);
     }
     Ok(())
 }
 
-fn assert_invalid(names: &[&str]) -> Result<(), Box<dyn Error>> {
-    assert_eq!(profile(names).err(), Some(CapError::InvalidAdvertisement));
-    Ok(())
-}
-
-fn profile(names: &[&str]) -> Result<CapabilityProfile, CapError> {
-    let mut capabilities = Vec::new();
-    capabilities
-        .try_reserve_exact(names.len())
-        .map_err(|_| CapError::AllocationFailed)?;
-    for name in names {
-        capabilities.push(spec(name)?);
-    }
-    CapabilityProfile::new(capabilities)
-}
-
-fn spec(name: &str) -> Result<CapabilitySpec, CapError> {
-    let value = match name {
-        "agenc.ag/privacy" | "agenc.ag/account-controls" | "agenc.ag/channel-controls" => {
-            Some("v1")
+#[test]
+fn a_capability_is_offered_and_enabled_with_everything_that_it_needs() -> Result<(), CapError> {
+    for (name, needed) in NEEDS {
+        let mut complete = needed.to_vec();
+        complete.push(name);
+        let offer_of_all = offer(&complete)?;
+        for missing in needed {
+            let incomplete: Vec<_> = complete.iter().filter(|name| *name != missing).collect();
+            let incomplete: Vec<_> = incomplete.into_iter().copied().collect();
+            assert_eq!(
+                offer(&incomplete).err(),
+                Some(CapError::InvalidAdvertisement),
+                "{name} without {missing}"
+            );
+            let reply = CapabilityState::default().request(&incomplete.join(" "), &offer_of_all);
+            assert!(
+                matches!(reply, CapRequestReply::Nak(_)),
+                "{name} without {missing}"
+            );
         }
-        "agenc.ag/e2ee" => Some("1"),
-        "sasl" => Some("AGENC-PASSWORD,AGENC-DEVICE"),
-        "sts" => Some("duration=31536000"),
-        _ => None,
-    };
-    CapabilitySpec::new(name, value)
+        let reply = CapabilityState::default().request(&complete.join(" "), &offer_of_all);
+        assert!(matches!(reply, CapRequestReply::Ack(_)), "{name}");
+    }
+    Ok(())
+}
+
+fn offer(names: &[&str]) -> Result<CapabilityProfile, CapError> {
+    let capabilities = names.iter().map(|name| {
+        let value = match *name {
+            "agenc.ag/privacy" | "agenc.ag/account-controls" | "agenc.ag/channel-controls" => {
+                Some("v1")
+            }
+            "agenc.ag/e2ee" => Some("1"),
+            "sasl" => Some("AGENC-PASSWORD,AGENC-DEVICE"),
+            "sts" => Some("duration=31536000"),
+            _ => None,
+        };
+        CapabilitySpec::new(name, value)
+    });
+    CapabilityProfile::new(capabilities.collect::<Result<_, _>>()?)
 }

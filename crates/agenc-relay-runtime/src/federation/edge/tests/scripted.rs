@@ -66,12 +66,24 @@ impl Quinn {
                 kind: agenc_relay_domain::MessageKind::Privmsg,
                 target: agenc_relay_domain::federation::DeliveryTarget::Channel(self.channel_id),
                 sender: source(self.user_id, "quinn", 1)?,
-                target_revision: Revision::new(self.channel_revision)?,
+                target_revision: Revision::new(self.channel_revision),
                 received_unix_milliseconds: 1,
                 tags: Vec::new(),
                 body: text.to_owned(),
             },
         ))
+    }
+
+    /// Her departure from the channel.
+    pub(super) fn parted(&self, state_generation: u64) -> TestResult<ProjectedEvent> {
+        let revision = Revision::new(state_generation);
+        Ok(ProjectedEvent::MemberParted {
+            channel_id: self.channel_id,
+            source: source(self.user_id, "quinn", 1)?,
+            resulting_revision: revision,
+            home_session_revision: Some(revision),
+            reason: Some("Later".to_owned()),
+        })
     }
 
     /// The lines she has heard that contain `text`.

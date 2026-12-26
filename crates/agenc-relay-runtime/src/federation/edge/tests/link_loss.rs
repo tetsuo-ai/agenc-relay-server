@@ -102,6 +102,38 @@ async fn an_echo_held_for_an_answer_is_sent_with_it_when_the_link_ends() -> Test
     .await
 }
 
+/// They are in the answer. If there is none, the client would not know that it has left.
+#[tokio::test]
+async fn a_client_reads_the_lines_of_its_command_once_with_and_without_the_answer() -> TestResult {
+    for is_lost in [false, true] {
+        run_with_quinn(|mut hub, mut quinn| async move {
+            quinn.ask_for(LABELS).await?;
+            quinn.client.line("@label=off PART #edge :Later").await?;
+            let (header, _, bytes) = hub.next_request().await?;
+            hub.state_generation += 1;
+            let parted = quinn.parted(hub.state_generation)?;
+            hub.event(&parted).await?;
+            let own = " PART #Edge :Later";
+            assert!(quinn.heard(own).is_empty(), "the event stays silent");
+            let expected: &[&str] = if is_lost {
+                lose_link(&hub).await?;
+                &["BATCH", "PART", "FAIL", "BATCH"]
+            } else {
+                let line = WireMessage::new(QUINN, "PART", &["#Edge"], Some("Later"))?;
+                hub.answer((&header, &bytes), vec![line]).await?;
+                &["PART"]
+            };
+            let answer = labelled_reply(&quinn.client, "off").await?;
+            assert_eq!(commands(&answer), expected);
+            quinn.settle("open").await?;
+            assert_eq!(quinn.heard(own).len(), 1);
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
 /// Neither does it matter whether the JOIN itself waits or only its names.
 #[tokio::test]
 async fn a_join_under_way_does_not_end_the_connection_when_the_link_ends() -> TestResult {
@@ -123,7 +155,7 @@ async fn the_names_of_a_join_end_with_the_reason_when_the_link_ends() -> TestRes
         quinn.ask_for(LABELS).await?;
         quinn.client.line("@label=again JOIN #Edge").await?;
         let (header, _, bytes) = hub.next_request().await?;
-        let own = WireMessage::new("quinn!user@host", "JOIN", &["#Edge"], None)?;
+        let own = WireMessage::new(QUINN, "JOIN", &["#Edge"], None)?;
         hub.state_generation += 1;
         let topic = numeric(331, &["#Edge"], "No topic is set")?;
         hub.answer((&header, &bytes), vec![own, topic]).await?;

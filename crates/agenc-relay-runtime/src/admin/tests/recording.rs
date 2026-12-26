@@ -133,14 +133,9 @@ async fn info_tells_whether_the_relay_is_ready_and_live() -> TestResult {
         assert_eq!(operator.ask("INFO").await?, expected);
         Ok(())
     };
+    relay.ticks.set(u64::from(u32::MAX) / 2);
     info(0, 0).await?;
-    for stage in [
-        ReadinessStage::Configuration,
-        ReadinessStage::Keys,
-        ReadinessStage::StorageRecovered,
-        ReadinessStage::StateCore,
-        ReadinessStage::Federation,
-    ] {
+    for stage in [ReadinessStage::StateCore, ReadinessStage::Federation] {
         relay.readiness.mark(stage);
     }
     info(1, 0).await?;

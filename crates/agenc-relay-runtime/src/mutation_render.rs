@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use agenc_relay_client_wire::{
     CapabilityState, ReplyKind, WireMessage, numeric_reply, standard_reply, user_mask,
 };
-use agenc_relay_domain::federation::{SessionHideKind, generic_reason, session_hide_kind};
+use agenc_relay_domain::federation::{MutationContext, SessionHideKind, generic_reason};
 use agenc_relay_domain::{
     AccountCommand, CanonicalCommand, CanonicalCommandView, ChannelCommand, ChannelNameValue,
     DomainEvent, DomainState, MessageBatch, MessageKind, MessageRoute, ModeCommand, MutationPlan,
@@ -28,12 +28,11 @@ pub(crate) use mode::mode_lines;
 pub(crate) fn render_mutation(
     context: &StateCoreContext,
     bound: BoundSession,
-    reply: Option<ReplyInput<'_>>,
+    reply: ReplyInput<'_>,
     command: &CanonicalCommand,
     plan: &MutationPlan,
 ) -> Result<FanoutRequest, RuntimeError> {
-    let asker = reply.map(|reply| reply.asker(context));
-    rendered(context, bound, asker, command, plan)?.finish()
+    rendered(context, bound, reply.asker(context), command, plan)?.finish()
 }
 
 /// What the clients at this relay hear of a `JOIN` if there is no room to keep the names that follow
@@ -53,7 +52,7 @@ pub(crate) fn render_join_without_names(
         &nickname,
         asker.request.command(),
     )?;
-    let mut builder = rendered(context, bound, Some(asker), command, plan)?;
+    let mut builder = rendered(context, bound, asker, command, plan)?;
     builder.answer.extend(missing);
     builder.finish()
 }
@@ -68,7 +67,7 @@ pub(crate) fn render_mutation_and_answer(
     command: &CanonicalCommand,
     plan: &MutationPlan,
 ) -> Result<(FanoutRequest, Vec<WireMessage>), RuntimeError> {
-    let builder = rendered(context, bound, Some(asker), command, plan)?;
+    let builder = rendered(context, bound, asker, command, plan)?;
     let fanout = FanoutRequest::new(builder.targets, builder.frames)?;
     Ok((fanout, builder.answer))
 }
@@ -76,25 +75,24 @@ pub(crate) fn render_mutation_and_answer(
 fn rendered<'context, 'asker>(
     context: &'context StateCoreContext,
     bound: BoundSession,
-    asker: Option<Asker<'asker>>,
+    asker: Asker<'asker>,
     command: &CanonicalCommand,
     plan: &MutationPlan,
 ) -> Result<FanoutBuilder<'context, 'asker>, RuntimeError> {
     if plan.expected_revision() != context.domain().revision() {
         return Err(RuntimeError::InvalidValue);
     }
-    let mut builder = FanoutBuilder::new(context, plan, asker)?;
+    let mut builder = FanoutBuilder::new(context, plan, Some(asker))?;
     builder.render_plan(bound.user_id, command, plan)?;
     Ok(builder)
 }
 
 /// Tells everybody who sees a session that ends with `plan` about it, and the client of that session
-/// as well. Its connection is closed when the plan is applied. `otherwise` is the reason if the plan
-/// itself shows none.
+/// as well. Its connection is closed when the plan is applied. `mutation` describes the change.
 pub(crate) fn render_ended_sessions(
     context: &StateCoreContext,
     plan: &MutationPlan,
-    otherwise: SessionHideKind,
+    mutation: &MutationContext,
 ) -> Result<FanoutRequest, RuntimeError> {
     if plan.expected_revision() != context.domain().revision() {
         return Err(RuntimeError::InvalidValue);
@@ -107,7 +105,6 @@ pub(crate) fn render_ended_sessions(
             _ => None,
         })
         .collect();
-    let kind = session_hide_kind(plan.events()).unwrap_or(otherwise);
     let mut builder = FanoutBuilder::new(context, plan, None)?;
     let mut staying = BTreeMap::new();
     for user in &ended {
@@ -123,8 +120,9 @@ pub(crate) fn render_ended_sessions(
             peers.extend(members.iter().copied());
         }
         let peers: Vec<UserId> = peers.into_iter().collect();
-        let reason = Some(generic_reason(kind));
-        builder.add_simple(&session_prefix(session)?, "QUIT", &[], reason, &peers)?;
+        let (kind, reason) = mutation.end_of(*user, plan.events());
+        let source = session_prefix(session)?;
+        builder.add_simple(&source, "QUIT", &[], Some(reason), &peers)?;
         if let Some(notice) = session_end_notice(context, *user, kind)? {
             builder.push_to_user(notice, *user)?;
         }
@@ -171,13 +169,6 @@ fn render_command(
         CanonicalCommandView::Nick(nickname) => {
             render_nick(builder, plan, user_id, source, nickname.presentation())
         }
-        CanonicalCommandView::Quit(reason) => render_quit(
-            builder,
-            plan,
-            user_id,
-            source,
-            reason.map_or("connection closed", |value| value.as_str()),
-        ),
         CanonicalCommandView::Join(_)
         | CanonicalCommandView::Part(_, _)
         | CanonicalCommandView::PartAll
@@ -505,18 +496,6 @@ fn render_nick(
     require_event(plan, DomainEvent::NicknameChanged(user_id))?;
     let users: Vec<_> = plan.recipients().iter().collect();
     builder.add_simple(source, "NICK", &[], Some(nickname), &users)
-}
-
-fn render_quit(
-    builder: &mut FanoutBuilder<'_, '_>,
-    plan: &MutationPlan,
-    user_id: UserId,
-    source: &str,
-    reason: &str,
-) -> Result<(), RuntimeError> {
-    require_event(plan, DomainEvent::SessionHidden(user_id))?;
-    let users: Vec<_> = plan.recipients().iter().collect();
-    builder.add_simple(source, "QUIT", &[], Some(reason), &users)
 }
 
 fn render_join(
@@ -1203,9 +1182,7 @@ fn numeric(
 
 #[cfg(test)]
 mod tests {
-    use agenc_relay_client_wire::{
-        CapabilityProfile, CapabilitySpec, FramedLine, ParsedMessage, parse_message,
-    };
+    use agenc_relay_client_wire::{FramedLine, ParsedMessage, parse_message};
     use agenc_relay_domain::ChannelTarget;
 
     use super::*;
@@ -1246,16 +1223,8 @@ mod tests {
     #[test]
     fn capability_key_sets_each_independent_message_bit() -> Result<(), Box<dyn core::error::Error>>
     {
-        let profile = CapabilityProfile::new(
-            ["message-tags", "message-ids", "server-time", "account-tag"]
-                .into_iter()
-                .map(|name| CapabilitySpec::new(name, None))
-                .collect::<Result<Vec<_>, _>>()?,
-        )?;
-        let mut capabilities = CapabilityState::default();
-        let _listed = capabilities.ls(true, &profile)?;
-        let _reply =
-            capabilities.request("message-tags message-ids server-time account-tag", &profile)?;
+        let names = "message-tags message-ids server-time account-tag";
+        let capabilities = CapabilityState::with_enabled(names)?;
         assert_eq!(message_capability_key(&capabilities), 0b1111);
         Ok(())
     }
@@ -1317,7 +1286,7 @@ mod tests {
                 request: &request,
             };
             let command = command()?;
-            let fanout = render_mutation(context, bound(identity), Some(reply), &command, &plan)?;
+            let fanout = render_mutation(context, bound(identity), reply, &command, &plan)?;
             assert_eq!(fanout.target_count(), 0);
             apply_live_plan(context, plan)
         };
@@ -1368,7 +1337,7 @@ mod tests {
             capabilities: &capabilities,
             request: &request,
         };
-        let fanout = render_mutation(context, bound(owner), Some(reply), &command()?, &plan)?;
+        let fanout = render_mutation(context, bound(owner), reply, &command()?, &plan)?;
         assert!(
             sink.lines().is_empty(),
             "no reply before subscription change"
@@ -1473,7 +1442,7 @@ mod tests {
                 request: &request,
             };
             let command = command()?;
-            let fanout = render_mutation(context, bound(identity), Some(reply), &command, &plan)?;
+            let fanout = render_mutation(context, bound(identity), reply, &command, &plan)?;
             let targets = fanout.target_count();
             context
                 .fanout_now(fanout)
@@ -1557,9 +1526,12 @@ mod tests {
             Ok(CanonicalCommand::invite(member_nick.clone(), name.clone()))
         })?;
         drive(context, member, 2, "JOIN #notify", &join)?;
-        drive(context, member, 2, "QUIT", &|| {
-            Ok(CanonicalCommand::quit(None))
-        })?;
+        let ended = context.domain().plan_session_disconnected(member.user_id)?;
+        let lost = MutationContext::of_ends(SessionHideKind::TransportLost);
+        let fanout = render_ended_sessions(context, &ended, &lost)?;
+        let told = context.fanout_now(fanout);
+        told.map_err(|_| "the fanout was refused")?;
+        apply_live_plan(context, ended)?;
 
         let renamed = owner_mask.replacen("NotifyOwner", "NotifyOwner2", 1);
         let time = "time=2024-07-03T09:48:20.250Z";
@@ -1585,7 +1557,7 @@ mod tests {
                 format!(":{renamed} INVITE NotifyMember #notify"),
                 format!(":{member_mask} JOIN #notify * :NotifyMember"),
                 ":server.example 331 NotifyMember #notify :No topic is set".to_owned(),
-                format!(":{member_mask} QUIT :connection closed"),
+                ":server.example ERROR :connection closed".to_owned(),
             ]
         );
         assert_eq!(
@@ -1661,8 +1633,7 @@ mod tests {
                 capabilities: &capabilities,
                 request: &request,
             };
-            let fanout =
-                render_mutation(context, bound(identity), Some(reply), &command()?, &plan)?;
+            let fanout = render_mutation(context, bound(identity), reply, &command()?, &plan)?;
             context
                 .fanout_now(fanout)
                 .map_err(|_| format!("{line} fanout was refused"))?;

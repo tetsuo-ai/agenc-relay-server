@@ -35,7 +35,7 @@ mod sync;
 mod tests;
 
 #[cfg(test)]
-pub(crate) use tests::{start_node, talk};
+pub(crate) use tests::{Client, start_node, talk};
 
 use agenc_relay_domain::federation::EdgeReplica;
 use agenc_relay_federation_wire::FederationFrame;
@@ -144,9 +144,6 @@ pub struct EdgeFederation {
     commit: Option<PendingCommit>,
     arrivals: arrivals::Arrivals,
     snapshot: Option<sync::SnapshotInstall>,
-    /// Shutdown has begun: a snapshot install no longer holds the drain
-    /// safe point unless one of its own commits is in flight.
-    stopping: bool,
     counters: EdgeCounters,
     readiness: Option<Arc<ReadinessGate>>,
 }
@@ -176,7 +173,6 @@ impl EdgeFederation {
             commit: None,
             arrivals: arrivals::Arrivals::default(),
             snapshot: None,
-            stopping: false,
             counters: EdgeCounters::default(),
             readiness: None,
         }
@@ -239,15 +235,11 @@ impl EdgeFederation {
         self.phase == Phase::Active && self.live.is_some()
     }
 
-    /// Reports whether no federated operation straddles a reload.
-    ///
-    /// Once shutdown has begun, a snapshot install holds this only while one
-    /// of its own commits is in flight. Every other install stage waits on a
-    /// frame that only the coordinator can send, and drain must never wait
-    /// on a remote peer.
+    /// Whether everything is applied that the edge has given to storage. A stop waits for this, and
+    /// for nothing that the coordinator has yet to send.
     #[must_use]
-    pub fn reload_ready(&self) -> bool {
-        self.commit.is_none() && !sync::holds_safe_point(self)
+    pub fn is_settled(&self) -> bool {
+        self.commit.is_none()
     }
 
     /// Borrows the replica.
@@ -611,13 +603,5 @@ impl EdgeFederation {
     /// The router has bound the session that the coordinator assigned.
     pub fn session_bound(&mut self, generation: ConnectionGeneration) {
         origin::registered(self, generation);
-    }
-
-    /// Marks the edge as stopping and abandons the snapshot install stages
-    /// that wait on the coordinator. StateCore calls this only with no
-    /// storage work in flight, so nothing staged is cut short.
-    pub(crate) fn begin_shutdown(&mut self) {
-        self.stopping = true;
-        sync::abandon_for_shutdown(self);
     }
 }

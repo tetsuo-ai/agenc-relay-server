@@ -143,8 +143,13 @@ async fn an_operator_can_delete_the_messages_of_a_channel() -> TestResult {
     let (mut node, _sink, room) = keeper().await?;
     node.fill_database()?;
     let purge = format!("CHANNEL HISTORY PURGE {} :spam", room.to_base64url());
-    assert_eq!(node.operate(&purge).await?, Ok(()));
+    let mut answer = node.begin_operation(&purge)?;
+    node.settle().await?;
+    assert_eq!(rows(&mut node, TableId::History)?, 2);
+    assert!(answer.try_recv().is_err(), "the message is still there");
+    node.settle().await?;
     assert_eq!(rows(&mut node, TableId::History)?, 1);
+    assert_eq!(answer.try_recv()?, Ok(()));
     Ok(())
 }
 

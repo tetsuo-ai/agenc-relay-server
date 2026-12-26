@@ -485,19 +485,19 @@ mod tests {
             home_server_id: ServerId::from_bytes(bytes(240)),
             account_id,
             device: None,
-            account_session_generation: Generation::new(u64::from(account_id.is_some()))?,
+            account_session_generation: Generation::new(u64::from(account_id.is_some())),
             nickname: NicknameValue::parse(&format!("project{seed}"))?,
             display_name: DisplayNameValue::prepare(&format!("Project {seed}"))?,
             public_cloak: crate::model::test_public_cloak(seed)?,
             created_at_utc: UtcSecond::from_unix_seconds(10),
-            revision: Revision::new(1)?,
+            revision: Revision::new(1),
         }))
     }
 
     #[test]
     fn account_and_session_projections_cover_hidden_public_and_contact_contexts()
     -> Result<(), DomainError> {
-        let mut state = DomainState::new()?;
+        let mut state = DomainState::new();
         let requester_account = account_id(1);
         let target_account = account_id(2);
         let requester = session(1, Some(requester_account))?;
@@ -511,8 +511,8 @@ mod tests {
         let mut requester_state = AccountState::new(
             requester_account,
             [1; 32],
-            Generation::new(1)?,
-            Revision::new(1)?,
+            Generation::new(1),
+            Revision::new(1),
         );
         requester_state.guest_direct_messages = GuestDirectMessagePolicy::Deny;
         requester_state.direct_messages = DirectMessagePolicy::Contacts;
@@ -535,8 +535,8 @@ mod tests {
         let mut target_state = AccountState::new(
             target_account,
             [1; 32],
-            Generation::new(1)?,
-            Revision::new(1)?,
+            Generation::new(1),
+            Revision::new(1),
         );
         target_state.presence = PresencePolicy::Public;
         state.accounts.insert(target_account, target_state);
@@ -605,7 +605,7 @@ mod tests {
             assert_eq!(member_bucket(count), expected);
         }
 
-        let mut state = DomainState::new()?;
+        let mut state = DomainState::new();
         let requester = session(4, None)?;
         let requester_id = requester.user_id;
         state.insert_session(requester);
@@ -622,7 +622,7 @@ mod tests {
             Principal::Guest(missing_user),
             Membership::new(missing_user, None, Role::Owner),
             UtcSecond::from_unix_seconds(10),
-            Revision::new(1)?,
+            Revision::new(1),
         );
         channel.visibility = Visibility::Secret;
         state.channel_names.insert(channel.name.clone(), channel_id);
@@ -675,7 +675,7 @@ mod tests {
         let target_id = target.user_id;
         target.away = Some(AwayText::try_from_str("away", ControlPolicy::RejectAll)?);
 
-        let mut state = DomainState::new()?;
+        let mut state = DomainState::new();
         state.insert_session(requester);
         state.insert_session(target);
         assert!(matches!(
@@ -694,8 +694,8 @@ mod tests {
         let mut target_state = AccountState::new(
             target_account,
             [1; 32],
-            Generation::new(1)?,
-            Revision::new(1)?,
+            Generation::new(1),
+            Revision::new(1),
         );
         target_state.label = Some(AccountLabelValue::parse("Target")?);
         state.accounts.insert(target_account, target_state);
@@ -707,8 +707,8 @@ mod tests {
         let mut requester_state = AccountState::new(
             requester_account,
             [1; 32],
-            Generation::new(1)?,
-            Revision::new(1)?,
+            Generation::new(1),
+            Revision::new(1),
         );
         requester_state.contacts.insert(target_account);
         state.accounts.insert(requester_account, requester_state);
@@ -762,7 +762,7 @@ mod tests {
             Principal::Account(requester_account),
             Membership::new(requester_id, Some(requester_account), Role::Owner),
             UtcSecond::from_unix_seconds(10),
-            Revision::new(1)?,
+            Revision::new(1),
         );
         channel.visibility = Visibility::Secret;
         channel.topic = Some(ChannelTopic {
@@ -809,15 +809,15 @@ mod tests {
         let guest_id = guest.user_id;
         let target_id = target.user_id;
 
-        let mut state = DomainState::new()?;
+        let mut state = DomainState::new();
         state.insert_session(target);
         state.accounts.insert(
             target_account,
             AccountState::new(
                 target_account,
                 [1; 32],
-                Generation::new(1)?,
-                Revision::new(1)?,
+                Generation::new(1),
+                Revision::new(1),
             ),
         );
         assert!(
@@ -845,8 +845,8 @@ mod tests {
             AccountState::new(
                 requester_account,
                 [1; 32],
-                Generation::new(1)?,
-                Revision::new(1)?,
+                Generation::new(1),
+                Revision::new(1),
             ),
         );
         let orphan = session(43, Some(account_id(99)))?;

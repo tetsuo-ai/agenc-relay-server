@@ -13,6 +13,6 @@ mod entropy;
 pub use clock::{DeterministicMonotonicClock, DeterministicWallClock};
 pub use domain_fixture::{
     DomainTestIdentity, account_id, apply_command, apply_plan, authorize, bytes, channel_id,
-    create_account, deterministic_cloak, generation, open_session, plan, revision,
+    create_account, deterministic_cloak, open_session, plan,
 };
 pub use entropy::{ScriptTooLong, ScriptedEntropy};

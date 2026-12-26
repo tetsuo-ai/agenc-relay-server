@@ -78,22 +78,18 @@ async fn the_log_says_why_nothing_is_stored_and_when_that_is_over() -> TestResul
 
     state.context.ceilings = room;
     stage(state)?;
+    assert_eq!(observed.rate("batches_stored_60s")?, 0);
     fixture.commit_staged_batch().await?;
+    assert_eq!(observed.rate("batches_stored_60s")?, 1);
     drop(fixture);
-    let lines = storage_lines(observed).await;
     assert_eq!(
-        lines[..3],
+        storage_lines(observed).await,
         [
             "event=storage_refused error=limit_exceeded count=le_1",
             "event=storage_refused error=limit_exceeded count=le_1",
             "event=storage_resumed",
         ]
     );
-    assert!(
-        lines[3].starts_with("event=storage_batch count="),
-        "{lines:?}"
-    );
-    assert_eq!(lines.len(), 4, "{lines:?}");
     Ok(())
 }
 
@@ -114,6 +110,7 @@ async fn a_change_that_the_storage_has_got_and_refused_is_not_called_stored() ->
         answer.try_recv()?,
         Err(AdminCoreFailure::StorageUnavailable)
     );
+    assert_eq!(observed.rate("batches_stored_60s")?, 0);
     drop(fixture);
     assert_eq!(
         storage_lines(observed).await,
@@ -162,8 +159,7 @@ async fn a_storage_that_refuses_now_and_then_does_not_fill_the_log() -> TestResu
         state.context.head_stored(state.context.head);
     }
     drop(fixture);
-    let mut lines = storage_lines(observed).await;
-    lines.retain(|line| !line.starts_with("event=storage_batch"));
+    let lines = storage_lines(observed).await;
     // The second line stands for three changes.
     assert_eq!(
         lines,
@@ -172,6 +168,44 @@ async fn a_storage_that_refuses_now_and_then_does_not_fill_the_log() -> TestResu
             "event=storage_resumed",
             "event=storage_refused error=limit_exceeded count=le_10",
             "event=storage_resumed",
+        ]
+    );
+    Ok(())
+}
+
+/// Sessions that are too many for one batch end with several, and nothing is wrong.
+#[tokio::test]
+async fn a_batch_that_is_divided_is_not_called_refused() -> TestResult {
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
+    let observed = observe(fixture.state_mut()?);
+    let ann = fixture.store_session(1, "ann", None).await?;
+    let ben = fixture.store_session(2, "ben", None).await?;
+    let state = fixture.state_mut()?;
+    let start = state.context.now().get();
+    let too_large = StorageError::LimitExceeded;
+    let both = vec![ann.user_id, ben.user_id];
+    let refused = [
+        (both.clone(), too_large),
+        (both, DISK_FULL),
+        (vec![ann.user_id], too_large),
+    ];
+    for (minute, (users, error)) in (0..).zip(refused) {
+        state
+            .context
+            .set_monotonic_for_test(start + minute * 60_000);
+        let plan = state.context.domain().plan_sessions_disconnected(users)?;
+        let fanout = FanoutRequest::empty();
+        let staged = state.context.stage_durable(plan, fanout, None);
+        staged.map_err(|refused| format!("{refused:?}"))?;
+        state.reject_fixture_batch_before_submission(error)?;
+    }
+    drop(fixture);
+    let lines = storage_lines(observed).await;
+    assert_eq!(
+        lines,
+        [
+            "event=storage_refused error=filesystem_insufficient_capacity count=le_1",
+            "event=storage_refused error=limit_exceeded count=le_1",
         ]
     );
     Ok(())
@@ -232,27 +266,6 @@ async fn a_running_relay_reports_a_failed_read() -> TestResult {
     assert_eq!(
         storage_lines(observed).await,
         ["event=storage_read_failed error=storage_damaged count=le_1"]
-    );
-    Ok(())
-}
-
-/// A batch that only deletes something has no size.
-#[tokio::test]
-async fn a_stored_batch_is_as_large_as_the_growth_of_the_database() -> TestResult {
-    let mut fixture = StateCoreFixture::new(varied_entropy())?;
-    let observed = observe(fixture.state_mut()?);
-    let state = fixture.state_mut()?;
-    let mut head = state.context.head;
-    head.logical_database_bytes += 1_000_000;
-    state.context.head_stored(head);
-    head.logical_database_bytes += 50;
-    state.context.head_stored(head);
-    head.logical_database_bytes -= 500_000;
-    state.context.head_stored(head);
-    drop(fixture);
-    assert_eq!(
-        storage_lines(observed).await,
-        ["gt_100k", "le_100", "le_1"].map(|count| format!("event=storage_batch count={count}"))
     );
     Ok(())
 }

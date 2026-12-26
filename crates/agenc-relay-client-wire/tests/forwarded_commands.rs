@@ -32,7 +32,7 @@ fn a_command_is_the_same_after_it_was_written_as_a_line_again() -> Result<(), Bo
         assert_eq!(again.command(), first.command(), "{line}");
         assert_eq!(again.parameters(), first.parameters(), "{line}");
         assert_eq!(again.client_only_tags(), first.client_only_tags(), "{line}");
-        assert!(again.wire_bytes() <= first.wire_bytes(), "{line}");
+        assert!(first.to_line()?.len() <= line.len(), "{line}");
     }
     Ok(())
 }

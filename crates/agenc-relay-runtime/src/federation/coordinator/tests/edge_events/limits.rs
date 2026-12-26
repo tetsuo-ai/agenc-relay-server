@@ -3,8 +3,10 @@
 //! How many events the coordinator keeps for an edge.
 
 use super::super::declared_together::linked;
+use super::super::lost_snapshots::session as session_of;
 use super::super::stepped_relay::SteppedRelay;
 use super::*;
+use crate::state_core::fanout::FanoutRequest;
 
 fn event_for(target: ServerId, projection_generation: u64) -> OutboundEvent {
     OutboundEvent {
@@ -45,72 +47,92 @@ async fn the_events_of_an_edge_that_is_away_are_kept() -> TestResult {
     Ok(())
 }
 
+/// The name of a client changes, and the coordinator keeps the event for its edge or not. Returns
+/// how many events and bytes it keeps now.
+async fn rename(
+    relay: &mut SteppedRelay,
+    edge: &mut Edge,
+    origin: &mut Origin,
+    session: SessionId,
+    name: &str,
+) -> TestResult<(u64, u64)> {
+    let batches = relay.batches;
+    let setname = said(session, &format!("SETNAME :{name}"));
+    request(edge, origin, &setname).await?;
+    relay.settle().await?;
+    origin.sequence += 1;
+    assert_eq!(relay.batches, batches + 1, "{name}");
+    let outbox = &relay.coordinator.peers.get(&edge.server_id);
+    let outbox = &outbox.ok_or("peer")?.outbox;
+    Ok((u64::try_from(outbox.unacked.len())?, outbox.unacked_bytes))
+}
+
+/// The batch with the change says that the edge needs a snapshot, and leaves the event out.
 #[tokio::test]
 async fn an_edge_with_too_many_events_loses_its_link_and_needs_a_snapshot() -> TestResult {
-    let bytes = u64::try_from(row(0)?.event_object.len())?;
-    for limits in [(1, 1 << 20), (4_096, bytes)] {
-        let mut outbox = Outbox::resumed_with_rows(4)?;
-        let config = &mut outbox.coordinator.config;
-        (config.outbox_objects_per_edge, config.outbox_bytes_per_edge) = limits;
-        outbox.deliver(0..1)?;
-        assert!(outbox.state()?.live.is_some());
-        outbox.deliver(1..2)?;
-        outbox.deliver(2..3)?;
-        let state = outbox.state()?;
-        assert!(state.live.is_none());
-        assert!(state.outbox.snapshot_required);
-        assert_eq!(state.outbox.unacked.len(), 2, "nothing more is kept");
-        assert_eq!(state.outbox.reserved_next, 3);
-        assert_eq!(outbox.coordinator.counters().violations, 1);
-    }
-    Ok(())
-}
+    for counts_bytes in [false, true] {
+        let (mut relay, mut edge) = SteppedRelay::start()?;
+        linked(&mut relay, &mut edge).await?;
+        let mut origin = Origin::new(61);
+        let opened = async {
+            declare(&mut edge, &mut origin, false).await?;
+            open_session(&mut edge, &mut origin, "june", &mut Vec::new()).await
+        };
+        let (session, user) = relay.serve(opened).await?;
 
-/// The batch says itself that the edge needs a snapshot, and leaves the event out.
-#[tokio::test]
-async fn a_change_whose_event_has_no_room_is_stored_in_one_batch() -> TestResult {
-    let (mut relay, mut edge) = SteppedRelay::start()?;
-    linked(&mut relay, &mut edge).await?;
-    let mut origin = Origin::new(61);
-    let opened = async {
-        declare(&mut edge, &mut origin, false).await?;
-        open_session(&mut edge, &mut origin, "june", &mut Vec::new()).await
-    };
-    let (session, user) = relay.serve(opened).await?;
-    relay.coordinator.config.outbox_objects_per_edge = 2;
-    let (rows, _) = relay.rows(TableId::EdgeOutbox, 32)?;
-    // The edge confirms nothing from now on.
-    for (name, kept) in [("One", 1), ("Two", 2), ("Three", 2)] {
-        let batches = relay.batches;
-        let setname = said(session, &format!("SETNAME :{name}"));
-        request(&mut edge, &mut origin, &setname).await?;
-        relay.settle().await?;
-        assert_eq!(relay.batches, batches + 1, "{name}");
-        assert_eq!(relay.rows(TableId::EdgeOutbox, 32)?.0, rows + kept);
+        // The edge confirms nothing from now on, and there is room for two events.
+        let one = rename(&mut relay, &mut edge, &mut origin, session, "One").await?;
+        assert_eq!(one.0, 1);
+        let config = &mut relay.coordinator.config;
+        if counts_bytes {
+            config.outbox_bytes_per_edge = 2 * one.1;
+        } else {
+            config.outbox_objects_per_edge = 2;
+        }
+        outbox::sync_budgets(&relay.coordinator, relay.core.context_mut()?);
+        let two = rename(&mut relay, &mut edge, &mut origin, session, "Two").await?;
+        assert_eq!(two, (2, 2 * one.1));
+        let rows = relay.rows(TableId::EdgeOutbox, 32)?;
+        assert_eq!(relay.coordinator.counters().violations, 0);
+        let six = rename(&mut relay, &mut edge, &mut origin, session, "Six").await?;
+        assert_eq!(six, two);
+        edge.expect_closed().await?;
         let state = relay.coordinator.peers.get(&edge.server_id);
-        let state = state.ok_or("peer")?;
-        assert_eq!(state.outbox.snapshot_required, name == "Three");
-        assert_eq!(state.live.is_some(), name != "Three");
-        origin.sequence += 1;
+        assert!(state.ok_or("peer")?.outbox.snapshot_required);
+        assert_eq!(relay.coordinator.counters().violations, 1);
+        let user = relay.core.context_mut()?.domain().session(user);
+        let name = user.ok_or("session")?.display_name().as_str().to_owned();
+        assert_eq!(name, "Six");
+
+        // Nothing more is kept for the edge, after a start neither.
+        for number in [1, 2] {
+            let context = relay.core.context_mut()?;
+            let plan = session_of(context, edge.server_id, number)?;
+            let staged = context.stage_durable(plan, FanoutRequest::empty(), None);
+            assert!(staged.is_ok());
+            relay.store().await?;
+            assert_eq!(relay.rows(TableId::EdgeOutbox, 32)?, rows);
+            let stored = read_peer(&mut relay.core, edge.server_id).await?;
+            assert!(stored.snapshot_required);
+            relay.restart()?;
+        }
     }
-    let session = relay.core.context_mut()?.domain().session(user);
-    let name = session.ok_or("session")?.display_name().as_str().to_owned();
-    assert_eq!(name, "Three");
     Ok(())
 }
 
+/// The configuration can allow fewer events than what is stored.
 #[tokio::test]
 async fn that_an_edge_needs_a_snapshot_is_stored_once() -> TestResult {
-    let mut outbox = Outbox::with_rows(1)?;
-    outbox.coordinator.config.outbox_objects_per_edge = 0;
-    outbox.deliver(0..1)?;
+    let mut outbox = Outbox::with_rows(2)?;
+    outbox.coordinator.config.outbox_objects_per_edge = 1;
+    outbox.core.restore_coordinator(&mut outbox.coordinator)?;
     outbox.coordinator.continue_work(outbox.core.context_mut()?);
     assert!(matches!(
         outbox.coordinator.pending,
         Some(PendingCommit::OutboxRequired { peer: PEER })
     ));
     outbox.store().await?;
-    let stored = resync_read_peer(&mut outbox.core, PEER).await?;
+    let stored = read_peer(&mut outbox.core, PEER).await?;
     assert!(stored.snapshot_required);
     outbox.coordinator.continue_work(outbox.core.context_mut()?);
     assert!(outbox.coordinator.pending.is_none());
@@ -121,41 +143,6 @@ async fn that_an_edge_needs_a_snapshot_is_stored_once() -> TestResult {
     let answer = outbox.next_frame().await?;
     assert!(matches!(answer, FederationFrame::ResumeSnapshot { .. }));
     assert!(!outbox.state()?.outbox.snapshot_required);
-    Ok(())
-}
-
-/// The edge has stored the snapshot, but the link ends before it hears that it is active.
-#[tokio::test]
-async fn a_snapshot_is_of_no_use_when_the_events_after_it_are_gone() -> TestResult {
-    for is_active in [false, true] {
-        let mut outbox = Outbox::with_rows(0)?;
-        outbox.connect()?;
-        outbox.resume(0, DeliveryCursor::Empty)?;
-        outbox.store().await?;
-        let snapshot = outbox.state()?.snapshot.as_mut().ok_or("no snapshot")?;
-        snapshot.ready = true;
-        let identity = snapshot.identity;
-        let ready = || FederationFrame::SnapshotReady {
-            coordinator_server_id: COORDINATOR,
-            identity,
-        };
-        if is_active {
-            outbox.frame(ready())?;
-            outbox.store().await?;
-        }
-        outbox.coordinator.config.outbox_objects_per_edge = 0;
-        let events = vec![event_for(PEER, identity.projection_generation)];
-        outbox::deliver(&mut outbox.coordinator, outbox.core.context_mut()?, events);
-        assert!(outbox.state()?.live.is_none());
-
-        outbox.connect()?;
-        outbox.frame(ready())?;
-        // It stores first that the events are gone.
-        outbox.store().await?;
-        outbox.store().await?;
-        let answer = outbox.next_frame().await?;
-        assert!(matches!(answer, FederationFrame::ResumeSnapshot { .. }));
-    }
     Ok(())
 }
 

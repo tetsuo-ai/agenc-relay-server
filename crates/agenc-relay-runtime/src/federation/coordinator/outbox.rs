@@ -44,7 +44,9 @@ pub(super) struct OutboxState {
     pub(super) cursor: Option<(u64, EventId)>,
     /// The last event that the edge has stored. The rows up to it are deleted next.
     pub(super) stored: Option<u64>,
+    /// The edge cannot go on from its last event. Nothing more is kept until it has a snapshot.
     pub(super) snapshot_required: bool,
+    /// The storage does not know yet that the edge needs a snapshot.
     pub(super) dirty: bool,
     /// The sequence of the next event.
     pub(super) reserved_next: u64,
@@ -209,8 +211,8 @@ pub(super) fn acknowledged(
     }
 }
 
-/// An edge has a new link and says how far it has come. If the events after that are gone, it
-/// gets a snapshot.
+/// An edge begins a link by saying how far it has come. If the events after that are gone, it gets
+/// a snapshot.
 pub(super) fn resume(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -223,11 +225,13 @@ pub(super) fn resume(
         .peers
         .get_mut(&peer)
         .ok_or(Violation::Misaddressed)?;
-    if !matches!(state.delivery, Delivery::Stopped) {
+    let snapshot = state.snapshot.as_ref();
+    let has_begun = snapshot.is_some_and(|snapshot| snapshot.link == link);
+    if has_begun || !matches!(state.delivery, Delivery::Stopped) {
         return Err(Violation::Phase);
     }
     let is_current = generation == state.projection_generation
-        && state.snapshot.is_none()
+        && snapshot.is_none()
         && !state.outbox.snapshot_required;
     let Some(next) = is_current.then(|| state.outbox.after(cursor)).flatten() else {
         return snapshot::begin(coordinator, context, link, peer, generation);
@@ -251,46 +255,24 @@ pub(super) fn deliver(
 ) {
     apply_fences(coordinator, context);
     for event in events {
-        if retain(coordinator, context, &event) {
+        if keep(coordinator, &event) {
             send_live(coordinator, context, &event);
         }
     }
 }
 
-/// Keeps an event until the edge has stored it. Returns `false` if the edge needs a snapshot.
-fn retain(
-    coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
-    event: &OutboundEvent,
-) -> bool {
-    let Some(state) = coordinator.peers.get_mut(&event.target) else {
+/// Keeps an event until the edge has stored it. Returns `false` if nobody can use it.
+fn keep(coordinator: &mut FederationCoordinator, event: &OutboundEvent) -> bool {
+    let state = coordinator.peers.get_mut(&event.target);
+    let generation = event.projection_generation;
+    let Some(state) = state.filter(|state| state.projection_generation == generation) else {
         return false;
     };
-    if event.projection_generation != state.projection_generation {
-        return false;
-    }
+    let bytes = u64::try_from(event.encoded.len()).unwrap_or(u64::MAX);
     let outbox = &mut state.outbox;
-    outbox.reserved_next = outbox
-        .reserved_next
-        .max(event.delivery_sequence.saturating_add(1));
-    if !outbox.snapshot_required {
-        let bytes = u64::try_from(event.encoded.len()).unwrap_or(u64::MAX);
-        outbox.push(event.delivery_sequence, event.event_id, bytes);
-        if !outbox.exceeds(&coordinator.config) {
-            return true;
-        }
-        outbox.snapshot_required = true;
-        outbox.dirty = true;
-        // One that is under way is of no use without the events that follow it.
-        state.snapshot = None;
-    }
-    if let Some(projector) = context.federation_mut() {
-        projector.require_snapshot(event.target);
-    }
-    if let Some(link) = state.live.as_ref().map(|live| live.link) {
-        coordinator.fail_link(context, link, event.target, Violation::Ceiling);
-    }
-    false
+    outbox.push(event.delivery_sequence, event.event_id, bytes);
+    outbox.reserved_next = event.delivery_sequence.saturating_add(1);
+    true
 }
 
 fn send_live(
@@ -592,7 +574,8 @@ pub(super) fn sync_budget(
     }
 }
 
-/// Ends the links of the edges that a stored batch has left without room for their events.
+/// Ends the links of the edges for whose events the last batch had no room. It has stored instead
+/// that they need a snapshot.
 fn apply_fences(coordinator: &mut FederationCoordinator, context: &mut StateCoreContext) {
     let fences = context
         .federation_mut()
@@ -601,13 +584,14 @@ fn apply_fences(coordinator: &mut FederationCoordinator, context: &mut StateCore
         if let Some(state) = coordinator.peers.get_mut(&peer) {
             state.outbox.snapshot_required = true;
             state.outbox.dirty = false;
+            // One that is under way is of no use without the events that follow it.
             state.snapshot = None;
             fail(coordinator, context, peer, Violation::Ceiling);
         }
     }
 }
 
-/// Stores that an edge needs a snapshot because its events are too many.
+/// Stores that an edge needs a snapshot, if the storage does not know it yet.
 pub(super) fn store_requirement(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,

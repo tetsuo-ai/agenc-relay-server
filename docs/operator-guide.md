@@ -53,7 +53,10 @@ recognise such a relay only by the hash of its TLS key, so keep the line `dns_tl
 give a `--server-name`.
 
 If `init` fails with the exit code 3, something of the new relay is left. The message says what to
-remove before you run it again.
+remove before you run it again. If `init` was killed, look yourself. It writes the configuration
+last, so without that file there is no relay yet. Then remove `keys`, `trust`, `state` and `backups`
+in the data directory, the operator's key, and everything with a name that begins with
+`.arcd-init-`: it can lie in the data directory and beside the configuration and the operator's key.
 
 Keep copies of `/etc/arcd`, `/var/lib/arcd/keys`, `/var/lib/arcd/trust` and the operator's key at a
 safe place, apart from the backups. A backup holds the database only, and without the keys nobody
@@ -79,11 +82,11 @@ the service are absent.
 ### An onion service
 
 `init` prints the lines for the `torrc`; they are in `deploy/tor/arcd.torrc.snippet` as well. Tor
-also needs access to [the socket](../deploy/README.md#the-sockets) of the relay. When Tor has
-started, the address is in `/var/lib/tor/arcd/hostname`. Write it into `onion_address` in
-`[network]`, and remove the comment signs of the three `onion_` lines there. Until then a relay with
-the profile `dual` tells people its direct address only, and one with the profile `onion` cannot
-make an invitation.
+also needs the right to connect to the relay, and [deploy/README.md](../deploy/README.md#tor) says
+how it gets it. When Tor has started, the address is in `/var/lib/tor/arcd/hostname`. Write it into
+`onion_address` in `[network]`, and remove the comment signs of the three `onion_` lines there.
+Until then a relay with the profile `dual` tells people its direct address only, and one with the
+profile `onion` cannot make an invitation.
 
 `/var/lib/tor/arcd` also holds the key of this address. Keep a copy of it with the others: without
 this key nobody can use the address again.
@@ -330,7 +333,7 @@ If the relay does not carry out a command, `arcd admin` prints the reason with o
 - `BACKUP_KEY_EXPIRED`: replace the [backup key](#the-keys-for-backups-and-for-the-audit-log) first,
   because `arcd storage restore` would refuse the backup.
 - `CONFIRMATION`: the `yes` came after more than a minute.
-- `BUSY`: something else is under way. Try again.
+- `BUSY`: the relay has too much else to do, or it is about to stop. Try again.
 - `STORAGE_UNAVAILABLE`: nothing can be stored, see [The disk and the
   database](#the-disk-and-the-database). After `BACKUP CREATE` it can also mean that the backup
   could not be written. A line in front of the word says why.
@@ -441,10 +444,7 @@ SIGHUP gives no answer. The log has `event=reload_applied`, or `event=reload_rej
 | --- | --- |
 | `invalid_config` | the file, or a file that it names, has a mistake |
 | `restart_required` | something has changed that needs a restart |
-| `limit_raised` | a value in `[limits]` is higher than before: only `REHASH` can do that |
-| `below_use` | a new limit is below what is in use |
-| `busy` | another reload was under way, or the relay stopped |
-| `storage_unavailable` | the disk is [nearly full](#the-disk-and-the-database) or has failed |
+| `below_use` | a new limit of the storage is below what is stored |
 
 `[limits]` in the file lists the limits with their ranges. The
 [rates](configuration.md#limitsratename) are not listed there, and one of them can lock people out.
@@ -632,7 +632,7 @@ again.
 ### End a link, or take an edge out
 
 - `SQUIT` on the edge ends its link until somebody gives the command `CONNECT` there or restarts the
-  edge. On the coordinator it helps little, because the edge connects again at once.
+  edge. On the coordinator it helps little, because the edge soon connects again.
 - To take an edge out of the network, delete its `[[federation.peer]]` table on the coordinator or
   set `enabled = false` there, and restart the coordinator. A `REHASH` is not enough. After the
   restart the users of the edge are gone from all channels.
@@ -721,9 +721,9 @@ What happened after the backup is gone. These things are not in a backup either:
   backup.
 
 Never put an old copy of `/var/lib/arcd/state` back. If only the database in it is old, the relay
-notices and refuses. If everything in it is old, the relay cannot notice, and neither clients nor
-other relays learn that something is missing. A backup that was restored has a new recovery epoch,
-which tells them.
+notices and refuses. It cannot notice if everything in it is old, or if the relay was killed and the
+copy lacks only the last few changes. Then neither clients nor other relays learn that something is
+missing. A backup that was restored has a new recovery epoch, which tells them.
 
 ## The check of the whole database
 
@@ -745,14 +745,18 @@ the configuration is higher.
 If the check at the start finds a damaged row, the relay does not start, and [the journal says
 so](#the-disk-and-the-database). A relay that is running goes on, and its log has the event
 [`integrity_checkpoint_refused`](#warnings-and-errors). A damaged message in an encrypted chat stops
-neither. But if the relay was killed or the power has failed, the next start checks the whole file
-and refuses it if any part is damaged.
+neither.
+
+If the relay was killed or the power has failed, the next start takes longer. It reads the whole
+file from the disk, and refuses it if any part is damaged. There is one exception: damage to what
+the relay has stored last looks like a change that was interrupted. Then the relay starts without
+this change, unless its rollback guard already names it.
 
 ## Replace keys
 
 The keys are in `/var/lib/arcd/keys`. Every key has one purpose, belongs to `arcd` and has mode
-0600. A key is random bytes: 64 for signing, 128 for `opaque-server-setup.key`, 32 for all others.
-Make a new one beside the old one:
+0600. A key is random bytes, 64 for signing and 32 for all others; only `init` can make
+`opaque-server-setup.key`. Make a new one beside the old one:
 
 ```sh
 runuser -u arcd -- sh -c \
@@ -865,8 +869,11 @@ network addresses in them. Why the relay did not start, or why it stopped, is in
 `severity=critical`: something is wrong with the relay or its machine.
 
 ```sh
-grep -hE 'severity=(error|critical)' /var/lib/arcd/logs/*.log
+grep -ahE 'severity=(error|critical)' /var/lib/arcd/logs/*.log
 ```
+
+If the power has failed, the last lines before that can be missing, and there can be zero bytes in
+their place. With `-a`, `grep` reads such a file all the same.
 
 Every line begins with `event`, `severity`, `utc`, `server` and `version` and ends with
 `correlation`. The other fields are there only if they fit the event. Here one line is broken into
@@ -907,7 +914,6 @@ the kind of listener. `count` is a rounded number: `le_100` means at most 100, `
 | `federation_link_closed` | info | a link has ended ([why](#links-to-other-relays)) |
 | `federation_link_closed` | warning | an error has ended it ([why](#links-to-other-relays)) |
 | `federation_link_failed` | warning | a link did not come to work ([why](#links-to-other-relays)) |
-| `storage_batch` | info | something was stored; the database has grown by `count` bytes |
 | `storage_refused` | error | changes cannot be stored ([why](#the-disk-and-the-database)) |
 | `storage_resumed` | info | changes are stored again |
 | `storage_read_failed` | error | stored data cannot be read ([why](#the-disk-and-the-database)) |
@@ -952,7 +958,8 @@ session was over, for example because the client sent `QUIT`:
 | `slow_consumer`, `write_stall` | the client did not read what the relay had for it |
 | `read_stall` | the relay had no memory for a line of the client for 30 seconds |
 | `memory_exhausted` | the relay had too little memory, or too many long answers to send |
-| `internal` | a fault here or at the coordinator, or on an edge: no link for too long |
+| `network_reset` | on an edge: it had no link for too long, or got the state of the network anew |
+| `internal` | a fault here or at the coordinator |
 | `cancelled` | the relay stopped |
 
 ### Logins and accounts
@@ -990,17 +997,20 @@ look into both logs:
 | `overload` | this relay did not get to the messages of the other one for 30 seconds |
 | `slow_consumer` | the other relay did not take what it had asked for |
 | `limit` | a limit is reached, or this relay had no memory, storage or clock to go on |
-| `stopped` | this relay ends because of an error |
 | `connect`, `connect_timeout` | the coordinator does not answer at the address in `endpoints` |
 | `tor` | the way through Tor failed: Tor does not run here, or the onion service does not |
-| `tls` | the keys do not fit: compare the tables with what `arcd identity` prints now |
-| `hello_server_id`, `hello_signature`, `hello_role`, `hello_network` | the same for this value |
+| `tls_key` | the other relay has another TLS key than this one expects, see below |
+| `tls` | TLS failed for another reason, or the other relay did not show a key that this one knows |
+| `hello_server_id`, `hello_signature`, `hello_role`, `hello_network` | it does not fit, see below |
 | `hello_version`, `hello_unreadable` | the relays have different versions of `arcd` |
 | `hello_closed`, `hello_timeout` | the other relay broke off the greeting. Its log says why |
 | `hello_replayed` | somebody between the relays has repeated an old greeting |
 | `duplicate` | there is a link already, see below |
 | `unwanted` | an operator gave the command `SQUIT` while the link was being made |
 | `internal` | a fault of this relay: please report it |
+
+If the keys or anything else of the two relays does not fit, compare the `[[federation.peer]]` table
+on each of them with what `arcd identity` prints now on the other one.
 
 The coordinator refuses a second link of the same edge with `duplicate`. If an edge comes back after
 its connection broke without a word, the coordinator may need 25 seconds to notice that the old link
@@ -1072,9 +1082,8 @@ make room at once, raise the limit, lower `total_max_bytes` in `[conversations]`
 histories with `CHANNEL HISTORY PURGE`. `STATS STORAGE` shows how much there is. An edge refuses
 nothing because of these limits, for it stores only what it also deletes by itself.
 
-A higher `database_max_bytes` needs a restart. A reload can lower it and change `backup_max_bytes`,
-but sets neither below what there is. A restart does: the relay then works as if it had just reached
-the limit, until enough has gone.
+A [reload](#change-the-configuration) changes both limits, but sets neither below what there is. A
+restart does: the relay then works as if it had just reached the limit, until enough has gone.
 
 When a change cannot be stored, the log has the event `storage_refused`, whose `error` says why. The
 line comes at once and then at most once a minute; `count` says how many changes were refused since
@@ -1187,7 +1196,8 @@ than the relay can handle.
 | `conversation_max_bytes` | the setting `total_max_bytes` |
 | `conversation_memory_bytes` | about how much memory the chats take |
 | `conversation_memory_max_bytes` | the most that they may take ([more](#encrypted-chats)) |
-| `links_in_progress`, `waiting_requests` | devices that wait to be accepted into an account; requests in work |
+| `links_in_progress` | devices that wait to be accepted into an account |
+| `waiting_requests` | requests that the relay is working on |
 
 `STATS RATES`: the last 60 seconds.
 
@@ -1202,6 +1212,7 @@ than the relay can handle.
 | `authentication_started_60s` | logins that have begun, and new accounts |
 | `authentication_rejected_60s` | logins that were refused |
 | `operator_commands_rejected_60s` | commands of operators that were [refused](#the-audit-log) |
+| `batches_stored_60s` | how often something was stored; one time can stand for many changes |
 
 Each relay counts the commands of its own clients, without the requests for encrypted chats. An edge
 does not know what becomes of a command that it sends on to the coordinator, and counts it as

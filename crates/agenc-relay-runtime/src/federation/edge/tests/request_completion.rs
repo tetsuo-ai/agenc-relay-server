@@ -8,6 +8,7 @@ use agenc_relay_types::PublicErrorCode;
 use super::request_refusals::{CONNECTION, command, login, registered_edge};
 use super::*;
 use crate::client_render::Unanswered;
+use crate::registration::session::NoSession;
 
 /// An edge with a client whose one request is unanswered.
 struct Scene {
@@ -207,10 +208,13 @@ async fn a_request_that_nobody_waits_for_ends_without_a_word() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_refused_registration_says_whether_the_nickname_is_the_reason() -> TestResult {
+async fn a_refused_registration_says_why() -> TestResult {
+    let busy = NoSession::Unanswered(Unanswered::Busy);
     for (code, expected) in [
-        (PublicErrorCode::BADSTATE, true),
-        (PublicErrorCode::NOTALLOWED, false),
+        (PublicErrorCode::BADSTATE, NoSession::NicknameInUse),
+        (PublicErrorCode::NOTALLOWED, NoSession::NotAllowed),
+        (PublicErrorCode::SERVERBUSY, busy),
+        (PublicErrorCode::UNAVAILABLE, busy),
     ] {
         let mut fixture = StateCoreFixture::new(varied_entropy())?;
         let mut edge = resync_edge();
@@ -231,8 +235,8 @@ async fn a_refused_registration_says_whether_the_nickname_is_the_reason() -> Tes
             [EdgeCompletion::RegistrationRefused {
                 generation: CONNECTION,
                 event_generation: 5,
-                nickname_in_use,
-            }, _] if *nickname_in_use == expected
+                why,
+            }, _] if *why == expected
         ));
         let origin = scene.edge.origins.get(&CONNECTION);
         assert!(origin.is_some_and(|origin| origin.session.is_none()));

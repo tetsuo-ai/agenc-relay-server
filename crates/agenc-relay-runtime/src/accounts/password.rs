@@ -5,6 +5,7 @@ use agenc_relay_auth::{
     AccountAnswer, LoginAction, LoginFinish, LoginStart, OpaqueKe1, OpaqueLogin, OpaqueRecord,
     OpaqueRegistrationRequest, Responder,
 };
+use agenc_relay_config::RateKey;
 use agenc_relay_crypto::derive_fake_credential_id;
 use agenc_relay_domain::DomainError;
 use agenc_relay_storage::{PersistentRecordValue, ReadPlan, ReadResult, StorageError, TableId};
@@ -18,7 +19,7 @@ use super::jobs::{AccountJob, PasswordAnswer};
 use super::rows::Rows;
 use super::{AcceptedLogin, AccountService, Asker, Decision, Next};
 use crate::RuntimeError;
-use crate::admission::{BucketKey, BucketKind};
+use crate::admission::BucketKey;
 use crate::observe::events::AccountRefusalReason;
 use crate::state_core::StateCoreContext;
 use crate::state_core::durable::KeyDeriver;
@@ -69,7 +70,7 @@ impl AccountService {
         let Ok(attempts) = self.index.attempts_of(&request.login) else {
             return self.fail(context, asker, AccountRefusalReason::Unavailable);
         };
-        if !context.charge(BucketKind::OpaqueAttempt, BucketKey::LoginHash(attempts)) {
+        if !context.charge(RateKey::OpaqueAttempt, BucketKey::LoginHash(attempts)) {
             return self.fail(context, asker, AccountRefusalReason::RateLimit);
         }
         let read = self.claim(context, request.login).and_then(|claim| {

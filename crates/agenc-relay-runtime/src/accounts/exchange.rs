@@ -15,7 +15,7 @@ use super::password::PasswordChallenge;
 
 /// How long a client may take for its second message, a device or not.
 const EXCHANGE_MILLIS: u64 = LOGIN_CHALLENGE_SECONDS * 1_000;
-/// Exchanges that may be open at the same time. A further one drops the oldest.
+/// Exchanges that may begin within this time. With a further one the oldest ends.
 const MAX_EXCHANGES: usize = 8_192;
 
 /// What names an exchange in the second message.

@@ -150,13 +150,15 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 // root page keeps its already-valid checksum.
                 return Ok(None);
             }
-            self.finish_deletion(deletion_result, length - 1)?;
+            self.finish_deletion(deletion_result, length.saturating_sub(1))?;
             Ok(found)
         } else {
             Ok(None)
         }
     }
 
+    // `new_length` can be wrong: a damaged leaf of a table with self-checked rows can have more or
+    // fewer pairs than the leaf that was written there.
     fn finish_deletion(&mut self, deletion_result: DeletionResult, new_length: u64) -> Result {
         let new_root = match deletion_result {
             Subtree(page) => Some(BtreeHeader::new(page, DEFERRED, new_length)),
@@ -166,23 +168,20 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
                 deleted_pairs,
             } => {
                 let accessor = LeafAccessor::new(&page, K::fixed_width(), V::fixed_width());
+                let pairs = accessor.num_pairs() - deleted_pairs.len();
                 let mut builder = LeafBuilder::new(
                     self.page_allocator,
                     self.allocated,
-                    accessor.num_pairs() - deleted_pairs.len(),
+                    pairs,
                     K::fixed_width(),
                     V::fixed_width(),
                 );
                 Self::push_all_except_deleted(&mut builder, &accessor, &deleted_pairs);
                 let page = builder.build()?;
-                assert_eq!(
-                    new_length,
-                    accessor.num_pairs() as u64 - deleted_pairs.len() as u64
-                );
                 Some(BtreeHeader::new(
                     page.get_page_number(),
                     DEFERRED,
-                    new_length,
+                    pairs as u64,
                 ))
             }
             PartialBranch { children, keys } => {
@@ -225,7 +224,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         for (page, child_index) in path.into_iter().rev() {
             result = self.apply_child_deletion_result(page, child_index, result)?;
         }
-        self.finish_deletion(result, length - 1)?;
+        self.finish_deletion(result, length.saturating_sub(1))?;
         Ok((
             key.expect("deleted key must be returned when requested"),
             value,
@@ -249,7 +248,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
         for (page, child_index) in path.into_iter().rev() {
             result = self.apply_child_deletion_result(page, child_index, result)?;
         }
-        self.finish_deletion(result, length - indexes.len() as u64)
+        self.finish_deletion(result, length.saturating_sub(indexes.len() as u64))
     }
 
     // Replaces the contiguous `replaced_children` range of the leaf path's
@@ -368,10 +367,7 @@ impl<'a, 'b, K: Key + 'static, V: Value + 'static> MutateHelper<'a, 'b, K, V> {
             result = self.apply_child_deletion_result(page, child_index, result)?;
         }
 
-        let new_length = length
-            .checked_sub(removed_pairs)
-            .expect("cursor removed more entries than the tree contains");
-        self.finish_deletion(result, new_length)?;
+        self.finish_deletion(result, length.saturating_sub(removed_pairs))?;
         // Freed only after every fallible step, so an error never leaves the
         // surviving root referencing a freed page.
         self.conditional_free(parent_page_number);

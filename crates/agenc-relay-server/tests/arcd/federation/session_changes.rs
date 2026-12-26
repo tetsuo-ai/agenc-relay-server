@@ -38,8 +38,9 @@ fn check_changes(network: &Network, home: Member, index: usize) -> TestResult {
     person.request_capabilities("setname")?;
     let old = person.join(&channel)?;
     let new = old.replacen("person", "renamed", 1);
-    for client in peers.iter_mut().chain(&mut quiet).chain(&mut strangers) {
-        client.drain()?;
+    wait_for_join(peers.iter_mut().chain(&mut quiet), &old, &channel)?;
+    for stranger in &mut strangers {
+        stranger.drain()?;
     }
 
     for change in [
@@ -83,14 +84,14 @@ fn every_node_shows_its_clients_that_a_channel_member_left() -> TestResult {
             let channel = format!("#leaving{index}");
             let nickname = format!("leaver{index}");
             let (leaver, prefix) = joined(network.node(home), &nickname, "batch", &channel)?;
-            let mut peers = Vec::new();
+            let (mut peers, mut last) = (Vec::new(), String::new());
             for (member, node) in Member::ALL.into_iter().zip(["a", "b", "c"]) {
                 let nickname = format!("peer{index}{node}");
-                peers.push(joined(network.node(member), &nickname, "batch", &channel)?.0);
+                let peer = joined(network.node(member), &nickname, "batch", &channel)?;
+                peers.push(peer.0);
+                last = peer.1;
             }
-            for peer in &mut peers {
-                peer.drain()?;
-            }
+            wait_for_join(peers.iter_mut().rev().skip(1), &last, &channel)?;
             leaver.quit("Good night")?;
             for peer in &mut peers {
                 let read = peer.read_until(|line| line.contains(" QUIT "))?;
@@ -129,10 +130,9 @@ fn a_new_account_label_is_shown_for_every_session_of_the_account() -> TestResult
                 client.request_capabilities("account-notify")?;
             }
             let of_author = format!(":{} ACCOUNT Label{index}", author.join(&channel)?);
-            let of_other = format!(":{} ACCOUNT Label{index}", other.join(&channel)?);
-            for client in peers.iter_mut().chain([&mut author, &mut other]) {
-                client.drain()?;
-            }
+            let last = other.join(&channel)?;
+            let of_other = format!(":{last} ACCOUNT Label{index}");
+            wait_for_join(peers.iter_mut().chain([&mut author]), &last, &channel)?;
 
             let mut read =
                 author.send_until(&format!("ACCT LABEL Label{index}"), " NOTE ACCT UPDATED ")?;
@@ -151,6 +151,20 @@ fn a_new_account_label_is_shown_for_every_session_of_the_account() -> TestResult
         }
         Ok(())
     })
+}
+
+/// Has these clients read up to the line that shows who joined last. The people on other nodes can
+/// hear of it later than that person.
+fn wait_for_join<'a>(
+    clients: impl Iterator<Item = &'a mut ArcClient>,
+    prefix: &str,
+    channel: &str,
+) -> TestResult {
+    let joined = format!(":{prefix} JOIN {channel}");
+    for client in clients {
+        client.read_until(|line| line == joined)?;
+    }
+    Ok(())
 }
 
 /// Every client reads exactly `lines`, up to the last of them.

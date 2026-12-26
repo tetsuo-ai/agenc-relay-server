@@ -2,7 +2,6 @@
 
 use super::*;
 
-use crate::connection::FlushAcknowledgement;
 use crate::connection::sink::{
     BoundedSharedClientFrames, ClientQueueDemand, ClientQueueReservation, ClientQueueSnapshot,
     ClientSink, QueueAllocationError, SinkReserveError, TentativeClientQueueReservation,
@@ -41,8 +40,8 @@ impl ClientSink for OneFrameSink {
     fn close_at_once(&self, _reason: CloseReason) {
         self.closes.fetch_add(1, Ordering::SeqCst);
     }
-    fn close_after_flush(&self, reason: CloseReason) -> FlushAcknowledgement {
-        self.inner.close_after_flush(reason)
+    fn close_after_flush(&self, reason: CloseReason) {
+        self.inner.close_after_flush(reason);
     }
     fn queue_snapshot(&self) -> ClientQueueSnapshot {
         self.inner.queue_snapshot()

@@ -7,7 +7,7 @@ use agenc_relay_auth::{
     AccountAnswer, AccountCreationInvite, CreateFinish, CreateStart, CreationRefusal, OpaqueRecord,
     OpaqueRegistrationResponse, Responder, RootFingerprint,
 };
-use agenc_relay_config::RegistrationPolicy;
+use agenc_relay_config::{RateKey, RegistrationPolicy};
 use agenc_relay_domain::AccountState;
 use agenc_relay_storage::TableId;
 use agenc_relay_types::{
@@ -21,7 +21,7 @@ use super::jobs::AccountJob;
 use super::rows::{Rows, invitation_key};
 use super::{AcceptedLogin, AccountService, Asker, Decision, Next};
 use crate::RuntimeError;
-use crate::admission::{BucketKey, BucketKind};
+use crate::admission::BucketKey;
 use crate::observe::events::AccountRefusalReason;
 use crate::state_core::StateCoreContext;
 use crate::sync::Arc;
@@ -117,7 +117,7 @@ impl AccountService {
             && let Ok(now) = context.utc_now()
             && self.is_genuine(invitation, now)
             && !context.charge(
-                BucketKind::AccountCreation,
+                RateKey::AccountCreation,
                 BucketKey::Invite(invitation.invite_id()),
             )
         {
@@ -178,8 +178,7 @@ impl NewAccount {
             return Ok(refused(CreationRefusal::LoginTaken));
         }
         let domain = context.domain();
-        let generation =
-            Generation::new(FIRST_GENERATION).map_err(|_| RuntimeError::InvalidValue)?;
+        let generation = Generation::new(FIRST_GENERATION);
         let policy = service.policy;
         let account = AccountState::with_policies(
             self.account_id,

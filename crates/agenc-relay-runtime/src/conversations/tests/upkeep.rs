@@ -21,6 +21,8 @@ use crate::state_core::durable::RecordWrite;
 use crate::test_support::TEST_CONVERSATION_LIMITS;
 
 const DAY: u64 = 24 * 60 * 60;
+/// How many entries the channels of [`three_channels`] have. One entry has about 1,000 bytes.
+const ENTRIES: [u64; 3] = [1_500, 1_400, 500];
 
 /// Two people with one phone each in a direct conversation.
 pub(super) async fn two_people(desk: &mut Desk) -> TestResult<(Member, Member, ConversationId)> {
@@ -190,7 +192,7 @@ async fn requests_and_the_upkeep_take_turns() -> TestResult {
     while desk.context()?.conversations().get(old).is_some() {
         assert!(desk.step().await?);
     }
-    while desk.context()?.conversations().closing().is_some() {
+    while desk.context()?.conversations().is_closing(old) {
         assert!(desk.step().await?);
     }
     let answered = desk.take_answers().len();
@@ -441,7 +443,7 @@ async fn without_its_welcome_a_device_joins_by_itself() -> TestResult {
 }
 
 #[tokio::test]
-async fn what_is_not_deleted_now_is_deleted_later() -> TestResult {
+async fn what_is_not_deleted_now_is_deleted_with_the_next_sweep() -> TestResult {
     let mut desk = Desk::new()?;
     let (ann, bob, id) = two_people(&mut desk).await?;
     for phone in ann.phones.iter().chain(&bob.phones) {
@@ -452,11 +454,116 @@ async fn what_is_not_deleted_now_is_deleted_later() -> TestResult {
         assert!(desk.step().await?);
     }
     desk.reject(StorageError::QueueFull)?;
+    desk.wait(1)?;
     desk.settle().await?;
     assert_eq!(rows(&desk)?.0, 1);
     desk.sweep().await?;
     assert_eq!(rows(&desk)?.0, 0);
     desk.check(false)
+}
+
+/// Three channels, sorted by their IDs.
+async fn three_channels(desk: &mut Desk) -> TestResult<(Member, Vec<ConversationId>)> {
+    let mut ann = desk.add_member(1, 1).await?;
+    let phone = &mut ann.phones[0];
+    let admin = [phone.device().principal];
+    let mut ids = Vec::new();
+    for name in ["#one", "#two", "#three"] {
+        let channel = policy(open_channel(name, &admin));
+        ids.push(desk.create(phone, &channel).await?);
+    }
+    ids.sort_unstable();
+    for (id, entries) in ids.iter().zip(ENTRIES) {
+        desk.write_entries(*id, usize::try_from(entries)?, 1_000)
+            .await?;
+    }
+    Ok((ann, ids))
+}
+
+/// Lets a minute pass.
+async fn pass_a_minute(desk: &mut Desk) -> TestResult {
+    desk.sweep().await?;
+    for _ in 0..60 {
+        desk.wait(1)?;
+        desk.settle().await?;
+    }
+    Ok(())
+}
+
+/// How many entries the relay has of each conversation.
+fn entries(desk: &mut Desk, ids: &[ConversationId]) -> TestResult<Vec<u64>> {
+    let known = desk.context()?.conversations();
+    let logs = ids.iter().map(|id| known.get(*id)?.log());
+    let entries = logs.map(|log| log.map_or(0, |log| log.head() + 1 - log.first()));
+    Ok(entries.collect())
+}
+
+/// Its rows may be in a damaged page. The next two tests show the same for other work.
+#[tokio::test]
+async fn others_get_old_beside_a_conversation_that_storage_does_not_change() -> TestResult {
+    let mut desk = Desk::new()?;
+    let (_ann, ids) = three_channels(&mut desk).await?;
+    desk.stuck = Some(ids[1]);
+    desk.wait(32 * DAY)?;
+    for _ in 0..60 {
+        pass_a_minute(&mut desk).await?;
+    }
+    assert_eq!(entries(&mut desk, &ids)?, [0, ENTRIES[1], 0]);
+    desk.stuck = None;
+    pass_a_minute(&mut desk).await?;
+    assert_eq!(entries(&mut desk, &ids)?, [0; 3]);
+    desk.check(false)
+}
+
+#[tokio::test]
+async fn others_make_room_beside_a_conversation_that_storage_does_not_change() -> TestResult {
+    let mut desk = Desk::new()?;
+    let (_ann, ids) = three_channels(&mut desk).await?;
+    let total = desk.context()?.conversations().bytes() - 600_000;
+    desk.set_limits(KeepLimits {
+        total,
+        ..TEST_CONVERSATION_LIMITS
+    })?;
+    desk.stuck = Some(ids[0]);
+    pass_a_minute(&mut desk).await?;
+    assert_eq!(entries(&mut desk, &ids)?[0], ENTRIES[0]);
+    assert!(desk.context()?.conversations().bytes() <= total);
+    desk.check(false)
+}
+
+#[tokio::test]
+async fn others_end_beside_a_conversation_that_storage_does_not_change() -> TestResult {
+    let mut desk = Desk::new()?;
+    let (ann, ids) = three_channels(&mut desk).await?;
+    let phone = &ann.phones[0];
+    let close = |conversation| Close { conversation };
+    desk.post_as(phone, close(ids[0]))?;
+    while desk.context()?.conversations().get(ids[0]).is_some() {
+        assert!(desk.step().await?);
+    }
+    desk.stuck = Some(ids[0]);
+    for id in &ids[1..] {
+        desk.ask_as(phone, &close(*id)).await??;
+    }
+    pass_a_minute(&mut desk).await?;
+    assert_eq!(rows(&desk)?, (1_500, 1));
+    desk.stuck = None;
+    pass_a_minute(&mut desk).await?;
+    assert_eq!(rows(&desk)?, (0, 0));
+    desk.check(false)
+}
+
+#[tokio::test]
+async fn while_the_relay_stops_the_upkeep_rests() -> TestResult {
+    let mut desk = Desk::new()?;
+    let (_ann, ids) = three_channels(&mut desk).await?;
+    desk.wait(32 * DAY)?;
+    desk.context()?.quiesce_for_test();
+    desk.service.timer_fired(desk.fixture.context_mut()?);
+    assert!(desk.step().await?);
+    assert!(!desk.step().await?, "it tries again and again");
+    assert_eq!(entries(&mut desk, &ids)?, ENTRIES);
+    Ok(())
 }
 
 #[tokio::test]

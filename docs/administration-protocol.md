@@ -247,7 +247,9 @@ section 4 says with these words:
 - *change*: the relay has changed its database. It stores the event together with the change.
 - *intent*: the relay is about to act. The next event of the log has the same command and says
   *success* or *failure*. Only after `RESTART` and `DIE` there is no such event. If the relay stops
-  in between, it adds the event when it starts again.
+  in between, it finds out when it starts again how the action went. If it cannot store the event,
+  for example because the disk is full, it does so as soon as it can. Until then it refuses every
+  command except `PING`.
 
 A command that the relay refuses before it acts leaves nothing. The relay deletes events after
 `audit_retention_days`. A signed checkpoint takes the place of each run of deleted events.

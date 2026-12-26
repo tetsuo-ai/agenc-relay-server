@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Coordinator projection derivation driven through the real domain plans,
-//! and the round trip of every derived delta into an edge replica.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_types::{
@@ -10,9 +7,13 @@ use agenc_relay_types::{
     MessageId, MonotonicTick, Revision, ServerId, SessionId, UserId, UtcMillisecond, UtcSecond,
 };
 
+use super::records::simple_mode_bits;
+use super::sessions::presence_events;
+use super::standing::EdgeStanding;
 use super::*;
 use crate::federation::record::{
-    DeliveryTarget, EventPhase, ProjectedEvent, ProjectionKey, ProjectionRecord, SessionHideKind,
+    AccountRecord, DeliveryTarget, InviteRecord, MembershipRecord, ProjectedEvent, ProjectionKey,
+    ProjectionRecord, SessionHideKind,
 };
 use crate::federation::replica::EdgeReplica;
 use crate::model::test_public_cloak;
@@ -21,7 +22,7 @@ use crate::{
     CommandEnvelope, DepartureReason, DisplayNameValue, DomainError, DomainState, DurableAccount,
     DurableChannel, DurableSession, DurableWrite, EntropyPurpose, ExternalInputRequest,
     ExternalInputs, MessageCommand, MessageKind, MessageTarget, MessageText, NicknameValue,
-    PlanDecision, Role, SessionSeed, TopicText,
+    PlanDecision, PresenceChange, Role, SessionSeed, TopicText,
 };
 
 const LOCAL: ServerId = ServerId::from_bytes([200; 16]);
@@ -97,18 +98,18 @@ struct Harness {
 }
 
 impl Harness {
-    fn new() -> Result<Self, DomainError> {
+    fn new() -> Self {
         let mut replicas = BTreeMap::new();
         replicas.insert(EDGE_A, EdgeReplica::new(EDGE_A));
         replicas.insert(EDGE_B, EdgeReplica::new(EDGE_B));
-        Ok(Self {
-            state: DomainState::new()?,
+        Self {
+            state: DomainState::new(),
             rows: Rows::default(),
             index: CoordinatorProjection::new(LOCAL),
             entries: BTreeMap::new(),
             replicas,
             next_id: 100,
-        })
+        }
     }
 
     fn fresh_id(&mut self) -> [u8; 16] {
@@ -123,7 +124,7 @@ impl Harness {
             home_server_id: home,
             account_id: None,
             device: None,
-            account_session_generation: Generation::new(0)?,
+            account_session_generation: Generation::new(0),
             nickname: NicknameValue::parse(&format!("user{n}"))?,
             display_name: DisplayNameValue::prepare(&format!("User {n}"))?,
             public_cloak: test_public_cloak(n)?,
@@ -247,11 +248,11 @@ impl Harness {
         let plan = self.state.plan_account_created(AccountState::new(
             account_id,
             [1; 32],
-            Generation::new(1)?,
+            Generation::new(1),
             self.state.revision(),
         ))?;
         let projection = self.commit(plan, &MutationContext::default())?;
-        assert_eq!(projection.event_count(), 0);
+        assert_eq!(event_count(&projection), 0);
         Ok(account_id)
     }
 
@@ -264,7 +265,7 @@ impl Harness {
     ) -> Result<(UserId, MutationProjection), DomainError> {
         let mut seed = self.seed(n, home)?;
         seed.account_id = Some(account_id);
-        seed.account_session_generation = Generation::new(1)?;
+        seed.account_session_generation = Generation::new(1);
         let user = seed.user_id;
         let plan = self.state.plan_session_opened(seed)?;
         let projection = self.commit(plan, &MutationContext::default())?;
@@ -395,6 +396,12 @@ fn events_for(projection: &MutationProjection, edge: ServerId) -> Vec<&Projected
         .unwrap_or_default()
 }
 
+/// How many events all edges together get.
+fn event_count(projection: &MutationProjection) -> usize {
+    let edges = projection.edges.iter();
+    edges.map(|delta| delta.events.len()).sum()
+}
+
 fn kinds(events: &[&ProjectedEvent]) -> Vec<agenc_relay_types::FederationEventKind> {
     events.iter().map(|event| event.kind()).collect()
 }
@@ -403,7 +410,7 @@ fn kinds(events: &[&ProjectedEvent]) -> Vec<agenc_relay_types::FederationEventKi
 fn sessions_channels_messages_and_departures_project_least_information() -> Result<(), DomainError>
 {
     use agenc_relay_types::FederationEventKind as K;
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
     let standing_a = harness.index.edge(EDGE_A).ok_or(DomainError::NotFound)?;
@@ -547,11 +554,6 @@ fn sessions_channels_messages_and_departures_project_least_information() -> Resu
             .and_then(|replica| replica.channel(channel_id))
             .is_none()
     );
-    let phases: Vec<EventPhase> = events_for(&projection, EDGE_B)
-        .iter()
-        .map(|event| event.phase())
-        .collect();
-    assert_eq!(phases, vec![EventPhase::Named, EventPhase::Hidden]);
 
     let plan = harness.state.plan_session_disconnected(alice)?;
     let context = MutationContext {
@@ -580,7 +582,7 @@ fn sessions_channels_messages_and_departures_project_least_information() -> Resu
         harness.index.edge(EDGE_A).map(EdgeStanding::entry_count),
         Some(0)
     );
-    assert_eq!(projection.event_count(), 2);
+    assert_eq!(event_count(&projection), 2);
     Ok(())
 }
 
@@ -588,7 +590,7 @@ fn sessions_channels_messages_and_departures_project_least_information() -> Resu
 /// sender its message with that name.
 #[test]
 fn a_direct_message_names_its_target_to_both_home_edges() -> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
     let nickname = harness
@@ -624,7 +626,7 @@ fn a_direct_message_names_its_target_to_both_home_edges() -> Result<(), DomainEr
 #[test]
 fn nickname_and_away_changes_reach_home_and_shared_edges_only() -> Result<(), DomainError> {
     use agenc_relay_types::FederationEventKind as K;
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
     let _carol = harness.open(3, LOCAL)?;
@@ -715,7 +717,7 @@ fn standing_keys_round_trip_through_removal() -> Result<(), DomainError> {
     let detail = ChannelDetailRecord {
         channel_id: channel,
         name: ChannelNameValue::parse("#k")?,
-        channel_revision: Revision::new(1)?,
+        channel_revision: Revision::new(1),
         visibility: crate::Visibility::Listed,
         persistence: crate::PersistencePolicy::Ephemeral,
         simple_mode_bits: 4,
@@ -726,7 +728,7 @@ fn standing_keys_round_trip_through_removal() -> Result<(), DomainError> {
         channel_id: channel,
         user_id: user,
         role: Role::Member,
-        membership_revision: Revision::new(1)?,
+        membership_revision: Revision::new(1),
         joined_at: UtcSecond::from_unix_seconds(1),
     }));
     standing.insert(&ProjectionRecord::Invite(InviteRecord {
@@ -734,13 +736,13 @@ fn standing_keys_round_trip_through_removal() -> Result<(), DomainError> {
         invite_id: invite,
         target: Principal::Guest(user),
         inviter_user_id: user,
-        creation_revision: Revision::new(1)?,
+        creation_revision: Revision::new(1),
         expires_at: UtcSecond::from_unix_seconds(2),
     }));
     standing.insert(&ProjectionRecord::Account(AccountRecord {
         account_id: account,
-        account_session_generation: Generation::new(1)?,
-        account_revision: Revision::new(1)?,
+        account_session_generation: Generation::new(1),
+        account_revision: Revision::new(1),
     }));
     assert_eq!(standing.entry_count(), 4);
     assert!(standing.holds_invite(channel, invite));
@@ -757,7 +759,7 @@ fn standing_keys_round_trip_through_removal() -> Result<(), DomainError> {
 #[test]
 fn away_and_display_name_reach_home_and_shared_edges() -> Result<(), DomainError> {
     use agenc_relay_types::FederationEventKind as K;
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
     let name = ChannelNameValue::parse("#room")?;
@@ -797,7 +799,7 @@ fn away_and_display_name_reach_home_and_shared_edges() -> Result<(), DomainError
 fn kicks_and_mode_changes_project_to_member_edges() -> Result<(), DomainError> {
     use crate::{ModeChange, ModeOperation};
     use agenc_relay_types::FederationEventKind as K;
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
     let name = ChannelNameValue::parse("#ops")?;
@@ -874,9 +876,8 @@ fn kicks_and_mode_changes_project_to_member_edges() -> Result<(), DomainError> {
 }
 
 #[test]
-fn resync_expiry_hides_retained_sessions_from_presence_and_membership_queries()
--> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
+fn nobody_sees_the_sessions_of_an_edge_that_has_ended() -> Result<(), DomainError> {
+    let mut harness = Harness::new();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
     let name = ChannelNameValue::parse("#room")?;

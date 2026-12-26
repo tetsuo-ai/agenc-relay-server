@@ -38,22 +38,3 @@ async fn replacement_resume_waits_for_the_owned_ordinary_receipt() -> TestResult
     assert_eq!(replacement.queued_bytes(), 0);
     Ok(())
 }
-
-#[tokio::test]
-async fn an_old_rejection_callback_cannot_abort_a_new_exclusive_prefix() -> TestResult {
-    let mut fixture = queued_prefix().await?;
-    for _ in 0..3 {
-        fixture.edge.batch_rejected(fixture.core.context_mut()?);
-    }
-    assert!(matches!(
-        fixture.edge.commit,
-        Some(PendingCommit::OrdinaryBatch(_))
-    ));
-    assert_eq!(fixture.edge.phase, Phase::Active);
-    assert_no_ack(&mut fixture.queue).await?;
-    fixture.core.commit_staged_batch().await?;
-    fixture.settle_edge()?;
-    assert_next_ack(&mut fixture.queue, 2).await?;
-    assert_outputs(&fixture.sink, 3);
-    Ok(())
-}

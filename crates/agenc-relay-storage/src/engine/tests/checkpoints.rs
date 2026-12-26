@@ -284,9 +284,7 @@ fn a_refused_checkpoint_is_due_again_after_more_manifests_or_with_new_limits()
 
     let mut fixture = EngineFixture::create()?;
     let engine = fixture.engine_mut()?;
-    let limits = StorageRuntimeLimits::from_engine(engine.limits)?;
-    let (writer, reader) = storage_limit_pair(limits);
-    engine.replace_runtime_limit_reader(reader);
+    let control = engine.control();
     commit_advancing(engine, 1)?;
 
     // So many manifests are not there, so the scan has nothing to compare its rows with.
@@ -313,8 +311,13 @@ fn a_refused_checkpoint_is_due_again_after_more_manifests_or_with_new_limits()
     engine.retained_manifest_count = count;
     engine.retained_manifest_bytes = bytes;
     assert!(!engine.checkpoint_due());
-    writer.activate(limits)?;
-    assert!(engine.take_runtime_limit_change());
+    let same = StorageRuntimeLimits::from_engine(engine.limits)?;
+    control.set_limits(same);
+    engine.refresh_limits();
+    assert!(!engine.checkpoint_due(), "a reload of other settings");
+    let larger = same.backup_max_bytes() + 1;
+    control.set_limits(StorageRuntimeLimits::new(larger, larger, count)?);
+    engine.refresh_limits();
     assert!(engine.checkpoint_due());
 
     // An installed one counts from the start again.
@@ -423,11 +426,11 @@ fn a_scan_finds_rows_that_are_lost_added_or_damaged() -> Result<(), StorageError
             commit_advancing(engine, byte)?;
         }
         let state = *engine.state_meta.tbs();
-        let guard = engine.guard.complete_hash()?;
+        let control_record = engine.reservation.encode()?;
         damage(engine)?;
         assert_eq!(installed(run_checkpoint(engine)).err(), Some(expected));
         assert_eq!(*engine.state_meta.tbs(), state);
-        assert_eq!(engine.guard.complete_hash()?, guard);
+        assert_eq!(engine.reservation.encode()?, control_record);
         assert_eq!(stored_manifests(engine)?, [1, 2, 3]);
         assert!(!engine.checkpoint_is_scanned());
         // Batches are stored as before.
@@ -538,39 +541,19 @@ fn a_reload_may_change_the_limits_during_a_scan() -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let engine = fixture.engine_mut()?;
     commit_advancing(engine, 1)?;
-    let limits = StorageRuntimeLimits::from_engine(engine.limits)?;
-    let (writer, reader) = storage_limit_pair(limits);
-    engine.replace_runtime_limit_reader(reader);
+    let control = engine.control();
     start(engine, 1)?;
     engine.service_checkpoint();
-    assert!(engine.checkpoint_is_scanning());
-    writer.activate(limits)?;
-    assert!(engine.take_runtime_limit_change());
+    assert!(engine.checkpoint_is_scanning() && !control.is_checkpoint_ready());
+    let (bytes, manifests) = (MIN_STORAGE_BYTES * 3, MIN_CHECKPOINT_MANIFESTS * 3);
+    control.set_limits(StorageRuntimeLimits::new(bytes, bytes, manifests)?);
+    engine.refresh_limits();
+    assert_eq!(engine.limits.database_max_bytes, bytes);
     finish_scan(engine);
-    assert_eq!(writer.checkpoint_ready(), Ok(true));
+    assert!(control.is_checkpoint_ready());
     installed(engine.install_checkpoint())?;
-    assert_eq!(writer.checkpoint_ready(), Ok(false));
-    // An installation that is over keeps no reload from its work.
-    writer.activate(limits).map(|_| ())
-}
-
-#[test]
-fn an_installation_waits_for_the_end_of_a_reload_that_holds_the_limits() -> Result<(), StorageError>
-{
-    let mut fixture = EngineFixture::create()?;
-    let engine = fixture.engine_mut()?;
-    commit_advancing(engine, 1)?;
-    let limits = StorageRuntimeLimits::from_engine(engine.limits)?;
-    let (writer, reader) = storage_limit_pair(limits);
-    engine.replace_runtime_limit_reader(reader);
-    let token = TransactionId::from_bytes([9; 16]);
-    writer.reserve(token, limits)?;
-    assert_eq!(
-        installed(run_checkpoint(engine)).err(),
-        Some(StorageError::QueueFull)
-    );
-    writer.rollback(token)?;
-    installed(run_checkpoint(engine)).map(|_| ())
+    assert!(!control.is_checkpoint_ready());
+    Ok(())
 }
 
 #[test]
@@ -587,9 +570,11 @@ fn a_checkpoint_that_is_given_up_leaves_nothing_behind() -> Result<(), StorageEr
             finish_scan(engine);
         }
         assert_eq!(engine.checkpoint_is_scanned(), scanned);
+        assert_eq!(engine.control().is_checkpoint_ready(), scanned);
         engine.abandon_checkpoint();
         assert!(!engine.checkpoint_is_scanning());
         assert!(!engine.checkpoint_is_scanned());
+        assert!(!engine.control().is_checkpoint_ready());
         assert_eq!(*engine.state_meta.tbs(), state);
         assert_eq!(engine.reservation.encode()?, reservation);
         assert_eq!(stored_manifests(engine)?, [1]);

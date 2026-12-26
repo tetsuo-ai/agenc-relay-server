@@ -231,7 +231,7 @@ mod tests {
             (StorageFaultSite::CapacityAdmission, Before),
             (StorageFaultSite::TransactionBegin, Before),
             (StorageFaultSite::RecordWrite, Before),
-            (StorageFaultSite::TransactionPhaseTwo, After),
+            (StorageFaultSite::TransactionFlush, After),
             (StorageFaultSite::GuardFileSync, Before),
             (StorageFaultSite::GuardDirectorySync, After),
         ] {

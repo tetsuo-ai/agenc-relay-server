@@ -77,12 +77,8 @@ fn only_the_awaited_kind_of_result_is_taken() {
         &mut external,
         Ok(too_much())
     )));
-    let panicked = Err(CryptoWorkerError::WorkerPanicked);
-    assert!(is_busy(apply_crypto_output(
-        verify,
-        &mut external,
-        panicked
-    )));
+    let lost = Err(CryptoWorkerError::ShuttingDown);
+    assert!(is_busy(apply_crypto_output(verify, &mut external, lost)));
 }
 
 #[test]

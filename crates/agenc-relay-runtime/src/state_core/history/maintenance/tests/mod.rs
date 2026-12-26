@@ -71,7 +71,7 @@ fn purge_deletes_at_most_one_thousand_rows_and_preserves_newer_messages() -> Tes
     history.committed(purge)?;
     insert(&mut history, id, 2_000, 100_000)?;
     assert!(!history.purge_complete(id));
-    let domain = DomainState::new()?;
+    let domain = DomainState::new();
     let (writes, first) = history
         .prepare_cleanup(&domain, 1, 2_001)?
         .ok_or("first batch")?;
@@ -108,7 +108,7 @@ fn expiry_is_inclusive_and_maintenance_continues_with_service_disabled() -> Test
     let (mut history, id) = fixture()?;
     history.enabled = false;
     insert(&mut history, id, 1, 3_600_001)?;
-    let domain = DomainState::new()?;
+    let domain = DomainState::new();
     assert!(history.prepare_cleanup(&domain, 3_600_000, 2)?.is_none());
     let (_, deletion) = history
         .prepare_cleanup(&domain, 3_600_001, 2)?
@@ -128,7 +128,7 @@ fn a_message_goes_when_its_own_time_is_over() -> TestResult {
     for (sequence, expiry) in [(1, 500), (2, 100), (3, 300)] {
         insert(&mut history, id, sequence, expiry)?;
     }
-    let domain = DomainState::new()?;
+    let domain = DomainState::new();
     for (now, left) in [(100, vec![1, 3]), (300, vec![1]), (500, vec![])] {
         assert!(history.prepare_cleanup(&domain, now - 1, 9)?.is_none());
         let (_, deletion) = history.prepare_cleanup(&domain, now, 9)?.ok_or("expiry")?;
@@ -143,7 +143,7 @@ fn a_message_goes_when_its_own_time_is_over() -> TestResult {
 #[test]
 fn empty_control_waits_for_live_queries_and_nonterminal_results() -> TestResult {
     let (mut history, id) = fixture()?;
-    let domain = DomainState::new()?;
+    let domain = DomainState::new();
     history.queries.store(1, Ordering::Release);
     assert!(history.prepare_cleanup(&domain, 1, 2)?.is_none());
     history.queries.store(0, Ordering::Release);

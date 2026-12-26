@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 #![no_main]
 
+//! A message over WebSocket. In three fragments with other frames between them it is the same as in
+//! one frame. The first byte says whether it is text or binary, and whether a message that is too
+//! long is tried too. The next two say where it is cut. Its text is made of all bytes.
+
 use agenc_relay_client_wire::{
     ClientWebSocketFrame, MAX_WEBSOCKET_MESSAGE_BYTES, WebSocketEvent, WebSocketOpcode,
     WebSocketSubprotocol, WebSocketWire,
@@ -49,7 +53,8 @@ fn exercise_fragmented_sequence(protocol: WebSocketSubprotocol, data: &[u8]) {
         payload: &fragments[0],
     });
     assert!(matches!(first, Ok(None)));
-    assert_control_event(&mut fragmented, WebSocketOpcode::Ping, WebSocketEvent::Ping);
+    let ping = WebSocketEvent::Ping(b"control".to_vec());
+    assert_control_event(&mut fragmented, WebSocketOpcode::Ping, ping);
     let second = fragmented.accept(ClientWebSocketFrame {
         fin: false,
         opcode: WebSocketOpcode::Continuation,
@@ -79,11 +84,7 @@ fn exercise_fragmented_sequence(protocol: WebSocketSubprotocol, data: &[u8]) {
     assert_eq!(final_event, whole_event);
 }
 
-fn assert_control_event(
-    wire: &mut WebSocketWire,
-    opcode: WebSocketOpcode,
-    event: fn(Vec<u8>) -> WebSocketEvent,
-) {
+fn assert_control_event(wire: &mut WebSocketWire, opcode: WebSocketOpcode, event: WebSocketEvent) {
     let mask = [8, 6, 4, 2];
     let payload = apply_mask(b"control", mask);
     let result = wire.accept(ClientWebSocketFrame {
@@ -92,7 +93,7 @@ fn assert_control_event(
         mask,
         payload: &payload,
     });
-    assert_eq!(result, Ok(Some(event(b"control".to_vec()))));
+    assert_eq!(result, Ok(Some(event)));
 }
 
 fn exercise_oversized_message(protocol: WebSocketSubprotocol) {

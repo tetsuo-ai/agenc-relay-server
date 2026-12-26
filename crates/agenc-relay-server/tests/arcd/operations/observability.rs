@@ -108,6 +108,24 @@ fn a_relay_that_could_not_write_its_log_for_a_while_ends_well() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn a_link_that_ends_with_an_orderly_stop_is_no_error() -> TestResult {
+    run_network(|network, nodes| {
+        nodes.stop_all()?;
+        for edge in [Member::EdgeA, Member::EdgeB] {
+            let log = network.node(edge).log_text();
+            let ends: Vec<_> = log
+                .lines()
+                .filter(|line| line.starts_with("event=federation_link_closed "))
+                .collect();
+            let is_cancelled =
+                |end: &&str| end.contains(" severity=info ") && end.contains(" reason=cancelled ");
+            assert!(ends.len() == 1 && ends.iter().all(is_cancelled), "{log}");
+        }
+        Ok(())
+    })
+}
+
 /// Every log line names a registered event, its severity and its time.
 #[test]
 fn every_log_line_names_a_registered_event() -> TestResult {

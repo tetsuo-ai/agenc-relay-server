@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Background work takes the free batch slot one obligation at a time, in a fixed order, and
-//! everybody else has a turn between its batches.
+//! The coordinator's own work goes to the storage one thing after the other, in a fixed order, and
+//! everybody else has a turn in between.
 
 use super::declared_together::linked;
 use super::retention::{DAY, come_and_go};
@@ -72,9 +72,9 @@ async fn background_work_is_idle_when_no_peer_owes_a_row() -> TestResult {
     coordinator.continue_background(context);
     assert!(coordinator.pending.is_none());
     assert!(!context.is_storing());
-    assert!(coordinator.reload_ready());
+    assert!(coordinator.is_settled());
     coordinator.pending = Some(PendingCommit::OutboxRequired { peer: PEER });
-    assert!(!coordinator.reload_ready());
+    assert!(!coordinator.is_settled());
     coordinator.continue_background(context);
     assert!(matches!(
         coordinator.pending,

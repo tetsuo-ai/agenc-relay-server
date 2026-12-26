@@ -11,9 +11,9 @@ use agenc_relay_storage::{
     RecordMutation, RecordReference, SessionRecordBody, StorageMutationBatch, StorageMutationHead,
     StoredKey, TableId,
 };
-use agenc_relay_testkit::{bytes, deterministic_cloak, generation};
+use agenc_relay_testkit::{bytes, deterministic_cloak};
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, EntryId, Revision, SessionId, UserId, UtcSecond,
+    AccountId, ChannelInstanceId, EntryId, Generation, Revision, SessionId, UserId, UtcSecond,
 };
 
 use super::relay::{Start, commit, run};
@@ -114,7 +114,7 @@ fn large_rows(
             home_server_id: config.server.server_id,
             account_id: None,
             device: None,
-            account_session_generation: generation(0)?,
+            account_session_generation: Generation::new(0),
             nickname: NicknameValue::parse(&nickname)?,
             display_name: DisplayNameValue::prepare(&nickname)?,
             public_cloak: deterministic_cloak(guest)?,

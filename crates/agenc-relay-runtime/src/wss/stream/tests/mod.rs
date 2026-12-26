@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Socket framing, control ordering, and permit lifetime.
+//! What a client and the relay see of each other through the frames of a WebSocket.
 
 use super::*;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -26,7 +26,7 @@ fn frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn both_subprotocols_preserve_irc_line_boundaries_and_release_buffers() -> TestResult {
+async fn a_message_is_a_line_in_both_directions_and_the_memory_is_given_back() -> TestResult {
     for (protocol, opcode) in [
         (WebSocketSubprotocol::TextIrcv3, 1),
         (WebSocketSubprotocol::BinaryIrcv3, 2),
@@ -35,7 +35,7 @@ async fn both_subprotocols_preserve_irc_line_boundaries_and_release_buffers() ->
         let (mut peer, transport) = tokio::io::duplex(32_768);
         let mut stream = WssStream::new(transport, WssBuffers::reserve(protocol, &budget)?);
         let charge = budget.charged();
-        assert_eq!(charge, 61_440);
+        assert_eq!(charge, 57_344);
         for line in [b"CAP LS 302".as_slice(), b"NICK name", b"USER u 0 * :Name"] {
             peer.write_all(&frame(true, opcode, line)).await?;
         }
@@ -56,7 +56,7 @@ async fn both_subprotocols_preserve_irc_line_boundaries_and_release_buffers() ->
 }
 
 #[tokio::test]
-async fn fragmented_utf8_and_interleaved_ping_use_one_ordered_writer() -> TestResult {
+async fn a_ping_between_the_parts_of_a_message_is_answered() -> TestResult {
     let budget = MemoryBudget::new(1_048_576);
     let (mut peer, transport) = tokio::io::duplex(32_768);
     let mut stream = WssStream::new(
@@ -77,7 +77,7 @@ async fn fragmented_utf8_and_interleaved_ping_use_one_ordered_writer() -> TestRe
 }
 
 #[tokio::test]
-async fn malformed_utf8_masking_and_size_send_exact_close_codes() -> TestResult {
+async fn a_client_that_breaks_the_rules_gets_a_close_code() -> TestResult {
     for (bytes, code) in [
         (vec![0x81, 0], 1002_u16),
         (frame(true, 1, b"\xff"), 1007),
@@ -101,7 +101,7 @@ async fn malformed_utf8_masking_and_size_send_exact_close_codes() -> TestResult 
 }
 
 #[tokio::test]
-async fn peer_close_finishes_the_control_exchange_before_eof() -> TestResult {
+async fn a_close_of_the_client_gets_the_same_close_before_the_stream_ends() -> TestResult {
     let budget = MemoryBudget::new(1_048_576);
     let (mut peer, transport) = tokio::io::duplex(32_768);
     let mut stream = WssStream::new(
@@ -117,7 +117,7 @@ async fn peer_close_finishes_the_control_exchange_before_eof() -> TestResult {
 }
 
 #[tokio::test]
-async fn framing_refusal_and_cancellation_return_every_permit() -> TestResult {
+async fn a_stream_without_memory_or_with_a_cancelled_reader_keeps_none() -> TestResult {
     let insufficient = MemoryBudget::new(1);
     assert!(matches!(
         WssBuffers::reserve(WebSocketSubprotocol::TextIrcv3, &insufficient),
@@ -164,7 +164,7 @@ impl AsyncWrite for FlushStall {
 }
 
 #[tokio::test]
-async fn a_control_flush_stall_obeys_its_deadline_after_bytes_are_written() -> TestResult {
+async fn a_client_has_to_take_a_control_frame_in_time() -> TestResult {
     let budget = MemoryBudget::new(1_048_576);
     let mut stream = WssStream::new(
         FlushStall,
@@ -181,5 +181,27 @@ async fn a_control_flush_stall_obeys_its_deadline_after_bytes_are_written() -> T
         result.err().map(|error| error.kind()),
         Some(io::ErrorKind::TimedOut)
     );
+    Ok(())
+}
+
+/// Otherwise the client reads the close as a part of the frame before it.
+#[tokio::test(start_paused = true)]
+async fn a_frame_that_has_begun_is_finished_before_the_stream_closes() -> TestResult {
+    let budget = MemoryBudget::new(1_048_576);
+    let (mut peer, transport) = tokio::io::duplex(3);
+    let mut stream = WssStream::new(
+        transport,
+        WssBuffers::reserve(WebSocketSubprotocol::TextIrcv3, &budget)?,
+    );
+    let ping = frame(true, 9, b"ping");
+    let mut byte = [0];
+    let answer = async { tokio::join!(peer.write_all(&ping), stream.read(&mut byte)) };
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(1), answer).await;
+    assert!(answered.is_err(), "only a part of the answer fits");
+    let mut received = Vec::new();
+    let (read, closed) = tokio::join!(peer.read_to_end(&mut received), stream.shutdown());
+    read?;
+    closed?;
+    assert_eq!(received, b"\x8a\x04ping\x88\x02\x03\xe8");
     Ok(())
 }

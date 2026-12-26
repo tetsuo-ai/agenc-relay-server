@@ -7,10 +7,8 @@ use std::path::PathBuf;
 use super::*;
 use crate::clock::SystemMonotonicClock;
 use crate::observe::adapter::RuntimeObserver;
-use crate::observe::events::{CorrelationSource, Severity};
-use crate::observe::log::{
-    FileLogOwner, LogFilter, LogRetention, log_directory, prepare_log_directory,
-};
+use crate::observe::events::CorrelationSource;
+use crate::observe::log::{FileLogOwner, log_directory, prepare_log_directory};
 use crate::observe::metrics::Metrics;
 use crate::sync::Arc;
 
@@ -28,8 +26,7 @@ impl Log {
         prepare_log_directory(&directory)?;
         let (owner, log) = FileLogOwner::start(
             directory.clone(),
-            LogRetention::DEFAULT,
-            LogFilter::new(Severity::Info),
+            config.privacy.log_retention_hours,
             server_id,
             Arc::clone(&correlation),
         )?;

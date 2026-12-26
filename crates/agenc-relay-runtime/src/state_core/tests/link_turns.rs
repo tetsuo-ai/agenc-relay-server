@@ -7,12 +7,10 @@ use agenc_relay_admin::StatsSelector;
 
 use super::support::{Controls, account_plan, run_fixture};
 use super::*;
-use crate::runtime_config::{
-    PreparedReload, ReloadOutcome, RuntimeConfigHandle, RuntimeConfigSnapshot,
-};
+use crate::runtime_config::{RuntimeConfigHandle, RuntimeConfigSnapshot};
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::{CommandObservation, CommandRouter, RouteOutcome, StateCoreContext};
-use crate::test_support::{SteppedClock, golden_config, golden_parts, golden_snapshot};
+use crate::test_support::{SteppedClock, golden_snapshot};
 
 const LINES: u64 = 4;
 /// More than fits between two events, so that work without turns shows.
@@ -183,7 +181,7 @@ async fn an_administrator_waits_for_one_batch_of_the_links() -> TestResult {
                 .snapshot()
                 .await
                 .map_err(|error| format!("{error:?}"))?;
-            stored.push(answer.values(StatsSelector::Storage)[8]);
+            stored.push(answer.figure(StatsSelector::Storage, "storage_commit_sequence")?);
         }
         Ok((stored, controls))
     })
@@ -193,20 +191,17 @@ async fn an_administrator_waits_for_one_batch_of_the_links() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_reload_waits_for_one_batch_of_the_links() -> TestResult {
+async fn a_reload_does_not_wait_for_a_turn() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let handle = RuntimeConfigHandle::new(golden_snapshot("AgenC", None)?);
-    let (port, _admission) = fixture.install_reload_port(handle.clone())?;
-    let parts = golden_parts("AgenC", Some("Welcome"))?;
-    let mut reload = PreparedReload::new(&handle.load(), golden_config()?, parts)?;
-    reload.attach_lease(handle.begin_reload()?);
+    let (port, _admission) = fixture.install_reload_port(handle)?;
+    let next = golden_snapshot("AgenC", Some("Welcome"))?;
     let work = Work::OfLinksInARow;
     let done = run_busy(&mut fixture, work, |mut notes, controls| async move {
-        let outcome = port.activate_signal(reload).await;
-        assert!(matches!(outcome, ReloadOutcome::Applied(_)), "{outcome:?}");
+        assert_eq!(port.apply(next).await, Ok(()));
         Ok((notes.recv().await.ok_or("no reload")?, controls))
     })
     .await?;
-    assert_eq!(done, 1);
+    assert_eq!(done, 0);
     Ok(())
 }

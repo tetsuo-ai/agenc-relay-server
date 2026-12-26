@@ -1,17 +1,15 @@
-//! Hierarchical rate buckets, prefix keys, and memory-overload classification.
+//! What the relay accepts: rates, connections of an address, and what it does while the memory or
+//! the disk is short.
 
 pub mod buckets;
 pub mod overload;
-pub mod prefix;
 mod transport;
 
 pub use buckets::{
-    AdmissionRefused, BucketDemand, BucketKey, BucketKind, BucketRate, BucketTable, LoginHashKey,
-    RateLimits, TokenBucket, domain_bucket,
+    AdmissionRefused, BucketDemand, BucketKey, BucketTable, LoginHashKey, domain_bucket,
 };
 pub use overload::{
     EvictionCandidate, OverloadClass, OverloadState, admit_backup, admit_write, has_evicted_enough,
     required_reserve, sort_for_eviction, usage_reaches,
 };
-pub use prefix::PrefixRegistry;
 pub use transport::TransportAdmission;

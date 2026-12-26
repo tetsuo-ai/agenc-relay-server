@@ -117,10 +117,15 @@ impl Connection {
                 source: SourceAddressKey::ipv4([127, 0, 0, 1]),
             },
             resources,
-            ConnectionPolicy::new(ConnectionLimits::DEFAULT, None),
+            ConnectionPolicy {
+                started: None,
+                channel_binding: None,
+                limits: ConnectionLimits::DEFAULT,
+                runtime_config: None,
+            },
             inbox,
             token.child()?,
-            AdmissionLease::new(Box::new(|| None), close_permit),
+            AdmissionLease::new(Box::new(|| {}), close_permit),
         );
         let running = tokio::spawn(async { connection.await.reason });
         let Some(StateCoreMessage::Opened {
@@ -325,7 +330,7 @@ impl Connection {
             if let StateCoreMessage::Line { message, .. } = line
                 && message.fault() == Some(MessageParseError::EndOfStream)
             {
-                let _flushed = self.sink.close_after_flush(CloseReason::TransportLoss);
+                self.sink.close_after_flush(CloseReason::TransportLoss);
             }
         }
     }

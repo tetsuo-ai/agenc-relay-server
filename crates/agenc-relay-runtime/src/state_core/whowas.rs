@@ -6,6 +6,7 @@
 
 use std::collections::LinkedList;
 
+use agenc_relay_config::{Config, NodeRole};
 use agenc_relay_domain::{
     AccountLabelValue, DomainEvent, DomainState, MutationPlan, NicknameValue, ProjectionDecision,
 };
@@ -18,6 +19,16 @@ use crate::budget::{
 const MAX_RECORDS: usize = 10_000;
 const RETENTION_MILLIS: u64 = 900_000;
 
+/// How many records a relay keeps. An edge asks its coordinator.
+pub(crate) fn records_of(config: &Config) -> usize {
+    match config.network.role {
+        NodeRole::Edge => 0,
+        NodeRole::Coordinator => usize::try_from(config.privacy.whowas_records)
+            .unwrap_or(MAX_RECORDS)
+            .min(MAX_RECORDS),
+    }
+}
+
 pub(crate) struct WhowasRecord {
     pub(crate) nickname: NicknameValue,
     pub(crate) cloak: PublicCloak,
@@ -29,29 +40,23 @@ pub(crate) struct WhowasRecord {
 
 pub(crate) struct WhowasHistory {
     records: LinkedList<WhowasRecord>,
-    limit: usize,
+    pub(super) limit: usize,
 }
 
 pub(super) struct PreparedWhowas(LinkedList<WhowasRecord>);
 
 impl WhowasHistory {
-    pub(super) const fn new() -> Self {
+    pub(super) const fn new(limit: usize) -> Self {
         Self {
             records: LinkedList::new(),
-            limit: MAX_RECORDS,
+            limit,
         }
     }
 
-    pub(super) fn configure(&mut self, config: &agenc_relay_config::Config, now: MonotonicTick) {
-        self.limit = if config.network.role == agenc_relay_config::NodeRole::Edge {
-            0
-        } else {
-            usize::try_from(config.privacy.whowas_records)
-                .unwrap_or(0)
-                .min(MAX_RECORDS)
-        };
+    pub(super) fn set_limit(&mut self, limit: usize, now: MonotonicTick) {
+        self.limit = limit;
         self.expire(now);
-        self.trim_to(self.limit);
+        self.trim_to(limit);
     }
 
     pub(super) fn next_deadline(&self) -> Option<MonotonicTick> {
@@ -385,7 +390,7 @@ mod tests {
         let owner = seed_session(context, 6, "First", None)?;
         let mut config = golden_config()?;
         config.privacy.whowas_records = 2;
-        context.whowas.configure(&config, context.now());
+        context.whowas.set_limit(records_of(&config), context.now());
         let available = context.budget.available();
         for name in ["Second", "Third", "Fourth"] {
             rename(context, owner, name)?;
@@ -398,12 +403,12 @@ mod tests {
         );
         let two_records_available = context.budget.available();
         config.privacy.whowas_records = 1;
-        context.whowas.configure(&config, context.now());
+        context.whowas.set_limit(records_of(&config), context.now());
         assert_eq!(context.whowas.records.len(), 1);
         assert!(context.budget.available() > two_records_available);
         assert_eq!(codes(&query(context, owner, "Second", 1)?), ["406", "369"]);
         config.network.role = agenc_relay_config::NodeRole::Edge;
-        context.whowas.configure(&config, context.now());
+        context.whowas.set_limit(records_of(&config), context.now());
         assert_eq!(context.budget.available(), available);
         rename(context, owner, "Fifth")?;
         assert!(context.whowas.records.is_empty());

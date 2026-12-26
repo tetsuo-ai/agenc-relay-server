@@ -203,7 +203,7 @@ impl Hub {
     ) -> TestResult {
         let ended = ProjectedEvent::SessionHidden {
             source: source(user, nickname, 1)?,
-            last_revision: Revision::new(self.state_generation)?,
+            last_revision: Revision::new(self.state_generation),
             kind,
             channels: Vec::new(),
             reason: generic_reason(kind).to_owned(),

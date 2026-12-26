@@ -28,34 +28,34 @@ pub(crate) const STORAGE_KEYS: &[&str] = &[
     "state_dir",
 ];
 
-/// The validated `[storage]` table.
+/// The table `[storage]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StorageConfig {
-    /// Dedicated mode-0700 state directory under `server.data_dir`.
+    /// The directory of the database.
     pub state_dir: PathBuf,
-    /// Exact 32-byte storage master key file.
+    /// File with the 32-byte key that encrypts the database and the backups.
     pub master_key_file: PathBuf,
-    /// Exact 32-byte rollback-guard root key file.
+    /// File with the 32-byte key that shows if the database is an old copy.
     pub rollback_guard_key_file: PathBuf,
-    /// Exact 32-byte current login-index key file.
+    /// File with the 32-byte key under which logins are stored.
     pub login_index_key_file: PathBuf,
-    /// Previous login-index key file, present only during a transition.
+    /// File with the key before it, only while that is replaced.
     pub login_index_previous_key_file: Option<PathBuf>,
-    /// Dedicated backup directory.
+    /// The directory for backups.
     pub backup_dir: PathBuf,
     /// File with the 64-byte key that signs backups.
     pub backup_signing_private_key_file: PathBuf,
-    /// Offline-authorized backup trust manifest.
+    /// The public keys that may have signed a backup.
     pub backup_trust_manifest_file: PathBuf,
-    /// Logical live-state ceiling.
+    /// Most bytes that the database may hold.
     pub database_max_bytes: u64,
-    /// Signed backup stream ceiling.
+    /// The largest backup.
     pub backup_max_bytes: u64,
-    /// Fixed free-space reserve.
+    /// So many bytes of the file system stay free.
     pub disk_reserve_bytes: u64,
-    /// Percentage free-space reserve.
+    /// So many hundredths of it stay free, if that is more.
     pub disk_reserve_percent: u8,
-    /// Soft integrity checkpoint target.
+    /// After so many changes the relay checks the whole database.
     pub integrity_checkpoint_manifests: u64,
 }
 

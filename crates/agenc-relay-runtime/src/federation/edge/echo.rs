@@ -2,9 +2,10 @@
 //!
 //! The events of a change reach the edge before the answer to the request that caused it. That
 //! answer has every line about the client itself, so the events stay silent towards a client that
-//! waits for it. Only the text of a message is missing in the answer, because no result keeps it.
-//! The client reads its echo with the event. If it has put a label on its line, the echo belongs
-//! to the answer with that label and is held until the result is there.
+//! waits for it. Their lines are held in case the link ends before the answer: then the client
+//! reads them in its place. Only the text of a message is missing in the answer, because no result
+//! keeps it. The client reads its echo with the event. If it has put a label on its line, the echo
+//! belongs to the answer with that label and is held until the result is there.
 
 use agenc_relay_client_wire::{CapabilityState, MAX_MESSAGE_TARGETS, ParsedMessage, WireMessage};
 use agenc_relay_domain::AccountLabelValue;
@@ -18,12 +19,14 @@ use crate::budget::MemoryPermit;
 use crate::connection::ConnectionGeneration;
 use crate::state_core::StateCoreContext;
 
-/// The echo of one message, held for the answer to its command.
-pub(super) struct Echo {
-    /// An event that is read again replaces the echo that it left.
+/// A line that waits for the answer to the command that it is about.
+pub(super) struct HeldLine {
+    /// An event that is read again replaces the lines that it left.
     event: EventId,
     pub(super) line: WireMessage,
     pub(super) backing: MemoryPermit,
+    /// The result has this line as well.
+    pub(super) is_repeated: bool,
 }
 
 /// Who reads the lines of an event.
@@ -60,9 +63,14 @@ pub(super) fn withhold(
     let Some((id, has_label, is_told)) = command else {
         return Ok(());
     };
+    let pending = edge.pending.get_mut(&id).ok_or(Violation::Consistency)?;
+    let event_id = header.event_id;
+    pending.held.retain(|held| held.event != event_id);
     if !matches!(event, ProjectedEvent::MessageDelivered(_)) {
         if is_told {
-            lines.clear();
+            let mut repeated = std::mem::take(lines).into_iter();
+            // Without memory for them the client misses them only if the answer does not come.
+            let _held = repeated.try_for_each(|line| hold(pending, context, event_id, line, true));
         }
         return Ok(());
     }
@@ -75,8 +83,10 @@ pub(super) fn withhold(
     let Some(echo) = lines.pop() else {
         return Ok(());
     };
-    let pending = edge.pending.get_mut(&id).ok_or(Violation::Consistency)?;
-    hold(pending, context, header.event_id, echo)
+    if pending.held.len() >= MAX_MESSAGE_TARGETS {
+        return Err(Violation::Ceiling);
+    }
+    hold(pending, context, event_id, echo, false)
 }
 
 /// Whose command, or whose own state, an event tells about.
@@ -116,19 +126,14 @@ fn hold(
     context: &StateCoreContext,
     event: EventId,
     line: WireMessage,
+    is_repeated: bool,
 ) -> Result<(), Violation> {
-    if let Some(held) = pending.echoes.iter_mut().find(|echo| echo.event == event) {
-        held.line = line;
-        return Ok(());
-    }
-    if pending.echoes.len() >= MAX_MESSAGE_TARGETS {
-        return Err(Violation::Ceiling);
-    }
-    let bytes = size_of::<Echo>().saturating_add(line.memory_bytes());
-    pending.echoes.push(Echo {
+    let bytes = size_of::<HeldLine>().saturating_add(line.memory_bytes());
+    pending.held.push(HeldLine {
         event,
         line,
         backing: context.reserve_output_backing(bytes)?,
+        is_repeated,
     });
     Ok(())
 }

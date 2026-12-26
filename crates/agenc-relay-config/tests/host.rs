@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Host control probes against fixture procfs text and the live process.
+//! Which protections are found, in texts as Linux writes them and in this process.
 
 use agenc_relay_config::{
     ConfigError, ControlState, HostControl, HostLimit, HostReader, HostSource, SystemHostReader,
@@ -55,7 +55,7 @@ const LAX_MOUNTS: &str = "22 1 8:1 / / rw,relatime - ext4 /dev/sda1 rw\n\
 24 22 8:2 / /tmp rw,relatime - ext4 /dev/sda2 rw\n";
 
 #[test]
-fn hardened_fixture_reports_every_observable_control_present() {
+fn every_protection_of_the_service_is_found() {
     let fixture = Fixture {
         status: Some(HARDENED_STATUS.to_owned()),
         mounts: Some(HARDENED_MOUNTS.to_owned()),
@@ -81,7 +81,7 @@ fn hardened_fixture_reports_every_observable_control_present() {
 }
 
 #[test]
-fn lax_fixture_reports_every_observable_control_absent() {
+fn every_missing_protection_is_found() {
     let fixture = Fixture {
         status: Some(LAX_STATUS.to_owned()),
         mounts: Some(LAX_MOUNTS.to_owned()),
@@ -120,7 +120,7 @@ fn lax() -> Fixture {
 }
 
 #[test]
-fn unreadable_sources_are_unknown_never_present() {
+fn what_cannot_be_read_is_unknown() {
     let fixture = Fixture {
         status: None,
         mounts: None,
@@ -163,7 +163,7 @@ fn unreadable_sources_are_unknown_never_present() {
 }
 
 #[test]
-fn live_probe_and_hardening_run_without_claiming_more_than_observed() {
+fn this_process_gets_the_protections_that_it_says_it_has() {
     let outcome = apply_process_hardening(NEEDED);
     let report = probe_host_controls(&SystemHostReader, NEEDED);
     assert_eq!(report.iter().count(), 12);

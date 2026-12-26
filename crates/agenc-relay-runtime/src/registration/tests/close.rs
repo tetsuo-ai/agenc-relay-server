@@ -3,6 +3,7 @@
 
 use agenc_relay_storage::{FilesystemCause, StorageError};
 
+use super::lost_sessions::store_session;
 use super::support::{Harness, Node, Role, TestResult, saw};
 use super::*;
 use crate::state_core::fanout::FanoutRequest;
@@ -18,7 +19,7 @@ async fn an_idle_node_still_ends_a_session_that_had_to_wait() -> TestResult {
     let account = agenc_relay_domain::AccountState::new(
         agenc_relay_testkit::account_id(51),
         [51; 32],
-        agenc_relay_testkit::generation(1)?,
+        agenc_relay_types::Generation::new(1),
         context.domain().revision(),
     );
     let other = context.domain().plan_account_created(account)?;
@@ -27,8 +28,8 @@ async fn an_idle_node_still_ends_a_session_that_had_to_wait() -> TestResult {
     staged.map_err(|error| format!("{error:?}"))?;
 
     harness.close(1)?;
-    assert_eq!(harness.router.pending_closures.len(), 1);
-    assert!(harness.router.reload_ready(), "no reload waits for it");
+    assert!(!harness.router.ended.is_empty());
+    assert!(harness.router.is_settled(), "the stop ends it itself");
 
     // The router does not hear that storage is free again.
     harness.fixture.commit_staged_batch().await?;
@@ -44,8 +45,7 @@ async fn an_idle_node_still_ends_a_session_that_had_to_wait() -> TestResult {
     let context = harness.fixture.context_mut()?;
     assert!(context.domain().session(user).is_none());
     assert!(context.domain().resolve_nickname(&nickname).is_none());
-    assert!(harness.router.pending_closures.is_empty());
-    assert!(harness.router.reload_ready());
+    assert!(harness.router.is_settled());
     Ok(())
 }
 
@@ -66,8 +66,124 @@ async fn a_client_that_leaves_while_its_session_is_stored_loses_it_again() -> Te
     harness.settle().await?;
     let context = harness.fixture.context_mut()?;
     assert!(context.domain().session(user).is_none());
-    assert!(harness.router.pending_closures.is_empty());
-    assert!(harness.router.reload_ready());
+    assert!(harness.router.is_settled());
+    Ok(())
+}
+
+/// Storage is busy with the end of the first one while the others go.
+#[tokio::test]
+async fn clients_that_go_at_the_same_time_share_a_batch() -> TestResult {
+    let farewells = [
+        ("silent", None, "connection closed"),
+        ("polite", Some("QUIT :Gone fishing"), "Gone fishing"),
+        ("brief", Some("QUIT"), "Client Quit"),
+        ("rude", Some("QUIT :\u{7}\u{7}"), "connection closed"),
+        ("broken", None, "connection closed"),
+    ];
+    let mut node = Node::new()?;
+    let stays = node.register(1, "stays").await?;
+    for (number, (nickname, _, _)) in (2..).zip(farewells) {
+        node.register(number, nickname).await?;
+    }
+    for number in 1..=6 {
+        node.line(number, "JOIN #room")?;
+        node.settle().await?;
+    }
+    let before = stays.lines().len();
+    for (number, (_, goodbye, _)) in (2..).zip(farewells) {
+        goodbye.map_or(Ok(()), |line| node.line(number, line))?;
+    }
+    for number in 2..=6 {
+        node.close(number)?;
+    }
+    for left in [5, 1] {
+        node.settle().await?;
+        assert_eq!(node.context()?.domain().session_user_ids().count(), left);
+    }
+    assert!(!node.context()?.is_storing());
+    let read = stays.lines().split_off(before);
+    let last_words = read.iter().filter_map(|line| {
+        let (mask, words) = line.split_once(" QUIT :")?;
+        let (nickname, _) = mask.strip_prefix(':')?.split_once('!')?;
+        Some((nickname, words))
+    });
+    let expected = farewells.map(|(nickname, _, words)| (nickname, words));
+    assert_eq!(last_words.collect::<BTreeMap<_, _>>(), expected.into());
+    assert_eq!(read.len(), expected.len(), "{read:?}");
+    Ok(())
+}
+
+/// The others hear different things of them.
+#[tokio::test]
+async fn clients_that_leave_share_no_batch_with_those_that_an_operator_removes() -> TestResult {
+    let mut harness = Harness::new(Role::Coordinator)?;
+    let stays = harness.register(1, "stays").await?;
+    let _leaver = harness.register(2, "leaver").await?;
+    for number in [1, 2] {
+        harness.line(number, "JOIN #room")?;
+        harness.settle().await?;
+    }
+    let edge = ServerId::from_bytes([90; 16]);
+    let first = store_session(&mut harness, edge, 3).await?;
+    let second = store_session(&mut harness, edge, 4).await?;
+    for user in [first, second] {
+        let context = harness.fixture.context_mut()?;
+        assert!(harness.router.remove_user_of_edge(context, user));
+    }
+    harness.line(2, "QUIT :Gone fishing")?;
+    harness.close(2)?;
+    for left in [3, 2, 1] {
+        harness.settle().await?;
+        let context = harness.fixture.context_mut()?;
+        assert_eq!(context.domain().session_user_ids().count(), left);
+    }
+    assert!(saw(&stays, " QUIT :Gone fishing"), "{:?}", stays.lines());
+    Ok(())
+}
+
+/// Its account may be deleted at that moment, for example.
+#[tokio::test]
+async fn a_session_that_ends_while_its_end_waits_is_not_ended_twice() -> TestResult {
+    let mut harness = Harness::new(Role::Plain)?;
+    let mut users = Vec::new();
+    for number in 1..=3 {
+        let _sink = harness.register(number, &format!("guest{number}")).await?;
+        users.push(harness.state(number)?.bound.ok_or("no session")?.user_id);
+    }
+    let context = harness.fixture.context_mut()?;
+    let end = context.domain().plan_session_disconnected(users[1])?;
+    let staged = context.stage_durable(end, FanoutRequest::empty(), None);
+    staged.map_err(|error| format!("{error:?}"))?;
+    for number in 1..=3 {
+        harness.close(number)?;
+    }
+    for left in [2, 0] {
+        harness.settle().await?;
+        let context = harness.fixture.context_mut()?;
+        assert_eq!(context.domain().session_user_ids().count(), left);
+    }
+    assert!(!harness.fixture.context_mut()?.is_storing());
+    Ok(())
+}
+
+/// Thousands of clients may be connected, and the time of a stop is short.
+#[tokio::test]
+async fn sessions_end_together_when_the_relay_stops() -> TestResult {
+    let mut harness = Harness::new(Role::Plain)?;
+    for number in 1..=4 {
+        let _sink = harness.register(number, &format!("guest{number}")).await?;
+    }
+    harness.fixture.context_mut()?.quiesce_for_test();
+    for number in 1..=4 {
+        harness.close(number)?;
+    }
+    // The first one did not have to wait.
+    for left in [3, 0] {
+        harness.settle().await?;
+        let context = harness.fixture.context_mut()?;
+        assert_eq!(context.domain().session_user_ids().count(), left);
+    }
+    assert!(!harness.fixture.context_mut()?.is_storing());
     Ok(())
 }
 

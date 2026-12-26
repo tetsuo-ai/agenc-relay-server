@@ -26,7 +26,7 @@ use agenc_relay_types::{
 /// tables whose live bodies remain opaque to storage.
 pub(crate) fn live_body(table: TableId, seed: u8) -> Result<Vec<u8>, StorageError> {
     match table {
-        TableId::Account => AccountRecordBody::encode(&minimal_account(seed)?),
+        TableId::Account => AccountRecordBody::encode(&minimal_account(seed)),
         TableId::Session => SessionRecordBody::encode(&minimal_session(seed)?),
         TableId::Channel => ChannelRecordBody::encode(&minimal_channel(seed)?),
         _ => Ok(Vec::new()),
@@ -45,7 +45,7 @@ fn minimal_session(seed: u8) -> Result<DurableSession, StorageError> {
         home_server_id: ServerId::from_bytes([seed.wrapping_add(2); 16]),
         account_id: Some(account_id(seed)),
         device: None,
-        account_session_generation: quantity(Generation::new(1))?,
+        account_session_generation: Generation::new(1),
         nickname: NicknameValue::parse("fixture").map_err(|_| StorageError::InvalidEncoding)?,
         display_name: DisplayNameValue::prepare("Fixture")
             .map_err(|_| StorageError::InvalidEncoding)?,
@@ -54,7 +54,7 @@ fn minimal_session(seed: u8) -> Result<DurableSession, StorageError> {
         away: None,
         joined_channels: Vec::new(),
         created_at_utc: UtcSecond::from_unix_seconds(1),
-        revision: quantity(Revision::new(1))?,
+        revision: Revision::new(1),
     })
 }
 
@@ -67,12 +67,8 @@ fn account_id(seed: u8) -> AccountId {
     AccountRandomId::from_bytes([seed; 16]).to_account_id()
 }
 
-fn quantity<T>(value: Result<T, agenc_relay_types::ValidationError>) -> Result<T, StorageError> {
-    value.map_err(|_| StorageError::InvalidEncoding)
-}
-
-fn minimal_account(seed: u8) -> Result<DurableAccount, StorageError> {
-    Ok(DurableAccount {
+fn minimal_account(seed: u8) -> DurableAccount {
+    DurableAccount {
         account_id: account_id(seed),
         root: [seed.wrapping_add(1); 32],
         roster_number: 0,
@@ -83,10 +79,10 @@ fn minimal_account(seed: u8) -> Result<DurableAccount, StorageError> {
         direct_messages: DirectMessagePolicy::Allow,
         contacts: Vec::new(),
         reserved_nicknames: Vec::new(),
-        session_generation: quantity(Generation::new(1))?,
-        revision: quantity(Revision::new(1))?,
+        session_generation: Generation::new(1),
+        revision: Revision::new(1),
         admin_suspension_expires_at: None,
-    })
+    }
 }
 
 fn minimal_channel(seed: u8) -> Result<DurableChannel, StorageError> {
@@ -97,7 +93,7 @@ fn minimal_channel(seed: u8) -> Result<DurableChannel, StorageError> {
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(account_id(seed)),
         created_at: UtcSecond::from_unix_seconds(1),
-        revision: quantity(Revision::new(1))?,
+        revision: Revision::new(1),
         modes: ChannelModes::default(),
         key_verifier: None,
         member_limit: None,
@@ -292,8 +288,8 @@ fn full_account() -> Result<DurableAccount, Box<dyn Error>> {
         direct_messages: DirectMessagePolicy::Contacts,
         contacts,
         reserved_nicknames: vec![NicknameValue::parse("Alice")?, NicknameValue::parse("bob")?],
-        session_generation: Generation::new(7)?,
-        revision: Revision::new(42)?,
+        session_generation: Generation::new(7),
+        revision: Revision::new(42),
         admin_suspension_expires_at: Some(UtcSecond::from_unix_seconds(1_700_000_100)),
     })
 }
@@ -314,7 +310,7 @@ fn full_channel() -> Result<DurableChannel, Box<dyn Error>> {
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(account_id(1)),
         created_at: UtcSecond::from_unix_seconds(1_700_000_000),
-        revision: Revision::new(99)?,
+        revision: Revision::new(99),
         modes: ChannelModes {
             invite_only: true,
             moderated: true,
@@ -348,7 +344,7 @@ fn complete_channel() -> Result<DurableChannel, Box<dyn Error>> {
             account_id: Some(account_id(1)),
             session_role: Role::Member,
             effective_role: Role::Owner,
-            membership_revision: Revision::new(80)?,
+            membership_revision: Revision::new(80),
             joined_at: UtcSecond::from_unix_seconds(1_700_000_010),
         },
         DurableMembership {
@@ -356,7 +352,7 @@ fn complete_channel() -> Result<DurableChannel, Box<dyn Error>> {
             account_id: Some(account_id(2)),
             session_role: Role::Member,
             effective_role: Role::Voice,
-            membership_revision: Revision::new(90)?,
+            membership_revision: Revision::new(90),
             joined_at: UtcSecond::from_unix_seconds(1_700_000_020),
         },
     ];
@@ -364,7 +360,7 @@ fn complete_channel() -> Result<DurableChannel, Box<dyn Error>> {
         invite_id: InviteId::from_bytes([30; 16]),
         target: Principal::Account(account_id(2)),
         inviter: UserId::from_bytes([20; 16]),
-        creation_revision: Revision::new(99)?,
+        creation_revision: Revision::new(99),
         expires_at_utc: UtcSecond::from_unix_seconds(1_700_000_600),
     }];
     Ok(channel)
@@ -377,7 +373,7 @@ fn full_session() -> Result<DurableSession, Box<dyn Error>> {
         home_server_id: ServerId::from_bytes([42; 16]),
         account_id: Some(account_id(1)),
         device: Some(DeviceId::from_bytes([43; 16])),
-        account_session_generation: Generation::new(7)?,
+        account_session_generation: Generation::new(7),
         nickname: NicknameValue::parse("Alice")?,
         display_name: DisplayNameValue::prepare("Alice Example")?,
         public_cloak: PublicCloak::parse("abcdefghij", "abcdefghijklmnop")?,
@@ -387,14 +383,14 @@ fn full_session() -> Result<DurableSession, Box<dyn Error>> {
             ChannelInstanceId::from_bytes([4; 16]),
         ],
         created_at_utc: UtcSecond::from_unix_seconds(1_700_000_000),
-        revision: Revision::new(99)?,
+        revision: Revision::new(99),
     })
 }
 
 /// A full database has no room for a larger row, but its accounts can be suspended.
 #[test]
 fn an_account_takes_the_same_space_with_and_without_a_suspension() -> Result<(), Box<dyn Error>> {
-    let mut account = minimal_account(7)?;
+    let mut account = minimal_account(7);
     let mut free = AccountRecordBody::encode(&account)?;
     account.admin_suspension_expires_at = Some(UtcSecond::from_unix_seconds(20));
     assert_eq!(AccountRecordBody::encode(&account)?.len(), free.len());
@@ -405,7 +401,7 @@ fn an_account_takes_the_same_space_with_and_without_a_suspension() -> Result<(),
 
 #[test]
 fn minimal_bodies_match_their_golden_vectors() -> Result<(), Box<dyn Error>> {
-    let account = AccountRecordBody::encode(&minimal_account(7)?)?;
+    let account = AccountRecordBody::encode(&minimal_account(7))?;
     let mut expected = vec![0, 1];
     expected.extend_from_slice(&[7; 16]);
     expected.extend_from_slice(&[8; 32]);
@@ -662,7 +658,7 @@ fn decoders_reject_each_closed_enum_ordering_and_ceiling_violation() -> Result<(
         Err(StorageError::LimitExceeded)
     );
     let mut zero_revision = full_session()?;
-    zero_revision.revision = Revision::new(0)?;
+    zero_revision.revision = Revision::new(0);
     assert_eq!(
         SessionRecordBody::encode(&zero_revision),
         Err(StorageError::LimitExceeded)
@@ -684,7 +680,7 @@ fn decoders_reject_each_closed_enum_ordering_and_ceiling_violation() -> Result<(
         account_id: None,
         session_role: Role::Owner,
         effective_role: Role::Owner,
-        membership_revision: Revision::new(1)?,
+        membership_revision: Revision::new(1),
         joined_at: UtcSecond::from_unix_seconds(1),
     });
     assert!(ChannelRecordBody::encode(&ephemeral).is_ok());
@@ -809,7 +805,7 @@ fn a_persisted_session_rebuilds_only_from_a_consistent_record() -> Result<(), Bo
         "a guest with an account generation"
     );
     let mut account_without_generation = full_session()?;
-    account_without_generation.account_session_generation = Generation::new(0)?;
+    account_without_generation.account_session_generation = Generation::new(0);
     assert_eq!(
         account_without_generation.into_state().err(),
         Some(DomainError::InvalidArgument),
@@ -817,7 +813,7 @@ fn a_persisted_session_rebuilds_only_from_a_consistent_record() -> Result<(), Bo
     );
     let mut guest_with_device = full_session()?;
     guest_with_device.account_id = None;
-    guest_with_device.account_session_generation = Generation::new(0)?;
+    guest_with_device.account_session_generation = Generation::new(0);
     assert_eq!(
         guest_with_device.into_state().err(),
         Some(DomainError::InvalidArgument),
@@ -831,7 +827,7 @@ fn a_channel_record_needs_live_membership_and_invite_revisions() -> Result<(), B
     assert!(ChannelRecordBody::encode(&complete_channel()?).is_ok());
     let mut unborn_membership = complete_channel()?;
     if let Some(membership) = unborn_membership.memberships.first_mut() {
-        membership.membership_revision = Revision::new(0)?;
+        membership.membership_revision = Revision::new(0);
     }
     assert_eq!(
         ChannelRecordBody::encode(&unborn_membership),
@@ -840,7 +836,7 @@ fn a_channel_record_needs_live_membership_and_invite_revisions() -> Result<(), B
     );
     let mut unborn_invite = complete_channel()?;
     if let Some(invite) = unborn_invite.invites.first_mut() {
-        invite.creation_revision = Revision::new(0)?;
+        invite.creation_revision = Revision::new(0);
     }
     assert_eq!(
         ChannelRecordBody::encode(&unborn_invite),

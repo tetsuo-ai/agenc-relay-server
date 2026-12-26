@@ -1,47 +1,10 @@
-//! How nonces are reserved in blocks and what that costs.
+//! How nonces are reserved in blocks.
 #![forbid(unsafe_code)]
 
 use super::*;
 
-/// Counts how often the fault sites of all disk syncs are passed while `work` runs.
-fn disk_syncs(
-    work: impl Fn(&mut StorageEngine) -> Result<(), StorageError>,
-) -> Result<u64, StorageError> {
-    let mut syncs = 0;
-    for site in [
-        StorageFaultSite::DatabaseSync,
-        StorageFaultSite::GuardFileSync,
-        StorageFaultSite::GuardDirectorySync,
-    ] {
-        let boundary = StorageFaultBoundary::Before;
-        let faults = StorageFaultInjector::new(StorageFaultCase { site, boundary }, u64::MAX)?;
-        let mut fixture = EngineFixture::create_with_faults(faults.clone())?;
-        let engine = fixture.engine_mut()?;
-        commit_advancing(engine, 1)?;
-        let before = faults.observed()?;
-        work(engine)?;
-        syncs += faults.observed()? - before;
-    }
-    Ok(syncs)
-}
-
 fn use_up_block(engine: &mut StorageEngine, left: u64) {
     engine.nonces_drawn = engine.reservation.tbs().nonces_reserved - left;
-}
-
-#[test]
-fn a_small_batch_needs_five_disk_syncs_and_a_new_block_four_more() -> Result<(), StorageError> {
-    // Two syncs of its transaction, two of the guard and one of the deferred cleanup.
-    let commit = |engine: &mut StorageEngine| commit_advancing(engine, 2).map(|_| ());
-    assert_eq!(disk_syncs(commit)?, 5);
-    assert_eq!(
-        disk_syncs(|engine| {
-            use_up_block(engine, 0);
-            commit(engine)
-        })?,
-        9
-    );
-    Ok(())
 }
 
 #[test]
@@ -83,7 +46,7 @@ fn batches_draw_from_one_block_until_it_is_used_up() -> Result<(), StorageError>
 
     // Whatever one operation needs is reserved at once.
     let needed = created + 5 * NONCE_BLOCK + 7;
-    let mut allowance = engine.operation_allowance(2)?;
+    let mut allowance = engine.operation_allowance()?;
     engine
         .reserve_nonces(needed, &mut allowance)
         .map_err(|_| StorageError::Unavailable)?;
@@ -97,7 +60,7 @@ fn batches_draw_from_one_block_until_it_is_used_up() -> Result<(), StorageError>
 fn the_last_nonces_are_used_and_then_every_write_is_refused() -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let engine = fixture.engine_mut()?;
-    let mut allowance = engine.operation_allowance(2)?;
+    let mut allowance = engine.operation_allowance()?;
     engine
         .reserve_nonces(MAX_NONCE_DRAWS - 3, &mut allowance)
         .map_err(|_| StorageError::Unavailable)?;

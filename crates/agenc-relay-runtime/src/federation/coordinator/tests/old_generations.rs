@@ -1,11 +1,14 @@
 //! A snapshot begins a new projection generation for an edge. The rows of the one before it go.
 #![forbid(unsafe_code)]
 
+use agenc_relay_domain::federation::EdgeStanding;
+
 use super::declared_together::linked;
-use super::lost_snapshots::{ask_for, go_on};
+use super::lost_snapshots::{ask_for, go_on, say_ready, session};
 use super::retention::visit;
 use super::stepped_relay::SteppedRelay;
 use super::*;
+use crate::state_core::fanout::FanoutRequest;
 
 /// The edge comes back, does not know any more how far it had come, and gets a snapshot. The
 /// clients that it had are gone.
@@ -75,7 +78,7 @@ async fn an_edge_that_is_being_ended_gets_no_new_rows() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_start_deletes_the_rows_of_generations_that_the_last_run_has_left() -> TestResult {
+async fn a_start_forgets_the_generations_that_the_last_run_has_left() -> TestResult {
     let (mut relay, mut edge) = SteppedRelay::start()?;
     linked(&mut relay, &mut edge).await?;
     Box::pin(visit(&mut relay, &mut edge, 60)).await?;
@@ -92,11 +95,58 @@ async fn a_start_deletes_the_rows_of_generations_that_the_last_run_has_left() ->
     assert_eq!(generations(&relay)?, [1, 8]);
 
     relay.restart()?;
+    let projector = relay.core.context_mut()?.federation().ok_or("projector")?;
+    let has_entries = |standing: &EdgeStanding| standing.entry_count() > 0;
+    assert!(
+        !projector
+            .index()
+            .edge(edge.server_id)
+            .is_some_and(has_entries)
+    );
     relay.settle().await?;
     assert_eq!(generations(&relay)?, [8]);
     // The edge has not got that snapshot, and gets another one.
     edge.projection_generation = 7;
     relay.serve(start_over(&mut edge)).await?;
     assert_eq!(generations(&relay)?, [9]);
+    Ok(())
+}
+
+/// The storage refuses a snapshot. Something happens, and the coordinator is started again before
+/// it makes another one.
+#[tokio::test]
+async fn an_edge_gets_no_events_from_before_its_snapshot() -> TestResult {
+    let (mut relay, mut edge) = SteppedRelay::start()?;
+    linked(&mut relay, &mut edge).await?;
+    edge.close().await?;
+    edge.establish().await?;
+    edge.frame(FederationFrame::Resume {
+        coordinator_server_id: COORDINATOR,
+        projection_generation: 1,
+        cursor: agenc_relay_federation_wire::DeliveryCursor::At {
+            delivery_sequence: 9,
+            event_id: EventId::from_bytes([0; 16]),
+        },
+    })
+    .await?;
+    relay.take_in()?;
+    relay.refuse_batch()?;
+    edge.expect_closed().await?;
+    let context = relay.core.context_mut()?;
+    let plan = session(context, edge.server_id, 1)?;
+    let staged = context.stage_durable(plan, FanoutRequest::empty(), None);
+    assert!(staged.is_ok());
+    relay.store().await?;
+    relay.restart()?;
+
+    let snapshot = relay.serve(ask_for(&mut edge)).await?;
+    say_ready(&edge, snapshot).await?;
+    let active = relay.serve(edge.next_frame()).await?;
+    assert!(matches!(active, FederationFrame::SnapshotActive { .. }));
+    relay.restart()?;
+    relay.settle().await?;
+    let state = relay.coordinator.peers.get(&edge.server_id).ok_or("peer")?;
+    assert_eq!(state.projection_generation, snapshot.projection_generation);
+    assert!(state.outbox.unacked.is_empty());
     Ok(())
 }

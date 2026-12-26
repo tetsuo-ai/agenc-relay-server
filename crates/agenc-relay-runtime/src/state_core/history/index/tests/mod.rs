@@ -165,7 +165,7 @@ fn coordinator_requires_live_history_controls_while_edges_keep_only_projection()
     use agenc_relay_domain::{
         ChannelModes, DurableChannel, PersistencePolicy, Principal, Role, Visibility,
     };
-    let mut domain = DomainState::new()?;
+    let mut domain = DomainState::new();
     let (owner, _) = agenc_relay_testkit::create_account(&mut domain, 1, 1)?;
     let channel_id = ChannelInstanceId::from_bytes([1; 16]);
     let channel = DurableChannel {

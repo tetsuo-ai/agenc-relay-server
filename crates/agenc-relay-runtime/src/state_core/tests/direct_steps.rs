@@ -2,10 +2,19 @@
 //! close notices the session table never admitted.
 #![forbid(unsafe_code)]
 
+use std::fs;
+
 use agenc_relay_client_wire::CapabilityState;
+use agenc_relay_config::RateKey;
+use agenc_relay_types::{ServerId, WallClock as _};
 
 use super::support::{account_plan, observe};
 use super::*;
+use crate::clock::{SystemMonotonicClock, SystemWallClock};
+use crate::observe::adapter::RuntimeObserver;
+use crate::observe::events::CorrelationSource;
+use crate::observe::log::{FileLogOwner, SECONDS_PER_HOUR};
+use crate::observe::metrics::Metrics;
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::inbox::{CloseReason, PhysicalCloseNotice};
 use crate::state_core::{
@@ -121,8 +130,6 @@ fn a_connection_that_has_given_up_waiting_is_not_kept() -> TestResult {
     });
     assert!(exit.is_none());
     assert!(state.context.sessions.is_empty());
-    let forgotten = state.context.prefixes.next_erasure_deadline();
-    assert!(forgotten.is_some(), "nobody is left behind the address");
     Ok(())
 }
 
@@ -212,12 +219,13 @@ fn a_close_notice_releases_its_connection_exactly_once() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn a_batch_goes_to_storage_once() -> TestResult {
+#[tokio::test]
+async fn a_batch_goes_to_storage_once() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![9; 4_096])?;
-    let state = fixture.state_mut()?;
+    let mut parts = fixture.take_run_parts()?;
+    let state = &mut parts.state;
     assert!(state.step_batch().is_none());
-    assert_eq!(state.context.bridge.in_flight(), 0, "nothing is staged");
+    assert_eq!(state.context.bridge.jobs(), 0, "nothing is staged");
     let plan = account_plan(&state.context, 7)?;
     let staged = state
         .context
@@ -225,10 +233,15 @@ fn a_batch_goes_to_storage_once() -> TestResult {
     staged.map_err(|refused| format!("{refused:?}"))?;
     for _ in 0..2 {
         assert!(state.step_batch().is_none());
-        assert_eq!(state.context.bridge.in_flight(), 1);
         assert!(state.context.is_storing());
         assert!(!state.has_batch_to_submit());
     }
+    assert!(parts.storage.recv().await.is_some());
+    drop(parts.state);
+    assert!(
+        parts.storage.recv().await.is_none(),
+        "it has been there twice"
+    );
     Ok(())
 }
 
@@ -275,5 +288,73 @@ async fn a_clock_that_goes_wrong_is_noticed_when_the_clocks_are_compared() -> Te
     let log = observed.log().await;
     let told = log.iter().filter(|line| line.contains("clock_distrusted"));
     assert_eq!(told.count(), 1, "{log:?}");
+    Ok(())
+}
+
+/// A quiet relay may write no line for days.
+#[tokio::test]
+async fn old_log_files_go_also_if_nothing_happens() -> TestResult {
+    let directory = crate::test_support::TestDirectory::create()?;
+    let hour = SystemWallClock.utc_now()?.get() / SECONDS_PER_HOUR;
+    let [old, young] = [26, 22].map(|age| directory.0.join(format!("arcd-{}.log", hour - age)));
+    for file in [&old, &young] {
+        fs::write(file, "")?;
+    }
+    let (server_id, correlation) = (ServerId::from_bytes([9; 16]), CorrelationSource::new(1));
+    let correlation = Arc::new(correlation);
+    let (owner, log) =
+        FileLogOwner::start(directory.0.clone(), 24, server_id, Arc::clone(&correlation))?;
+    let (clock, metrics) = (SystemMonotonicClock::start(), Arc::new(Metrics::new()));
+    let observer = RuntimeObserver::new(server_id, clock, correlation, log, metrics);
+    let mut fixture = StateCoreFixture::new(Vec::new())?;
+    let state = fixture.state_mut()?;
+    state.install_observer(Arc::new(observer));
+
+    state.step_maintenance(MaintenanceEvent::Minute);
+    owner.control().flush().await?;
+    assert!(!old.exists());
+    assert!(young.exists());
+    assert_eq!(
+        fs::read_dir(&directory.0)?.count(),
+        1,
+        "nothing was written"
+    );
+    Ok(())
+}
+
+/// A network cannot get round a slow rate by staying away for a while.
+#[test]
+fn a_rate_goes_on_after_the_last_connection_of_a_network() -> TestResult {
+    let mut fixture = StateCoreFixture::new(Vec::new())?;
+    let clock = SteppedClock::start();
+    fixture.context_mut()?.use_clock_for_test(&clock)?;
+    let state = fixture.state_mut()?;
+    let (_sink, _outcome) = open(state, 1, true)?;
+    let connection = state
+        .context
+        .sessions
+        .connection(ConnectionGeneration::new(1));
+    let network = connection.ok_or("no connection")?.source_bucket();
+    let kind = RateKey::AccountCreation;
+    while state.context.charge(kind, network) {}
+    assert!(state.step_physical_close(close_notice(1)?).is_none());
+    for _ in 0..11 {
+        clock.step(60);
+        state.step_maintenance(MaintenanceEvent::Minute);
+    }
+    assert!(
+        !state.context.charge(kind, network),
+        "the next one comes after 12 minutes"
+    );
+    clock.step(60);
+    assert!(state.context.charge(kind, network));
+
+    // Five times 12 minutes later the bucket is full.
+    for minutes in [59, 1] {
+        assert_eq!(state.context.buckets.len(), 1);
+        clock.step(60 * minutes);
+        state.step_maintenance(MaintenanceEvent::Minute);
+    }
+    assert_eq!(state.context.buckets.len(), 0, "nothing is known about it");
     Ok(())
 }

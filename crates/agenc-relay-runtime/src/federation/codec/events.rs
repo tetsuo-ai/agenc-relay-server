@@ -33,12 +33,8 @@ fn revision_value(revision: Option<Revision>) -> WireValue {
 }
 
 fn optional_revision(object: &SchemaObject, name: &str) -> Result<Option<Revision>, CodecError> {
-    match unsigned(object, name)? {
-        0 => Ok(None),
-        value => Revision::new(value)
-            .map(Some)
-            .map_err(|_| CodecError::IntegerOutOfRange),
-    }
+    let value = unsigned(object, name)?;
+    Ok((value != 0).then_some(Revision::new(value)))
 }
 
 fn arm(kind: FederationEventKind, fields: Vec<WireValue>) -> Result<SchemaObject, CodecError> {

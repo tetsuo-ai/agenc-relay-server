@@ -50,7 +50,6 @@ fn framed(bytes: &[u8]) -> Result<String, Box<dyn Error>> {
     let mut framer = ServerStreamFramer::new()?;
     let mut lines = Vec::new();
     framer.feed(bytes, |line| lines.push(line.as_str().to_owned()))?;
-    framer.finish()?;
     match lines.as_slice() {
         [line] => Ok(line.clone()),
         _ => Err(format!("{} lines framed", lines.len()).into()),
@@ -119,7 +118,7 @@ fn capabilities() -> Result<CapabilityState, Box<dyn Error>> {
             .collect::<Result<Vec<_>, _>>()?,
     )?;
     let mut state = CapabilityState::default();
-    let CapRequestReply::Ack(_) = state.request(&names.join(" "), &profile)? else {
+    let CapRequestReply::Ack(_) = state.request(&names.join(" "), &profile) else {
         return Err("capabilities refused".into());
     };
     Ok(state)

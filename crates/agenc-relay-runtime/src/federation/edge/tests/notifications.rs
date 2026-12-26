@@ -25,7 +25,7 @@ fn session(edge: &EdgeFederation, n: u8) -> TestResult<SessionRecord> {
         session_id: SessionId::from_bytes([n; 16]),
         user_id: user(n),
         home_server_id: edge.config.server_id,
-        session_revision: Revision::new(1)?,
+        session_revision: Revision::new(1),
         account: None,
         nickname: NicknameValue::parse(&format!("user{n}"))?,
         display_name: DisplayNameValue::prepare("User")?,
@@ -79,7 +79,7 @@ fn an_invitation_is_told_to_the_operators_who_asked() -> TestResult {
     let mut records = vec![ProjectionRecord::ChannelDetail(ChannelDetailRecord {
         channel_id: ROOM,
         name: ChannelNameValue::parse("#room")?,
-        channel_revision: Revision::new(2)?,
+        channel_revision: Revision::new(2),
         visibility: Visibility::Listed,
         persistence: PersistencePolicy::Ephemeral,
         simple_mode_bits: 4,
@@ -98,7 +98,7 @@ fn an_invitation_is_told_to_the_operators_who_asked() -> TestResult {
             channel_id: ROOM,
             user_id: user(n),
             role,
-            membership_revision: Revision::new(2)?,
+            membership_revision: Revision::new(2),
             joined_at: UtcSecond::from_unix_seconds(1),
         }));
     }
@@ -108,13 +108,13 @@ fn an_invitation_is_told_to_the_operators_who_asked() -> TestResult {
     let event = ProjectedEvent::Invited {
         channel_id: ROOM,
         invite_id,
-        resulting_revision: Revision::new(3)?,
+        resulting_revision: Revision::new(3),
         local_projection: Some(InviteRecord {
             channel_id: ROOM,
             invite_id,
             target: Principal::Guest(user(5)),
             inviter_user_id: user(1),
-            creation_revision: Revision::new(3)?,
+            creation_revision: Revision::new(3),
             expires_at: UtcSecond::from_unix_seconds(600),
         }),
         inviter: ActorView(Some(session(&edge, 1)?.source_view())),

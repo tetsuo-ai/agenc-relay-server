@@ -1,4 +1,4 @@
-//! Privacy-bounded observability.
+//! What operators see of a relay from the outside: its log and its figures.
 
 pub mod adapter;
 pub mod events;

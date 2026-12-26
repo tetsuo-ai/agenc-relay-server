@@ -1,10 +1,10 @@
-//! Replay metadata reads retain exclusive history ownership until body delivery.
+//! An edge repeats a request for a page of history while the coordinator still reads the page that
+//! the first one gets.
 #![forbid(unsafe_code)]
 
 use super::*;
 use agenc_relay_domain::federation::{
-    EdgeLink, EdgePhase, OperationKey, OriginEntry, OriginKey, OriginPrincipal, OriginStatus,
-    RetainedRequest,
+    EdgeLink, EdgePhase, OperationKey, OriginEntry, OriginKey, OriginStatus, RetainedRequest,
 };
 
 fn retain_request(coordinator: &mut FederationCoordinator, header: RequestHeader, bytes: &[u8]) {
@@ -27,7 +27,7 @@ fn retain_request(coordinator: &mut FederationCoordinator, header: RequestHeader
             generation: replay.origin_generation,
             next_sequence: replay.operation_sequence.saturating_add(1),
             object_id: [1; 32],
-            principal: OriginPrincipal::UNREGISTERED,
+            session: None,
             status: OriginStatus::Live,
             deleted_after: None,
         },
@@ -46,7 +46,7 @@ fn retain_request(coordinator: &mut FederationCoordinator, header: RequestHeader
 }
 
 #[tokio::test]
-async fn history_duplicate_waits_while_the_original_metadata_read_is_pending() -> TestResult {
+async fn a_repeated_request_waits_until_the_one_before_it_is_answered() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let (inbox, mut receiver) = mpsc::channel(8);
     let mut edge = Edge::new(inbox, 41);
@@ -105,7 +105,7 @@ async fn history_duplicate_waits_while_the_original_metadata_read_is_pending() -
 }
 
 #[tokio::test]
-async fn concurrent_history_retries_each_receive_the_original_page() -> TestResult {
+async fn every_repeated_request_gets_the_same_page() -> TestResult {
     run_history(|inbox| async move {
         let mut edge = Edge::new(inbox, 41);
         let mut origin = Origin::new(61);

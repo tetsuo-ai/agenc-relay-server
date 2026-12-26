@@ -7,9 +7,8 @@
 use std::fmt::Debug;
 
 use agenc_relay_client_wire::{
-    AccessTokenPolicy, CanonicalBase64Url, FramedLine, RegistrationCommand, parse_message,
-    parse_registration_command, parse_u64_decimal, split_payload,
-    validate_post_registration_command,
+    AccessTokenPolicy, FramedLine, RegistrationCommand, parse_message, parse_registration_command,
+    parse_time, validate_post_registration_command,
 };
 use agenc_relay_types::{
     AccountId, AccountLabel, ChannelName, DisplayName, MAX_DISPLAY_NAME_BYTES, MaskSubject,
@@ -36,7 +35,7 @@ fn check_command(text: &str) {
     let Ok(Some(message)) = parse_message(line) else {
         return;
     };
-    let kind = validate_post_registration_command(&message).map(|command| command.kind());
+    let kind = validate_post_registration_command(&message);
     let command = parse_registration_command(&message, AccessTokenPolicy::IgnoreCompatibilityPass);
     match command {
         Ok(RegistrationCommand::PostRegistration(found)) => assert_eq!(kind, Ok(found)),
@@ -87,17 +86,13 @@ fn check_mask(text: &str) {
     }
 }
 
-/// Identifiers and numbers have one text.
+/// An identifier has one text. A time of a history command lies before the year 10000.
 fn check_values(text: &str) {
     check_text(text, AccountId::parse(text), |id| id.to_text());
     check_text(text, UserId::parse(text), |id| id.to_base64url());
-    check_text(text, parse_u64_decimal(text), |number| number.to_string());
-    check_text(text, CanonicalBase64Url::parse(text, 1, 96), |value| {
-        split_payload(value.as_bytes())
-            .iter()
-            .map(|chunk| chunk.as_str())
-            .collect()
-    });
+    if let Some(time) = parse_time(text) {
+        assert!(time < 253_402_300_800_000);
+    }
 }
 
 fn check_text<T, E: Debug>(text: &str, value: Result<T, E>, write: impl Fn(T) -> String) {

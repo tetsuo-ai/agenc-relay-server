@@ -8,20 +8,18 @@ use agenc_relay_storage::{StorageError, StorageOwner, StorageShutdown};
 use tokio::sync::oneshot;
 
 use super::recovery::LiveStorage;
-use super::reload::PendingReloadWork;
 use super::{DaemonError, LiveState};
-use crate::RuntimeError;
 use crate::admin::AdminLifecycleControl;
 use crate::bridge::crypto::CryptoBridge;
 use crate::bridge::storage::StorageBridge;
 use crate::listener::ListenerControl;
 use crate::observe::adapter::RuntimeObserver;
 use crate::observe::health::{ReadinessGate, ReadinessStage};
-use crate::observe::log::{FileLogControl, FileLogOwner, FileLogShutdown};
+use crate::observe::log::{FileLogControl, FileLogOwner};
 use crate::state_core::inbox::{LifecycleControl, LifecycleFailure, LifecyclePhase};
 use crate::supervisor::{
-    CRASH_EXIT_CODE, ChildFailure, ChildName, JoinReport, ShutdownFailure, ShutdownHooks,
-    ShutdownPhase, ShutdownProblemKind, ShutdownReport, Supervisor, exit_process,
+    CRASH_EXIT_CODE, ChildName, JoinReport, ShutdownFailure, ShutdownHooks, ShutdownPhase,
+    ShutdownProblemKind, ShutdownReport, Supervisor, exit_process,
 };
 use crate::sync::Arc;
 
@@ -127,8 +125,7 @@ pub(super) struct RuntimeShutdownHooks<'a> {
     pub(super) readiness: Arc<ReadinessGate>,
     pub(super) observer: Arc<RuntimeObserver>,
     pub(super) log_control: FileLogControl,
-    pub(super) log_shutdown: FileLogShutdown,
-    pub(super) pending_reload: PendingReloadWork,
+    pub(super) log_owner: FileLogOwner,
     pub(super) log_flush: TrackedLogFlush,
     pub(super) stop_failure: Option<ShutdownFailure>,
 }
@@ -140,7 +137,6 @@ impl ShutdownHooks for RuntimeShutdownHooks<'_> {
             ShutdownPhase::Quiesce => {
                 self.readiness.clear(ReadinessStage::StateCore);
                 self.listeners.stop_accepting();
-                self.finish_pending_reload().await;
                 self.listeners.wait_accept_stopped().await;
                 // Both have to stop, whatever becomes of the other one.
                 let admin = self.admin.quiesce().await;
@@ -199,7 +195,6 @@ impl RuntimeShutdownHooks<'_> {
         }
         let deadline = tokio::time::Instant::now() + budget;
         self.listeners.stop_accepting();
-        self.finish_pending_reload().await;
         if let Err(failure) = self.log_flush.finish().await {
             self.retain_stop_failure(failure);
         }
@@ -217,7 +212,7 @@ impl RuntimeShutdownHooks<'_> {
         let cooperative_budget =
             (budget / 3).min(deadline.saturating_duration_since(tokio::time::Instant::now()));
         let report = self.supervisor.join_all(cooperative_budget).await;
-        if validate_join_report(&report).is_err() {
+        if !has_ended_well(&report) {
             self.retain_stop_failure(ShutdownFailure::Join);
         }
         if report.unfinished != 0 {
@@ -225,7 +220,7 @@ impl RuntimeShutdownHooks<'_> {
             nested_owners.observe_report(&report);
             let forced =
                 join_or_abort_supervised_remainder(self.supervisor, deadline, nested_owners).await;
-            if validate_join_report(&forced).is_err() {
+            if !has_ended_well(&forced) {
                 self.retain_stop_failure(ShutdownFailure::Join);
             }
             if forced.unfinished != 0 {
@@ -234,10 +229,6 @@ impl RuntimeShutdownHooks<'_> {
         }
         if self.storage_shutdown.start().is_err() {
             self.retain_stop_failure(ShutdownFailure::Storage);
-            fail_stop_shutdown();
-        }
-        if self.log_shutdown.start().is_err() {
-            self.retain_stop_failure(ShutdownFailure::Writer);
             fail_stop_shutdown();
         }
         self.wait_for_blocking_owners(deadline).await;
@@ -250,11 +241,8 @@ impl RuntimeShutdownHooks<'_> {
             if matches!(storage, Some(Err(_))) {
                 self.retain_stop_failure(ShutdownFailure::Storage);
             }
-            let logs = self.log_shutdown.try_complete();
-            if matches!(logs, Some(Err(_))) {
-                self.retain_stop_failure(ShutdownFailure::Writer);
-            }
-            if storage.is_some() && logs.is_some() {
+            let has_log_ended = self.log_owner.try_stop();
+            if storage.is_some() && has_log_ended {
                 return;
             }
             let now = tokio::time::Instant::now();
@@ -263,10 +251,6 @@ impl RuntimeShutdownHooks<'_> {
             }
             tokio::time::sleep_until(deadline.min(now + OWNER_SHUTDOWN_POLL_INTERVAL)).await;
         }
-    }
-
-    async fn finish_pending_reload(&mut self) {
-        self.pending_reload.finish(&self.observer).await;
     }
 
     fn retain_stop_failure(&mut self, failure: ShutdownFailure) {
@@ -302,19 +286,9 @@ pub(super) fn validate_shutdown_report(report: ShutdownReport) -> Result<(), Dae
     }
 }
 
-fn validate_join_report(report: &JoinReport) -> Result<(), DaemonError> {
-    if report.unfinished != 0 {
-        return Err(DaemonError::ShutdownTimeout);
-    }
-    for exit in &report.exits {
-        if matches!(
-            exit.outcome,
-            Err(ChildFailure::Failed(_) | ChildFailure::Panicked | ChildFailure::Cancelled)
-        ) {
-            return Err(DaemonError::TaskFailed);
-        }
-    }
-    Ok(())
+/// Whether every task has ended, and none of them because of an error.
+fn has_ended_well(report: &JoinReport) -> bool {
+    report.unfinished == 0 && report.exits.iter().all(|exit| exit.outcome.is_ok())
 }
 
 pub(super) async fn unwind_live_storage_and_log(
@@ -342,51 +316,39 @@ pub(super) async fn unwind_live_state_and_log(
     drop(completions);
     let (storage_bridge, crypto_bridge) = state.into_bridges();
     tokio::select! {
-        _closed = join_bridges(storage_bridge, crypto_bridge) => {}
+        () = join_bridges(storage_bridge, crypto_bridge) => {}
         () = tokio::time::sleep_until(deadline) => fail_stop_shutdown(),
     }
     let _closed = shutdown_blocking_owners(owner, log_owner, deadline).await;
     first_failure
 }
 
-/// Joins the threads that work for the state owner.
-pub(super) async fn join_bridges(
-    storage_bridge: StorageBridge,
-    crypto_bridge: CryptoBridge,
-) -> (Result<(), RuntimeError>, Result<(), RuntimeError>) {
-    let mut storage_shutdown = storage_bridge.into_shutdown();
+/// Waits for the threads that work for the state owner.
+pub(super) async fn join_bridges(storage_bridge: StorageBridge, crypto_bridge: CryptoBridge) {
+    let storage_shutdown = storage_bridge.into_shutdown();
     let storage = async {
-        loop {
-            if let Some(result) = storage_shutdown.try_complete() {
-                return result;
-            }
+        while !storage_shutdown.is_complete() {
             tokio::time::sleep(OWNER_SHUTDOWN_POLL_INTERVAL).await;
         }
     };
-    tokio::join!(storage, crypto_bridge.shutdown())
+    tokio::join!(storage, crypto_bridge.shutdown());
 }
 
 pub(super) async fn shutdown_blocking_owners(
     owner: StorageOwner,
     log_owner: FileLogOwner,
     deadline: tokio::time::Instant,
-) -> (Result<(), StorageError>, Result<(), RuntimeError>) {
+) -> Result<(), StorageError> {
     let mut storage = owner.into_shutdown();
-    let mut logs = log_owner.into_shutdown();
-    if storage.start().is_err() || logs.start().is_err() {
+    if storage.start().is_err() {
         fail_stop_shutdown();
     }
-    let mut storage_result = None;
-    let mut log_result = None;
     loop {
-        if storage_result.is_none() {
-            storage_result = storage.try_complete();
-        }
-        if log_result.is_none() {
-            log_result = logs.try_complete();
-        }
-        if let (Some(storage_result), Some(log_result)) = (storage_result, log_result) {
-            return (storage_result, log_result);
+        let has_log_ended = log_owner.try_stop();
+        if let Some(closed) = storage.try_complete()
+            && has_log_ended
+        {
+            return closed;
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {

@@ -929,7 +929,7 @@ fn every_registered_number_names_one_schema_and_no_other_number_does() {
 }
 
 #[test]
-fn embedded_dispatch_is_iterative_bounded_and_fail_closed() -> Result<(), CodecError> {
+fn embedded_dispatch_is_iterative_bounded_and_fail_closed() {
     let mut budget = DecodeBudget::new(4_096, 256);
     let mut pending = Vec::new();
     assert_eq!(
@@ -949,8 +949,6 @@ fn embedded_dispatch_is_iterative_bounded_and_fail_closed() -> Result<(), CodecE
         validate_invite_event_embedded(invite_schema, &invite_fields, &mut budget, 0, &mut pending),
         Ok(())
     );
-
-    Ok(())
 }
 
 /// A mode change alone, with its argument.
@@ -1393,7 +1391,7 @@ fn watchers_of_a_presence_change_are_fixed_width_strictly_ordered_and_unique() {
 }
 
 #[test]
-fn optional_projection_paths_and_channel_names_are_explicit() -> Result<(), CodecError> {
+fn optional_projection_paths_and_channel_names_are_explicit() {
     let empty_session = || {
         let descriptor = schema("FederationSessionEventView");
         let mut source = Some(source_view(1, b"alice", b""));
@@ -1460,11 +1458,10 @@ fn optional_projection_paths_and_channel_names_are_explicit() -> Result<(), Code
         validate_channel_detail_names(detail_schema, &detail_fields),
         Err(CodecError::CrossReference)
     );
-    Ok(())
 }
 
 #[test]
-fn embedded_invites_bind_outer_ids_and_both_target_principal_kinds() -> Result<(), CodecError> {
+fn embedded_invites_bind_outer_ids_and_both_target_principal_kinds() {
     let validate_invite =
         |outer_channel, outer_invite, outer_revision, target_kind, target: &[u8], named_target| {
             let projection = invite_projection(target_kind, target, 3).encode_canonical()?;
@@ -1503,7 +1500,6 @@ fn embedded_invites_bind_outer_ids_and_both_target_principal_kinds() -> Result<(
         validate_invite(1, 2, 1, 2, &[4; 16], 5),
         Err(CodecError::CrossReference)
     );
-    Ok(())
 }
 
 fn inviter_view(user: Option<u8>) -> Result<SchemaObject, CodecError> {

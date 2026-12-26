@@ -6,7 +6,7 @@ use agenc_relay_admin::STATS_SIXTY_SECOND_BUCKETS;
 use crate::sync::{Mutex, lock};
 
 /// How many figures there are about the last minute.
-pub(crate) const STATS_RATE_FIELDS: usize = 10;
+pub(crate) const STATS_RATE_FIELDS: usize = 11;
 
 /// What happened, in the order of the figures of `STATS RATES`.
 #[derive(Clone, Copy)]
@@ -21,6 +21,7 @@ pub(crate) enum StatsRateField {
     AuthenticationStarted = 7,
     AuthenticationRejected = 8,
     OperatorCommandsRejected = 9,
+    BatchesStored = 10,
 }
 
 /// What became of a command.

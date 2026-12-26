@@ -1,4 +1,4 @@
-//! What can be wrong with a configuration, and the ordered report about it.
+//! What can be wrong with a configuration, and the report about it.
 
 use std::fmt;
 
@@ -11,19 +11,15 @@ pub enum ConfigError {
     Syntax(usize),
     /// The document does not have the expected tables.
     InvalidDocument,
-    /// A required value was absent or had the wrong TOML type.
+    /// A value that has to be there is missing, or it has another type.
     MissingValue,
-    /// A value is malformed or outside its range.
+    /// A value has the wrong form or lies outside its range.
     InvalidValue,
-    /// A table or array element carried a key outside the closed schema.
+    /// A table has a key that the relay does not know.
     UnknownKey,
-    /// A checked arithmetic step overflowed.
-    Overflow,
     /// A value does not go together with the rest of the configuration. The text tells the
     /// operator what to do.
     Conflict(&'static str),
-    /// A host control, permission, or process hardening step failed.
-    HostControl,
 }
 
 impl fmt::Display for ConfigError {
@@ -37,9 +33,7 @@ impl fmt::Display for ConfigError {
             Self::UnknownKey => {
                 "there is a key here that arcd does not know; look for a spelling mistake"
             }
-            Self::Overflow => "configuration arithmetic overflowed",
             Self::Conflict(instruction) => instruction,
-            Self::HostControl => "host control unavailable",
         })
     }
 }
@@ -53,6 +47,8 @@ pub enum FileFault {
     Missing,
     /// The operating system does not let this account use it.
     Refused,
+    /// The operating system could not use it. This is the number of its error.
+    Failed(i32),
     /// It is a link, or neither a file nor a directory, or the one in place of the other.
     WrongKind,
     /// The file has a second name, through which others could reach it.
@@ -98,7 +94,8 @@ impl FileFault {
             Some(Errno::NOENT | Errno::NOTDIR) => Self::Missing,
             // A link where none may be, and a pipe or a socket.
             Some(Errno::LOOP | Errno::NXIO) => Self::WrongKind,
-            _ => Self::Refused,
+            Some(Errno::ACCESS | Errno::PERM) => Self::Refused,
+            other => Self::Failed(other.unwrap_or(Errno::INVAL).raw_os_error()),
         }
     }
 }
@@ -108,6 +105,9 @@ impl fmt::Display for FileFault {
         formatter.write_str(match self {
             Self::Missing => "the file or directory does not exist",
             Self::Refused => "the operating system does not let this account use it",
+            Self::Failed(number) => {
+                return std::io::Error::from_raw_os_error(*number).fmt(formatter);
+            }
             Self::WrongKind => "a plain file or directory has to be there, not a link",
             Self::SecondName => "the file has a second name (a hard link); make a copy instead",
             Self::WritableByOthers => "its group or others can write to it (chmod go-w)",
@@ -158,54 +158,28 @@ impl From<FileFault> for ConfigError {
     }
 }
 
-/// The ordered startup validation stages.
+/// The checks of a configuration in their order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub enum ValidationStage {
-    /// Root document and closed table shape.
+    /// The document has the right tables and keys.
     RootSchema,
-    /// Canonical scalar syntax and table-local ranges.
+    /// Each value has the right form and lies in its range.
     Scalars,
-    /// Path existence, file types, and directory permissions.
+    /// The files and directories are there, and others cannot change them.
     PathsAndFileTypes,
-    /// Secret and public key parsing.
+    /// The keys can be read and belong together.
     KeyParsing,
-    /// Local identity consistency.
+    /// The node knows who it is, and its addresses and files agree with that.
     LocalIdentity,
-    /// Listener union constraints.
+    /// The listeners go together.
     ListenerUnion,
-    /// Role and peer topology.
+    /// The node, its peers and its operators go together.
     Topology,
-    /// Resource arithmetic.
+    /// The limits agree with each other and with the memory.
     ResourceArithmetic,
 }
 
-impl ValidationStage {
-    /// Returns whether a failure at this stage stops validation before any secret,
-    /// database, socket, or network connection is opened.
-    #[must_use]
-    pub const fn is_structural(self) -> bool {
-        matches!(self, Self::RootSchema | Self::Scalars)
-    }
-
-    /// Returns the fixed lowercase stage label.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::RootSchema => "root-schema",
-            Self::Scalars => "scalars",
-            Self::PathsAndFileTypes => "paths-and-file-types",
-            Self::KeyParsing => "key-parsing",
-            Self::LocalIdentity => "local-identity",
-            Self::ListenerUnion => "listener-union",
-            Self::Topology => "topology",
-            Self::ResourceArithmetic => "resource-arithmetic",
-        }
-    }
-}
-
-/// A static dotted schema path naming the key an issue is about.
-///
-/// The key never carries an operator-supplied value, so a report is safe to print.
+/// The name of a setting, such as `listeners.endpoint[2].bind`. It never holds a value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct SchemaKey {
     table: &'static str,
@@ -214,7 +188,7 @@ pub struct SchemaKey {
 }
 
 impl SchemaKey {
-    /// Names one key of one table.
+    /// A setting of a table.
     #[must_use]
     pub const fn new(table: &'static str, field: &'static str) -> Self {
         Self {
@@ -224,7 +198,7 @@ impl SchemaKey {
         }
     }
 
-    /// Names one key of one array element.
+    /// A setting of an element of an array.
     #[must_use]
     pub const fn indexed(table: &'static str, index: u16, field: &'static str) -> Self {
         Self {
@@ -234,19 +208,13 @@ impl SchemaKey {
         }
     }
 
-    /// Returns the owning table path.
+    /// The name of the table.
     #[must_use]
     pub const fn table(self) -> &'static str {
         self.table
     }
 
-    /// Returns the array element index when the key belongs to an array element.
-    #[must_use]
-    pub const fn index(self) -> Option<u16> {
-        self.index
-    }
-
-    /// Returns the field name, or an empty string for a whole-table issue.
+    /// The name of the setting in its table. It is empty if the whole table is meant.
     #[must_use]
     pub const fn field(self) -> &'static str {
         self.field
@@ -267,33 +235,38 @@ impl fmt::Display for SchemaKey {
     }
 }
 
-/// One safe configuration issue: stage, static key, and closed error.
+/// One mistake in a configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct ConfigIssue {
-    /// The validation stage that found the issue.
+    /// The check that has found it.
     pub stage: ValidationStage,
-    /// The static schema key the issue is about.
+    /// The setting.
     pub key: SchemaKey,
-    /// The closed error class.
+    /// What is wrong with it.
     pub error: ConfigError,
+}
+
+impl ConfigIssue {
+    /// The setting that is wrong. There is none if the whole file is.
+    #[must_use]
+    pub fn setting(&self) -> Option<SchemaKey> {
+        (self.key != SchemaKey::new("", "")).then_some(self.key)
+    }
 }
 
 impl fmt::Display for ConfigIssue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{}: {}: {}",
-            self.stage.as_str(),
-            self.key,
-            self.error
-        )
+        if let Some(setting) = self.setting() {
+            write!(formatter, "{setting}: ")?;
+        }
+        self.error.fmt(formatter)
     }
 }
 
-/// Maximum issues one report accumulates.
+/// A report names at most so many mistakes.
 pub const MAX_REPORTED_ISSUES: usize = 100;
 
-/// The complete ordered set of safe issues from one validation run.
+/// The mistakes in a configuration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConfigReport {
     issues: Vec<ConfigIssue>,
@@ -301,30 +274,16 @@ pub struct ConfigReport {
 }
 
 impl ConfigReport {
-    /// Borrows the issues in discovery order.
+    /// The mistakes in the order in which they were found.
     #[must_use]
     pub fn issues(&self) -> &[ConfigIssue] {
         &self.issues
     }
 
-    /// Returns whether more issues existed than the report retains.
+    /// Whether there are more mistakes than the report names.
     #[must_use]
     pub const fn is_truncated(&self) -> bool {
         self.truncated
-    }
-
-    /// Returns the error of the first issue.
-    #[must_use]
-    pub fn first_error(&self) -> ConfigError {
-        self.issues
-            .first()
-            .map_or(ConfigError::InvalidDocument, |issue| issue.error)
-    }
-
-    /// Returns whether any issue belongs to a structural stage.
-    #[must_use]
-    pub fn has_structural_issue(&self) -> bool {
-        self.issues.iter().any(|issue| issue.stage.is_structural())
     }
 }
 
@@ -337,7 +296,7 @@ impl fmt::Display for ConfigReport {
             write!(formatter, "{issue}")?;
         }
         if self.truncated {
-            formatter.write_str("; further issues omitted")?;
+            formatter.write_str("; and more")?;
         }
         Ok(())
     }
@@ -345,7 +304,7 @@ impl fmt::Display for ConfigReport {
 
 impl std::error::Error for ConfigReport {}
 
-/// Bounded issue accumulator shared by every validation stage.
+/// Collects the mistakes that the checks find.
 #[derive(Debug, Default)]
 pub(crate) struct IssueSink {
     issues: Vec<ConfigIssue>,
@@ -353,7 +312,12 @@ pub(crate) struct IssueSink {
 }
 
 impl IssueSink {
+    /// Notes a mistake, unless another check has found it already.
     pub(crate) fn push(&mut self, stage: ValidationStage, key: SchemaKey, error: ConfigError) {
+        let is_known = |issue: &ConfigIssue| issue.key == key && issue.error == error;
+        if self.issues.iter().any(is_known) {
+            return;
+        }
         if self.issues.len() >= MAX_REPORTED_ISSUES {
             self.truncated = true;
             return;
@@ -361,7 +325,7 @@ impl IssueSink {
         self.issues.push(ConfigIssue { stage, key, error });
     }
 
-    /// Records a failed field result and returns the success value otherwise.
+    /// Notes what is wrong with a setting, or returns its value.
     pub(crate) fn field<T>(&mut self, key: SchemaKey, result: Result<T, ConfigError>) -> Option<T> {
         match result {
             Ok(value) => Some(value),
@@ -374,10 +338,6 @@ impl IssueSink {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.issues.is_empty()
-    }
-
-    pub(crate) fn has_structural_issue(&self) -> bool {
-        self.issues.iter().any(|issue| issue.stage.is_structural())
     }
 
     pub(crate) fn into_report(self) -> ConfigReport {
@@ -403,9 +363,7 @@ pub(crate) const fn stage_for(error: ConfigError) -> ValidationStage {
         | ConfigError::InvalidDocument
         | ConfigError::MissingValue
         | ConfigError::UnknownKey => ValidationStage::RootSchema,
-        ConfigError::InvalidValue | ConfigError::Overflow | ConfigError::Conflict(_) => {
-            ValidationStage::Scalars
-        }
-        ConfigError::File(_) | ConfigError::HostControl => ValidationStage::PathsAndFileTypes,
+        ConfigError::InvalidValue | ConfigError::Conflict(_) => ValidationStage::Scalars,
+        ConfigError::File(_) => ValidationStage::PathsAndFileTypes,
     }
 }

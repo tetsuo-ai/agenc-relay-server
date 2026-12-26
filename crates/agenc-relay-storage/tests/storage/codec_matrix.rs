@@ -124,18 +124,12 @@ fn backup_boundary() -> Result<
         storage_commit_sequence: 0,
         database_header_hash: header.complete_hash()?,
         state_meta_record_id,
-        previous_guard_hash: digest(0),
     };
     let reservation = NonceReservationState::authenticate(reservation_tbs, &integrity_keys)?;
-    let guard = RollbackGuard::authenticate(
-        RollbackGuardTbs::new(&header, &reservation)?,
-        &integrity_keys,
-    )?;
     let signing_key = SigningKey::from_seed(&[209; 64]);
     let backup_header = BackupHeader::new(
         header,
         reservation,
-        guard,
         123,
         [210; 16],
         signing_key.public_key().fingerprint(),
@@ -164,13 +158,6 @@ fn backup_components_reject_each_envelope_order_trust_and_size_boundary()
         DatabaseId::from_bytes([203; 16])
     );
     assert_eq!(header.source_nonce_reservation().tbs().nonces_reserved, 3);
-    assert_eq!(
-        header
-            .source_rollback_guard()
-            .tbs()
-            .nonce_reservation_state_hash,
-        header.source_nonce_reservation().complete_hash()?
-    );
     assert_eq!(header.signing_key(), signing_key.public_key().fingerprint());
 
     let stored_key = StoredKey::new(account_key(1))?;
@@ -770,7 +757,6 @@ fn the_header_the_control_record_and_the_guard_refuse_foreign_bytes() -> Result<
         storage_commit_sequence: 0,
         database_header_hash: header.complete_hash()?,
         state_meta_record_id: digest(87),
-        previous_guard_hash: digest(0),
     };
     let too_many = NonceReservationTbs {
         nonces_reserved: MAX_NONCE_DRAWS + 1,

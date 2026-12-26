@@ -1,12 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Origin lifecycle: reset, add, update, delete, replay classification,
-//! link loss, grace expiry, and incarnation fencing.
+//! The connections of an edge from their declaration to their end, and what the table says about
+//! their requests.
 
-use agenc_relay_types::{
-    AccountId, AccountRandomId, Generation, MonotonicTick, OriginId, RequestId, ServerId,
-    ServerIncarnation, SessionId, UserId,
-};
+use agenc_relay_types::{OriginId, RequestId, ServerId, ServerIncarnation, UserId};
 
 use super::*;
 
@@ -87,26 +84,21 @@ fn add(origin: u8) -> OriginDeclaration {
     OriginDeclaration {
         origin: key(origin),
         generation: 0,
-        principal: OriginPrincipal::UNREGISTERED,
+        session: None,
         object_id: [origin; 32],
     }
 }
 
-fn registered(origin: u8) -> OriginPrincipal {
-    OriginPrincipal {
-        session: Some((
-            SessionId::from_bytes([origin; 16]),
-            UserId::from_bytes([origin.wrapping_add(64); 16]),
-        )),
-        account: None,
-    }
+/// The user whose session a connection has.
+fn registered(origin: u8) -> Option<UserId> {
+    Some(UserId::from_bytes([origin.wrapping_add(64); 16]))
 }
 
-fn update(origin: u8, generation: u64, principal: OriginPrincipal) -> OriginDeclaration {
+fn update(origin: u8, generation: u64, session: Option<UserId>) -> OriginDeclaration {
     OriginDeclaration {
         origin: key(origin),
         generation,
-        principal,
+        session,
         object_id: [origin.wrapping_add(generation as u8); 32],
     }
 }
@@ -132,23 +124,15 @@ fn ready_table() -> Result<OriginTable, OriginError> {
 }
 
 #[test]
-fn resync_partial_reset_does_not_extend_or_cancel_grace() -> Result<(), OriginError> {
-    let mut table = ready_table()?;
-    let deadline = table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(1_000))?;
-    table.reset(EDGE, INCARNATION)?;
-    assert!(
-        table.grace_is_over(EDGE, deadline),
-        "RESET is not completed synchronization"
-    );
-    assert_eq!(table.fence_edge(EDGE), [key(1)]);
-    assert_eq!(table.status(key(1)), Some(OriginStatus::Fenced));
-    let mut table = ready_table()?;
-    let deadline = table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(1_000))?;
-    table.reset(EDGE, INCARNATION)?;
-    assert_eq!(
-        table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(2_000))?,
-        deadline
-    );
+fn an_edge_resets_once_over_each_link() -> Result<(), OriginError> {
+    let mut table = OriginTable::new();
+    for _ in 0..2 {
+        table.reset(EDGE, INCARNATION)?;
+        assert_eq!(table.reset(EDGE, INCARNATION), Err(OriginError::WrongPhase));
+        table.finish(EDGE, INCARNATION)?;
+        assert_eq!(table.reset(EDGE, INCARNATION), Err(OriginError::WrongPhase));
+        table.link_lost(EDGE, INCARNATION)?;
+    }
     Ok(())
 }
 
@@ -156,7 +140,7 @@ fn resync_partial_reset_does_not_extend_or_cancel_grace() -> Result<(), OriginEr
 fn an_edge_that_stayed_away_comes_back_when_everything_of_it_has_ended() -> Result<(), OriginError>
 {
     let mut table = ready_table()?;
-    table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(1_000))?;
+    table.link_lost(EDGE, INCARNATION)?;
     assert_eq!(table.fence_edge(EDGE), [key(1)]);
     assert_eq!(
         table.reset(EDGE, INCARNATION),
@@ -201,10 +185,8 @@ fn retiring_an_exact_replay_identity_preserves_floors_and_matches_restart()
     assert_eq!(table.origin(&first.origin), Some(entry));
     assert!(table.request_ids.is_empty());
     let mut restarted = OriginTable::new();
-    restarted.restore_edge(
-        EDGE,
-        table.edge(EDGE).ok_or(OriginError::UnknownIncarnation)?,
-    );
+    let link = table.edges.get(&EDGE);
+    restarted.restore_edge(EDGE, *link.ok_or(OriginError::UnknownIncarnation)?);
     restarted.restore_origin(first.origin, entry);
     for key in [first, next] {
         assert_eq!(
@@ -225,8 +207,8 @@ fn reset_add_ready_and_update_follow_the_declared_lifecycle() -> Result<(), Orig
     assert_eq!(table.add(add(1)), Err(OriginError::UnknownIncarnation));
     table.reset(EDGE, INCARNATION)?;
     assert_eq!(
-        table.edge(EDGE),
-        Some(EdgeLink {
+        table.edges.get(&EDGE),
+        Some(&EdgeLink {
             server_incarnation: INCARNATION,
             phase: EdgePhase::Resetting,
         })
@@ -248,7 +230,7 @@ fn reset_add_ready_and_update_follow_the_declared_lifecycle() -> Result<(), Orig
         Err(OriginError::WrongGeneration)
     );
     assert_eq!(
-        table.update(update(1, 1, OriginPrincipal::UNREGISTERED)),
+        table.update(update(1, 1, None)),
         Err(OriginError::InvalidDeclaration)
     );
     assert_eq!(table.update(update(1, 1, registered(1))), Ok(()));
@@ -260,7 +242,7 @@ fn reset_add_ready_and_update_follow_the_declared_lifecycle() -> Result<(), Orig
     let entry = table.origin(&key(1)).ok_or(OriginError::UnknownOrigin)?;
     assert_eq!(entry.generation, 1);
     assert_eq!(entry.status, OriginStatus::Live);
-    assert_eq!(entry.principal, registered(1));
+    assert_eq!(entry.session, registered(1));
     assert_eq!(table.origins_of(EDGE, INCARNATION).count(), 1);
 
     assert_eq!(
@@ -402,23 +384,18 @@ fn operations_issued_before_a_deletion_still_execute_in_order() -> Result<(), Or
 }
 
 #[test]
-fn after_a_lost_link_requests_wait_for_ready_and_the_grace_ends_the_origins()
--> Result<(), OriginError> {
+fn after_a_lost_link_requests_wait_for_ready() -> Result<(), OriginError> {
     let mut table = ready_table()?;
     table.update(update(1, 1, registered(1)))?;
     assert_eq!(
-        table.link_lost(EDGE, NEXT_INCARNATION, MonotonicTick::from_ticks(0)),
+        table.link_lost(EDGE, NEXT_INCARNATION),
         Err(OriginError::UnknownIncarnation)
     );
-    let deadline = table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(1_000))?;
-    assert_eq!(deadline, MonotonicTick::from_ticks(121_000));
+    table.link_lost(EDGE, INCARNATION)?;
     assert_eq!(
         table.classify_request(operation(1, 1, 0), request(1), [1; 32], None),
         Err(OriginError::WrongPhase)
     );
-    assert!(!table.grace_is_over(EDGE, MonotonicTick::from_ticks(120_999)));
-    assert!(table.grace_is_over(EDGE, deadline));
-    assert!(!table.grace_is_over(ServerId::from_bytes([7; 16]), deadline));
 
     table.reset(EDGE, INCARNATION)?;
     table.add(add(1))?;
@@ -434,14 +411,11 @@ fn after_a_lost_link_requests_wait_for_ready_and_the_grace_ends_the_origins()
         Some(OriginStatus::Live)
     );
 
-    table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(200_000))?;
+    table.link_lost(EDGE, INCARNATION)?;
     assert_eq!(table.fence_edge(EDGE), [key(1)]);
     assert_eq!(table.fence_edge(EDGE), []);
     assert_eq!(table.status(key(1)), Some(OriginStatus::Fenced));
-    assert_eq!(
-        table.link_lost(EDGE, INCARNATION, MonotonicTick::from_ticks(1)),
-        Err(OriginError::Fenced)
-    );
+    assert_eq!(table.link_lost(EDGE, INCARNATION), Err(OriginError::Fenced));
     assert_eq!(table.add(add(1)), Err(OriginError::WrongPhase));
 
     table.edge_ended(EDGE);
@@ -459,7 +433,7 @@ fn after_a_lost_link_requests_wait_for_ready_and_the_grace_ends_the_origins()
 }
 
 #[test]
-fn restore_rebuilds_durable_rows_without_protocol_checks() -> Result<(), OriginError> {
+fn restore_rebuilds_durable_rows_without_protocol_checks() {
     let mut table = OriginTable::new();
     table.restore_edge(
         EDGE,
@@ -474,7 +448,7 @@ fn restore_rebuilds_durable_rows_without_protocol_checks() -> Result<(), OriginE
             generation: 1,
             next_sequence: 7,
             object_id: [3; 32],
-            principal: registered(1),
+            session: registered(1),
             status: OriginStatus::Live,
             deleted_after: None,
         },
@@ -517,7 +491,6 @@ fn restore_rebuilds_durable_rows_without_protocol_checks() -> Result<(), OriginE
         ),
         Err(OriginError::UnknownIncarnation)
     );
-    Ok(())
 }
 
 #[test]
@@ -549,23 +522,6 @@ fn an_incarnation_that_was_replaced_starts_again_like_any_other() -> Result<(), 
 const OTHER_EDGE: ServerId = ServerId::from_bytes([5; 16]);
 
 #[test]
-fn a_restored_suspended_link_keeps_its_grace_deadline() -> Result<(), OriginError> {
-    let mut table = OriginTable::new();
-    table.restore_edge(
-        EDGE,
-        EdgeLink {
-            server_incarnation: INCARNATION,
-            phase: EdgePhase::Suspended {
-                grace_deadline: MonotonicTick::from_ticks(50),
-            },
-        },
-    );
-    assert!(!table.grace_is_over(EDGE, MonotonicTick::from_ticks(49)));
-    assert!(table.grace_is_over(EDGE, MonotonicTick::from_ticks(51)));
-    Ok(())
-}
-
-#[test]
 fn what_an_edge_does_not_declare_again_after_a_reset_has_ended() -> Result<(), OriginError> {
     let mut table = ready_table()?;
     for origin in 2..=4 {
@@ -576,6 +532,14 @@ fn what_an_edge_does_not_declare_again_after_a_reset_has_ended() -> Result<(), O
         table.declarations_ended(EDGE, INCARNATION),
         Err(OriginError::WrongPhase),
         "there was no reset"
+    );
+    table.link_lost(EDGE, INCARNATION)?;
+    table.reset(EDGE, INCARNATION)?;
+    table.link_lost(EDGE, INCARNATION)?;
+    assert_eq!(
+        table.declarations_ended(EDGE, INCARNATION),
+        Err(OriginError::WrongPhase),
+        "there was no reset over this link"
     );
 
     table.reset(EDGE, INCARNATION)?;
@@ -600,16 +564,16 @@ fn what_an_edge_does_not_declare_again_after_a_reset_has_ended() -> Result<(), O
     table.ready(EDGE, INCARNATION)?;
     assert!(!table.awaits_ready(EDGE, INCARNATION));
     table.fence_edge(OTHER_EDGE);
-    assert_eq!(table.edge(OTHER_EDGE), None);
+    assert_eq!(table.edges.get(&OTHER_EDGE), None);
     Ok(())
 }
 
 #[test]
-fn a_fresh_origin_declares_no_principal() -> Result<(), OriginError> {
+fn a_fresh_origin_declares_no_session() -> Result<(), OriginError> {
     let mut table = OriginTable::new();
     table.reset(EDGE, INCARNATION)?;
     let mut registered_at_birth = add(2);
-    registered_at_birth.principal = registered(2);
+    registered_at_birth.session = registered(2);
     assert_eq!(
         table.add(registered_at_birth),
         Err(OriginError::InvalidDeclaration)
@@ -618,44 +582,18 @@ fn a_fresh_origin_declares_no_principal() -> Result<(), OriginError> {
 }
 
 #[test]
-fn a_registered_origin_keeps_its_session_and_account() -> Result<(), OriginError> {
-    let account = |seed| {
-        Ok::<_, OriginError>(Some((
-            AccountId::from_random(AccountRandomId::from_bytes([seed; 16])),
-            Generation::new(1).map_err(|_| OriginError::Overflow)?,
-        )))
-    };
-    let with_account = |seed| {
-        Ok::<_, OriginError>(OriginPrincipal {
-            account: account(seed)?,
-            ..registered(1)
-        })
-    };
+fn a_connection_keeps_its_session() -> Result<(), OriginError> {
     let mut table = ready_table()?;
-    table.update(update(1, 1, with_account(1)?))?;
-    for changed in [
-        OriginPrincipal::UNREGISTERED,
-        registered(1),
-        with_account(2)?,
-        OriginPrincipal {
-            account: account(1)?,
-            ..registered(2)
-        },
-    ] {
-        let mut other = update(1, 1, changed);
+    table.update(update(1, 1, registered(1)))?;
+    for session in [None, registered(1), registered(2)] {
+        let mut other = update(1, 1, session);
         other.object_id = [77; 32];
         assert_eq!(table.update(other), Err(OriginError::WrongGeneration));
     }
     assert_eq!(
-        table.origin(&key(1)).map(|entry| entry.principal),
-        Some(with_account(1)?)
+        table.origin(&key(1)).map(|entry| entry.session),
+        Some(registered(1))
     );
-    // A guest does not become an account.
-    let mut table = ready_table()?;
-    table.update(update(1, 1, registered(1)))?;
-    let mut other = update(1, 1, with_account(1)?);
-    other.object_id = [77; 32];
-    assert_eq!(table.update(other), Err(OriginError::WrongGeneration));
     table.update(update(1, 1, registered(1)))
 }
 
@@ -702,7 +640,7 @@ fn link_loss_and_expiry_touch_only_the_named_incarnation_and_edge() -> Result<()
     let mut deleted_key = key(4);
     deleted_key.server_incarnation = NEXT_INCARNATION;
     table.delete(deleted_key, 1, 0)?;
-    table.link_lost(EDGE, NEXT_INCARNATION, MonotonicTick::from_ticks(1_000))?;
+    table.link_lost(EDGE, NEXT_INCARNATION)?;
     let mut declared_only = key(2);
     declared_only.server_incarnation = NEXT_INCARNATION;
     assert_eq!(table.fence_edge(EDGE), [declared_only]);

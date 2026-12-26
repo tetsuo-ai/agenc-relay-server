@@ -41,7 +41,6 @@ mod sync;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod tls;
-mod tor_client;
 mod wss;
 
 pub use error::RuntimeError;

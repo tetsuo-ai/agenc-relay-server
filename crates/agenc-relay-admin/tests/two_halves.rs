@@ -194,6 +194,7 @@ fn every_command_runs_over_both_connections() -> Test {
         "STATS STORAGE".to_owned(),
         "STATS FEDERATION".to_owned(),
         "STATS QUEUES".to_owned(),
+        "STATS CONVERSATIONS".to_owned(),
         "STATS RATES".to_owned(),
         "SHOW USER Alice".to_owned(),
         format!("SHOW ACCOUNT a_{TARGET}"),

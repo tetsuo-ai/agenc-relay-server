@@ -6,11 +6,10 @@
 use std::collections::BTreeSet;
 
 use agenc_relay_domain::federation::{
-    OperationKey, OriginDeclaration, OriginEntry, OriginKey, OriginPrincipal, OriginStatus,
-    OriginTable,
+    OperationKey, OriginDeclaration, OriginEntry, OriginKey, OriginStatus, OriginTable,
 };
 use agenc_relay_federation_wire::OriginRecord;
-use agenc_relay_types::{MonotonicTick, RequestId};
+use agenc_relay_types::RequestId;
 
 use super::request_refusals::CONNECTION;
 use super::*;
@@ -123,12 +122,7 @@ fn declaration(frame: &FederationFrame) -> TestResult<OriginDeclaration> {
     Ok(OriginDeclaration {
         origin: key(record.origin_id),
         generation: record.generation,
-        principal: OriginPrincipal {
-            session: record
-                .session
-                .map(|session| (session.session_id, session.user_id)),
-            account: None,
-        },
+        session: record.session.map(|session| session.user_id),
         object_id: *object.object_id().as_bytes(),
     })
 }
@@ -212,8 +206,7 @@ async fn a_connection_that_closed_is_not_declared_to_the_next_link() -> TestResu
         }
         let link = edge.link().ok_or("link")?;
         edge.link_closed(link);
-        let now = MonotonicTick::from_ticks(1);
-        coordinator.table.link_lost(EDGE, EDGE_INCARNATION, now)?;
+        coordinator.table.link_lost(EDGE, EDGE_INCARNATION)?;
         edge.connection_closed(context, CONNECTION, "");
 
         let mut queue = resync_snapshot_link(&mut edge);

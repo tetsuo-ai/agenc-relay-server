@@ -1,41 +1,41 @@
-//! Client and federation registries.
+//! The names and numbers of the protocols, made from the files in `protocol/`.
 
 use std::error::Error;
 use std::fmt;
 
-/// One named value in a closed federation enum.
+/// A value of an enumeration between relays.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EnumEntry {
-    /// Registry spelling.
+    /// Its name in the registry.
     pub name: &'static str,
-    /// Explicit `u16` network value.
+    /// Its number on the wire.
     pub value: u16,
 }
 
-/// A complete closed federation enum descriptor.
+/// An enumeration between relays.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EnumDescriptor {
-    /// Rust/protocol type name.
+    /// Its name in the registry.
     pub name: &'static str,
-    /// Registered entries in source order.
+    /// All its values.
     pub entries: &'static [EnumEntry],
 }
 
-/// One named textual registry descriptor.
+/// A line of the registry that says in a text what belongs together.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TextDescriptor {
-    /// Registry key.
+    /// Its name.
     pub name: &'static str,
-    /// Exact registry payload following the key.
+    /// The text after the name.
     pub value: &'static str,
 }
 
-/// Failure to resolve a value in a registry.
+/// A value that no registry has.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegistryValueError {
-    /// A binary discriminant is not registered.
+    /// No value of the enumeration has this number.
     UnknownDiscriminant,
-    /// A text token is not registered with exact case.
+    /// No code has this name.
     UnknownToken,
 }
 

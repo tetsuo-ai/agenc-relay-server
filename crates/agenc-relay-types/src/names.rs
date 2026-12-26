@@ -1,4 +1,4 @@
-//! Canonical names with presentation kept separate from comparison identity.
+//! The names of users, channels, accounts and relays.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -10,18 +10,16 @@ use zeroize::Zeroize;
 
 use crate::{SERVER_PREFIX_NAME_BYTES, ValidationError};
 
-/// Maximum hostile input admitted to one PRECIS adapter invocation.
+/// The longest text that is prepared as a login or a display name.
 pub const MAX_PRECIS_INPUT_BYTES: usize = 256;
-/// Maximum UTF-8 bytes in a prepared display name.
+/// The longest display name.
 pub const MAX_DISPLAY_NAME_BYTES: usize = 64;
-/// Maximum bytes in the name of a channel, its first character included.
+/// The longest name of a channel, with its `#`.
 pub const MAX_CHANNEL_NAME_BYTES: usize = 64;
 const MAX_DNS_LABEL_BYTES: usize = 63;
-/// Longest DNS name.
 const MAX_DNS_NAME_BYTES: usize = 253;
-/// Applications of the RFC 8266 enforcement rules before a result that has not
-/// stabilized is refused: the bound the pinned PRECIS dependency applies to its
-/// own profile (RFC 8266 Section 2.1 and RFC 8264 Section 7).
+/// So often the rules for a display name are applied until nothing changes any more. A name that
+/// still changes then is refused (RFC 8266 section 2.1, RFC 8264 section 7).
 const PRECIS_ENFORCEMENT_PASSES: usize = 3;
 
 fn is_ascii_name_character(byte: u8) -> bool {
@@ -55,7 +53,7 @@ fn into_owned_fallible(input: Cow<'_, str>) -> Result<String, ValidationError> {
     }
 }
 
-/// A mutable ASCII routing nickname with a separate comparison key.
+/// A nickname. Two that differ only in upper and lower case are the same.
 #[derive(Clone)]
 pub struct Nickname {
     presentation: String,
@@ -63,8 +61,8 @@ pub struct Nickname {
 }
 
 impl Nickname {
-    /// Parses the exact portable nickname grammar.
-    pub fn parse(input: &str) -> Result<Self, ValidationError> {
+    /// Checks a nickname without a copy of it.
+    pub fn validate(input: &str) -> Result<(), ValidationError> {
         let Some((&first, remaining)) = input.as_bytes().split_first() else {
             return Err(ValidationError::Empty);
         };
@@ -76,6 +74,12 @@ impl Nickname {
         {
             return Err(ValidationError::InvalidCharacter);
         }
+        Ok(())
+    }
+
+    /// Parses the exact portable nickname grammar.
+    pub fn parse(input: &str) -> Result<Self, ValidationError> {
+        Self::validate(input)?;
         let canonical = ascii_lowercase_copy(input)?;
         let mut presentation = String::new();
         presentation
@@ -88,13 +92,13 @@ impl Nickname {
         })
     }
 
-    /// Borrows the first accepted wire spelling.
+    /// The name as it was given.
     #[must_use]
     pub fn presentation(&self) -> &str {
         &self.presentation
     }
 
-    /// Borrows the lowercase ASCII routing key.
+    /// The name in lower case, for comparisons.
     #[must_use]
     pub fn canonical(&self) -> &str {
         &self.canonical
@@ -127,7 +131,7 @@ impl Hash for Nickname {
     }
 }
 
-/// A portable channel name with preserved display spelling.
+/// The name of a channel. Two that differ only in upper and lower case are the same.
 #[derive(Clone)]
 pub struct ChannelName {
     presentation: String,
@@ -135,8 +139,8 @@ pub struct ChannelName {
 }
 
 impl ChannelName {
-    /// Parses one channel name.
-    pub fn parse(input: &str) -> Result<Self, ValidationError> {
+    /// Checks a channel name without a copy of it.
+    pub fn validate(input: &str) -> Result<(), ValidationError> {
         let Some((&prefix, remaining)) = input.as_bytes().split_first() else {
             return Err(ValidationError::Empty);
         };
@@ -156,6 +160,12 @@ impl ChannelName {
         {
             return Err(ValidationError::InvalidCharacter);
         }
+        Ok(())
+    }
+
+    /// Parses one channel name.
+    pub fn parse(input: &str) -> Result<Self, ValidationError> {
+        Self::validate(input)?;
         let canonical = ascii_lowercase_copy(input)?;
         let mut presentation = String::new();
         presentation
@@ -168,13 +178,13 @@ impl ChannelName {
         })
     }
 
-    /// Borrows the first accepted wire spelling.
+    /// The name as it was given.
     #[must_use]
     pub fn presentation(&self) -> &str {
         &self.presentation
     }
 
-    /// Borrows the lowercase ASCII comparison key.
+    /// The name in lower case, for comparisons.
     #[must_use]
     pub fn canonical(&self) -> &str {
         &self.canonical
@@ -222,9 +232,8 @@ fn canonicalize_precis_spaces(input: &str) -> Result<String, ValidationError> {
     collapse_precis_spaces(input)
 }
 
-/// Applies the RFC 8266 additional mapping rule: every `Zs` space becomes one
-/// ASCII space, interior runs collapse to one, and leading and trailing spaces
-/// are removed.
+/// Makes one ordinary space out of any number of spaces of any kind, and takes away those at both
+/// ends (the additional mapping rule of RFC 8266).
 fn collapse_precis_spaces(input: &str) -> Result<String, ValidationError> {
     let mut canonical = String::new();
     canonical
@@ -245,11 +254,11 @@ fn collapse_precis_spaces(input: &str) -> Result<String, ValidationError> {
     Ok(canonical)
 }
 
-/// A private RFC 8265 UsernameCaseMapped login identifier.
+/// The name with which a user logs in. Other users never see it.
 pub struct NormalizedLogin(String);
 
 impl NormalizedLogin {
-    /// Applies the pinned UsernameCaseMapped profile under a hostile-input cap.
+    /// Prepares a login as the profile UsernameCaseMapped of RFC 8265 says.
     ///
     /// The profile checks the characters before it changes them, so it can return some that it
     /// refuses, such as "≠" from "=" and a combining stroke. Such a login is refused here: the
@@ -279,7 +288,7 @@ impl NormalizedLogin {
             .map(Self)
     }
 
-    /// Borrows the exact normalized login bytes.
+    /// Borrows the prepared login.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -292,12 +301,12 @@ impl Drop for NormalizedLogin {
     }
 }
 
-/// A public mutable account label with exact-case comparison.
+/// The name of an account that everybody can see. Upper and lower case are different.
 pub struct AccountLabel(String);
 
 impl AccountLabel {
-    /// Parses the closed safe-ASCII account-label grammar.
-    pub fn parse(input: &str) -> Result<Self, ValidationError> {
+    /// Checks a label without a copy of it.
+    pub fn validate(input: &str) -> Result<(), ValidationError> {
         let Some((&first, remaining)) = input.as_bytes().split_first() else {
             return Err(ValidationError::Empty);
         };
@@ -312,27 +321,30 @@ impl AccountLabel {
         {
             return Err(ValidationError::InvalidCharacter);
         }
+        Ok(())
+    }
+
+    /// Parses the closed safe-ASCII account-label grammar.
+    pub fn parse(input: &str) -> Result<Self, ValidationError> {
+        Self::validate(input)?;
         fallible_string_copy(input).map(Self)
     }
 
-    /// Borrows the exact public label spelling.
+    /// Borrows the label.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// A prepared Unicode display name that never carries routing authority.
+/// The name that people see beside a nickname. It is not unique and gives no rights.
 pub struct DisplayName(String);
 
 impl DisplayName {
-    /// Applies RFC 8266 through the bounded private PRECIS adapter.
+    /// Prepares a name as RFC 8266 says. Its rules are applied until the name does not change any
+    /// more, because the normalization can make new spaces.
     ///
-    /// The adapter applies the enforcement rules itself until the result is
-    /// stable: each pass checks the FreeformClass, collapses spaces and then
-    /// normalizes, so spaces are collapsed after normalization. Every input is
-    /// either prepared or refused with a typed error. An input without text
-    /// prepares to the empty name, a user who gives none.
+    /// A text of spaces only gives the empty name, which is that of a user who gives none.
     pub fn prepare(input: &str) -> Result<Self, ValidationError> {
         let mut current = canonicalize_precis_spaces(input)?;
         if current.is_empty() {
@@ -351,16 +363,15 @@ impl DisplayName {
         Err(ValidationError::PrecisRejected)
     }
 
-    /// Borrows the prepared display text.
+    /// Borrows the prepared name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// One application of the RFC 8266 Section 2.3 enforcement rules: the
-/// FreeformClass preparation check, the additional mapping rule, NFKC and the
-/// non-empty check. The dependency supplies only the class check and NFKC.
+/// Applies the rules of RFC 8266 section 2.3 once: no forbidden character, single spaces, the
+/// normal form NFKC, and not empty. The first and the third come from the crate `precis_profiles`.
 fn enforce_nickname_rules(input: &str) -> Result<String, ValidationError> {
     PrecisNickname::prepare(input).map_err(|_| ValidationError::PrecisRejected)?;
     let spaced = collapse_precis_spaces(input)?;
@@ -426,7 +437,7 @@ impl ServerName {
     }
 }
 
-/// Independently random visible user and host cloak components.
+/// What other users see in place of a user name and an address. Both parts are random.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct PublicCloak {
     user_component: [u8; 10],
@@ -434,7 +445,7 @@ pub struct PublicCloak {
 }
 
 impl PublicCloak {
-    /// Validates lowercase unpadded base32 cloak components.
+    /// Reads the two parts, 10 and 16 characters of base32 in lower case.
     pub fn parse(user: &str, host: &str) -> Result<Self, ValidationError> {
         if user.len() != 10 || host.len() != 16 {
             return Err(ValidationError::IdentifierLength);
@@ -456,7 +467,7 @@ impl PublicCloak {
         })
     }
 
-    /// Rebuilds a cloak from already validated wire components.
+    /// Reads the two parts as bytes.
     pub fn from_components(
         user_component: [u8; 10],
         host_component: [u8; 16],
@@ -468,13 +479,13 @@ impl PublicCloak {
         Self::parse(user, host)
     }
 
-    /// Borrows the ten-character visible user component.
+    /// The part in place of the user name.
     #[must_use]
     pub const fn user_component(&self) -> &[u8; 10] {
         &self.user_component
     }
 
-    /// Borrows the sixteen-character visible host component.
+    /// The part in place of the address.
     #[must_use]
     pub const fn host_component(&self) -> &[u8; 16] {
         &self.host_component

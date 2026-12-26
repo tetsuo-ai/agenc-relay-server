@@ -6,8 +6,6 @@
 #[path = "support/name_inputs.rs"]
 mod name_inputs;
 
-use std::error::Error;
-
 use agenc_relay_types::{
     DisplayName, MAX_DISPLAY_NAME_BYTES, MAX_PRECIS_INPUT_BYTES, ValidationError,
 };
@@ -15,7 +13,6 @@ use name_inputs::{SPACE_SEPARATORS, for_each_input, nfkc};
 use precis_profiles::Nickname;
 use precis_profiles::precis_core::profile::PrecisFastInvocation as _;
 
-type TestResult = Result<(), Box<dyn Error>>;
 type Prepared = Result<String, ValidationError>;
 
 const RANDOM_INPUTS: usize = 500_000;
@@ -59,7 +56,7 @@ fn model_prepare(input: &str) -> Prepared {
 }
 
 #[test]
-fn preparation_equals_the_model_and_is_stable() -> TestResult {
+fn preparation_equals_the_model_and_is_stable() {
     let mut inputs = 0_usize;
     let mut differences = Vec::new();
     for_each_input(RANDOM_INPUTS, |input| {
@@ -79,5 +76,4 @@ fn preparation_equals_the_model_and_is_stable() -> TestResult {
     differences.truncate(20);
     assert!(differences.is_empty(), "{differences:#?}");
     assert!(inputs > 3_000_000);
-    Ok(())
 }

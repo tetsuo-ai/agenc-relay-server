@@ -1,10 +1,10 @@
-//! Typed masks and bounded nonrecursive glob matching.
+//! The masks with which channels name users, and their patterns.
 
 use crate::{AccountRandomId, UserId, ValidationError};
 
-/// Maximum bytes in a nickname or cloak glob.
+/// The longest pattern.
 pub const MAX_GLOB_BYTES: usize = 96;
-/// Maximum bytes in one complete typed-mask text form.
+/// The longest mask.
 pub const MAX_TYPED_MASK_BYTES: usize = 128;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -13,7 +13,7 @@ enum GlobCase {
     Exact,
 }
 
-/// A validated glob evaluated with a fixed `u128` NFA-state bitset.
+/// A pattern with `*` for any characters and `?` for a single one.
 #[derive(Eq, PartialEq)]
 pub struct CompiledGlob {
     pattern: String,
@@ -54,7 +54,10 @@ impl CompiledGlob {
         Ok(Self { pattern, case })
     }
 
-    fn epsilon_closure(&self, mut states: u128) -> u128 {
+    /// Each bit of `states` says whether the pattern can fit up to its position. So no way to fit it
+    /// is tried twice, however many there are. A star also fits nothing, so the position behind it
+    /// is reached at once.
+    fn skip_stars(&self, mut states: u128) -> u128 {
         loop {
             let mut expanded = states;
             for (position, token) in self.pattern.bytes().enumerate() {
@@ -70,13 +73,13 @@ impl CompiledGlob {
         }
     }
 
-    /// Matches in work linear in input length under the fixed 96-byte pattern cap.
+    /// Whether the pattern fits the whole text.
     #[must_use]
     pub fn is_match(&self, input: &str) -> bool {
         if !input.is_ascii() {
             return false;
         }
-        let mut states = self.epsilon_closure(1);
+        let mut states = self.skip_stars(1);
         for input_byte in input.bytes() {
             let candidate = if self.case == GlobCase::AsciiInsensitive {
                 input_byte.to_ascii_lowercase()
@@ -96,32 +99,32 @@ impl CompiledGlob {
                     next |= 1_u128 << (position + 1);
                 }
             }
-            states = self.epsilon_closure(next);
+            states = self.skip_stars(next);
         }
         states & (1_u128 << self.pattern.len()) != 0
     }
 
-    /// Borrows the canonical pattern with redundant stars removed.
+    /// The pattern without repeated stars, and in lower case if the case does not matter.
     #[must_use]
     pub fn pattern(&self) -> &str {
         &self.pattern
     }
 }
 
-/// The domain selected by one typed mask.
+/// Whom a mask names.
 #[derive(Eq, PartialEq)]
 pub enum MaskSubject {
-    /// An immutable authenticated account.
+    /// An account.
     Account(AccountRandomId),
-    /// One live user session.
+    /// A single session.
     User(UserId),
-    /// A case-insensitive nickname glob.
+    /// Everybody whose nickname fits, in upper or lower case.
     Nickname(CompiledGlob),
-    /// An exact-case public cloak glob.
+    /// Everybody whose cloaked address fits.
     Cloak(CompiledGlob),
 }
 
-/// A canonical nonrecursive typed mask.
+/// A mask.
 #[derive(Eq, PartialEq)]
 pub struct TypedMask {
     quiet: bool,
@@ -129,7 +132,7 @@ pub struct TypedMask {
 }
 
 impl TypedMask {
-    /// Parses one complete `$a`, `$u`, `$n`, `$c`, or single `$q` mask.
+    /// Reads `$a:<account>`, `$u:<user>`, `$n:<nickname>` or `$c:<cloak>`, also with `$q:` in front.
     pub fn parse(input: &str) -> Result<Self, ValidationError> {
         if input.len() > MAX_TYPED_MASK_BYTES {
             return Err(ValidationError::TooLong);
@@ -163,13 +166,13 @@ impl TypedMask {
         })
     }
 
-    /// Reports whether this mask is the one permitted quiet wrapper.
+    /// Whether it has `$q:` in front: these users may be in the channel, but not speak.
     #[must_use]
     pub const fn is_quiet(&self) -> bool {
         self.quiet
     }
 
-    /// Borrows the typed subject.
+    /// Whom it names.
     #[must_use]
     pub const fn subject(&self) -> &MaskSubject {
         &self.subject

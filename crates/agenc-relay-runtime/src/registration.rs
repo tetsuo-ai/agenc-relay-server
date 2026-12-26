@@ -7,6 +7,7 @@
 mod capabilities;
 mod conversations;
 mod edge;
+pub(crate) mod ended;
 mod held_lines;
 mod invitations;
 mod line;
@@ -21,10 +22,10 @@ use std::collections::{BTreeMap, VecDeque};
 
 use agenc_relay_client_support::endpoint::encode_base64url;
 use agenc_relay_client_wire::{
-    AccessTokenPolicy, CapError, CapRequestReply, CapabilityProfile, ConnectionEnd,
-    KEEPALIVE_IDLE_MILLIS, KEEPALIVE_PONG_MILLIS, ParsedMessage, REGISTRATION_TIMEOUT_MILLIS,
-    RegisteredCommandHandoff, RegistrationAction, RegistrationError, RegistrationEvent,
-    RegistrationGrammarError, RegistrationPhase, RegistrationState, WireMessage, numeric_reply,
+    AccessTokenPolicy, CapRequestReply, CapabilityProfile, ConnectionEnd, KEEPALIVE_IDLE_MILLIS,
+    KEEPALIVE_PONG_MILLIS, ParsedMessage, REGISTRATION_TIMEOUT_MILLIS, RegisteredCommandHandoff,
+    RegistrationAction, RegistrationError, RegistrationEvent, RegistrationGrammarError,
+    RegistrationPhase, RegistrationState, WireMessage, numeric_reply,
 };
 use agenc_relay_domain::federation::EdgeReplica;
 use agenc_relay_domain::{DomainError, NicknameValue};
@@ -37,11 +38,12 @@ use zeroize::Zeroizing;
 use self::capabilities::ClientCapabilities;
 #[cfg(test)]
 pub(crate) use self::capabilities::core_capabilities;
+use self::ended::EndedSessions;
 use self::held_lines::{HeldLines, ReceivedLine};
 use self::line::ClientLine;
 use self::login::Login;
 use self::long_answers::LongAnswer;
-use self::session::{LostSessions, PendingClosure, PendingRegistration, RegistrationCommit};
+use self::session::{PendingRegistration, RegistrationCommit};
 use crate::RuntimeError;
 use crate::accounts::{AccountService, AccountServiceConfig};
 use crate::bridge::crypto::CryptoJobOutput;
@@ -68,8 +70,6 @@ use crate::state_core::{
 };
 use crate::sync::Arc;
 
-const MAX_PENDING_ACTIONS: usize = 64;
-
 /// What the router has to know about its node.
 pub(crate) struct RegistrationConfig {
     pub(crate) network_id: NetworkId,
@@ -86,12 +86,6 @@ pub(crate) struct RegistrationConfig {
     pub(crate) has_history: bool,
 }
 
-/// A nickname that a client has asked for before it has a session.
-struct NicknameLease {
-    generation: u64,
-    nickname: NicknameValue,
-}
-
 /// What the router knows about one connection.
 struct ConnectionState {
     registration: RegistrationState,
@@ -99,7 +93,8 @@ struct ConnectionState {
     lines: u64,
     /// What the relay offered when the connection was opened.
     advertised: Arc<CapabilityProfile>,
-    lease: Option<NicknameLease>,
+    /// The nickname that is kept for the client until it has a session.
+    lease: Option<NicknameValue>,
     login: Option<Login>,
     /// The lines that wait for the account service, by the attempt to log in that they belong to.
     unanswered_logins: BTreeMap<u8, (LoginMechanism, CommandObservation)>,
@@ -128,15 +123,8 @@ impl ConnectionState {
     }
 
     /// Tells the state machine what happened. The result is what has to be done next.
-    fn report(
-        &mut self,
-        context: &StateCoreContext,
-        event: RegistrationEvent,
-    ) -> Result<ActionStep, RuntimeError> {
-        self.registration
-            .event(event, context.now().get())
-            .map(ActionStep::FollowUp)
-            .map_err(|_| RuntimeError::InvalidValue)
+    fn report(&mut self, context: &StateCoreContext, event: RegistrationEvent) -> ActionStep {
+        ActionStep::FollowUp(self.registration.event(event, context.now().get()))
     }
 }
 
@@ -162,8 +150,7 @@ pub(crate) struct RegistrationRouter {
     ready: VecDeque<ConnectionGeneration>,
     leases: BTreeMap<NicknameValue, ConnectionGeneration>,
     pending_registrations: BTreeMap<ConnectionGeneration, PendingRegistration>,
-    pending_closures: Vec<PendingClosure>,
-    lost_sessions: LostSessions,
+    ended: EndedSessions,
     /// Whether there may be invitations that have run out.
     has_old_invitations: bool,
     federation: Option<Box<FederationCoordinator>>,
@@ -193,8 +180,7 @@ impl RegistrationRouter {
             ready: VecDeque::new(),
             leases: BTreeMap::new(),
             pending_registrations: BTreeMap::new(),
-            pending_closures: Vec::new(),
-            lost_sessions: LostSessions::none(),
+            ended: EndedSessions::new(),
             has_old_invitations: false,
             federation: None,
             edge: None,
@@ -415,17 +401,9 @@ impl RegistrationRouter {
         }
         let mut pending: VecDeque<RegistrationAction> = actions.into();
         while let Some(action) = pending.pop_front() {
-            if pending.len() >= MAX_PENDING_ACTIONS {
-                return Err(RuntimeError::InvalidValue);
-            }
             match self.apply_action(context, generation, state, action, line)? {
                 ActionStep::Continue => {}
-                ActionStep::FollowUp(actions) => {
-                    if pending.len().saturating_add(actions.len()) > MAX_PENDING_ACTIONS {
-                        return Err(RuntimeError::InvalidValue);
-                    }
-                    pending.extend(actions);
-                }
+                ActionStep::FollowUp(actions) => pending.extend(actions),
                 ActionStep::Close(reason) => return Ok(RouteOutcome::Close(reason)),
             }
         }
@@ -454,36 +432,16 @@ impl RegistrationRouter {
             RegistrationAction::CapabilityList { tokens } => {
                 line.say_all(self.capability_lines(state, "LIST", false, &tokens)?);
             }
-            RegistrationAction::ReserveNickname {
-                generation: lease,
-                nickname,
-            } => {
-                return self.reserve_nickname(context, generation, state, lease, &nickname, line);
+            RegistrationAction::ReserveNickname(nickname) => {
+                return self.reserve_nickname(context, generation, state, nickname, line);
             }
-            RegistrationAction::CancelNicknameReservation { generation: lease }
-            | RegistrationAction::ReleaseNickname { generation: lease } => {
-                self.release_matching_lease(generation, state, lease);
-            }
-            RegistrationAction::ReplaceNickname {
-                generation: lease,
-                previous_generation,
-                nickname,
-            } => {
-                self.release_matching_lease(generation, state, previous_generation);
-                return self.reserve_nickname(context, generation, state, lease, &nickname, line);
-            }
-            RegistrationAction::CheckAccessToken {
-                generation: token_generation,
-                token,
-            } => {
+            RegistrationAction::ReleaseNickname => self.release_lease(generation, state),
+            RegistrationAction::CheckAccessToken(token) => {
                 let configured = self.config.access_token.as_ref();
                 let accepted = configured
-                    .is_some_and(|configured| configured.as_slice().ct_eq(token.expose()).into());
-                let checked = RegistrationEvent::AccessTokenChecked {
-                    generation: token_generation,
-                    accepted,
-                };
-                return state.report(context, checked);
+                    .is_some_and(|configured| configured.as_slice().ct_eq(token.as_slice()).into());
+                let checked = RegistrationEvent::AccessTokenChecked { accepted };
+                return Ok(state.report(context, checked));
             }
             RegistrationAction::Login(action) => {
                 return self.run_login(context, generation, state, action, line);
@@ -492,7 +450,6 @@ impl RegistrationRouter {
                 generation: event_generation,
                 nickname,
                 realname,
-                ..
             } => {
                 let commit = RegistrationCommit {
                     event_generation,
@@ -622,15 +579,9 @@ impl RegistrationRouter {
         error: RegistrationError,
     ) -> Result<WireMessage, RuntimeError> {
         let error = match error {
-            RegistrationError::InvalidNickname => {
-                return self.numeric(state, 432, &["*"], "Erroneous nickname");
-            }
             RegistrationError::Grammar(error) => error,
-            RegistrationError::Capability(CapError::Overflow | CapError::AllocationFailed)
-            | RegistrationError::Overflow
-            | RegistrationError::AllocationFailed => RegistrationGrammarError::AllocationFailed,
-            RegistrationError::InvalidCommand
-            | RegistrationError::InvalidRegistrationField
+            RegistrationError::OutOfTurn
+            | RegistrationError::NoPingToken
             | RegistrationError::Capability(_) => RegistrationGrammarError::InvalidArgument,
         };
         crate::client_render::grammar_failure(
@@ -653,7 +604,7 @@ impl RegistrationRouter {
         if let Some(session) = session {
             return session.nickname.presentation();
         }
-        let leased = || Some(state.lease.as_ref()?.nickname.presentation());
+        let leased = || state.lease.as_ref().map(NicknameValue::presentation);
         state.nickname.as_deref().or_else(leased).unwrap_or("*")
     }
 
@@ -734,13 +685,7 @@ impl CommandRouter for RegistrationRouter {
         }
         self.find_lost_sessions(context);
         self.remove_suspended(context);
-        self.retry_session_closes(context);
-    }
-
-    fn begin_shutdown(&mut self, _context: &mut StateCoreContext) {
-        if let Some(edge) = self.edge.as_mut() {
-            edge.begin_shutdown();
-        }
+        self.end_sessions(context);
     }
 
     fn route(
@@ -771,7 +716,7 @@ impl CommandRouter for RegistrationRouter {
             let advertised = self.advertised.offer(entry.purpose(), registration)?;
             let elapsed = entry.sink().registration_elapsed_millis();
             let (started, deadline) = registration_window(context.now(), elapsed)?;
-            let registration = RegistrationState::new(started, self.access_policy()).ok()?;
+            let registration = RegistrationState::new(started, self.access_policy());
             Some((advertised, registration, deadline))
         });
         let Some((advertised, registration, deadline)) = opened else {
@@ -824,16 +769,13 @@ impl CommandRouter for RegistrationRouter {
             context.complete_command_observation(observation, ResultClass::Closed);
         }
         cancel_connection_timers(context, generation);
-        let _ended = state
-            .registration
-            .event(RegistrationEvent::TransportClosed, context.now().get());
         self.release_lease(generation, &mut state);
         let reason = state.end.as_ref().map(ConnectionEnd::reason);
         let reason = reason.unwrap_or("connection closed");
         if let Some(edge) = self.edge.as_mut() {
             edge.connection_closed(context, generation, reason);
         } else if let Some(bound) = state.bound {
-            self.queue_session_close(context, bound, reason);
+            self.client_left(context, bound.user_id, reason);
         }
     }
 
@@ -912,12 +854,12 @@ impl CommandRouter for RegistrationRouter {
             conversations.batch_rejected(context, error);
         });
         context.discard_local_join_seeds();
-        self.lost_sessions.end_fewer();
+        self.ended.batch_rejected();
         if let Some(federation) = self.federation.as_mut() {
             federation.batch_rejected(context);
         }
         if let Some(edge) = self.edge.as_mut() {
-            edge.batch_rejected(context);
+            edge.batch_rejected();
         }
         if let Some(origin) = origin {
             self.refuse_staged(context, origin);
@@ -930,9 +872,9 @@ impl CommandRouter for RegistrationRouter {
             accounts.batch_applied();
         }
         self.serve(context, ConversationService::batch_applied);
-        self.lost_sessions.end_more();
+        self.ended.batch_applied();
         self.finish_registrations(context);
-        self.retry_session_closes(context);
+        self.end_sessions(context);
         if let Some(federation) = self.federation.as_mut() {
             federation.batch_applied(context);
         }
@@ -945,7 +887,7 @@ impl CommandRouter for RegistrationRouter {
     }
 
     fn batch_settled(&mut self, context: &mut StateCoreContext) {
-        self.retry_session_closes(context);
+        self.end_sessions(context);
         // An operator may have closed a channel.
         self.send_notices(context);
         self.run_held_lines(context);
@@ -1002,17 +944,17 @@ impl CommandRouter for RegistrationRouter {
         }
     }
 
-    fn reload_ready(&self) -> bool {
+    fn is_settled(&self) -> bool {
         self.federation
             .as_deref()
-            .is_none_or(FederationCoordinator::reload_ready)
-            && self.edge.as_ref().is_none_or(EdgeFederation::reload_ready)
+            .is_none_or(FederationCoordinator::is_settled)
+            && self.edge.as_ref().is_none_or(EdgeFederation::is_settled)
             && self.pending_registrations.is_empty()
-            && self.commands.reload_ready()
+            && self.commands.is_settled()
     }
 
     fn maintenance(&mut self, context: &mut StateCoreContext, event: MaintenanceEvent) {
-        self.retry_session_closes(context);
+        self.end_sessions(context);
         if let Some(coordinator) = self.federation.as_mut() {
             if event == MaintenanceEvent::Hour {
                 coordinator.sweep(context);
@@ -1130,7 +1072,7 @@ impl CommandRouter for RegistrationRouter {
     }
 
     fn end_user_of_edge(&mut self, context: &mut StateCoreContext, user: UserId) -> bool {
-        self.queue_removal(context, user)
+        self.remove_user_of_edge(context, user)
     }
 }
 

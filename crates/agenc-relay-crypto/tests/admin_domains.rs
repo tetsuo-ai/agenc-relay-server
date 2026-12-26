@@ -1,9 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Administrative signature domains and control-plane hashes.
+//! The hashes of the administration.
 
 use agenc_relay_crypto::{
-    CryptoError, admin_audit_checkpoint_hash, admin_audit_event_hash, admin_confirmation_token_hash,
+    CryptoError, admin_audit_checkpoint_hash, admin_audit_event_hash,
+    admin_confirmation_token_hash, maintenance_audit_event_hash,
 };
 
 fn hex(bytes: &[u8]) -> String {
@@ -11,7 +12,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[test]
-fn admin_hashes_pin_their_labels() -> Result<(), CryptoError> {
+fn the_hashes_of_the_administration_have_these_values() -> Result<(), CryptoError> {
     let mut token = [0_u8; 16];
     for (index, byte) in token.iter_mut().enumerate() {
         *byte = u8::try_from(index).map_err(|_| CryptoError::Overflow)?;
@@ -32,19 +33,24 @@ fn admin_hashes_pin_their_labels() -> Result<(), CryptoError> {
 }
 
 #[test]
-fn admin_hashes_enforce_their_size_contracts() {
+fn what_has_an_impossible_length_has_no_hash() {
     assert_eq!(admin_audit_event_hash(&[]), Err(CryptoError::LimitExceeded));
     assert!(admin_audit_event_hash(&[0_u8; 4_217]).is_ok());
     assert_eq!(
         admin_audit_event_hash(&[0_u8; 4_218]),
         Err(CryptoError::LimitExceeded)
     );
-    assert_eq!(
-        admin_audit_checkpoint_hash(&[0_u8; 193]),
-        Err(CryptoError::InvalidEncoding)
-    );
-    assert_eq!(
-        admin_audit_checkpoint_hash(&[0_u8; 195]),
-        Err(CryptoError::InvalidEncoding)
-    );
+    for length in [193, 195] {
+        assert_eq!(
+            admin_audit_checkpoint_hash(&vec![0_u8; length]),
+            Err(CryptoError::InvalidEncoding)
+        );
+    }
+    assert!(maintenance_audit_event_hash(&[0_u8; 358]).is_ok());
+    for length in [357, 359] {
+        assert_eq!(
+            maintenance_audit_event_hash(&vec![0_u8; length]),
+            Err(CryptoError::InvalidEncoding)
+        );
+    }
 }

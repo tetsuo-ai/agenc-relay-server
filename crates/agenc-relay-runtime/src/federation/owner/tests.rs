@@ -1,6 +1,7 @@
 //! Both owners of links over TCP connections on this machine, with real TLS.
 #![forbid(unsafe_code)]
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,15 +9,15 @@ use agenc_relay_client_support::endpoint::OnionAddress;
 use agenc_relay_config::{PeerEndpoint, SocksEndpoint};
 use agenc_relay_crypto::SigningKey;
 use agenc_relay_transport::{
-    FEDERATION_ALPN, ServerTrust, TlsIdentity, client_config, server_config,
+    Carrier, FEDERATION_ALPN, ServerTrust, TlsIdentity, client_config, server_config,
 };
 use agenc_relay_types::{FederationRole, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation};
 use rustls::ServerConfig;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, copy_bidirectional};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 
 use super::{
     ControlRefusal, DialOwnerPlan, FederationControl, LinkOwnerShared, run_accept_owner,
@@ -30,7 +31,7 @@ use crate::federation::{
     AcceptedFederationSocket, FederationInbound, LinkCloseReason, LinkEvent, LocalIdentity,
     PeerIdentity,
 };
-use crate::test_support::{Observed, TestResult, observer};
+use crate::test_support::{Observed, TestDirectory, TestResult, observer};
 
 const NETWORK: NetworkId = NetworkId::from_bytes([1; 32]);
 const COORDINATOR: ServerId = ServerId::from_bytes([10; 16]);
@@ -55,7 +56,6 @@ impl Identity {
         let as_peer = PeerIdentity::new(
             server_id,
             &name,
-            role,
             signing.public_key().fingerprint(),
             *tls.key_sha256(),
         );
@@ -275,14 +275,26 @@ fn key_of(identity: &Identity) -> [u8; 32] {
     *identity.as_peer.tls_spki_sha256()
 }
 
-/// Starts a proxy that speaks like Tor and knows one onion service: the coordinator behind
-/// `entrance`.
-async fn tor_proxy(service: (String, u16), entrance: &Entrance) -> TestResult<SocksEndpoint> {
+/// Starts a program that speaks like Tor and knows one onion service: the coordinator behind
+/// `entrance`. It listens at a port and at a socket with this path.
+async fn tor(
+    service: (String, u16),
+    entrance: &Entrance,
+    path: &Path,
+) -> TestResult<[SocksEndpoint; 2]> {
     let coordinator = entrance.listener.local_addr()?;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let proxy = SocksEndpoint::Loopback(listener.local_addr()?);
+    let port = TcpListener::bind("127.0.0.1:0").await?;
+    let socket = UnixListener::bind(path)?;
+    let places = [
+        SocksEndpoint::Loopback(port.local_addr()?),
+        SocksEndpoint::Unix(path.to_owned()),
+    ];
     tokio::spawn(async move {
-        while let Ok((mut edge, _)) = listener.accept().await {
+        loop {
+            let mut edge: Box<dyn Carrier> = tokio::select! {
+                accepted = port.accept() => Box::new(accepted?.0),
+                accepted = socket.accept() => Box::new(accepted?.0),
+            };
             let is_known = requested_service(&mut edge).await? == service;
             let answer = if is_known { 0 } else { 4 };
             edge.write_all(&[5, answer, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
@@ -291,13 +303,14 @@ async fn tor_proxy(service: (String, u16), entrance: &Entrance) -> TestResult<So
                 tokio::spawn(async move { copy_bidirectional(&mut edge, &mut coordinator).await });
             }
         }
+        #[expect(unreachable_code, reason = "this names the type of the errors")]
         std::io::Result::Ok(())
     });
-    Ok(proxy)
+    Ok(places)
 }
 
-/// Takes any credentials, and reads the name and the port that the edge wants.
-async fn requested_service(edge: &mut TcpStream) -> std::io::Result<(String, u16)> {
+/// Takes any login, and reads the name and the port that the edge wants.
+async fn requested_service(edge: &mut Box<dyn Carrier>) -> std::io::Result<(String, u16)> {
     edge.read_exact(&mut [0; 3]).await?;
     edge.write_all(&[5, 2]).await?;
     edge.read_u8().await?;
@@ -311,7 +324,7 @@ async fn requested_service(edge: &mut TcpStream) -> std::io::Result<(String, u16
     Ok((String::from_utf8_lossy(&name).into_owned(), port))
 }
 
-async fn counted_bytes(edge: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+async fn counted_bytes(edge: &mut Box<dyn Carrier>) -> std::io::Result<Vec<u8>> {
     let mut bytes = vec![0; usize::from(edge.read_u8().await?)];
     edge.read_exact(&mut bytes).await?;
     Ok(bytes)
@@ -320,21 +333,27 @@ async fn counted_bytes(edge: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 #[tokio::test]
 async fn an_edge_reaches_the_onion_address_of_its_coordinator_through_tor() -> TestResult {
     let root = CancellationToken::root();
-    let identity = Identity::edge()?;
-    let (mut coordinator, entrance) = coordinator(&root, vec![key_of(&identity)]).await?;
+    let (mut coordinator, entrance) = coordinator(&root, vec![key_of(&Identity::edge()?)]).await?;
     let name = format!("{}.onion", "a".repeat(56));
     let endpoint = PeerEndpoint::Onion {
         address: OnionAddress::parse(&name)?,
         port: 6697,
     };
-    let proxy = tor_proxy((name, 6697), &entrance).await?;
-    let mut edge = edge_with(&root, identity, vec![endpoint], Some(proxy), WAIT)?;
+    let directory = TestDirectory::create()?;
+    let places = tor((name, 6697), &entrance, &directory.0.join("tor")).await?;
     entrance.open();
-    coordinator.has_a_link().await?;
-    edge.has_a_link().await?;
+    for place in places {
+        let stop = CancellationToken::root();
+        let endpoints = vec![endpoint.clone()];
+        let mut edge = edge_with(&stop, Identity::edge()?, endpoints, Some(place), WAIT)?;
+        coordinator.has_a_link().await?;
+        edge.has_a_link().await?;
+        stop.cancel();
+        coordinator.has_lost_the_link().await?;
+        let log = ["info: established", "info: closed cancelled"];
+        assert_eq!(edge.log().await?, log);
+    }
     root.cancel();
-    let log = ["info: established", "info: closed cancelled"];
-    assert_eq!(edge.log().await?, log);
     Ok(())
 }
 
@@ -421,6 +440,41 @@ async fn a_relay_with_an_unknown_key_gets_no_link() -> TestResult {
         assert_eq!(coordinator.log().await?, ["warning: failed tls"]);
         assert_eq!(stranger.log().await?, ["warning: failed hello_closed"]);
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_edge_says_when_somebody_else_has_the_place_of_its_coordinator() -> TestResult {
+    let root = CancellationToken::root();
+    let known = vec![key_of(&Identity::edge()?)];
+    let (coordinator, mut entrance) = coordinator(&root, known.clone()).await?;
+    let other = Identity::new(3, COORDINATOR, FederationRole::Coordinator)?;
+    entrance.tls = server_config(other.tls, FEDERATION_ALPN, Some(known))?;
+    let edge = edge(&root, Identity::edge()?, vec![entrance.endpoint()?])?;
+    entrance.let_in(entrance.accept().await?).await?;
+    let _next = entrance.accept().await?;
+    root.cancel();
+    assert_eq!(edge.log().await?, ["warning: failed tls_key"]);
+    assert_eq!(coordinator.log().await?, ["warning: failed tls"]);
+    Ok(())
+}
+
+/// Somebody connects and says nothing.
+#[tokio::test]
+async fn the_tls_handshake_has_ten_seconds() -> TestResult {
+    let root = CancellationToken::root();
+    let (coordinator, entrance) = coordinator(&root, vec![key_of(&Identity::edge()?)]).await?;
+    let _silent = TcpStream::connect(entrance.listener.local_addr()?).await?;
+    let connection = entrance.accept().await?;
+    tokio::time::pause();
+    let started = Instant::now();
+    entrance.let_in(connection).await?;
+    let every_slot = entrance.slots.acquire_many(4).await?;
+    assert_eq!(started.elapsed().as_secs(), 10);
+    tokio::time::resume();
+    drop(every_slot);
+    root.cancel();
+    assert_eq!(coordinator.log().await?, ["warning: failed tls"]);
     Ok(())
 }
 

@@ -1,981 +1,664 @@
-//! Registration command grammar and public-listener classification.
+//! Which commands a client can send, and the form of their parameters.
 
 #![forbid(unsafe_code)]
 
 use std::error::Error;
-use std::io;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
+use agenc_relay_client_wire::RegistrationGrammarError::{
+    self, InputTooLong, InvalidArgument, MissingCapability, NeedMoreParameters, NoPrivileges,
+    UnknownCommand,
+};
 use agenc_relay_client_wire::{
     AccessTokenPolicy, AccountControlCommand, ChannelControlCommand, ChatHistoryCommand,
-    FramedLine, LocalInformationCommand, MonitorCommand, PAYLOAD_CHUNK_CHARACTERS,
-    POST_REGISTRATION_COMMANDS, ParsedMessage, PostRegistrationCommandKind, RegistrationCapCommand,
-    RegistrationCommand, RegistrationGrammarError, parse_message, parse_registration_command,
-    validate_post_registration_command,
+    FramedLine, LocalInformationCommand, MonitorCommand, PAYLOAD_CHUNK_CHARACTERS, ParsedMessage,
+    PostRegistrationCommandKind as Kind, RegistrationCapCommand, RegistrationCommand,
+    parse_message, parse_registration_command, validate_post_registration_command,
 };
-use agenc_relay_types::CLIENT_COMMANDS;
+use agenc_relay_types::{CLIENT_COMMANDS, MAX_DISPLAY_NAME_BYTES, SERVER_COMMANDS};
 
 #[test]
-fn cap_accepts_only_the_four_exact_productions() -> Result<(), Box<dyn Error>> {
-    for (line, expected) in [
-        ("CAP LS", RegistrationCapCommand::ListSupported),
-        ("CAP LS 301", RegistrationCapCommand::ListSupported),
-        ("CAP LS 302", RegistrationCapCommand::ListSupported),
-        ("CAP LS 303", RegistrationCapCommand::ListSupported),
-        ("CAP LIST", RegistrationCapCommand::ListEnabled),
-        (
-            "CAP REQ :batch labeled-response",
-            RegistrationCapCommand::Request,
-        ),
-        ("CAP REQ :-batch", RegistrationCapCommand::Request),
-        ("CAP REQ batch", RegistrationCapCommand::Request),
-        ("CAP END", RegistrationCapCommand::End),
-    ] {
-        assert_eq!(classify(line)?, RegistrationCommand::Cap(expected));
+fn the_commands_of_the_registry_are_known_in_any_case() {
+    for command in CLIENT_COMMANDS {
+        for command in [(*command).to_owned(), command.to_ascii_lowercase()] {
+            assert_ne!(classify(&command), Err(UnknownCommand), "{command}");
+        }
     }
-
-    for (line, expected) in [
-        ("CAP", RegistrationGrammarError::NeedMoreParameters),
-        ("CAP LS v302", RegistrationGrammarError::InvalidArgument),
-        ("CAP LS +302", RegistrationGrammarError::InvalidArgument),
-        ("CAP LS :", RegistrationGrammarError::InvalidArgument),
-        (
-            "CAP LS 302 extra",
-            RegistrationGrammarError::InvalidArgument,
-        ),
-        ("CAP list", RegistrationGrammarError::InvalidArgument),
-        ("CAP REQ", RegistrationGrammarError::NeedMoreParameters),
-        ("CAP REQ :", RegistrationGrammarError::NeedMoreParameters),
-        (
-            "CAP REQ :batch  sasl",
-            RegistrationGrammarError::InvalidArgument,
-        ),
-        (
-            "CAP REQ :name=value",
-            RegistrationGrammarError::InvalidArgument,
-        ),
-        ("CAP END :extra", RegistrationGrammarError::InvalidArgument),
-    ] {
-        assert_eq!(classify(line).err(), Some(expected), "{line}");
+    let only_from_relays = SERVER_COMMANDS
+        .iter()
+        .filter(|name| !CLIENT_COMMANDS.contains(name));
+    let others = ["SERVLIST", "SQUERY", "SUMMON", "USERS", "WHATEVER"];
+    for command in only_from_relays.chain(&others) {
+        assert_eq!(classify(command), Err(UnknownCommand), "{command}");
     }
-    Ok(())
 }
 
 #[test]
-fn authenticate_has_one_parameter() -> Result<(), Box<dyn Error>> {
+fn a_client_does_not_have_the_commands_of_operators() {
+    for command in [
+        "AUDIT", "BACKUP", "CHANNEL", "CONNECT", "DIE", "KILL", "OPER", "PEER", "REHASH",
+        "RESTART", "SQUIT", "STATS", "TRACE",
+    ] {
+        assert_eq!(classify(command), Err(NoPrivileges), "{command}");
+    }
+    assert_eq!(classify("OPER name :password"), Err(NoPrivileges));
+}
+
+/// The connection takes the lines of a client that has it.
+#[test]
+fn a_conversation_line_needs_its_capability() {
+    assert_eq!(classify("CONV 1 1 0 :AA"), Err(MissingCapability));
+}
+
+#[test]
+fn cap_lists_and_requests_capabilities_and_ends() {
+    use RegistrationCapCommand::{End, ListEnabled, ListSupported, Request};
+    for (line, command) in [
+        ("CAP LS", ListSupported),
+        ("CAP LS 301", ListSupported),
+        ("CAP LS 302", ListSupported),
+        ("CAP LS 303", ListSupported),
+        ("CAP LIST", ListEnabled),
+        ("CAP REQ :batch labeled-response", Request),
+        ("CAP REQ :-batch", Request),
+        ("CAP REQ batch", Request),
+        ("CAP END", End),
+    ] {
+        let command = RegistrationCommand::Cap(command);
+        assert_eq!(classify(line), Ok(command), "{line}");
+    }
+    for (line, refusal) in [
+        ("CAP", NeedMoreParameters),
+        ("CAP list", InvalidArgument),
+        ("CAP LS v302", InvalidArgument),
+        ("CAP LS +302", InvalidArgument),
+        ("CAP LS :", InvalidArgument),
+        ("CAP LS 302 extra", InvalidArgument),
+        ("CAP LIST extra", InvalidArgument),
+        ("CAP REQ", NeedMoreParameters),
+        ("CAP REQ :", NeedMoreParameters),
+        ("CAP REQ :-", InvalidArgument),
+        ("CAP REQ :batch  sasl", InvalidArgument),
+        ("CAP REQ :name=value", InvalidArgument),
+        ("CAP REQ :bad\u{7f}", InvalidArgument),
+        ("CAP END extra", InvalidArgument),
+    ] {
+        assert_eq!(classify(line), Err(refusal), "{line}");
+    }
+}
+
+#[test]
+fn authenticate_has_one_parameter() {
     for line in [
         "AUTHENTICATE AGENC-DEVICE".to_owned(),
         "AUTHENTICATE *".to_owned(),
         "AUTHENTICATE +".to_owned(),
         format!("AUTHENTICATE {}", "A".repeat(PAYLOAD_CHUNK_CHARACTERS)),
     ] {
-        assert_eq!(classify(&line)?, RegistrationCommand::Authenticate);
+        assert_eq!(classify(&line), Ok(RegistrationCommand::Authenticate));
     }
-    for (line, expected) in [
-        ("AUTHENTICATE", RegistrationGrammarError::NeedMoreParameters),
+    for (line, refusal) in [
+        ("AUTHENTICATE", NeedMoreParameters),
+        ("AUTHENTICATE AGENC-DEVICE extra", InvalidArgument),
+    ] {
+        assert_eq!(classify(line), Err(refusal), "{line}");
+    }
+}
+
+#[test]
+fn pass_has_one_token_whose_form_only_a_relay_that_wants_one_checks() {
+    let required = AccessTokenPolicy::RequireConfiguredToken;
+    let ignored = AccessTokenPolicy::IgnoreCompatibilityPass;
+    let pass = |bytes| format!("PASS {}", "x".repeat(bytes));
+    for (line, policy) in [
         (
-            "AUTHENTICATE AGENC-DEVICE extra",
-            RegistrationGrammarError::InvalidArgument,
+            format!("PASS {}", URL_SAFE_NO_PAD.encode([0; 32])),
+            required,
         ),
+        (pass(5), required),
+        (pass(257), required),
+        (pass(1), ignored),
+        (pass(256), ignored),
     ] {
-        assert_eq!(classify(line).err(), Some(expected), "{line}");
+        let command = classify_with_policy(&line, policy);
+        assert_eq!(command, Ok(RegistrationCommand::Pass), "{line}");
     }
-    Ok(())
-}
-
-#[test]
-fn pass_has_one_token_whose_form_only_a_relay_that_wants_one_checks() -> Result<(), Box<dyn Error>>
-{
-    for token in [
-        URL_SAFE_NO_PAD.encode([0_u8; 32]),
-        "short".to_owned(),
-        "x".repeat(257),
-    ] {
-        assert_eq!(
-            classify_with_policy(
-                &format!("PASS {token}"),
-                AccessTokenPolicy::RequireConfiguredToken,
-            )?,
-            RegistrationCommand::Pass
-        );
-    }
-    assert_eq!(
-        classify_with_policy("PASS x", AccessTokenPolicy::IgnoreCompatibilityPass)?,
-        RegistrationCommand::Pass
-    );
-    assert_eq!(
-        classify_with_policy(
-            &format!("PASS {}", "x".repeat(256)),
-            AccessTokenPolicy::IgnoreCompatibilityPass,
-        )?,
-        RegistrationCommand::Pass
-    );
-    assert_eq!(
-        classify_with_policy(
-            &format!("PASS {}", "x".repeat(257)),
-            AccessTokenPolicy::IgnoreCompatibilityPass,
-        )
-        .err(),
-        Some(RegistrationGrammarError::InputTooLong)
-    );
-    for policy in [
-        AccessTokenPolicy::IgnoreCompatibilityPass,
-        AccessTokenPolicy::RequireConfiguredToken,
-    ] {
-        for line in ["PASS", "PASS one two"] {
-            assert!(classify_with_policy(line, policy).is_err());
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn nick_and_user_enforce_exact_shape_and_prepared_byte_limits() -> Result<(), Box<dyn Error>> {
-    for nick in ["a", "_", "Nick-32"] {
-        assert_eq!(
-            classify(&format!("NICK {nick}"))?,
-            RegistrationCommand::Nick
-        );
-    }
-    for line in [
-        "NICK",
-        "NICK :",
-        "NICK :two words",
-        "NICK 9nick",
-        "NICK bad.nick",
-        "NICK one two",
-    ] {
-        assert!(classify(line).is_err(), "{line}");
-    }
-    assert_eq!(
-        classify(&format!("NICK A{}", "a".repeat(32))).err(),
-        Some(RegistrationGrammarError::InputTooLong)
-    );
-
-    for line in [
-        "USER ignored 0 * :",
-        "USER ignored anything unused :Real Name",
-        "USER ignored 0 * realname",
-        "USER visible:unicode-é 0 * :Real Name",
-        "USER ignored 0 * :ab\u{0007}cd",
-        &format!("USER ignored 0 * :{}", "é".repeat(32)),
-        &format!("USER {} 0 * :bounded by the line", "u".repeat(400)),
-    ] {
-        assert_eq!(classify(line)?, RegistrationCommand::User);
-    }
-    for line in [
-        "USER",
-        "USER ignored 0 *",
-        "USER a b c d :e",
-        "USER bad@user 0 * :Real Name",
-        "USER bad\tuser 0 * :Real Name",
-        "USER bad\u{0007}user 0 * :Real Name",
-    ] {
-        assert!(classify(line).is_err(), "{line}");
-    }
-    assert_eq!(
-        classify(&format!("USER ignored 0 * :{}", "é".repeat(33))).err(),
-        Some(RegistrationGrammarError::InputTooLong)
-    );
-    Ok(())
-}
-
-#[test]
-fn ping_pong_and_quit_preserve_empty_and_exact_byte_boundaries() -> Result<(), Box<dyn Error>> {
-    for command in ["PING", "PONG"] {
-        for parameter in [
-            "token".to_owned(),
-            ":".to_owned(),
-            format!(":{}", "é".repeat(32)),
+    let too_long = classify_with_policy(&pass(257), ignored);
+    assert_eq!(too_long, Err(InputTooLong));
+    for policy in [required, ignored] {
+        for (line, refusal) in [
+            ("PASS", NeedMoreParameters),
+            ("PASS one two", InvalidArgument),
         ] {
-            let expected = if command == "PING" {
-                RegistrationCommand::Ping
-            } else {
-                RegistrationCommand::Pong
-            };
-            assert_eq!(classify(&format!("{command} {parameter}"))?, expected);
+            assert_eq!(classify_with_policy(line, policy), Err(refusal), "{line}");
         }
-        assert_eq!(
-            classify(&format!("{command} :{}", "x".repeat(65))).err(),
-            Some(RegistrationGrammarError::InputTooLong)
-        );
-        assert_eq!(
-            classify(command).err(),
-            Some(RegistrationGrammarError::NeedMoreParameters)
-        );
-        assert_eq!(
-            classify(&format!("{command} one two")).err(),
-            Some(RegistrationGrammarError::InvalidArgument)
-        );
     }
+}
 
-    for line in [
-        "QUIT".to_owned(),
-        "QUIT :".to_owned(),
-        "QUIT reason".to_owned(),
-        format!("QUIT :{}", "x".repeat(256)),
-    ] {
-        assert_eq!(classify(&line)?, RegistrationCommand::Quit);
+#[test]
+fn nick_takes_one_nickname() {
+    for line in ["NICK a", "NICK _", "NICK Nick-32"] {
+        assert_eq!(classify(line), Ok(RegistrationCommand::Nick), "{line}");
     }
-    assert_eq!(
-        classify(&format!("QUIT :{}", "x".repeat(257))).err(),
-        Some(RegistrationGrammarError::InputTooLong)
+    let too_long = format!("NICK A{}", "a".repeat(32));
+    for (line, refusal) in [
+        ("NICK", NeedMoreParameters),
+        ("NICK :", InvalidArgument),
+        ("NICK :two words", InvalidArgument),
+        ("NICK 9nick", InvalidArgument),
+        ("NICK bad.nick", InvalidArgument),
+        ("NICK one two", InvalidArgument),
+        (&*too_long, InputTooLong),
+    ] {
+        assert_eq!(classify(line), Err(refusal), "{line}");
+    }
+}
+
+#[test]
+fn the_first_three_parameters_of_user_must_be_there_and_have_no_effect() {
+    let long = "u".repeat(400);
+    for first in [
+        "user 0 *",
+        "user anything unused",
+        "some@body 0 *",
+        "un\u{7}usual 0 *",
+        "a:b-\u{e9} 0 *",
+        &format!("{long} 0 *"),
+    ] {
+        let line = format!("USER {first} :Real Name");
+        assert_eq!(classify(&line), Ok(RegistrationCommand::User), "{line}");
+    }
+    for (line, refusal) in [
+        ("USER", NeedMoreParameters),
+        ("USER user 0 :Real Name", NeedMoreParameters),
+        ("USER user 0 * more :Real Name", InvalidArgument),
+    ] {
+        assert_eq!(classify(line), Err(refusal), "{line}");
+    }
+}
+
+#[test]
+fn control_characters_and_extra_spaces_do_not_count_as_part_of_a_real_name() {
+    let longest = "\u{e9}".repeat(MAX_DISPLAY_NAME_BYTES / 2);
+    for real_name in [
+        String::new(),
+        "   ".to_owned(),
+        "word".to_owned(),
+        longest.clone(),
+        format!("\u{7}{longest}"),
+        format!("  {longest} "),
+        format!("a{}b", " ".repeat(MAX_DISPLAY_NAME_BYTES)),
+    ] {
+        let line = format!("USER user 0 * :{real_name}");
+        assert_eq!(classify(&line), Ok(RegistrationCommand::User), "{line}");
+    }
+    for (real_name, refusal) in [
+        (format!("{longest}x"), InputTooLong),
+        // No name can be made of it.
+        ("\u{4e2d}\u{ad}".to_owned(), InvalidArgument),
+    ] {
+        let line = format!("USER user 0 * :{real_name}");
+        assert_eq!(classify(&line), Err(refusal), "{line}");
+    }
+}
+
+#[test]
+fn ping_and_pong_have_one_token_and_quit_may_have_a_reason() {
+    use RegistrationCommand::{Ping, Pong, Quit};
+    for (line, command) in [
+        ("PING token", Ping),
+        ("PING :", Ping),
+        ("PONG token", Pong),
+        ("PONG :two words", Pong),
+        ("QUIT", Quit),
+        ("QUIT :", Quit),
+        ("QUIT :a reason", Quit),
+    ] {
+        assert_eq!(classify(line), Ok(command), "{line}");
+    }
+    for (line, refusal) in [
+        ("PING", NeedMoreParameters),
+        ("PING one two", InvalidArgument),
+        ("PONG", NeedMoreParameters),
+        ("PONG one two", InvalidArgument),
+        ("QUIT one :reason", InvalidArgument),
+    ] {
+        assert_eq!(classify(line), Err(refusal), "{line}");
+    }
+}
+
+#[test]
+fn join_takes_channels_and_at_most_as_many_keys() {
+    check(
+        &[
+            ("JOIN 0", Kind::JoinAll),
+            ("JOIN #one", Kind::JoinChannels),
+            ("JOIN #a-b_1.+,#two", Kind::JoinChannels),
+            ("JOIN #one,#two 12345678", Kind::JoinChannels),
+            ("JOIN #one,#two 12345678,abcdefgh", Kind::JoinChannels),
+            ("JOIN #one,#two 12345678,12345678", Kind::JoinChannels),
+        ],
+        &[
+            ("JOIN", NeedMoreParameters),
+            ("JOIN :", NeedMoreParameters),
+            ("JOIN ,", InvalidArgument),
+            ("JOIN #one,", InvalidArgument),
+            ("JOIN Nick", InvalidArgument),
+            ("JOIN #", InvalidArgument),
+            ("JOIN &one", InvalidArgument),
+            ("JOIN #bad!", InvalidArgument),
+            ("JOIN :#one #two", InvalidArgument),
+            ("JOIN #one,#ONE", InvalidArgument),
+            ("JOIN 0 12345678", InvalidArgument),
+            ("JOIN #one 12345678 more", InvalidArgument),
+            ("JOIN #one 12345678,abcdefgh", InvalidArgument),
+            ("JOIN #one 1234\t678", InvalidArgument),
+        ],
     );
-    assert_eq!(
-        classify("QUIT one :reason").err(),
-        Some(RegistrationGrammarError::InvalidArgument)
+}
+
+#[test]
+fn part_and_kick_may_have_a_reason() {
+    check(
+        &[
+            ("PART #one", Kind::Part),
+            ("PART #one,#two :", Kind::Part),
+            ("PART #one :a reason", Kind::Part),
+            ("KICK #one a", Kind::Kick),
+            ("KICK #one a,b,c,d :a reason", Kind::Kick),
+        ],
+        &[
+            ("PART", NeedMoreParameters),
+            ("PART #one #two :reason", InvalidArgument),
+            ("KICK", NeedMoreParameters),
+            ("KICK #one", NeedMoreParameters),
+            ("KICK #one,#two a", InvalidArgument),
+            ("KICK #one a,A", InvalidArgument),
+            ("KICK #one a two words", InvalidArgument),
+        ],
+    );
+}
+
+#[test]
+fn mode_shows_or_changes_the_modes_of_a_channel_or_nickname() {
+    check(
+        &[
+            ("MODE #one", Kind::ModeQuery),
+            ("MODE Nick", Kind::ModeQuery),
+            ("MODE #one b", Kind::ModeChange),
+            ("MODE #one +i-o Nick", Kind::ModeChange),
+            ("MODE #one +oooooo a b c d e :f", Kind::ModeChange),
+        ],
+        &[
+            ("MODE", NeedMoreParameters),
+            ("MODE @#one", InvalidArgument),
+            ("MODE #one :", InvalidArgument),
+            ("MODE #one +", InvalidArgument),
+            ("MODE #one i+", InvalidArgument),
+            ("MODE #one ++i", InvalidArgument),
+            ("MODE #one +1", InvalidArgument),
+            ("MODE #one :i n", InvalidArgument),
+            ("MODE #one +oooooo a b c d e f g", InvalidArgument),
+        ],
+    );
+}
+
+#[test]
+fn topic_names_list_and_invite_name_channels() {
+    check(
+        &[
+            ("TOPIC #one", Kind::TopicQuery),
+            ("TOPIC #one :", Kind::TopicSet),
+            ("TOPIC #one :a topic", Kind::TopicSet),
+            ("NAMES", Kind::NamesAll),
+            ("NAMES #one,#two", Kind::NamesChannels),
+            ("LIST", Kind::ListAll),
+            ("LIST #one,#two", Kind::ListChannels),
+            ("INVITE Nick #one", Kind::Invite),
+        ],
+        &[
+            ("TOPIC", NeedMoreParameters),
+            ("TOPIC #one,#two", InvalidArgument),
+            ("TOPIC #one extra :topic", InvalidArgument),
+            ("NAMES :", NeedMoreParameters),
+            ("NAMES #one extra", InvalidArgument),
+            ("LIST :", NeedMoreParameters),
+            ("LIST #one extra", InvalidArgument),
+            ("INVITE", NeedMoreParameters),
+            ("INVITE Nick", NeedMoreParameters),
+            ("INVITE #one Nick", InvalidArgument),
+            ("INVITE Nick #one extra", InvalidArgument),
+        ],
+    );
+}
+
+#[test]
+fn a_message_has_targets_and_a_text_that_only_a_notice_can_leave_empty() {
+    check(
+        &[
+            ("PRIVMSG #one,#two,Nick :two words", Kind::Privmsg),
+            ("PRIVMSG #one word", Kind::Privmsg),
+            ("NOTICE #one :", Kind::Notice),
+            ("NOTICE Nick :two words", Kind::Notice),
+        ],
+        &[
+            ("PRIVMSG", NeedMoreParameters),
+            ("PRIVMSG #one", NeedMoreParameters),
+            ("PRIVMSG #one :", InvalidArgument),
+            ("PRIVMSG #one two words", InvalidArgument),
+            ("PRIVMSG #one,#ONE :text", InvalidArgument),
+            ("PRIVMSG @#one :text", InvalidArgument),
+            ("PRIVMSG +#one :text", InvalidArgument),
+            ("NOTICE", NeedMoreParameters),
+            ("NOTICE #one", NeedMoreParameters),
+            ("NOTICE #one two words", InvalidArgument),
+        ],
+    );
+}
+
+#[test]
+fn tagmsg_has_one_target_and_a_client_only_tag() {
+    check(
+        &[("@+draft/example=value TAGMSG #one", Kind::Tagmsg)],
+        &[
+            ("TAGMSG #one", InvalidArgument),
+            ("@label=one TAGMSG #one", InvalidArgument),
+            ("@+draft/example TAGMSG", NeedMoreParameters),
+            ("@+draft/example TAGMSG #one,#two", InvalidArgument),
+            ("@+draft/example TAGMSG #one extra", InvalidArgument),
+        ],
+    );
+}
+
+#[test]
+fn most_questions_about_the_relay_can_name_it() -> Result<(), Box<dyn Error>> {
+    use LocalInformationCommand::{Admin, Info, Links, Lusers, Motd, Time, Version};
+    for (command, question) in [
+        ("MOTD", Motd),
+        ("VERSION", Version),
+        ("TIME", Time),
+        ("ADMIN", Admin),
+        ("INFO", Info),
+    ] {
+        let kind = Kind::LocalInformation(question);
+        let named = format!("{command} irc-1.example");
+        check(&[(command, kind), (&named, kind)], &[]);
+        for (name, refusal) in [
+            (":", InvalidArgument),
+            ("localhost", InvalidArgument),
+            ("IRC.example", InvalidArgument),
+            (".example", InvalidArgument),
+            ("-irc.example", InvalidArgument),
+            ("irc-.example", InvalidArgument),
+            ("irc.example extra", InvalidArgument),
+        ] {
+            check(&[], &[(&format!("{command} {name}"), refusal)]);
+        }
+    }
+    check(
+        &[
+            ("LUSERS", Kind::LocalInformation(Lusers)),
+            ("LINKS", Kind::LocalInformation(Links)),
+        ],
+        &[
+            ("LUSERS irc.example", InvalidArgument),
+            ("LINKS irc.example", InvalidArgument),
+        ],
     );
     Ok(())
 }
 
 #[test]
-fn post_registration_registry_is_exhaustive_and_public_classification_is_closed()
--> Result<(), Box<dyn Error>> {
-    let registration = [
-        "CAP",
-        "AUTHENTICATE",
-        "PASS",
-        "NICK",
-        "USER",
-        "PING",
-        "PONG",
-        "QUIT",
-    ];
-    assert!(
-        CLIENT_COMMANDS.iter().copied().eq(registration
-            .into_iter()
-            .chain(POST_REGISTRATION_COMMANDS.iter().copied())
-            .chain(["CONV"]))
+fn questions_about_people_name_them() {
+    check(
+        &[
+            ("WHO", Kind::WhoSelf),
+            ("WHO Nick", Kind::WhoTarget),
+            ("WHO #one", Kind::WhoTarget),
+            ("WHOIS Nick", Kind::Whois),
+            ("WHOWAS Nick", Kind::Whowas),
+            ("WHOWAS Nick 1", Kind::Whowas),
+        ],
+        &[
+            ("WHO :", InvalidArgument),
+            ("WHO %tc", InvalidArgument),
+            ("WHO Nick extra", InvalidArgument),
+            ("WHOIS", NeedMoreParameters),
+            ("WHOIS :", InvalidArgument),
+            ("WHOIS #one", InvalidArgument),
+            ("WHOIS Nick Other", InvalidArgument),
+            ("WHOWAS", NeedMoreParameters),
+            ("WHOWAS Nick 0", InvalidArgument),
+            ("WHOWAS Nick 01", InvalidArgument),
+            ("WHOWAS Nick +1", InvalidArgument),
+            ("WHOWAS Nick many", InvalidArgument),
+            ("WHOWAS Nick 1 extra", InvalidArgument),
+        ],
     );
+}
 
-    for (line, expected) in valid_post_registration_examples() {
-        assert_eq!(
-            classify(line)?,
-            RegistrationCommand::PostRegistration(expected),
-            "{line}"
-        );
-        assert_eq!(validate(line)?, expected, "{line}");
-    }
-
-    for command in [
-        "ACCOUNT", "ACK", "BATCH", "ERROR", "FAIL", "NOTE", "WARN", "SERVLIST", "SQUERY", "SUMMON",
-        "USERS", "WHATEVER",
-    ] {
-        assert_eq!(
-            classify(command).err(),
-            Some(RegistrationGrammarError::UnknownCommand),
-            "{command}"
-        );
-    }
-    for command in [
-        "AUDIT", "BACKUP", "CHANNEL", "CONNECT", "DIE", "KILL", "OPER", "PEER", "REHASH",
-        "RESTART", "SQUIT", "STATS", "TRACE",
-    ] {
-        assert_eq!(
-            classify(command).err(),
-            Some(RegistrationGrammarError::NoPrivileges),
-            "{command}"
-        );
-    }
-    assert_eq!(
-        classify("OPER :credentials are not parsed").err(),
-        Some(RegistrationGrammarError::NoPrivileges)
+/// Many clients send all nicknames as one parameter.
+#[test]
+fn ison_and_userhost_take_nicknames_as_parameters_or_as_one_list() {
+    check(
+        &[
+            ("ISON Nick", Kind::Ison),
+            ("ISON :a b", Kind::Ison),
+            ("ISON a :b  c ", Kind::Ison),
+            ("USERHOST a b c d e", Kind::Userhost),
+            ("USERHOST a :b c d e", Kind::Userhost),
+        ],
+        &[
+            ("ISON", NeedMoreParameters),
+            ("ISON :", NeedMoreParameters),
+            ("ISON : ", NeedMoreParameters),
+            ("ISON :a,b", InvalidArgument),
+            ("ISON a :b c d e f g h i j k l m n o p", InvalidArgument),
+            ("USERHOST", NeedMoreParameters),
+            ("USERHOST a :b c d e f", InvalidArgument),
+        ],
     );
-    assert_eq!(
-        classify("BATCH +opaque-server-token").err(),
-        Some(RegistrationGrammarError::UnknownCommand)
-    );
-    // The connection reads the lines of objects itself, once they are allowed.
-    assert_eq!(
-        classify("CONV 1 1 0 :AA").err(),
-        Some(RegistrationGrammarError::MissingCapability)
-    );
-    assert_eq!(
-        classify("jOiN 0")?,
-        RegistrationCommand::PostRegistration(PostRegistrationCommandKind::JoinAll)
-    );
-    Ok(())
 }
 
 #[test]
-fn channels_with_the_same_key_can_be_joined_at_once() -> Result<(), Box<dyn Error>> {
-    assert_eq!(
-        validate("JOIN #one,#two 12345678,12345678")?,
-        PostRegistrationCommandKind::JoinChannels
+fn monitor_has_a_sign_with_nicknames_or_a_letter() {
+    let monitor = Kind::Monitor;
+    check(
+        &[
+            ("MONITOR + a,b", monitor(MonitorCommand::Add)),
+            ("MONITOR - a,b", monitor(MonitorCommand::Remove)),
+            ("MONITOR C", monitor(MonitorCommand::Clear)),
+            ("MONITOR L", monitor(MonitorCommand::List)),
+            ("MONITOR S", monitor(MonitorCommand::Status)),
+        ],
+        &[
+            ("MONITOR", NeedMoreParameters),
+            ("MONITOR +", NeedMoreParameters),
+            ("MONITOR -", NeedMoreParameters),
+            ("MONITOR + :", NeedMoreParameters),
+            ("MONITOR + a,A", InvalidArgument),
+            ("MONITOR + a b", InvalidArgument),
+            ("MONITOR C extra", InvalidArgument),
+            ("MONITOR c", InvalidArgument),
+        ],
     );
-    Ok(())
 }
 
 #[test]
-fn join_part_mode_topic_names_and_list_enforce_all_shape_boundaries() -> Result<(), Box<dyn Error>>
-{
-    assert_eq!(validate("JOIN 0")?, PostRegistrationCommandKind::JoinAll);
-    assert_eq!(
-        validate("JOIN #one,#two")?,
-        PostRegistrationCommandKind::JoinChannels
+fn away_and_setname_have_one_text() {
+    let longest = format!("SETNAME :{}", "\u{e9}".repeat(MAX_DISPLAY_NAME_BYTES / 2));
+    let too_long = format!("{longest}x");
+    let far_too_long = format!("SETNAME :{}", "a".repeat(400));
+    check(
+        &[
+            ("AWAY", Kind::Away),
+            ("AWAY :", Kind::Away),
+            ("AWAY :not here", Kind::Away),
+            ("SETNAME :", Kind::Setname),
+            ("SETNAME :   ", Kind::Setname),
+            ("SETNAME :Real Name", Kind::Setname),
+            (&longest, Kind::Setname),
+        ],
+        &[
+            ("AWAY two words", InvalidArgument),
+            ("SETNAME", NeedMoreParameters),
+            ("SETNAME two words", InvalidArgument),
+            ("SETNAME :bell\u{7}", InvalidArgument),
+            (&too_long, InputTooLong),
+            (&far_too_long, InputTooLong),
+        ],
     );
-    assert_eq!(
-        validate("JOIN #one,#two 12345678,abcdefgh")?,
-        PostRegistrationCommandKind::JoinChannels
-    );
-    assert_eq!(
-        validate(&format!("JOIN #one {}", "k".repeat(256)))?,
-        PostRegistrationCommandKind::JoinChannels
-    );
-    assert_eq!(
-        validate(&format!("JOIN {}", channel(64)))?,
-        PostRegistrationCommandKind::JoinChannels
-    );
-    assert_eq!(
-        validate(&format!("JOIN {}", channel(65))).err(),
-        Some(RegistrationGrammarError::InputTooLong)
-    );
-    let twenty_channels = numbered_csv("#c", 20);
-    assert_eq!(
-        validate(&format!("JOIN {twenty_channels}"))?,
-        PostRegistrationCommandKind::JoinChannels
-    );
-    for line in [
-        "JOIN",
-        "JOIN :#one #two",
-        "JOIN 0 extra",
-        "JOIN #one,#ONE",
-        "JOIN #one,#two 12345678,abcdefgh,morekeys",
-        "JOIN #one short",
-    ] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-    assert!(validate(&format!("JOIN {}", numbered_csv("#c", 21))).is_err());
-    assert_eq!(
-        validate(&format!("JOIN #one {}", "k".repeat(257))).err(),
-        Some(RegistrationGrammarError::InputTooLong)
-    );
-
-    for line in [
-        "PART #one".to_owned(),
-        "PART #one reason".to_owned(),
-        "PART #one,#two :".to_owned(),
-        format!("PART #one :{}", "r".repeat(256)),
-    ] {
-        assert_eq!(validate(&line)?, PostRegistrationCommandKind::Part);
-    }
-    assert_eq!(
-        validate(&format!("PART #one :{}", "r".repeat(257))).err(),
-        Some(RegistrationGrammarError::InputTooLong)
-    );
-    for line in ["PART", "PART #one #two :reason"] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-    assert!(validate(&format!("PART {}", numbered_csv("#c", 21))).is_err());
-
-    for (line, kind) in [
-        ("MODE #one", PostRegistrationCommandKind::ModeQuery),
-        ("MODE Nick", PostRegistrationCommandKind::ModeQuery),
-        ("MODE #one +imnpst", PostRegistrationCommandKind::ModeChange),
-        ("MODE #one b", PostRegistrationCommandKind::ModeChange),
-        (
-            "MODE #one +oooooo a b c d e :f",
-            PostRegistrationCommandKind::ModeChange,
-        ),
-    ] {
-        assert_eq!(validate(line)?, kind, "{line}");
-    }
-    for line in [
-        "MODE",
-        "MODE #one +",
-        "MODE #one ++i",
-        "MODE #one +imnpstk",
-        "MODE #one +oooooo a b c d e f g",
-    ] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-
-    assert_eq!(
-        validate("TOPIC #one")?,
-        PostRegistrationCommandKind::TopicQuery
-    );
-    for topic in [":", "topic", ":a topic", &"t".repeat(490)] {
-        assert_eq!(
-            validate(&format!("TOPIC #one {topic}"))?,
-            PostRegistrationCommandKind::TopicSet
-        );
-    }
-    for line in ["TOPIC", "TOPIC #one extra :topic"] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-
-    for (command, all, listed) in [
-        (
-            "NAMES",
-            PostRegistrationCommandKind::NamesAll,
-            PostRegistrationCommandKind::NamesChannels,
-        ),
-        (
-            "LIST",
-            PostRegistrationCommandKind::ListAll,
-            PostRegistrationCommandKind::ListChannels,
-        ),
-    ] {
-        assert_eq!(validate(command)?, all);
-        assert_eq!(validate(&format!("{command} {twenty_channels}"))?, listed);
-        assert!(validate(&format!("{command} {}", numbered_csv("#c", 21))).is_err());
-        assert!(validate(&format!("{command} :")).is_err());
-        assert!(validate(&format!("{command} #one extra")).is_err());
-    }
-    Ok(())
 }
 
 #[test]
-fn invite_kick_and_message_commands_enforce_targets_text_and_tags() -> Result<(), Box<dyn Error>> {
-    assert_eq!(
-        validate("INVITE Nick #one")?,
-        PostRegistrationCommandKind::Invite
-    );
-    for line in [
-        "INVITE",
-        "INVITE Nick",
-        "INVITE Nick #one extra",
-        "INVITE :Nick #one",
-    ] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-    assert_eq!(
-        validate(&format!("INVITE {} #one", nickname(32)))?,
-        PostRegistrationCommandKind::Invite
-    );
-    assert_eq!(
-        validate(&format!("INVITE {} #one", nickname(33))).err(),
-        Some(RegistrationGrammarError::InputTooLong)
-    );
-
-    assert_eq!(
-        validate("KICK #one a,b,c,d :reason")?,
-        PostRegistrationCommandKind::Kick
-    );
-    assert_eq!(
-        validate(&format!("KICK #one a :{}", "r".repeat(256)))?,
-        PostRegistrationCommandKind::Kick
-    );
-    for line in [
-        "KICK",
-        "KICK #one",
-        "KICK #one a,b,c,d,e",
-        "KICK #one a two words",
-    ] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-    assert_eq!(
-        validate(&format!("KICK #one a :{}", "r".repeat(257))).err(),
-        Some(RegistrationGrammarError::InputTooLong)
-    );
-
-    assert_eq!(
-        validate("PRIVMSG #one,#two,Nick,#three :body")?,
-        PostRegistrationCommandKind::Privmsg
-    );
-    assert_eq!(
-        validate("NOTICE #one :")?,
-        PostRegistrationCommandKind::Notice
-    );
-    for line in [
-        "PRIVMSG",
-        "PRIVMSG #one",
-        "PRIVMSG #one :",
-        "PRIVMSG #one,#two,#three,#four,#five :body",
-        "PRIVMSG #one,#ONE :body",
-        "PRIVMSG @#one :body",
-        "PRIVMSG +#one :body",
-        "NOTICE",
-        "NOTICE #one",
-        "NOTICE #one,#two,#three,#four,#five :body",
-    ] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-
-    assert_eq!(
-        validate("@+draft/example=value TAGMSG #one")?,
-        PostRegistrationCommandKind::Tagmsg
-    );
-    for line in [
-        "TAGMSG #one",
-        "@label=one TAGMSG #one",
-        "@+draft/example TAGMSG",
-        "@+draft/example TAGMSG #one extra",
-    ] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-
-    let message = parsed("@+draft/example TAGMSG #private")?;
-    let proof = validate_post_registration_command(&message)?;
-    let proof_copy = proof;
-    assert_eq!(proof_copy.kind(), PostRegistrationCommandKind::Tagmsg);
-    assert_eq!(proof_copy.message().command(), "TAGMSG");
-    let debug = format!("{proof:?}");
-    assert!(!debug.contains("#private"));
-    assert!(!debug.contains("draft/example"));
-    Ok(())
-}
-
-#[test]
-fn local_information_and_presence_queries_enforce_exact_arity_and_counts()
--> Result<(), Box<dyn Error>> {
-    for command in [
-        "MOTD", "LUSERS", "VERSION", "TIME", "ADMIN", "INFO", "LINKS",
-    ] {
-        assert!(matches!(
-            validate(command)?,
-            PostRegistrationCommandKind::LocalInformation(_)
-        ));
-    }
-    for command in ["MOTD", "VERSION", "TIME", "ADMIN", "INFO"] {
-        assert!(matches!(
-            validate(&format!("{command} irc.example"))?,
-            PostRegistrationCommandKind::LocalInformation(_)
-        ));
-        assert!(validate(&format!("{command} :")).is_err());
-        assert!(validate(&format!("{command} irc.example extra")).is_err());
-    }
-    for command in ["LUSERS", "LINKS"] {
-        assert!(validate(&format!("{command} irc.example")).is_err());
-    }
-    let server_127 = server_name(61);
-    let server_128 = server_name(62);
-    assert_eq!(server_127.len(), 127);
-    assert_eq!(server_128.len(), 128);
-    assert!(validate(&format!("MOTD {server_127}")).is_ok());
-    assert_eq!(
-        validate(&format!("MOTD {server_128}")).err(),
-        Some(RegistrationGrammarError::InputTooLong)
-    );
-
-    assert_eq!(validate("WHO")?, PostRegistrationCommandKind::WhoSelf);
-    for line in ["WHO Nick", "WHO #one"] {
-        assert_eq!(validate(line)?, PostRegistrationCommandKind::WhoTarget);
-    }
-    for line in ["WHO %tc", "WHO Nick extra", "WHO :"] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-    assert_eq!(validate("WHOIS Nick")?, PostRegistrationCommandKind::Whois);
-    for line in ["WHOIS", "WHOIS Nick Other", "WHOIS :"] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-
-    for line in ["WHOWAS Nick", "WHOWAS Nick 1", "WHOWAS Nick 10"] {
-        assert_eq!(validate(line)?, PostRegistrationCommandKind::Whowas);
-    }
-    for line in [
-        "WHOWAS",
-        "WHOWAS Nick 0",
-        "WHOWAS Nick 01",
-        "WHOWAS Nick 11",
-        "WHOWAS Nick 1 extra",
-    ] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-
-    for line in [
-        "AWAY".to_owned(),
-        "AWAY :".to_owned(),
-        "AWAY gone".to_owned(),
-        format!("AWAY :{}", "a".repeat(256)),
-    ] {
-        assert_eq!(validate(&line)?, PostRegistrationCommandKind::Away);
-    }
-    assert_eq!(
-        validate(&format!("AWAY :{}", "a".repeat(257))).err(),
-        Some(RegistrationGrammarError::InputTooLong)
-    );
-    assert!(validate("AWAY two words").is_err());
-
-    // The nicknames are parameters, or the last parameter lists several.
-    let nicknames = |count| numbered_parameters("n", count);
-    for line in [
-        format!("ISON {}", nicknames(15)),
-        format!("ISON :{}", nicknames(15)),
-        format!("ISON a b :{}", nicknames(13)),
-    ] {
-        assert_eq!(validate(&line)?, PostRegistrationCommandKind::Ison);
-    }
-    for line in ["USERHOST a b c d e", "USERHOST a :b c d e"] {
-        assert_eq!(validate(line)?, PostRegistrationCommandKind::Userhost);
-    }
-    for line in [
-        "ISON".to_owned(),
-        format!("ISON {}", nicknames(16)),
-        format!("ISON :{}", nicknames(16)),
-        "USERHOST".to_owned(),
-        "USERHOST a b c d e f".to_owned(),
-        "USERHOST a :b c d e f".to_owned(),
-    ] {
-        assert!(validate(&line).is_err(), "{line}");
-    }
-
+fn acct_changes_or_shows_the_settings_of_the_account() {
+    use AccountControlCommand::{
+        ContactAdd, ContactRemove, DirectMessages, GuestDirectMessages, Label, NickRelease,
+        NickReserve, Presence, Settings,
+    };
     for (line, operation) in [
-        ("MONITOR + a,b", MonitorCommand::Add),
-        ("MONITOR - a,b", MonitorCommand::Remove),
-        ("MONITOR C", MonitorCommand::Clear),
-        ("MONITOR L", MonitorCommand::List),
-        ("MONITOR S", MonitorCommand::Status),
+        ("ACCT LABEL Label-1", Label),
+        ("ACCT LABEL 1.a_b", Label),
+        ("ACCT LABEL *", Label),
+        ("ACCT PRESENCE PUBLIC", Presence),
+        ("ACCT PRESENCE PRIVATE", Presence),
+        ("ACCT GUEST-DM ALLOW", GuestDirectMessages),
+        ("ACCT GUEST-DM DENY", GuestDirectMessages),
+        ("ACCT DIRECT-MESSAGES ALLOW", DirectMessages),
+        ("ACCT DIRECT-MESSAGES CONTACTS", DirectMessages),
+        ("ACCT DIRECT-MESSAGES DENY", DirectMessages),
+        ("ACCT CONTACT ADD a_AAAAAAAAAAAAAAAAAAAAAA", ContactAdd),
+        (
+            "ACCT CONTACT REMOVE a_AAAAAAAAAAAAAAAAAAAAAA",
+            ContactRemove,
+        ),
+        ("ACCT NICK RESERVE Nick", NickReserve),
+        ("ACCT NICK RELEASE Nick", NickRelease),
     ] {
-        assert_eq!(
-            validate(line)?,
-            PostRegistrationCommandKind::Monitor(operation)
-        );
+        needs_each_parameter(line, Kind::Account(operation));
     }
-    assert_eq!(
-        validate(&format!("MONITOR + {}", numbered_csv("n", 20)))?,
-        PostRegistrationCommandKind::Monitor(MonitorCommand::Add)
+    check(
+        &[("ACCT SETTINGS", Kind::Account(Settings))],
+        &[
+            ("ACCT", NeedMoreParameters),
+            ("ACCT DELETE START", InvalidArgument),
+            ("ACCT settings", InvalidArgument),
+            ("ACCT SETTINGS extra", InvalidArgument),
+            ("ACCT LABEL _label", InvalidArgument),
+            ("ACCT LABEL label+", InvalidArgument),
+            ("ACCT PRESENCE public", InvalidArgument),
+            ("ACCT GUEST-DM CONTACTS", InvalidArgument),
+            ("ACCT CONTACT ADD Nick", InvalidArgument),
+            ("ACCT CONTACT add a_AAAAAAAAAAAAAAAAAAAAAA", InvalidArgument),
+            ("ACCT NICK KEEP Nick", InvalidArgument),
+        ],
     );
-    for line in [
-        "MONITOR",
-        "MONITOR +",
-        "MONITOR C extra",
-        "MONITOR + a,A",
-        "MONITOR c",
-    ] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-    assert!(validate(&format!("MONITOR + {}", numbered_csv("n", 21))).is_err());
-
-    assert_eq!(validate("SETNAME :")?, PostRegistrationCommandKind::Setname);
-    assert_eq!(
-        validate(&format!("SETNAME :{}", "é".repeat(32)))?,
-        PostRegistrationCommandKind::Setname
-    );
-    assert_eq!(
-        validate("SETNAME :   ")?,
-        PostRegistrationCommandKind::Setname
-    );
-    assert_eq!(
-        validate(&format!("SETNAME :{}", "a".repeat(65))).err(),
-        Some(RegistrationGrammarError::InputTooLong)
-    );
-    // Past the PRECIS input bound the text is refused before preparation.
-    assert_eq!(
-        validate(&format!("SETNAME :{}", "a".repeat(257))).err(),
-        Some(RegistrationGrammarError::InputTooLong)
-    );
-    assert_eq!(
-        validate("SETNAME display")?,
-        PostRegistrationCommandKind::Setname
-    );
-    for line in ["SETNAME", "SETNAME extra :display"] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-    Ok(())
+    let too_long = format!("ACCT LABEL {}", "a".repeat(33));
+    check(&[], &[(&too_long, InputTooLong)]);
 }
 
 #[test]
-fn account_channel_and_history_controls_accept_only_closed_productions()
--> Result<(), Box<dyn Error>> {
-    let account_id = format!("a_{}", URL_SAFE_NO_PAD.encode([0_u8; 16]));
+fn chanctl_registers_a_channel_and_sets_how_long_its_history_is() {
+    use ChannelControlCommand::{History, Register, Unregister};
     for (line, operation) in [
-        (
-            "ACCT LABEL Label-1".to_owned(),
-            AccountControlCommand::Label,
-        ),
-        ("ACCT LABEL *".to_owned(), AccountControlCommand::Label),
-        (
-            "ACCT PRESENCE PUBLIC".to_owned(),
-            AccountControlCommand::Presence,
-        ),
-        (
-            "ACCT PRESENCE PRIVATE".to_owned(),
-            AccountControlCommand::Presence,
-        ),
-        (
-            "ACCT GUEST-DM ALLOW".to_owned(),
-            AccountControlCommand::GuestDirectMessages,
-        ),
-        (
-            "ACCT GUEST-DM DENY".to_owned(),
-            AccountControlCommand::GuestDirectMessages,
-        ),
-        (
-            "ACCT DIRECT-MESSAGES ALLOW".to_owned(),
-            AccountControlCommand::DirectMessages,
-        ),
-        (
-            "ACCT DIRECT-MESSAGES CONTACTS".to_owned(),
-            AccountControlCommand::DirectMessages,
-        ),
-        (
-            "ACCT DIRECT-MESSAGES DENY".to_owned(),
-            AccountControlCommand::DirectMessages,
-        ),
-        (
-            format!("ACCT CONTACT ADD {account_id}"),
-            AccountControlCommand::ContactAdd,
-        ),
-        (
-            format!("ACCT CONTACT REMOVE {account_id}"),
-            AccountControlCommand::ContactRemove,
-        ),
-        (
-            "ACCT NICK RESERVE Nick".to_owned(),
-            AccountControlCommand::NickReserve,
-        ),
-        (
-            "ACCT NICK RELEASE Nick".to_owned(),
-            AccountControlCommand::NickRelease,
-        ),
-        ("ACCT SETTINGS".to_owned(), AccountControlCommand::Settings),
+        ("CHANCTL REGISTER #one", Register),
+        ("CHANCTL UNREGISTER #one", Unregister),
+        ("CHANCTL HISTORY #one OFF", History),
+        ("CHANCTL HISTORY #one ON", History),
+        ("CHANCTL HISTORY #one 1H", History),
+        ("CHANCTL HISTORY #one 24H", History),
+        ("CHANCTL HISTORY #one 7D", History),
     ] {
-        assert_eq!(
-            validate(&line)?,
-            PostRegistrationCommandKind::Account(operation),
-            "{line}"
-        );
-        let Some((missing, _)) = line.rsplit_once(' ') else {
-            return Err(io::Error::other("ACCT fixture has no removable parameter").into());
-        };
-        assert!(validate(missing).is_err(), "{missing}");
-        assert!(validate(&format!("{line} extra")).is_err(), "{line}");
+        needs_each_parameter(line, Kind::ChannelControl(operation));
     }
-    assert_eq!(
-        validate(&format!("ACCT LABEL {}", "a".repeat(32)))?,
-        PostRegistrationCommandKind::Account(AccountControlCommand::Label)
+    check(
+        &[],
+        &[
+            ("CHANCTL", NeedMoreParameters),
+            ("CHANCTL KEEP #one", InvalidArgument),
+            ("CHANCTL REGISTER Nick", InvalidArgument),
+            ("CHANCTL HISTORY #one 2H", InvalidArgument),
+        ],
     );
-    assert_eq!(
-        validate(&format!("ACCT LABEL {}", "a".repeat(33))).err(),
-        Some(RegistrationGrammarError::InputTooLong)
-    );
-    for line in [
-        "ACCT",
-        "ACCT LABEL",
-        "ACCT LABEL label extra",
-        "ACCT PRESENCE public",
-        "ACCT CONTACT ADD bad-id",
-        "ACCT DELETE START",
-        "ACCT settings",
-        "ACCT SETTINGS :",
-    ] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-
-    for (line, operation) in [
-        ("CHANCTL REGISTER #one", ChannelControlCommand::Register),
-        ("CHANCTL UNREGISTER #one", ChannelControlCommand::Unregister),
-        ("CHANCTL HISTORY #one OFF", ChannelControlCommand::History),
-        ("CHANCTL HISTORY #one 1H", ChannelControlCommand::History),
-        ("CHANCTL HISTORY #one 24H", ChannelControlCommand::History),
-        ("CHANCTL HISTORY #one 7D", ChannelControlCommand::History),
-    ] {
-        assert_eq!(
-            validate(line)?,
-            PostRegistrationCommandKind::ChannelControl(operation)
-        );
-        let Some((missing, _)) = line.rsplit_once(' ') else {
-            return Err(io::Error::other("CHANCTL fixture has no removable parameter").into());
-        };
-        assert!(validate(missing).is_err(), "{missing}");
-        assert!(validate(&format!("{line} extra")).is_err(), "{line}");
-    }
-    for line in [
-        "CHANCTL",
-        "CHANCTL REGISTER",
-        "CHANCTL REGISTER #one extra",
-        "CHANCTL HISTORY #one 2H",
-    ] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-
-    let message_id = URL_SAFE_NO_PAD.encode([2_u8; 16]);
-    let timestamp = "timestamp=2024-02-29T23:59:60.999Z";
-    for (line, operation) in [
-        (
-            "CHATHISTORY LATEST #one * 100".to_owned(),
-            ChatHistoryCommand::Latest,
-        ),
-        (
-            format!("CHATHISTORY LATEST #one msgid={message_id} 1"),
-            ChatHistoryCommand::Latest,
-        ),
-        (
-            format!("CHATHISTORY BEFORE #one {timestamp} 1"),
-            ChatHistoryCommand::Before,
-        ),
-        (
-            format!("CHATHISTORY AFTER #one msgid={message_id} 1"),
-            ChatHistoryCommand::After,
-        ),
-        (
-            format!("CHATHISTORY AROUND #one {timestamp} 1"),
-            ChatHistoryCommand::Around,
-        ),
-        (
-            format!("CHATHISTORY BETWEEN #one {timestamp} msgid={message_id} 100"),
-            ChatHistoryCommand::Between,
-        ),
-    ] {
-        assert_eq!(
-            validate(&line)?,
-            PostRegistrationCommandKind::ChatHistory(operation),
-            "{line}"
-        );
-        let Some((missing, _)) = line.rsplit_once(' ') else {
-            return Err(io::Error::other("CHATHISTORY fixture has no removable parameter").into());
-        };
-        assert!(validate(missing).is_err(), "{missing}");
-        assert!(validate(&format!("{line} extra")).is_err(), "{line}");
-    }
-    for line in [
-        "CHATHISTORY",
-        "CHATHISTORY LATEST #one *",
-        "CHATHISTORY LATEST #one * 0",
-        "CHATHISTORY LATEST #one * 01",
-        "CHATHISTORY LATEST #one * 101",
-        "CHATHISTORY BEFORE #one * 1",
-        "CHATHISTORY BEFORE #one timestamp=2023-02-29T00:00:00.000Z 1",
-        "CHATHISTORY BETWEEN #one timestamp=2024-01-01T00:00:00.000Z 1",
-        "CHATHISTORY TARGETS timestamp=2024-01-01T00:00:00.000Z timestamp=2024-01-02T00:00:00.000Z 1",
-        "CHATHISTORY LATEST #one * 1 extra",
-    ] {
-        assert!(validate(line).is_err(), "{line}");
-    }
-    Ok(())
 }
 
 #[test]
-fn reachable_short_circuit_boundaries_reject_noncanonical_commands() -> Result<(), Box<dyn Error>> {
-    for line in ["CAP LIST extra", "CAP LIST :extra", "CAP END extra"] {
-        assert_eq!(
-            classify(line).err(),
-            Some(RegistrationGrammarError::InvalidArgument),
-            "{line}"
-        );
-    }
-
-    for line in [
-        "CHANCTL :REGISTER",
-        "CHATHISTORY :LATEST",
-        "MODE #one i+",
-        "ACCT LABEL _label",
-        "ACCT LABEL label+",
-        "JOIN #bad!",
-        "CHATHISTORY BEFORE #one timestamp=2024-02-28T23:59:60.000Z 1",
+fn chathistory_names_messages_by_their_id_or_time() {
+    use ChatHistoryCommand::{After, Around, Before, Between, Latest};
+    let id = "msgid=AAAAAAAAAAAAAAAAAAAAAA";
+    let time = "timestamp=2024-02-29T23:59:59.999Z";
+    for (line, operation) in [
+        ("CHATHISTORY LATEST #one * 100".to_owned(), Latest),
+        (format!("CHATHISTORY LATEST #one {id} 1"), Latest),
+        (format!("CHATHISTORY BEFORE #one {time} 1"), Before),
+        (format!("CHATHISTORY AFTER #one {id} 1"), After),
+        (format!("CHATHISTORY AROUND #one {time} 1"), Around),
+        (format!("CHATHISTORY BETWEEN #one {time} {id} 9"), Between),
     ] {
-        assert!(validate(line).is_err(), "{line}");
+        needs_each_parameter(&line, Kind::ChatHistory(operation));
     }
-    Ok(())
+    for line in [
+        "CHATHISTORY TARGETS #one * 1".to_owned(),
+        "CHATHISTORY LATEST Nick * 1".to_owned(),
+        "CHATHISTORY LATEST #one * 0".to_owned(),
+        "CHATHISTORY LATEST #one * 01".to_owned(),
+        "CHATHISTORY LATEST #one * +1".to_owned(),
+        "CHATHISTORY BEFORE #one * 1".to_owned(),
+        "CHATHISTORY BEFORE #one msgid=short 1".to_owned(),
+        // The last bits of an ID are zero.
+        "CHATHISTORY BEFORE #one msgid=AAAAAAAAAAAAAAAAAAAAAB 1".to_owned(),
+        "CHATHISTORY BEFORE #one timestamp=2023-02-29T00:00:00.000Z 1".to_owned(),
+        "CHATHISTORY BEFORE #one 2024-02-29T00:00:00.000Z 1".to_owned(),
+        "CHATHISTORY BEFORE #one id=AAAAAAAAAAAAAAAAAAAAAA 1".to_owned(),
+        format!("CHATHISTORY BETWEEN #one * {id} 1"),
+        format!("CHATHISTORY BETWEEN #one {id} * 1"),
+    ] {
+        check(&[], &[(&line, InvalidArgument)]);
+    }
+    check(&[], &[("CHATHISTORY", NeedMoreParameters)]);
 }
 
-fn valid_post_registration_examples() -> [(&'static str, PostRegistrationCommandKind); 29] {
-    [
-        ("JOIN 0", PostRegistrationCommandKind::JoinAll),
-        ("PART #one", PostRegistrationCommandKind::Part),
-        ("MODE #one", PostRegistrationCommandKind::ModeQuery),
-        ("TOPIC #one", PostRegistrationCommandKind::TopicQuery),
-        ("NAMES", PostRegistrationCommandKind::NamesAll),
-        ("LIST", PostRegistrationCommandKind::ListAll),
-        ("INVITE Nick #one", PostRegistrationCommandKind::Invite),
-        ("KICK #one Nick", PostRegistrationCommandKind::Kick),
-        ("PRIVMSG Nick :body", PostRegistrationCommandKind::Privmsg),
-        ("NOTICE Nick :", PostRegistrationCommandKind::Notice),
-        ("@+example TAGMSG Nick", PostRegistrationCommandKind::Tagmsg),
-        (
-            "MOTD",
-            PostRegistrationCommandKind::LocalInformation(LocalInformationCommand::Motd),
-        ),
-        (
-            "LUSERS",
-            PostRegistrationCommandKind::LocalInformation(LocalInformationCommand::Lusers),
-        ),
-        (
-            "VERSION",
-            PostRegistrationCommandKind::LocalInformation(LocalInformationCommand::Version),
-        ),
-        (
-            "TIME",
-            PostRegistrationCommandKind::LocalInformation(LocalInformationCommand::Time),
-        ),
-        (
-            "ADMIN",
-            PostRegistrationCommandKind::LocalInformation(LocalInformationCommand::Admin),
-        ),
-        (
-            "INFO",
-            PostRegistrationCommandKind::LocalInformation(LocalInformationCommand::Info),
-        ),
-        (
-            "LINKS",
-            PostRegistrationCommandKind::LocalInformation(LocalInformationCommand::Links),
-        ),
-        ("WHO", PostRegistrationCommandKind::WhoSelf),
-        ("WHOIS Nick", PostRegistrationCommandKind::Whois),
-        ("WHOWAS Nick", PostRegistrationCommandKind::Whowas),
-        ("AWAY", PostRegistrationCommandKind::Away),
-        ("ISON Nick", PostRegistrationCommandKind::Ison),
-        ("USERHOST Nick", PostRegistrationCommandKind::Userhost),
-        (
-            "MONITOR C",
-            PostRegistrationCommandKind::Monitor(MonitorCommand::Clear),
-        ),
-        ("SETNAME :", PostRegistrationCommandKind::Setname),
-        (
-            "ACCT LABEL *",
-            PostRegistrationCommandKind::Account(AccountControlCommand::Label),
-        ),
-        (
-            "CHANCTL REGISTER #one",
-            PostRegistrationCommandKind::ChannelControl(ChannelControlCommand::Register),
-        ),
-        (
-            "CHATHISTORY LATEST #one * 1",
-            PostRegistrationCommandKind::ChatHistory(ChatHistoryCommand::Latest),
-        ),
-    ]
+/// Checks lines that ask for something, and others that are refused.
+#[track_caller]
+fn check(accepted: &[(&str, Kind)], refused: &[(&str, RegistrationGrammarError)]) {
+    for (line, kind) in accepted {
+        assert_eq!(validate(line), Ok(*kind), "{line}");
+    }
+    for (line, refusal) in refused {
+        assert_eq!(validate(line), Err(*refusal), "{line}");
+    }
 }
 
-fn numbered_csv(prefix: &str, count: usize) -> String {
-    (0..count)
-        .map(|index| format!("{prefix}{index}"))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
-fn numbered_parameters(prefix: &str, count: usize) -> String {
-    (0..count)
-        .map(|index| format!("{prefix}{index}"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn nickname(bytes: usize) -> String {
-    let mut value = String::from("N");
-    value.push_str(&"a".repeat(bytes.saturating_sub(1)));
-    value
-}
-
-fn channel(bytes: usize) -> String {
-    let mut value = String::from("#");
-    value.push_str(&"a".repeat(bytes.saturating_sub(1)));
-    value
-}
-
-fn server_name(last_label_bytes: usize) -> String {
-    format!("{}.b.{}", "a".repeat(63), "c".repeat(last_label_bytes))
+/// Checks that a line is refused with one parameter less or more.
+#[track_caller]
+fn needs_each_parameter(line: &str, kind: Kind) {
+    let shorter = line.rsplit_once(' ').map_or("", |(shorter, _)| shorter);
+    let longer = format!("{line} extra");
+    check(
+        &[(line, kind)],
+        &[(shorter, NeedMoreParameters), (&longer, InvalidArgument)],
+    );
 }
 
 fn classify(line: &str) -> Result<RegistrationCommand, RegistrationGrammarError> {
     classify_with_policy(line, AccessTokenPolicy::IgnoreCompatibilityPass)
 }
 
-fn validate(line: &str) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    same_in_every_form(line, |message| {
-        validate_post_registration_command(message).map(|proof| proof.kind())
-    })
-}
-
 fn classify_with_policy(
     line: &str,
-    access_policy: AccessTokenPolicy,
+    policy: AccessTokenPolicy,
 ) -> Result<RegistrationCommand, RegistrationGrammarError> {
-    same_in_every_form(line, |message| {
-        parse_registration_command(message, access_policy)
-    })
+    same_in_every_form(line, |message| parse_registration_command(message, policy))
+}
+
+/// The answer for a line of a registered client.
+fn validate(line: &str) -> Result<Kind, RegistrationGrammarError> {
+    let kind = same_in_every_form(line, validate_post_registration_command);
+    let command = kind.map(RegistrationCommand::PostRegistration);
+    assert_eq!(classify(line), command, "{line}");
+    kind
 }
 
 /// What a line is read as, which must not depend on the colon before its last parameter.
@@ -983,16 +666,19 @@ fn same_in_every_form<T: std::fmt::Debug + PartialEq>(
     line: &str,
     read: impl Fn(&ParsedMessage) -> Result<T, RegistrationGrammarError>,
 ) -> Result<T, RegistrationGrammarError> {
-    let message = parsed(line).map_err(|_| RegistrationGrammarError::InvalidArgument)?;
-    let result = read(&message);
-    for form in forms(&message).map_err(|_| RegistrationGrammarError::InvalidArgument)? {
-        assert_eq!(read(&form), result, "{line}");
+    let forms = forms(line);
+    assert!(forms.is_ok(), "{line}: {forms:?}");
+    let mut results = forms.iter().flatten().map(read);
+    let result = results.next().unwrap_or(Err(InvalidArgument));
+    for other in results {
+        assert_eq!(other, result, "{line}");
     }
     result
 }
 
-/// A message without a colon before its last parameter, if it can do without, and with one.
-fn forms(message: &ParsedMessage) -> Result<Vec<ParsedMessage>, Box<dyn Error>> {
+/// A line as it is, without a colon before its last parameter if it can do without, and with one.
+fn forms(line: &str) -> Result<Vec<ParsedMessage>, Box<dyn Error>> {
+    let message = parsed(line)?;
     let line = message.to_line()?;
     let mut forms = vec![parsed(&line)?];
     if let Some(last) = message.parameters().last()
@@ -1001,10 +687,10 @@ fn forms(message: &ParsedMessage) -> Result<Vec<ParsedMessage>, Box<dyn Error>> 
     {
         forms.push(parsed(&format!("{start}:{last}"))?);
     }
+    forms.push(message);
     Ok(forms)
 }
 
 fn parsed(line: &str) -> Result<ParsedMessage, Box<dyn Error>> {
-    parse_message(FramedLine::new(line)?)?
-        .ok_or_else(|| io::Error::other("missing parsed message").into())
+    parse_message(FramedLine::new(line)?)?.ok_or_else(|| "empty line".into())
 }

@@ -1,204 +1,184 @@
+//! The request with which a client asks for a WebSocket, and the answers.
+
 #![forbid(unsafe_code)]
-//! HTTP upgrade and raw WebSocket frame boundaries.
 
-use agenc_relay_client_wire::websocket_transport::{
-    FrameHeaderError, UpgradeError, decode_client_header, parse_upgrade, server_frame_header,
-    upgrade_response,
-};
-use agenc_relay_client_wire::{WebSocketOpcode, WebSocketSubprotocol};
+use agenc_relay_client_wire::WebSocketSubprotocol;
+use agenc_relay_client_wire::websocket_transport::{UpgradeError, parse_upgrade, upgrade_response};
 
-const BASE: &str = "GET /arc HTTP/1.1\r\nHost: chat.example\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: text.ircv3.net\r\nOrigin: https://chat.example\r\n";
-fn request(extra: &str) -> String {
-    format!("{BASE}{extra}\r\n")
+const LINE: &str = "GET /arc HTTP/1.1";
+/// The key is the example of RFC 6455.
+const FIELDS: [&str; 7] = [
+    "Host: chat.example",
+    "Upgrade: websocket",
+    "Connection: keep-alive, Upgrade",
+    "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+    "Sec-WebSocket-Version: 13",
+    "Sec-WebSocket-Protocol: text.ircv3.net",
+    "Origin: https://chat.example",
+];
+
+fn request(line: &str, fields: &[&str]) -> String {
+    let mut request = format!("{line}\r\n");
+    for field in fields {
+        request.push_str(field);
+        request.push_str("\r\n");
+    }
+    request + "\r\n"
+}
+
+/// A good request with one field more.
+fn with(field: &str) -> String {
+    request(LINE, &[&FIELDS[..], &[field]].concat())
+}
+
+/// A good request in which `field` takes the place of the field with the same name.
+fn with_other(field: &str) -> String {
+    let name = field.split_once(':').map(|(name, _)| name);
+    let fields = FIELDS.map(|old| {
+        let is_other = old.split_once(':').map(|(name, _)| name) == name;
+        if is_other { field } else { old }
+    });
+    request(LINE, &fields)
+}
+
+fn refusal(request: &str) -> Option<UpgradeError> {
+    parse_upgrade(request.as_bytes()).err()
+}
+
+fn is_taken(request: &str) -> bool {
+    matches!(parse_upgrade(request.as_bytes()), Ok(Some(_)))
 }
 
 #[test]
-fn upgrade_selects_client_preference_and_ignores_extension_offers()
--> Result<(), Box<dyn std::error::Error>> {
-    let input = request("Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n")
-        .replace(
-            "text.ircv3.net",
-            "unknown, binary.ircv3.net, text.ircv3.net",
-        );
-    let parsed = parse_upgrade(input.as_bytes())?.ok_or("incomplete")?;
-    assert_eq!(parsed.subprotocol(), WebSocketSubprotocol::BinaryIrcv3);
-    assert_eq!(parsed.origin(), Some("https://chat.example"));
-    assert_eq!(parsed.key(), b"dGhlIHNhbXBsZSBub25jZQ==");
+fn a_request_can_come_byte_by_byte() -> Result<(), UpgradeError> {
+    let whole = request(LINE, &FIELDS);
+    for end in 0..whole.len() {
+        let part = whole.as_bytes().get(..end).unwrap_or_default();
+        assert!(parse_upgrade(part)?.is_none(), "{end}");
+    }
+    let read = parse_upgrade(whole.as_bytes())?;
+    let said = read.map(|read| (*read.key(), read.origin().map(str::to_owned)));
+    let origin = "https://chat.example".to_owned();
+    assert_eq!(said, Some((*b"dGhlIHNhbXBsZSBub25jZQ==", Some(origin))));
     Ok(())
 }
 
 #[test]
-fn upgrade_accepts_every_partial_read_until_the_final_delimiter()
--> Result<(), Box<dyn std::error::Error>> {
-    let input = request("");
-    for end in 0..input.len() {
-        assert!(parse_upgrade(input.as_bytes().get(..end).ok_or("prefix")?)?.is_none());
-    }
-    assert!(parse_upgrade(input.as_bytes())?.is_some());
-    Ok(())
-}
-
-#[test]
-fn upgrade_rejects_ambiguous_headers_bodies_and_http_authentication() {
-    for extra in [
-        "Host: other.example\r\n",
-        "Origin: https://other.example\r\n",
-        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
-        "Sec-WebSocket-Version: 13\r\n",
-        "Content-Length: 1\r\n",
-        "Content-Length: 0\r\nContent-Length: 0\r\n",
-        "Transfer-Encoding: chunked\r\n",
-        "Cookie: session=canary\r\n",
-        "Authorization: Basic canary\r\n",
-        "Proxy-Authorization: Basic canary\r\n",
-        " folded\r\n",
-        "Bad Header: value\r\n",
-    ] {
-        assert_eq!(
-            parse_upgrade(request(extra).as_bytes()).err(),
-            Some(UpgradeError::Malformed),
-            "{extra}"
-        );
-    }
-    assert_eq!(
-        parse_upgrade(format!("{}GET /arc HTTP/1.1\r\n", request("")).as_bytes()).err(),
-        Some(UpgradeError::Malformed)
-    );
-    assert_eq!(
-        parse_upgrade(request("").replace("\r\n", "\n").as_bytes()).err(),
-        Some(UpgradeError::Malformed)
-    );
-}
-
-#[test]
-fn upgrade_errors_do_not_echo_request_values() {
-    let original = request("");
-    for (from, to, expected) in [
-        ("GET", "POST", UpgradeError::Method),
-        ("/arc", "/arc?canary=1", UpgradeError::Endpoint),
-        ("HTTP/1.1", "HTTP/1.0", UpgradeError::Malformed),
-        ("Version: 13", "Version: 12", UpgradeError::Version),
-        ("text.ircv3.net", "unknown", UpgradeError::Malformed),
+fn the_first_subprotocol_that_the_relay_knows_is_taken() -> Result<(), UpgradeError> {
+    for (offer, taken) in [
+        ("text.ircv3.net", WebSocketSubprotocol::TextIrcv3),
         (
-            "dGhlIHNhbXBsZSBub25jZQ==",
-            "dGhlIHNhbXBsZSBub25jZQ__",
-            UpgradeError::Malformed,
+            "other, binary.ircv3.net, text.ircv3.net",
+            WebSocketSubprotocol::BinaryIrcv3,
         ),
     ] {
-        let error = parse_upgrade(original.replace(from, to).as_bytes()).err();
-        assert_eq!(error, Some(expected));
-        assert!(
-            !expected
-                .response()
-                .windows(6)
-                .any(|window| window == b"canary")
-        );
+        let request = with_other(&format!("Sec-WebSocket-Protocol: {offer}"));
+        let read = parse_upgrade(request.as_bytes())?;
+        assert_eq!(read.map(|read| read.subprotocol()), Some(taken), "{offer}");
     }
-}
-
-#[test]
-fn upgrade_enforces_request_header_line_count_and_total_bounds() {
-    let long_request = format!("GET /{} HTTP/1.1", "a".repeat(2_048));
-    assert_eq!(
-        parse_upgrade(long_request.as_bytes()).err(),
-        Some(UpgradeError::RequestLine)
-    );
-    let exact_line = format!("X:{}\r\n", "a".repeat(4_094));
-    assert!(parse_upgrade(request(&exact_line).as_bytes()).is_ok());
-    let over_line = format!("X:{}\r\n", "a".repeat(4_095));
-    assert_eq!(
-        parse_upgrade(request(&over_line).as_bytes()).err(),
-        Some(UpgradeError::Headers)
-    );
-    assert!(parse_upgrade(request(&"X: a\r\n".repeat(57)).as_bytes()).is_ok());
-    assert_eq!(
-        parse_upgrade(request(&"X: a\r\n".repeat(58)).as_bytes()).err(),
-        Some(UpgradeError::Headers)
-    );
-    assert_eq!(
-        parse_upgrade(request(&exact_line.repeat(4)).as_bytes()).err(),
-        Some(UpgradeError::Headers)
-    );
-}
-
-#[test]
-fn upgrade_response_matches_rfc6455_accept_value() -> Result<(), Box<dyn std::error::Error>> {
-    let digest = [
-        0xb3, 0x7a, 0x4f, 0x2c, 0xc0, 0x62, 0x4f, 0x16, 0x90, 0xf6, 0x46, 0x06, 0xcf, 0x38, 0x59,
-        0x45, 0xb2, 0xbe, 0xc4, 0xea,
-    ];
-    let response = upgrade_response(&digest, WebSocketSubprotocol::TextIrcv3)?;
-    assert_eq!(response.as_bytes(), b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: text.ircv3.net\r\n\r\n");
+    let unknown = refusal(&with_other("Sec-WebSocket-Protocol: other"));
+    assert_eq!(unknown, Some(UpgradeError::Malformed));
     Ok(())
 }
 
 #[test]
-fn raw_headers_reject_mask_reserved_opcode_and_nonminimal_lengths() {
-    for input in [
-        vec![0x81, 0],
-        vec![0xc1, 0x80],
-        vec![0x83, 0x80],
-        vec![0x09, 0x80],
-        vec![0x89, 0xfe],
-        vec![0x81, 0xfe, 0, 125],
-        vec![0x81, 0xff, 0, 0, 0, 0, 0, 0, 0xff, 0xff],
-        vec![0x81, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0],
+fn a_request_needs_all_its_fields_except_the_origin() {
+    for (index, missing) in FIELDS.iter().enumerate() {
+        let mut fields = FIELDS.to_vec();
+        fields.remove(index);
+        let expected = match missing.split_once(':') {
+            Some(("Origin", _)) => None,
+            Some(("Sec-WebSocket-Version", _)) => Some(UpgradeError::Version),
+            _ => Some(UpgradeError::Malformed),
+        };
+        assert_eq!(refusal(&request(LINE, &fields)), expected, "{missing}");
+    }
+}
+
+#[test]
+fn a_request_with_a_repeated_field_a_body_or_a_login_is_refused() {
+    for field in [
+        "Host: other.example",
+        "Origin: https://other.example",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version: 13",
+        "Content-Length: 1",
+        "Content-Length: 0\r\nContent-Length: 0",
+        "Transfer-Encoding: chunked",
+        "Cookie: session=x",
+        "Authorization: Basic x",
+        "Proxy-Authorization: Basic x",
     ] {
         assert_eq!(
-            decode_client_header(&input).err(),
-            Some(FrameHeaderError::Protocol)
+            refusal(&with(field)),
+            Some(UpgradeError::Malformed),
+            "{field}"
         );
     }
-    assert_eq!(
-        decode_client_header(&[0x81, 0xfe, 0x21, 0xfe]).err(),
-        Some(FrameHeaderError::TooLarge)
-    );
+    let early = request(LINE, &FIELDS) + "x";
+    assert_eq!(refusal(&early), Some(UpgradeError::Malformed));
 }
 
 #[test]
-fn raw_headers_bound_payloads_before_body_allocation() -> Result<(), Box<dyn std::error::Error>> {
-    for length in [0_usize, 1, 125, 126, 8_701] {
-        let (server, count) = server_frame_header(WebSocketOpcode::Text, length)?;
-        let mut client = server.get(..count).ok_or("header")?.to_vec();
-        *client.get_mut(1).ok_or("mask bit")? |= 0x80;
-        client.extend_from_slice(&[1, 2, 3, 4]);
-        for end in 0..client.len() {
-            assert!(decode_client_header(client.get(..end).ok_or("prefix")?)?.is_none());
-        }
-        let header = decode_client_header(&client)?.ok_or("missing header")?;
-        assert_eq!(header.payload_bytes(), length);
-        assert_eq!(header.header_bytes(), count + 4);
+fn other_fields_change_nothing() {
+    for field in [
+        "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits",
+        "Content-Length: 0",
+        "X-Note:\ta\tb  ",
+        "X:",
+    ] {
+        assert!(is_taken(&with(field)), "{field}");
     }
-    assert_eq!(
-        server_frame_header(WebSocketOpcode::Binary, 8_702).err(),
-        Some(FrameHeaderError::TooLarge)
-    );
-    assert_eq!(
-        server_frame_header(WebSocketOpcode::Pong, 126).err(),
-        Some(FrameHeaderError::TooLarge)
-    );
-    Ok(())
 }
 
 #[test]
-fn host_is_a_single_bounded_authority_without_user_info_or_paths() {
-    let base = request("");
+fn a_field_with_a_wrong_form_is_refused() {
+    for field in [
+        " folded",
+        "no colon",
+        ": value",
+        "Na me: value",
+        "X-Note: a\u{1}b",
+        "X-Note: a\u{7f}b",
+        "Connection: upgrade,,",
+        "Connection: up@grade",
+    ] {
+        assert_eq!(
+            refusal(&with(field)),
+            Some(UpgradeError::Malformed),
+            "{field:?}"
+        );
+    }
+    let only_line_feeds = request(LINE, &FIELDS).replace("\r\n", "\n");
+    assert_eq!(refusal(&only_line_feeds), Some(UpgradeError::Malformed));
+    for key in [
+        "dGhlIHNhbXBsZSBub25jZQ__",
+        "AAAAAAAAAAAAAAAAAAAAAAAA",
+        "AAAA",
+    ] {
+        let request = with_other(&format!("Sec-WebSocket-Key: {key}"));
+        assert_eq!(refusal(&request), Some(UpgradeError::Malformed), "{key}");
+    }
+}
+
+#[test]
+fn a_host_is_a_name_or_an_address_with_or_without_a_port() {
+    let longest = format!("{}.example", "a".repeat(63));
     for host in [
         "chat.example",
+        "chat.example.",
         "chat.example:443",
         "127.0.0.1:443",
         "[::1]:443",
+        &longest,
     ] {
-        assert!(
-            parse_upgrade(
-                base.replace("Host: chat.example", &format!("Host: {host}"))
-                    .as_bytes()
-            )
-            .is_ok()
-        );
+        assert!(is_taken(&with_other(&format!("Host: {host}"))), "{host}");
     }
+    let long_name = "a.".repeat(127);
+    let long_label = format!("{}.example", "a".repeat(64));
     for host in [
         "",
+        ":80",
         "user@chat.example",
         "chat.example/path",
         "chat.example:",
@@ -207,64 +187,91 @@ fn host_is_a_single_bounded_authority_without_user_info_or_paths() {
         "[no-ipv6]",
         "-bad.example",
         "chat..example",
+        &long_name,
+        &long_label,
     ] {
-        assert_eq!(
-            parse_upgrade(
-                base.replace("Host: chat.example", &format!("Host: {host}"))
-                    .as_bytes()
-            )
-            .err(),
-            Some(UpgradeError::Malformed)
-        );
+        let request = with_other(&format!("Host: {host}"));
+        assert_eq!(refusal(&request), Some(UpgradeError::Malformed), "{host}");
     }
-}
-#[test]
-fn public_upgrade_fixture_round_trips_exact_bytes() -> Result<(), Box<dyn std::error::Error>> {
-    let fixture = include_str!("../../../test-data/vectors/websocket-upgrade.vectors");
-    let decode = |name: &str| -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-        let prefix = format!("{name}|hex|");
-        let value = fixture
-            .lines()
-            .find_map(|line| line.strip_prefix(&prefix))
-            .ok_or("fixture field")?;
-        let (pairs, remainder) = value.as_bytes().as_chunks::<2>();
-        if !remainder.is_empty() {
-            return Err("odd fixture hex length".into());
-        }
-        pairs
-            .iter()
-            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair)?, 16).map_err(Into::into))
-            .collect()
-    };
-    let request = decode("request")?;
-    let parsed = parse_upgrade(&request)?.ok_or("incomplete fixture")?;
-    let digest: [u8; 20] = decode("digest")?.try_into().map_err(|_| "digest length")?;
-    assert_eq!(
-        upgrade_response(&digest, parsed.subprotocol())?.as_bytes(),
-        decode("response")?
-    );
-    Ok(())
 }
 
 #[test]
-fn upgrade_errors_map_to_fixed_nonreflective_http_responses() {
+fn the_request_line_has_the_method_the_path_and_the_version() {
+    for (line, expected) in [
+        ("POST /arc HTTP/1.1", UpgradeError::Method),
+        ("GET /other HTTP/1.1", UpgradeError::Endpoint),
+        ("GET /arc?x=1 HTTP/1.1", UpgradeError::Endpoint),
+        ("GET /arc HTTP/1.0", UpgradeError::Malformed),
+        ("GET /arc HTTP/1.1 x", UpgradeError::Malformed),
+        ("GET /arc", UpgradeError::Malformed),
+    ] {
+        assert_eq!(refusal(&request(line, &FIELDS)), Some(expected), "{line}");
+    }
+    let other = refusal(&with_other("Sec-WebSocket-Version: 12"));
+    assert_eq!(other, Some(UpgradeError::Version));
+}
+
+#[test]
+fn a_request_has_limits_also_before_a_line_ends() {
+    let path = "a".repeat(2_048);
+    let long_line = format!("GET /{path} HTTP/1.1\r\n");
+    for line in [&long_line, long_line.trim_end()] {
+        assert_eq!(refusal(line), Some(UpgradeError::RequestLine));
+    }
+    let field = format!("X:{}", "a".repeat(4_094));
+    assert!(is_taken(&with(&field)));
+    let too_long = format!("{LINE}\r\n{field}a");
+    for request in [
+        with(&format!("{field}a")),
+        format!("{too_long}\r"),
+        too_long + "aa",
+    ] {
+        assert_eq!(refusal(&request), Some(UpgradeError::Headers));
+    }
+    let others = |count: usize| ["X: a"].repeat(count).join("\r\n");
+    assert!(is_taken(&with(&others(64 - FIELDS.len()))));
+    let too_many = with(&others(65 - FIELDS.len()));
+    assert_eq!(refusal(&too_many), Some(UpgradeError::Headers));
+    let too_much = with(&[field.as_str()].repeat(4).join("\r\n"));
+    assert_eq!(refusal(&too_much), Some(UpgradeError::Headers));
+}
+
+#[test]
+fn each_refusal_has_its_status_and_no_body() {
     for (error, status) in [
         (UpgradeError::Malformed, "400"),
         (UpgradeError::Origin, "403"),
         (UpgradeError::Endpoint, "404"),
         (UpgradeError::Method, "405"),
+        (UpgradeError::Timeout, "408"),
+        (UpgradeError::RequestLine, "414"),
         (UpgradeError::Version, "426"),
         (UpgradeError::Headers, "431"),
-        (UpgradeError::RequestLine, "414"),
-        (UpgradeError::Timeout, "408"),
     ] {
-        let bytes = error.response();
-        assert!(bytes.starts_with(format!("HTTP/1.1 {status} ").as_bytes()));
-        assert!(bytes.ends_with(b"Content-Length: 0\r\n\r\n"));
+        let answer = String::from_utf8_lossy(error.response());
         assert!(
-            bytes
-                .windows(b"Connection: close".len())
-                .any(|part| part == b"Connection: close")
+            answer.starts_with(&format!("HTTP/1.1 {status} ")),
+            "{answer}"
         );
+        assert!(answer.ends_with("\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"));
+    }
+}
+
+#[test]
+fn the_answer_has_the_accept_value_and_the_subprotocol() {
+    let digest = [
+        0xb3, 0x7a, 0x4f, 0x2c, 0xc0, 0x62, 0x4f, 0x16, 0x90, 0xf6, 0x46, 0x06, 0xcf, 0x38, 0x59,
+        0x45, 0xb2, 0xbe, 0xc4, 0xea,
+    ];
+    for (subprotocol, name) in [
+        (WebSocketSubprotocol::TextIrcv3, "text.ircv3.net"),
+        (WebSocketSubprotocol::BinaryIrcv3, "binary.ircv3.net"),
+    ] {
+        let expected = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+             Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
+             Sec-WebSocket-Protocol: {name}\r\n\r\n"
+        );
+        assert_eq!(upgrade_response(&digest, subprotocol), expected);
     }
 }

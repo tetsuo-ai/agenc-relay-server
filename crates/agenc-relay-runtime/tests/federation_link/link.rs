@@ -259,6 +259,54 @@ async fn an_object_that_is_wrong_or_never_whole_ends_the_link() -> TestResult {
     Ok(())
 }
 
+/// The state owner is busy, and the rest of an object waits in the connection.
+#[tokio::test(start_paused = true)]
+async fn the_time_in_which_this_relay_does_not_read_does_not_count_for_an_object() -> TestResult {
+    let (mut coordinator, mut edge) = link_to_test(1)?;
+    let bytes = [7; 6_000];
+    let (_, parts) = event(federation_object_id(&bytes), &bytes)?;
+    write(&mut edge, &parts[0]).await?;
+    for frame in [
+        &acknowledgement(1),
+        &acknowledgement(2),
+        &parts[1],
+        &parts[2],
+    ] {
+        write(&mut edge, frame).await?;
+    }
+    tokio::time::sleep(INGRESS_STALL_BUDGET - Duration::from_secs(1)).await;
+    for _ in 1..=2 {
+        let received = coordinator.next().await?;
+        assert!(matches!(received.event, LinkEvent::Frame(_)));
+    }
+    let received = coordinator.next().await?;
+    assert!(matches!(received.event, LinkEvent::Object { .. }));
+    Ok(())
+}
+
+/// The state owner is busy, and the FPONG waits in the connection.
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_came_in_time_counts_however_late_it_is_read() -> TestResult {
+    let (mut coordinator, mut edge) = link_to_test(1)?;
+    let Ok(FederationFrame::Ping { nonce, .. }) = edge.next_frame().await else {
+        return Err("the relay does not ask".into());
+    };
+    let answer = FederationFrame::Pong {
+        peer_server_id: COORDINATOR,
+        nonce,
+    };
+    for frame in [&acknowledgement(1), &acknowledgement(2), &answer] {
+        write(&mut edge, frame).await?;
+    }
+    tokio::time::sleep(INGRESS_STALL_BUDGET - Duration::from_secs(1)).await;
+    write(&mut edge, &acknowledgement(3)).await?;
+    for _ in 1..=3 {
+        let received = coordinator.next().await?;
+        assert!(matches!(received.event, LinkEvent::Frame(_)));
+    }
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_relay_that_takes_nothing_from_a_link_loses_it() -> TestResult {
     // The queue is full in one case, and in the other the budget is spent.
@@ -316,7 +364,7 @@ async fn a_link_ends_for_the_reason_that_its_owner_names() -> TestResult {
 
     let (End { handle, task, .. }, edge) = link()?;
     drop(handle);
-    assert_eq!(task.await?, LinkCloseReason::QueueClosed);
+    assert_eq!(task.await?, LinkCloseReason::Cancelled);
     assert_eq!(edge.ended().await?, LinkCloseReason::PeerClosed);
     Ok(())
 }

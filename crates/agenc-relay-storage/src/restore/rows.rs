@@ -66,8 +66,8 @@ fn restored_account(plaintext: &[u8]) -> Result<Vec<u8>, StorageError> {
     let revision = successor(value.revision())?;
     let generation = successor(value.generation())?;
     let mut account = AccountRecordBody::decode(value.body())?;
-    account.revision = Revision::new(revision).map_err(|_| StorageError::Overflow)?;
-    account.session_generation = Generation::new(generation).map_err(|_| StorageError::Overflow)?;
+    account.revision = Revision::new(revision);
+    account.session_generation = Generation::new(generation);
     PersistentRecordValue::new(
         TableId::Account,
         LIVE_RECORD_KIND,
@@ -91,7 +91,7 @@ fn restored_channel(key: &StoredKey, plaintext: &[u8]) -> Result<Option<Vec<u8>>
         return Ok(None);
     }
     let revision = successor(value.revision())?;
-    channel.revision = Revision::new(revision).map_err(|_| StorageError::Overflow)?;
+    channel.revision = Revision::new(revision);
     channel.memberships.clear();
     channel.invites.clear();
     let references = value

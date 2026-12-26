@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
 fn revision_changes_report_every_surviving_row_once() -> TestResult {
-    let alice = session(1, LOCAL, Some((account_id(), Generation::new(2)?)))?;
+    let alice = session(1, LOCAL, Some((account_id(), Generation::new(2))))?;
     let bob = session(2, LOCAL, None)?;
     let remote = session(3, REMOTE, None)?;
     let channel = ChannelInstanceId::from_bytes([7; 16]);
@@ -29,7 +29,7 @@ fn revision_changes_report_every_surviving_row_once() -> TestResult {
         ProjectionRecord::Invite(invite),
         ProjectionRecord::Account(AccountRecord {
             account_id: account_id(),
-            account_session_generation: Generation::new(2)?,
+            account_session_generation: Generation::new(2),
             account_revision: revision(1),
         }),
     ];

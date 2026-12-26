@@ -2,9 +2,11 @@
 //! consists of lines ends the connection.
 #![forbid(unsafe_code)]
 
+use agenc_relay_config::RateKey;
+
 use super::support::{Node, TestResult, line_index, saw};
 use super::*;
-use crate::admission::{BucketKey, BucketKind};
+use crate::admission::BucketKey;
 use crate::test_support::FrameSink;
 
 /// What the client heard after its first `before` lines, without the name of the relay.
@@ -186,7 +188,7 @@ async fn a_refused_line_counts_as_a_command() -> TestResult {
         let user = node.session(1)?.user_id;
         let context = node.context()?;
         let now = context.now();
-        let (kind, key) = (BucketKind::RegisteredCommand, BucketKey::Session(user));
+        let (kind, key) = (RateKey::RegisteredCommand, BucketKey::Session(user));
         let left = context.buckets_mut().available(now, kind, key);
         for _ in 0..left {
             node.line(1, line)?;

@@ -6,10 +6,9 @@ use super::super::scripted::commands;
 use super::super::*;
 use super::failures::install;
 use super::stage::run_single;
-use crate::admission::RateLimits;
 use crate::registration::long_answers::IDLE_MILLIS;
 use crate::state_core::history::HISTORY_PAGE_MESSAGES;
-use crate::test_support::{AccountClient, SteppedClock};
+use crate::test_support::{AccountClient, SteppedClock, generous_rates};
 
 /// Many pages.
 const MESSAGES: usize = 6 * HISTORY_PAGE_MESSAGES;
@@ -19,7 +18,7 @@ const CAPABILITIES: &str =
 fn prepare(fixture: &mut StateCoreFixture) -> TestResult {
     fixture.keep_history()?;
     let buckets = fixture.context_mut()?.buckets_mut();
-    buckets.reload(RateLimits::generous());
+    buckets.reload(generous_rates());
     Ok(())
 }
 

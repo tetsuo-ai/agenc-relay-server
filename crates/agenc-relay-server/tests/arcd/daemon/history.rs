@@ -7,9 +7,9 @@ use agenc_relay_types::{AccountId, ChannelInstanceId};
 
 use crate::operations::restore::{RestoreKind, restore_node};
 use crate::support::{
-    ACCOUNT_LOGIN, AdminClient, ArcClient, DaemonProcess, NodeDatabase, NodeFixture, TestResult,
-    account_session, assert_contains, failure, joined, login_session, on_configured_nodes,
-    start_node,
+    ACCOUNT_LOGIN, AdminClient, ArcClient, DaemonProcess, Member, Network, NodeDatabase,
+    NodeFixture, TestResult, account_session, assert_contains, failure, joined, login_session,
+    on_configured_nodes, run_network_on, start_node,
 };
 
 const HISTORY_CAPS: &str = "message-ids server-time draft/chathistory";
@@ -20,16 +20,22 @@ fn seeded(texts: &[&str]) -> TestResult<(NodeFixture, DaemonProcess, ArcClient, 
     node.replace_in_config("history_enabled = false", "history_enabled = true")?;
     let daemon = start_node(&node)?;
     let (mut owner, account) = account_session(&node, "owner", ACCOUNT_LOGIN)?;
-    owner.request_capabilities(HISTORY_CAPS)?;
-    owner.join("#room")?;
-    for command in ["CHANCTL REGISTER #room", "CHANCTL HISTORY #room ON"] {
-        owner.send_until(command, " NOTE CHANCTL UPDATED ")?;
-    }
+    open_room(&mut owner)?;
     for text in texts {
         let line = format!("PRIVMSG #room :{text}");
         owner.send_until(&line, &line)?;
     }
     Ok((node, daemon, owner, account))
+}
+
+/// Makes `#room`, which keeps its messages.
+fn open_room(owner: &mut ArcClient) -> TestResult {
+    owner.request_capabilities(HISTORY_CAPS)?;
+    owner.join("#room")?;
+    for command in ["CHANCTL REGISTER #room", "CHANCTL HISTORY #room ON"] {
+        owner.send_until(command, " NOTE CHANCTL UPDATED ")?;
+    }
+    Ok(())
 }
 
 /// Comes back to `#room` after the relay has started again.
@@ -70,6 +76,30 @@ fn messages_are_remembered_across_restarts_even_without_history() -> TestResult 
     let mut daemon = start_node(&node)?;
     assert_eq!(remembered(&mut return_to_room(&node, account)?)?, messages);
     daemon.shut_down(&node, "tested")
+}
+
+/// The coordinator finds the answer to the first question in its database, and deletes it with the
+/// message that follows.
+#[test]
+fn a_client_of_an_edge_reads_the_history_before_and_after_a_restart() -> TestResult {
+    let network = Network::create()?;
+    for member in Member::ALL {
+        let node = network.node(member);
+        node.replace_in_config("history_enabled = false", "history_enabled = true")?;
+    }
+    run_network_on(&network, |network, nodes| {
+        let (mut owner, _) = account_session(&network.edge_a, "owner", ACCOUNT_LOGIN)?;
+        open_room(&mut owner)?;
+        owner.send_until("PRIVMSG #room :before", " PRIVMSG #room :before")?;
+        let messages = remembered(&mut owner)?;
+        assert_eq!(messages.len(), 1);
+        nodes.stop_member(network, Member::Coordinator, "restarted")?;
+        nodes.start_member(network, Member::Coordinator)?;
+        owner.send_until("PRIVMSG #room :after", " PRIVMSG #room :after")?;
+        let all = remembered(&mut owner)?;
+        assert_eq!((all.len(), &all[..1]), (2, &messages[..]));
+        Ok(())
+    })
 }
 
 /// Makes a backup while people talk, and starts the relay again from nothing but this backup.

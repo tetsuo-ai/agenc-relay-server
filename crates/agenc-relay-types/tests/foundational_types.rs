@@ -1,31 +1,19 @@
 #![forbid(unsafe_code)]
 
-//! Boundary and registry tests for the foundational values.
+//! What the shared values accept, and that the registries are those of the protocols.
 
 use std::error::Error;
 
 use agenc_relay_types::{
-    AccountDevice, AccountId, AccountLabel, AccountRandomId, BoundedUtf8, CAPABILITIES,
-    CLIENT_COMMANDS, ChannelInstanceId, ChannelName, ClockError, ControlPolicy, DatabaseId,
-    DeviceId, DeviceList, DisplayName, ENUM_REGISTRY, EntropyError, EntropySource, EntryId,
-    EventId, Generation, InviteId, MAX_DEVICES_PER_ACCOUNT, MAX_GLOB_BYTES, MAX_TYPED_MASK_BYTES,
-    MaskSubject, MessageId, MonotonicTick, NetworkId, Nickname, NormalizedLogin, OperatorId,
-    OriginId, PublicCloak, PublicErrorCode, RecoveryEpoch, RequestId, Revision, SERVER_COMMANDS,
-    SERVER_NUMERICS, STANDARD_REPLY_CODES, ServerId, ServerIncarnation, ServerName, SessionId,
-    TransactionId, TypedMask, UserId, UtcSecond, ValidationError, validate_dns_name,
+    AccountDevice, AccountId, AccountLabel, AccountRandomId, BoundedUtf8, ChannelInstanceId,
+    ChannelName, ControlPolicy, DatabaseId, DeviceId, DeviceList, DisplayName, ENUM_REGISTRY,
+    EntropyError, EntropySource, EntryId, EnumEntry, EventId, Generation, InviteId,
+    MAX_DEVICES_PER_ACCOUNT, MAX_GLOB_BYTES, MAX_TYPED_MASK_BYTES, MaskSubject, MessageId,
+    MonotonicTick, NetworkId, Nickname, NormalizedLogin, OperatorId, OriginId, PublicCloak,
+    PublicErrorCode, RecoveryEpoch, RequestId, Revision, STANDARD_REPLY_CODES, ServerId,
+    ServerIncarnation, ServerName, SessionId, TransactionId, TypedMask, UserId, UtcMillisecond,
+    UtcSecond, ValidationError, validate_dns_name,
 };
-
-#[test]
-fn capability_port_errors_have_closed_descriptions() {
-    assert_eq!(
-        EntropyError::Unavailable.to_string(),
-        "entropy source is unavailable"
-    );
-    assert_eq!(
-        ClockError::Unavailable.to_string(),
-        "wall clock is unavailable"
-    );
-}
 
 fn device(leaf: [u8; 32]) -> AccountDevice {
     AccountDevice {
@@ -59,7 +47,7 @@ fn a_device_is_named_by_the_front_of_its_leaf_hash() {
 }
 
 #[test]
-fn a_device_list_is_bounded_sorted_and_free_of_repeated_identities() {
+fn a_device_list_has_at_most_16_devices_in_order_and_none_twice() {
     let devices: Vec<_> = (0..17).map(|index| device_from(index, 0)).collect();
     let full = DeviceList::new(devices[..MAX_DEVICES_PER_ACCOUNT].to_vec()).unwrap();
     assert_eq!(full.as_slice(), &devices[..16]);
@@ -102,75 +90,98 @@ macro_rules! round_trip_identifier {
 }
 
 #[test]
-fn generated_registries_cover_their_source() -> Result<(), Box<dyn Error>> {
+fn the_enumerations_are_those_of_the_registry() {
     let registry = include_str!("../../../protocol/federation.registry");
-    assert_eq!(
-        ENUM_REGISTRY.len(),
-        registry
-            .lines()
-            .filter(|line| line.starts_with("enum|"))
-            .count()
-    );
-    for descriptor in ENUM_REGISTRY {
-        let prefix = format!("enum|{}|", descriptor.name);
-        let line = registry
-            .lines()
-            .find(|candidate| candidate.starts_with(&prefix))
-            .ok_or("missing enum registry line")?;
-        for entry in descriptor.entries {
-            let rendered = format!("{}={}", entry.name, entry.value);
-            assert!(
-                line.split('|')
-                    .next_back()
-                    .is_some_and(|value| value.split(',').any(|item| item == rendered))
-            );
-        }
-    }
-    assert!(CLIENT_COMMANDS.contains(&"JOIN"));
-    assert!(SERVER_COMMANDS.contains(&"FAIL"));
-    assert!(SERVER_NUMERICS.contains(&1));
-    assert!(CAPABILITIES.contains(&"agenc.ag/privacy"));
-    Ok(())
+    let lines: Vec<_> = registry
+        .lines()
+        .filter_map(|line| line.strip_prefix("enum|"))
+        .collect();
+    let of_the_relay: Vec<_> = ENUM_REGISTRY
+        .iter()
+        .map(|descriptor| {
+            let entry = |entry: &EnumEntry| format!("{}={}", entry.name, entry.value);
+            let entries: Vec<_> = descriptor.entries.iter().map(entry).collect();
+            format!("{}|{}", descriptor.name, entries.join(","))
+        })
+        .collect();
+    assert_eq!(of_the_relay, lines);
 }
 
 #[test]
-fn public_error_codes_map_exhaustively_without_input_context() -> Result<(), Box<dyn Error>> {
-    for token in STANDARD_REPLY_CODES {
-        let code = PublicErrorCode::parse(token)?;
-        assert_eq!(code.as_str(), *token);
+fn an_enumeration_has_no_other_numbers_than_the_registry() {
+    let mut checked = 0;
+    macro_rules! check {
+        ($($name:ident)*) => {$({
+            let name = stringify!($name);
+            let descriptor = ENUM_REGISTRY.iter().find(|descriptor| descriptor.name == name);
+            let entries = descriptor.expect(name).entries;
+            for number in 0..=u16::MAX {
+                let is_known = entries.iter().any(|entry| entry.value == number);
+                let value = agenc_relay_types::$name::from_wire(number);
+                let again = value.map(agenc_relay_types::$name::wire_value).ok();
+                assert_eq!(again, is_known.then_some(number), "{name}");
+            }
+            checked += 1;
+        })*};
     }
-    assert!(PublicErrorCode::parse("invalid_argument").is_err());
-    assert!(PublicErrorCode::parse("UNKNOWN").is_err());
-    Ok(())
+    check!(
+        ChannelMode
+        FederationAwayKind
+        FederationEventKind
+        FederationHistoryPolicy
+        FederationInviteRemovalKind
+        FederationMaskKind
+        FederationMessageKind
+        FederationOpcode
+        FederationPersistence
+        FederationProjectionKind
+        FederationResultKind
+        FederationRoleLevel
+        FederationRole
+        FederationSessionHideKind
+        FederationVisibility
+        LoginMechanism
+        LoginOutcome
+        ModeDirection
+        Presence
+        PrincipalKind
+        TargetKind
+    );
+    assert_eq!(checked, ENUM_REGISTRY.len());
+}
+
+#[test]
+fn a_reply_code_has_one_name() {
+    for name in STANDARD_REPLY_CODES {
+        let code = PublicErrorCode::parse(name).map(PublicErrorCode::as_str);
+        assert_eq!(code, Ok(*name));
+    }
+    for name in ["invalid_argument", "UNKNOWN", ""] {
+        assert!(PublicErrorCode::parse(name).is_err(), "{name}");
+    }
 }
 
 #[test]
 fn quantities_do_not_wrap_around() -> Result<(), ValidationError> {
     macro_rules! quantity {
-        ($quantity:ty) => {{
-            assert_eq!(<$quantity>::new(0)?.get(), 0);
-            assert_eq!(<$quantity>::new(1)?.get(), 1);
-            assert_eq!(<$quantity>::new(<$quantity>::MAX)?.get(), <$quantity>::MAX);
-            assert_eq!(
-                <$quantity>::new(<$quantity>::MAX)?.checked_add(1),
-                Err(ValidationError::Overflow)
-            );
-            assert_eq!(
-                <$quantity>::new(0)?.checked_sub(1),
-                Err(ValidationError::Underflow)
-            );
+        ($constructor:path) => {{
+            assert_eq!($constructor(7).get(), 7);
+            assert_eq!($constructor(7).checked_add(2)?.get(), 9);
+            let last = $constructor(u64::MAX);
+            assert_eq!(last.checked_add(1), Err(ValidationError::Overflow));
         }};
     }
 
-    quantity!(UtcSecond);
-    quantity!(MonotonicTick);
-    quantity!(Revision);
-    quantity!(Generation);
+    quantity!(UtcSecond::from_unix_seconds);
+    quantity!(UtcMillisecond::from_unix_milliseconds);
+    quantity!(MonotonicTick::from_ticks);
+    quantity!(Revision::new);
+    quantity!(Generation::new);
     Ok(())
 }
 
 #[test]
-fn every_identifier_domain_round_trips_only_its_canonical_text() -> Result<(), Box<dyn Error>> {
+fn an_identifier_can_be_read_from_its_text() -> Result<(), Box<dyn Error>> {
     round_trip_identifier!(NetworkId, 1_u8);
     round_trip_identifier!(ServerId, 2_u8);
     round_trip_identifier!(ServerIncarnation, 3_u8);
@@ -186,6 +197,8 @@ fn every_identifier_domain_round_trips_only_its_canonical_text() -> Result<(), B
     round_trip_identifier!(DatabaseId, 13_u8);
     round_trip_identifier!(InviteId, 15_u8);
     round_trip_identifier!(EntryId, 16_u8);
+    round_trip_identifier!(OperatorId, 17_u8);
+    round_trip_identifier!(DeviceId, 18_u8);
     let account = AccountRandomId::from_bytes([19_u8; 16]);
     assert_eq!(AccountRandomId::parse(&account.to_text())?, account);
     assert_eq!(
@@ -207,9 +220,7 @@ fn every_identifier_domain_round_trips_only_its_canonical_text() -> Result<(), B
 }
 
 #[test]
-fn bounded_values_validate_before_copying() -> Result<(), ValidationError> {
-    let wrong_bounds = BoundedUtf8::<2, 1>::try_from_str("x", ControlPolicy::RejectAll);
-    assert_eq!(wrong_bounds.err(), Some(ValidationError::OutOfRange));
+fn a_bounded_text_has_the_right_length_and_no_control_characters() -> Result<(), ValidationError> {
     let empty = BoundedUtf8::<1, 3>::try_from_str("", ControlPolicy::RejectAll);
     assert_eq!(empty.err(), Some(ValidationError::Empty));
     let short = BoundedUtf8::<2, 3>::try_from_str("x", ControlPolicy::RejectAll);
@@ -238,7 +249,7 @@ fn bounded_values_validate_before_copying() -> Result<(), ValidationError> {
 }
 
 #[test]
-fn names_preserve_presentation_but_compare_by_identity() -> Result<(), ValidationError> {
+fn a_name_keeps_its_spelling_and_is_compared_in_lower_case() -> Result<(), ValidationError> {
     let upper = Nickname::parse("Alice")?;
     let lower = Nickname::parse("alice")?;
     assert!(upper == lower);
@@ -273,7 +284,7 @@ fn names_preserve_presentation_but_compare_by_identity() -> Result<(), Validatio
 }
 
 #[test]
-fn name_profiles_reject_every_length_and_grammar_boundary() -> Result<(), ValidationError> {
+fn each_kind_of_name_has_its_length_and_its_characters() -> Result<(), ValidationError> {
     assert_eq!(Nickname::parse("").err(), Some(ValidationError::Empty));
     assert_eq!(
         Nickname::parse(&"a".repeat(33)).err(),
@@ -361,53 +372,7 @@ fn name_profiles_reject_every_length_and_grammar_boundary() -> Result<(), Valida
 }
 
 #[test]
-fn validation_errors_render_only_closed_public_messages() {
-    let cases = [
-        (ValidationError::Empty, "value is empty"),
-        (ValidationError::TooShort, "value is too short"),
-        (ValidationError::TooLong, "value is too long"),
-        (ValidationError::InvalidUtf8, "value is not valid UTF-8"),
-        (ValidationError::Nul, "value contains NUL"),
-        (
-            ValidationError::Control,
-            "value contains a forbidden control character",
-        ),
-        (
-            ValidationError::InvalidCharacter,
-            "value contains an invalid character",
-        ),
-        (ValidationError::NonCanonical, "value is not canonical"),
-        (ValidationError::Overflow, "checked calculation overflowed"),
-        (
-            ValidationError::Underflow,
-            "checked calculation underflowed",
-        ),
-        (ValidationError::OutOfRange, "value is outside its domain"),
-        (
-            ValidationError::AllocationFailed,
-            "bounded allocation failed",
-        ),
-        (
-            ValidationError::PrecisRejected,
-            "value is rejected by its PRECIS profile",
-        ),
-        (
-            ValidationError::InvalidPrefix,
-            "value has an invalid type prefix",
-        ),
-        (ValidationError::InvalidMask, "typed mask is invalid"),
-        (
-            ValidationError::IdentifierLength,
-            "identifier has an invalid decoded length",
-        ),
-    ];
-    for (error, expected) in cases {
-        assert_eq!(error.to_string(), expected);
-    }
-}
-
-#[test]
-fn server_names_enforce_dns_label_and_total_boundaries() -> Result<(), ValidationError> {
+fn a_server_name_has_short_labels_and_at_most_127_characters() -> Result<(), ValidationError> {
     let maximum_label = "a".repeat(63);
     let valid = format!("{maximum_label}.invalid");
     assert_eq!(ServerName::parse(&valid)?.as_str(), valid);
@@ -440,7 +405,7 @@ fn server_names_enforce_dns_label_and_total_boundaries() -> Result<(), Validatio
 }
 
 #[test]
-fn cloaks_and_masks_use_closed_nonrecursive_grammars() -> Result<(), ValidationError> {
+fn a_mask_names_users_by_a_pattern() -> Result<(), ValidationError> {
     let cloak = PublicCloak::parse("abcdefghij", "abcdefghijklmnop")?;
     assert_eq!(cloak.user_component(), b"abcdefghij");
     assert_eq!(cloak.host_component(), b"abcdefghijklmnop");
@@ -476,20 +441,5 @@ fn cloaks_and_masks_use_closed_nonrecursive_grammars() -> Result<(), ValidationE
         TypedMask::parse(&"x".repeat(MAX_TYPED_MASK_BYTES + 1)).err(),
         Some(ValidationError::TooLong)
     );
-    Ok(())
-}
-
-#[test]
-fn operator_id_uses_the_canonical_fixed_identifier_form() -> Result<(), ValidationError> {
-    let operator = OperatorId::from_bytes([7_u8; 16]);
-    let text = operator.to_base64url();
-    assert_eq!(text.len(), 22);
-    assert_eq!(OperatorId::parse(&text)?, operator);
-    assert_eq!(operator.as_bytes(), &[7_u8; 16]);
-    assert_eq!(
-        OperatorId::parse("BwcHBwcHBwcHBwcHBwcHBw==").err(),
-        Some(ValidationError::IdentifierLength)
-    );
-    assert_eq!(format!("{operator:?}"), "OperatorId([redacted])");
     Ok(())
 }

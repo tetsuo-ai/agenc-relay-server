@@ -22,11 +22,13 @@ use crate::connection::sink::{
     ConnectionGeneration, MAX_DEMAND_BYTES, MAX_DEMAND_FRAMES, QuerySnapshotPermit,
     QueueAllocationError, SinkReserveError, TentativeClientQueueReservation,
 };
+use crate::listener::MAX_CLIENT_CONNECTIONS;
 use crate::state_core::inbox::CloseReason;
 use crate::sync::Arc;
 
-/// Hard maximum recipients of one fanout: the members-per-channel ceiling.
-pub const MAX_FANOUT_TARGETS: usize = 65_535;
+/// Hard maximum recipients of one fanout: all clients of a relay. The members of all channels of a
+/// user hear of its new nickname and of its end.
+pub const MAX_FANOUT_TARGETS: usize = MAX_CLIENT_CONNECTIONS;
 /// Hard maximum distinct frames of one fanout: one sink demand's frame bound.
 pub const MAX_FANOUT_FRAMES: usize = MAX_DEMAND_FRAMES;
 
@@ -224,7 +226,7 @@ pub struct FanoutCommitReport {
     pub committed_sinks: usize,
     /// Sinks whose slow-consumer close became visible.
     pub slow_consumers_closed: usize,
-    /// Sinks skipped because they were already closed.
+    /// Sinks skipped because they were closed.
     pub excluded_closed: usize,
     slow_consumers: Vec<SlowConsumer>,
 }
@@ -397,18 +399,22 @@ fn reserve_inner(
     entries
         .try_reserve_exact(pass.tentatives.len())
         .map_err(|_| RuntimeError::MemoryExhausted)?;
+    let mut excluded_closed = pass.excluded_closed;
     for tentative in pass.tentatives {
         let snapshot = (tentative.target == 0)
             .then(|| query_snapshot.take())
             .flatten();
-        entries.push(prepare_entry(
-            request, tentative, &encoded, &mut batch, snapshot,
-        )?);
+        match prepare_entry(request, tentative, &encoded, &mut batch, snapshot) {
+            Ok(entry) => entries.push(entry),
+            // Its connection has ended since the queues were reserved.
+            Err(FanoutRefused::Prepare(QueueAllocationError::Closed)) => excluded_closed += 1,
+            Err(refused) => return Err(refused),
+        }
     }
     Ok(FanoutReservation {
         entries,
         slow_consumers: pass.slow_consumers,
-        excluded_closed: pass.excluded_closed,
+        excluded_closed,
         remainder: Some(batch),
     })
 }
@@ -604,8 +610,12 @@ mod tests {
     #[derive(Clone, Copy)]
     enum ReserveMode {
         Admit,
+        /// The queue needs memory for the lines.
+        Grow,
         Full,
         Closed,
+        /// Admits, and then cannot be prepared.
+        AdmitOnly(QueueAllocationError),
     }
 
     #[derive(Default)]
@@ -624,7 +634,6 @@ mod tests {
     struct RecordingSink {
         generation: ConnectionGeneration,
         mode: ReserveMode,
-        backing_charge: u64,
         ledger: Arc<CountingLedger>,
         commits: AtomicUsize,
         closes: AtomicUsize,
@@ -636,7 +645,6 @@ mod tests {
             Arc::new(Self {
                 generation: ConnectionGeneration::new(generation),
                 mode,
-                backing_charge: 0,
                 ledger: Arc::new(CountingLedger::default()),
                 commits: AtomicUsize::new(0),
                 closes: AtomicUsize::new(0),
@@ -662,16 +670,18 @@ mod tests {
             &self,
             demand: ClientQueueDemand,
         ) -> Result<TentativeClientQueueReservation, SinkReserveError> {
-            match self.mode {
-                ReserveMode::Admit => Ok(TentativeClientQueueReservation::new(
-                    self.generation,
-                    demand,
-                    self.backing_charge,
-                    Arc::clone(&self.ledger) as Arc<dyn QueueReservationLedger>,
-                )),
-                ReserveMode::Full => Err(SinkReserveError::Full),
-                ReserveMode::Closed => Err(SinkReserveError::Closed),
-            }
+            let backing_charge = match self.mode {
+                ReserveMode::Admit | ReserveMode::AdmitOnly(_) => 0,
+                ReserveMode::Grow => 1,
+                ReserveMode::Full => return Err(SinkReserveError::Full),
+                ReserveMode::Closed => return Err(SinkReserveError::Closed),
+            };
+            Ok(TentativeClientQueueReservation::new(
+                self.generation,
+                demand,
+                backing_charge,
+                Arc::clone(&self.ledger) as Arc<dyn QueueReservationLedger>,
+            ))
         }
 
         fn prepare(
@@ -679,6 +689,9 @@ mod tests {
             tentative: TentativeClientQueueReservation,
             backing: Option<MemoryPermit>,
         ) -> Result<ClientQueueReservation, QueueAllocationError> {
+            if let ReserveMode::AdmitOnly(refused) = self.mode {
+                return Err(refused);
+            }
             ClientQueueReservation::prepare(tentative, backing)
         }
 
@@ -695,12 +708,7 @@ mod tests {
             self.closes.fetch_add(1, Ordering::SeqCst);
         }
 
-        fn close_after_flush(
-            &self,
-            _reason: CloseReason,
-        ) -> crate::connection::FlushAcknowledgement {
-            crate::connection::FlushAcknowledgement::complete()
-        }
+        fn close_after_flush(&self, _reason: CloseReason) {}
 
         fn queue_snapshot(&self) -> crate::connection::ClientQueueSnapshot {
             crate::connection::ClientQueueSnapshot::default()
@@ -737,6 +745,73 @@ mod tests {
         assert_eq!(live.commits.load(Ordering::SeqCst), 1);
         assert_eq!(full.closes.load(Ordering::SeqCst), 1);
         assert_eq!(closed.closes.load(Ordering::SeqCst), 0);
+        assert_eq!(budget.available(), budget.capacity());
+        Ok(())
+    }
+
+    /// Somebody may share a channel with every other client.
+    #[test]
+    fn a_change_is_told_to_all_clients_of_the_largest_relay() -> Result<(), FanoutRefused> {
+        let everybody = MAX_CLIENT_CONNECTIONS;
+        let sinks: Vec<_> = (1..)
+            .take(everybody)
+            .map(|number| RecordingSink::new(number, ReserveMode::Grow))
+            .collect();
+        let request = FanoutRequest::new(
+            sinks.iter().map(RecordingSink::target).collect(),
+            vec![FanoutFrame::new(message("bye")?, (0..everybody).collect())?],
+        )?;
+        let report = reserve(&request, &MemoryBudget::new(u64::MAX))?.commit();
+        assert_eq!(report.committed_sinks, everybody);
+        let has_heard = |sink: &Arc<RecordingSink>| sink.commits.load(Ordering::SeqCst) == 1;
+        assert!(sinks.iter().all(has_heard));
+        Ok(())
+    }
+
+    #[test]
+    fn a_client_that_leaves_during_the_reservation_takes_nothing_from_the_others()
+    -> Result<(), FanoutRefused> {
+        let closed = ReserveMode::AdmitOnly(QueueAllocationError::Closed);
+        let leaving = RecordingSink::new(1, closed);
+        let staying = RecordingSink::new(2, ReserveMode::Admit);
+        let request = FanoutRequest::new(
+            vec![leaving.target(), staying.target()],
+            vec![FanoutFrame::new(message("hello")?, vec![0, 1])?],
+        )?;
+        let budget = MemoryBudget::new(4_096);
+        let reservation = reserve(&request, &budget)?;
+        assert_eq!(reservation.reserved_sinks(), 1);
+        assert_eq!(reservation.excluded_closed(), 1);
+        assert_eq!(
+            leaving.ledger.frames.load(Ordering::SeqCst),
+            1,
+            "given back"
+        );
+        reservation.commit();
+        assert_eq!(leaving.commits.load(Ordering::SeqCst), 0);
+        assert_eq!(staying.commits.load(Ordering::SeqCst), 1);
+        assert_eq!(budget.available(), budget.capacity());
+        Ok(())
+    }
+
+    #[test]
+    fn a_queue_without_memory_refuses_the_whole_fanout() -> Result<(), FanoutRefused> {
+        let full = QueueAllocationError::AllocationFailed;
+        let first = RecordingSink::new(1, ReserveMode::Admit);
+        let second = RecordingSink::new(2, ReserveMode::AdmitOnly(full));
+        let request = FanoutRequest::new(
+            vec![first.target(), second.target()],
+            vec![FanoutFrame::new(message("hello")?, vec![0, 1])?],
+        )?;
+        let budget = MemoryBudget::new(4_096);
+        assert_eq!(
+            reserve(&request, &budget).err(),
+            Some(FanoutRefused::Prepare(full))
+        );
+        for sink in [first, second] {
+            assert_eq!(sink.ledger.frames.load(Ordering::SeqCst), 1, "given back");
+            assert_eq!(sink.commits.load(Ordering::SeqCst), 0);
+        }
         assert_eq!(budget.available(), budget.capacity());
         Ok(())
     }
@@ -836,7 +911,7 @@ mod tests {
     }
 
     #[test]
-    fn target_generations_are_exact_and_unique() -> Result<(), RuntimeError> {
+    fn target_generations_are_exact_and_unique() {
         let sink = RecordingSink::new(1, ReserveMode::Admit);
         let mismatched: Arc<dyn ClientSink> = Arc::clone(&sink) as Arc<dyn ClientSink>;
         assert_eq!(
@@ -854,7 +929,6 @@ mod tests {
             FanoutRequest::new(vec![sink.target(), sink.target()], Vec::new()).err(),
             Some(RuntimeError::InvalidValue)
         );
-        Ok(())
     }
 
     #[test]

@@ -53,7 +53,7 @@ struct Invited {
 }
 
 fn invited() -> Result<Invited, DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     harness.replicas.insert(EDGE_C, EdgeReplica::new(EDGE_C));
     let alice = harness.open(1, EDGE_A)?;
     let (bob, account) = harness.open_registered(2, EDGE_A, 41)?;
@@ -330,7 +330,7 @@ fn the_snapshot_cut_of_an_invite_only_edge_is_the_channel_the_invite_and_its_ses
 
 #[test]
 fn derive_refuses_a_plan_prepared_against_an_older_revision() -> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let stale = harness
         .state
         .plan_session_opened(harness.seed(1, EDGE_A)?)?;

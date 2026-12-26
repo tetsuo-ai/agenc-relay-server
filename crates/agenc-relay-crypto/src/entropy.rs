@@ -1,18 +1,15 @@
-//! Operating-system entropy authority.
+//! Random numbers from the operating system.
 
 use agenc_relay_types::{EntropyError, EntropySource};
 
 use crate::CryptoError;
 
-/// Production entropy sourced directly from the operating system.
+/// The random numbers of the operating system.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OsEntropy;
 
 impl OsEntropy {
-    /// Fills the complete destination or returns a closed failure.
-    ///
-    /// On failure, callers must discard the destination; no partial result is
-    /// ever returned as successful output.
+    /// Fills all of `destination`. After an error it holds zeros.
     pub fn fill(destination: &mut [u8]) -> Result<(), CryptoError> {
         fill_from(destination, |output| {
             getrandom::fill(output).map_err(|_| CryptoError::EntropyUnavailable)
@@ -53,14 +50,14 @@ mod tests {
     }
 
     #[test]
-    fn fills_the_complete_destination() {
+    fn all_of_the_destination_is_filled() {
         let mut bytes = [0_u8; 64];
         assert!(OsEntropy::fill(&mut bytes).is_ok());
         assert_ne!(bytes, [0_u8; 64]);
     }
 
     #[test]
-    fn erases_partial_output_when_the_source_fails() {
+    fn after_an_error_the_destination_holds_zeros() {
         let mut bytes = [9_u8; 16];
         let result = fill_from(&mut bytes, write_prefix_then_fail);
         assert_eq!(result, Err(CryptoError::EntropyUnavailable));

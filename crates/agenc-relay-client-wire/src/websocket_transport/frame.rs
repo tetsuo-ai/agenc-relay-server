@@ -1,15 +1,9 @@
-use crate::{ClientWebSocketFrame, MAX_WEBSOCKET_MESSAGE_BYTES, WebSocketOpcode};
+//! The headers of WebSocket frames.
 
-/// Closed failures while decoding a client frame header.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum FrameHeaderError {
-    /// Malformed length, mask, opcode, control frame, or reserved bits.
-    Protocol,
-    /// The announced data frame exceeds the complete-message limit.
-    TooLarge,
-}
+use crate::websocket::MAX_CONTROL_BYTES;
+use crate::{ClientWebSocketFrame, MAX_WEBSOCKET_MESSAGE_BYTES, WebSocketClose, WebSocketOpcode};
 
-/// Validated fixed header. The caller reads exactly `payload_bytes` next.
+/// The header of a frame that a client sends.
 #[derive(Clone, Copy, Debug)]
 pub struct ClientFrameHeader {
     fin: bool,
@@ -20,20 +14,22 @@ pub struct ClientFrameHeader {
 }
 
 impl ClientFrameHeader {
-    /// Encoded header size including the mask.
+    /// The bytes of the header with the mask.
     #[must_use]
     pub const fn header_bytes(self) -> usize {
         self.header_bytes
     }
-    /// Bounded payload size.
+
+    /// The bytes that follow the header. They are never more than the longest message has.
     #[must_use]
     pub const fn payload_bytes(self) -> usize {
         self.payload_bytes
     }
-    /// Borrows the still-masked payload for the semantic decoder.
-    pub fn frame(self, payload: &[u8]) -> Result<ClientWebSocketFrame<'_>, FrameHeaderError> {
+
+    /// The frame with its payload, which is still masked.
+    pub fn frame(self, payload: &[u8]) -> Result<ClientWebSocketFrame<'_>, WebSocketClose> {
         if payload.len() != self.payload_bytes {
-            return Err(FrameHeaderError::Protocol);
+            return Err(WebSocketClose::Protocol);
         }
         Ok(ClientWebSocketFrame {
             fin: self.fin,
@@ -44,16 +40,14 @@ impl ClientFrameHeader {
     }
 }
 
-/// Decodes a complete header without allocating or consuming payload bytes.
-pub fn decode_client_header(input: &[u8]) -> Result<Option<ClientFrameHeader>, FrameHeaderError> {
-    let Some((&first, rest)) = input.split_first() else {
+/// Reads the header at the beginning of `input`, or `None` if more bytes are needed.
+pub fn decode_client_header(input: &[u8]) -> Result<Option<ClientFrameHeader>, WebSocketClose> {
+    let Some(&[first, second]) = input.first_chunk() else {
         return Ok(None);
     };
-    let Some(&second) = rest.first() else {
-        return Ok(None);
-    };
+    // No extension is agreed on, so the reserved bits mean nothing. Every frame of a client is masked.
     if first & 0x70 != 0 || second & 0x80 == 0 {
-        return Err(FrameHeaderError::Protocol);
+        return Err(WebSocketClose::Protocol);
     }
     let fin = first & 0x80 != 0;
     let opcode = match first & 0x0f {
@@ -63,93 +57,76 @@ pub fn decode_client_header(input: &[u8]) -> Result<Option<ClientFrameHeader>, F
         8 => WebSocketOpcode::Close,
         9 => WebSocketOpcode::Ping,
         10 => WebSocketOpcode::Pong,
-        _ => return Err(FrameHeaderError::Protocol),
+        _ => return Err(WebSocketClose::Protocol),
     };
     let code = second & 0x7f;
-    if first & 0x08 != 0 && (!fin || code > 125) {
-        return Err(FrameHeaderError::Protocol);
+    if first & 0x08 != 0 && (!fin || usize::from(code) > MAX_CONTROL_BYTES) {
+        return Err(WebSocketClose::Protocol);
     }
     let Some((length, mask_offset)) = payload_length(input, code)? else {
         return Ok(None);
     };
-    if length > MAX_WEBSOCKET_MESSAGE_BYTES as u64 {
-        return Err(FrameHeaderError::TooLarge);
-    }
-    let header_bytes = mask_offset + 4;
-    let Some(mask) = input.get(mask_offset..header_bytes) else {
-        return Ok(None);
-    };
-    Ok(Some(ClientFrameHeader {
+    let payload_bytes = usize::try_from(length)
+        .ok()
+        .filter(|bytes| *bytes <= MAX_WEBSOCKET_MESSAGE_BYTES)
+        .ok_or(WebSocketClose::TooLarge)?;
+    let mask = input.get(mask_offset..).and_then(<[u8]>::first_chunk);
+    Ok(mask.map(|mask| ClientFrameHeader {
         fin,
         opcode,
-        mask: mask.try_into().map_err(|_| FrameHeaderError::Protocol)?,
-        payload_bytes: usize::try_from(length).map_err(|_| FrameHeaderError::TooLarge)?,
-        header_bytes,
+        mask: *mask,
+        payload_bytes,
+        header_bytes: mask_offset + mask.len(),
     }))
 }
 
-fn payload_length(input: &[u8], code: u8) -> Result<Option<(u64, usize)>, FrameHeaderError> {
-    let decoded = match code {
-        126 => {
-            let Some(bytes) = input.get(2..4) else {
-                return Ok(None);
-            };
-            let value =
-                u16::from_be_bytes(bytes.try_into().map_err(|_| FrameHeaderError::Protocol)?);
-            if value < 126 {
-                return Err(FrameHeaderError::Protocol);
-            }
-            (u64::from(value), 4)
-        }
-        127 => {
-            let Some(bytes) = input.get(2..10) else {
-                return Ok(None);
-            };
-            let value =
-                u64::from_be_bytes(bytes.try_into().map_err(|_| FrameHeaderError::Protocol)?);
-            if value < 65_536 || value & (1_u64 << 63) != 0 {
-                return Err(FrameHeaderError::Protocol);
-            }
-            (value, 10)
-        }
-        value => (u64::from(value), 2),
+/// The length of the payload and where the mask begins, or `None` if more bytes are needed. The
+/// client has to write the length in the shortest way.
+fn payload_length(input: &[u8], code: u8) -> Result<Option<(u64, usize)>, WebSocketClose> {
+    let rest = input.get(2..).unwrap_or_default();
+    let (length, least, mask_offset) = match code {
+        126 => match rest.first_chunk() {
+            Some(bytes) => (u64::from(u16::from_be_bytes(*bytes)), 126, 4),
+            None => return Ok(None),
+        },
+        127 => match rest.first_chunk() {
+            Some(bytes) => (u64::from_be_bytes(*bytes), 65_536, 10),
+            None => return Ok(None),
+        },
+        length => (u64::from(length), 0, 2),
     };
-    Ok(Some(decoded))
+    if length < least || length > i64::MAX as u64 {
+        return Err(WebSocketClose::Protocol);
+    }
+    Ok(Some((length, mask_offset)))
 }
 
-/// Encodes an unmasked final server frame header in at most four bytes.
-pub fn server_frame_header(
-    opcode: WebSocketOpcode,
-    payload: usize,
-) -> Result<([u8; 4], usize), FrameHeaderError> {
-    let code = match opcode {
-        WebSocketOpcode::Text => 1,
-        WebSocketOpcode::Binary => 2,
-        WebSocketOpcode::Close => 8,
-        WebSocketOpcode::Ping => 9,
-        WebSocketOpcode::Pong => 10,
-        WebSocketOpcode::Continuation => return Err(FrameHeaderError::Protocol),
+/// The header of a frame that the relay sends, and how many bytes of it count. `None` means that
+/// there is no such frame.
+#[must_use]
+pub fn server_frame_header(opcode: WebSocketOpcode, payload: usize) -> Option<([u8; 4], usize)> {
+    let (code, longest) = match opcode {
+        WebSocketOpcode::Text => (1, MAX_WEBSOCKET_MESSAGE_BYTES),
+        WebSocketOpcode::Binary => (2, MAX_WEBSOCKET_MESSAGE_BYTES),
+        WebSocketOpcode::Close => (8, MAX_CONTROL_BYTES),
+        WebSocketOpcode::Ping => (9, MAX_CONTROL_BYTES),
+        WebSocketOpcode::Pong => (10, MAX_CONTROL_BYTES),
+        WebSocketOpcode::Continuation => return None,
     };
-    if payload > MAX_WEBSOCKET_MESSAGE_BYTES || (code >= 8 && payload > 125) {
-        return Err(FrameHeaderError::TooLarge);
+    if payload > longest {
+        return None;
     }
-    let mut result = [0_u8; 4];
-    result[0] = 0x80 | code;
-    if payload <= 125 {
-        result[1] = u8::try_from(payload).map_err(|_| FrameHeaderError::TooLarge)?;
-        return Ok((result, 2));
+    let first = 0x80 | code;
+    match u8::try_from(payload) {
+        Ok(short) if short < 126 => Some(([first, short, 0, 0], 2)),
+        _ => {
+            let [high, low] = u16::try_from(payload).ok()?.to_be_bytes();
+            Some(([first, 126, high, low], 4))
+        }
     }
-    result[1] = 126;
-    let bytes = u16::try_from(payload)
-        .map_err(|_| FrameHeaderError::TooLarge)?
-        .to_be_bytes();
-    result[2] = bytes[0];
-    result[3] = bytes[1];
-    Ok((result, 4))
 }
 
-/// Number of header bytes needed next, including the mask. The initial two
-/// bytes are decoded before requesting any extended length or payload.
+/// The bytes that the next header has, as far as `input` tells.
 #[must_use]
 pub fn client_header_bytes(input: &[u8]) -> usize {
     match input.get(1).map(|byte| byte & 0x7f) {
@@ -157,31 +134,5 @@ pub fn client_header_bytes(input: &[u8]) -> usize {
         Some(126) => 8,
         Some(127) => 14,
         Some(_) => 6,
-    }
-}
-
-impl std::fmt::Display for FrameHeaderError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Protocol => "invalid WebSocket frame header",
-            Self::TooLarge => "WebSocket frame exceeds its limit",
-        })
-    }
-}
-impl std::error::Error for FrameHeaderError {}
-
-#[cfg(test)]
-mod display_tests {
-    use super::FrameHeaderError;
-
-    #[test]
-    fn every_discriminant_renders_a_distinct_message() {
-        let variants = [FrameHeaderError::Protocol, FrameHeaderError::TooLarge];
-        let rendered: Vec<String> = variants.iter().map(ToString::to_string).collect();
-        assert!(rendered.iter().all(|text| !text.is_empty()));
-        let mut unique = rendered.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), rendered.len(), "{rendered:?}");
     }
 }

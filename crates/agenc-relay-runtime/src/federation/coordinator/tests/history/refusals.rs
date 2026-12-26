@@ -1,4 +1,5 @@
-//! History paging refuses a cursor presented outside its own selection.
+//! The cursor of a history is good only for the connection, the channel and the question that it
+//! was made for.
 #![forbid(unsafe_code)]
 
 use super::*;

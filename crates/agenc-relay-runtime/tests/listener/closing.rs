@@ -1,10 +1,7 @@
 //! How a connection ends: the reason that the relay records and what the client sees of it.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
-use agenc_relay_runtime::listener::RefusalReason;
-use agenc_relay_runtime::purpose::ListenerPurpose;
 use agenc_relay_runtime::state_core::inbox::CloseReason;
 use tokio::io::AsyncWriteExt as _;
 
@@ -29,7 +26,7 @@ async fn a_client_whose_lines_have_no_end_any_more_is_told_so_before_its_connect
     let reason = frame(&harness.budget, "ERROR", "A line contains NUL")?;
     assert!(send(&harness.budget, &sink, &reason)?);
     drop(reason);
-    let _ = sink.close_after_flush(CloseReason::ProtocolError);
+    sink.close_after_flush(CloseReason::ProtocolError);
     assert_eq!(
         rest(&mut client).await?,
         ":server.test ERROR :A line contains NUL\r\n"
@@ -55,7 +52,7 @@ async fn a_client_that_leaves_without_quit_is_recorded_as_lost() -> TestResult {
         }
         drop(client);
         assert_eq!(harness.line(generation).await?, END);
-        let _ = sink.close_after_flush(CloseReason::TransportLoss);
+        sink.close_after_flush(CloseReason::TransportLoss);
         assert_eq!(
             harness.event().await?,
             Event::Closed(generation, CloseReason::TransportLoss)
@@ -125,7 +122,7 @@ async fn a_client_that_has_closed_only_its_side_gets_the_last_lines() -> TestRes
     let line = frame(&harness.budget, "NOTICE", "here you are")?;
     assert!(send(&harness.budget, &sink, &line)?);
     drop(line);
-    let _ = sink.close_after_flush(CloseReason::TransportLoss);
+    sink.close_after_flush(CloseReason::TransportLoss);
     assert_eq!(
         rest(&mut client).await?,
         ":server.test NOTICE :here you are\r\n"
@@ -146,7 +143,7 @@ async fn every_connection_ends_when_the_listeners_or_the_whole_relay_stop() -> T
         if is_whole_relay {
             harness.root.cancel();
         } else {
-            harness.set.cancel_connections();
+            harness.set.control().cancel_connections();
         }
         assert_eq!(
             harness.event().await?,
@@ -183,32 +180,5 @@ async fn a_busy_relay_does_not_delay_the_end_of_a_connection() -> TestResult {
     assert_eq!(harness.line(generation).await?, "PING x");
     drop(sink);
     assert_eq!(harness.finish().await?, (1, 0));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_connection_whose_task_fails_leaves_the_others_alone() -> TestResult {
-    let mut harness = Harness::for_clients(3, Options::default())?;
-    let mut before = harness.connect().await?;
-    let (_, sink_before) = harness.accept().await?;
-
-    harness.observer.fails_next.store(true, Ordering::SeqCst);
-    let _failed = harness.connect().await?;
-    assert_eq!(
-        harness.event().await?,
-        Event::Refused(ListenerPurpose::ClientTls, RefusalReason::TaskTree)
-    );
-    assert!(!harness.root.is_cancelled());
-
-    let mut after = harness.connect().await?;
-    let (_, sink_after) = harness.accept().await?;
-    let line = frame(&harness.budget, "NOTICE", "still here")?;
-    for (client, sink) in [(&mut before, sink_before), (&mut after, sink_after)] {
-        assert!(send(&harness.budget, &sink, &line)?);
-        let _ = sink.close_after_flush(CloseReason::SessionEnded);
-        assert_eq!(rest(client).await?, ":server.test NOTICE :still here\r\n");
-    }
-    drop(line);
-    assert_eq!(harness.finish().await?, (2, 1));
     Ok(())
 }

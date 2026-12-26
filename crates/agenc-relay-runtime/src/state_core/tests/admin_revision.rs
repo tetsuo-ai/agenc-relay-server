@@ -3,7 +3,9 @@
 
 use super::support::{change, join};
 use super::*;
-use crate::state_core::{AdminMutation, AdminMutationAfterImage, StateCore};
+use crate::state_core::StateCore;
+use crate::state_core::admin::AdminMutation;
+use crate::state_core::durable::AdminMutationAfterImage;
 use crate::test_support::{seed_account, seed_session};
 use agenc_relay_domain::{CanonicalCommand, ChannelCommand};
 use agenc_relay_types::UtcSecond;

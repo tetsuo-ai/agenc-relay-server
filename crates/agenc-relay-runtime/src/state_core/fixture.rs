@@ -1,18 +1,27 @@
 //! The steps of the state core that only tests take: with real storage receipts, but one by one.
 
 use agenc_relay_admin::{AdminAuditEvent, ShowTarget, StatsSelector};
+use agenc_relay_client_wire::{ParsedMessage, numeric_reply};
 use agenc_relay_domain::MutationPlan;
+use agenc_relay_types::{MonotonicClock, UtcSecond, WallClock};
 use tokio::sync::mpsc::Receiver;
 use tokio::sync::oneshot;
 
 use super::admin::AdminCoreRequest;
 use super::fanout::FanoutRequest;
 use super::inbox::{CloseReason, MaintenanceEvent};
-use super::{AdminCoreResult, DurableAdmission, Shown, Staging, StateCore, StateCoreContext};
-use crate::bridge::StorageCompletionMessage;
+use super::pending::PendingBatch;
+use super::router::{CommandObservation, CommandRouter, RouteOutcome};
+use super::staging::{DurableAdmission, Staging};
+use super::timers::DriftMonitor;
+use super::{AdminCoreResult, Shown, StateCore, StateCoreContext};
+use crate::bridge::{StorageCheckpointCompletionMessage, StorageCompletionMessage};
+use crate::budget::MemoryBudget;
 use crate::connection::{ConnectionGeneration, ServiceRequest};
 use crate::conversations::Update;
 use crate::observe::adapter::RuntimeObserver;
+use crate::observe::metrics::ResultClass;
+use crate::runtime_config::RuntimeResourceLimits;
 use crate::sync::Arc;
 use crate::test_support::{FinishedWork, TestResult, close_notice};
 
@@ -148,6 +157,14 @@ impl StateCore {
         Ok(())
     }
 
+    /// What the staged batch changes in the conversations.
+    pub(crate) fn fixture_update(&self) -> Option<&Update> {
+        self.context
+            .pending
+            .as_ref()
+            .map(PendingBatch::conversations)
+    }
+
     /// Hands the staged batch to storage, as the actor loop does.
     pub(crate) fn submit_fixture_batch(&mut self) -> TestResult {
         if !self.has_batch_to_submit() {
@@ -188,5 +205,177 @@ impl StateCore {
             None => Ok(None),
             Some(exit) => Err(format!("commit: {exit:?}").into()),
         }
+    }
+
+    /// Installs an integrity checkpoint as soon as storage has read all rows for it.
+    pub(crate) async fn install_fixture_checkpoint(
+        &mut self,
+        checkpoints: &mut Receiver<StorageCheckpointCompletionMessage>,
+    ) -> TestResult {
+        while self.checkpoint_pending.is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            if let Some(exit) = self.install_ready_checkpoint() {
+                return Err(format!("checkpoint: {exit:?}").into());
+            }
+        }
+        let answer = checkpoints.recv().await.ok_or("no answer")?;
+        match self.step_checkpoint_completion(answer) {
+            None => Ok(()),
+            Some(exit) => Err(format!("checkpoint: {exit:?}").into()),
+        }
+    }
+}
+
+impl StateCoreContext {
+    /// Observes reservation ownership in asynchronous read and writer fixtures.
+    pub(crate) fn backing_budget_for_test(&self) -> Arc<MemoryBudget> {
+        Arc::clone(&self.budget)
+    }
+
+    /// Discards the staged batch exactly as a storage rejection would.
+    pub(crate) fn discard_pending_for_test(&mut self) {
+        if let Some(batch) = self.pending.take() {
+            let _rejections =
+                self.reject_batch(batch, agenc_relay_storage::StorageError::Unavailable);
+        }
+    }
+
+    /// Begins the end of the relay, as the supervisor does.
+    pub(crate) const fn quiesce_for_test(&mut self) {
+        self.quiescing = true;
+    }
+
+    /// Says whether others wait for a turn after the next batches.
+    pub(crate) const fn set_others_wait_for_test(&mut self, others_wait: bool) {
+        self.others_wait = others_wait;
+    }
+
+    /// Installs a trusted deterministic wall clock for retention boundary tests.
+    pub(crate) fn set_wall_for_test(&mut self, seconds: u64) {
+        self.wall = Box::new(agenc_relay_testkit::DeterministicWallClock::at(seconds));
+        self.drift = DriftMonitor::new(self.now(), UtcSecond::from_unix_seconds(seconds));
+    }
+
+    /// Installs a trusted clock that shows a part of a second.
+    pub(crate) fn set_wall_milliseconds_for_test(&mut self, milliseconds: u64) {
+        self.set_wall_for_test(milliseconds / 1_000);
+        self.set_untrusted_wall_milliseconds_for_test(milliseconds);
+    }
+
+    /// Installs a clock that shows a part of a second, without resetting drift detection.
+    pub(crate) fn set_untrusted_wall_milliseconds_for_test(&mut self, milliseconds: u64) {
+        self.wall = Box::new(agenc_relay_testkit::DeterministicWallClock::at_millisecond(
+            milliseconds,
+        ));
+    }
+
+    /// Installs clocks that the test keeps and sets later.
+    pub(crate) fn use_clocks_for_test(
+        &mut self,
+        monotonic: Box<dyn MonotonicClock + Send>,
+        wall: Box<dyn WallClock + Send>,
+    ) {
+        self.monotonic = monotonic;
+        self.wall = wall;
+        let now = self.wall.utc_now();
+        let now = now.unwrap_or(UtcSecond::from_unix_seconds(0));
+        self.drift = DriftMonitor::new(self.now(), now);
+    }
+
+    /// Installs a clock that the test keeps and puts forward later.
+    pub(crate) fn use_clock_for_test(
+        &mut self,
+        clock: &crate::test_support::SteppedClock,
+    ) -> crate::test_support::TestResult {
+        self.monotonic = Box::new(clock.clone());
+        self.wall = Box::new(clock.clone());
+        self.drift = DriftMonitor::new(self.now(), self.wall.utc_now()?);
+        Ok(())
+    }
+
+    /// Takes entropy from the system. A script is too short for very many connections.
+    pub(crate) fn use_system_entropy_for_test(&mut self) {
+        self.entropy = Box::new(agenc_relay_crypto::OsEntropy);
+    }
+
+    /// Suspends an account as an operator does, from now on for some seconds.
+    pub(crate) fn suspend_account_for_test(
+        &mut self,
+        account: agenc_relay_types::AccountId,
+        seconds: u64,
+    ) -> crate::test_support::TestResult {
+        let until = self.utc_now()?.checked_add(seconds)?;
+        Ok(self.domain.admin_suspend_account(account, until)?)
+    }
+
+    /// Installs the published MOTD text a fixture's registration burst renders.
+    pub(crate) fn set_motd_for_test(&mut self, motd: Option<&str>) {
+        self.motd = motd.map(Arc::from);
+    }
+
+    /// Lowers the limits from the hard maximum of a fixture to those of a relay whose
+    /// configuration names none.
+    pub(crate) fn use_default_limits_for_test(&mut self) {
+        self.resource_limits = RuntimeResourceLimits::defaults();
+    }
+
+    /// Advances a fixture's timer clock without changing its wall-clock trust anchor.
+    pub(crate) fn set_monotonic_for_test(&mut self, ticks: u64) {
+        self.monotonic = Box::new(agenc_relay_testkit::DeterministicMonotonicClock::at(ticks));
+    }
+
+    /// Replaces a fixture wall reading without resetting drift detection.
+    pub(crate) fn set_untrusted_wall_for_test(&mut self, seconds: Option<u64>) {
+        self.wall = Box::new(seconds.map_or_else(
+            agenc_relay_testkit::DeterministicWallClock::unavailable,
+            agenc_relay_testkit::DeterministicWallClock::at,
+        ));
+    }
+}
+
+/// A router that knows no command.
+pub(crate) struct DefaultRouter;
+
+impl CommandRouter for DefaultRouter {
+    fn route(
+        &mut self,
+        context: &mut StateCoreContext,
+        generation: ConnectionGeneration,
+        message: ParsedMessage,
+        observation: CommandObservation,
+    ) -> RouteOutcome {
+        let registered = context
+            .sessions()
+            .connection(generation)
+            .is_some_and(|entry| entry.session().is_some());
+        let reply = if registered {
+            numeric_reply(
+                context.server_prefix(),
+                421,
+                "*",
+                &[message.command()],
+                Some("Unknown command"),
+            )
+        } else {
+            numeric_reply(
+                context.server_prefix(),
+                451,
+                "*",
+                &[],
+                Some("You have not registered"),
+            )
+        };
+        let result = match reply {
+            Ok(frame) => {
+                if context.send_to(generation, vec![frame]).is_ok() {
+                    ResultClass::Rejected
+                } else {
+                    ResultClass::Busy
+                }
+            }
+            Err(_) => ResultClass::Error,
+        };
+        context.complete_command_observation(observation, result);
+        RouteOutcome::Continue
     }
 }

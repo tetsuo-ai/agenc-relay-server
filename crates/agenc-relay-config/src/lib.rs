@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Strict configuration parsing, host-policy validation, and reload diffs.
+//! The configuration of a relay: how it is read and checked, what `arcd init` writes, and what a
+//! reload may change.
 
 mod accounts;
 mod bounds;
@@ -34,7 +35,11 @@ pub use agenc_relay_client_support::endpoint::{
 pub use agenc_relay_client_support::onboarding::{
     MAX_ONBOARDING_DESCRIPTOR_BYTES, OnboardingDescriptor,
 };
-pub use bounds::*;
+pub use bounds::{
+    BACKUP_MAX_BYTES, CRYPTO_WORKER_THREADS, DATABASE_MAX_BYTES, DEFAULT_REDB_CACHE_BYTES,
+    DISK_RESERVE_BYTES, MAX_CONFIG_BYTES, MAX_CONTACTS, MAX_TRUST_MANIFEST_KEYS,
+    MEMORY_BUDGET_BYTES,
+};
 pub use config::{CONFIG_VERSION, Config, ValidationDepth, load_config};
 pub use conversations::ConversationsConfig;
 pub use diff::ConfigDiff;
@@ -64,7 +69,7 @@ pub use moderation::{ModerationConfig, OperatorConfig};
 pub use network::{DisplayLabel, NetworkConfig, NodeRole};
 pub use paths::{
     PathResolver, check_own_directory, check_private_directory, load_public_text,
-    read_protected_bytes, read_protected_bytes_with_hook, trust_service_account,
+    read_protected_bytes, trust_service_account,
 };
 pub use ports::{check_ports, privileged_ports};
 pub use privacy::{HistoryDefault, PrivacyConfig};

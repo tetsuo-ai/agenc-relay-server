@@ -1,4 +1,8 @@
-//! Bounded history selections, asynchronous body reads, and metadata-only commits.
+//! The answers to `CHATHISTORY` of the clients of edges.
+//!
+//! The coordinator selects the messages once and gives them page by page. The storage reads the
+//! text of the messages for each page. The stored result of a page only says which messages it
+//! shows. When a page is asked for again, its text is read again.
 
 mod replay;
 
@@ -184,7 +188,7 @@ pub(super) fn begin(
             }
         }
         Wanted::Page(cursor) => {
-            match next_selection(coordinator, context, &fresh, bound, &command, cursor) {
+            match next_selection(coordinator, &fresh, bound, &command, cursor) {
                 Some(selection) => selection,
                 None => return expired(coordinator, context, link, peer, fresh),
             }
@@ -236,7 +240,6 @@ fn expired(
 /// The selection that a cursor goes on with, if it belongs to this command.
 fn next_selection(
     coordinator: &mut FederationCoordinator,
-    context: &StateCoreContext,
     fresh: &FreshRequest,
     bound: BoundSession,
     command: &[u8],
@@ -247,7 +250,7 @@ fn next_selection(
         && selection.origin_generation == fresh.key.generation
         && selection.command == command
         && selection.snapshot.authorization.session_id == *bound.session_id.as_bytes();
-    if !belongs || context.history_recheck(&selection.snapshot).is_err() {
+    if !belongs {
         return None;
     }
     coordinator.history.cursors.remove(&cursor)

@@ -48,7 +48,7 @@ pub(crate) fn seed_member(
         home_server_id: ServerId::from_bytes([240; 16]),
         account_id: None,
         device: None,
-        account_session_generation: Generation::new(0)?,
+        account_session_generation: Generation::new(0),
         nickname: NicknameValue::parse(&nickname)?,
         display_name: DisplayNameValue::prepare(&nickname)?,
         public_cloak: cloak(index)?,

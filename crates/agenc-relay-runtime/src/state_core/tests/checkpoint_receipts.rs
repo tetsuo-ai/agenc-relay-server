@@ -2,7 +2,6 @@
 //! of the committed head.
 #![forbid(unsafe_code)]
 
-use agenc_relay_crypto::StorageDigest;
 use agenc_relay_storage::{CheckpointOutcome, CheckpointReceipt, StorageError};
 
 use super::support::{account_plan, observe};
@@ -37,7 +36,6 @@ fn successor_receipt(state: &StateCore) -> TestResult<CheckpointReceipt> {
         state_generation: head.state_generation,
         logical_database_bytes: head.logical_database_bytes,
         backup_stream_bytes: head.backup_stream_bytes,
-        rollback_guard_hash: StorageDigest::from_bytes([5; 32]),
     })
 }
 

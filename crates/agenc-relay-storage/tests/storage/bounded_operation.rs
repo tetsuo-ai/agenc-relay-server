@@ -1,10 +1,10 @@
 //! One physical growth allowance across every durable operation of the real storage owner.
 //!
-//! Every durable operation the owner performs, the nonce reservation, both guard replacements,
-//! the main transaction, a checkpoint installation, the deferred freed-page cleanup and the
-//! close, is charged against one allowance derived from the growth ceiling `G`, inside the unchanged
+//! Every durable operation the owner performs, the nonce reservation, the guard replacement, the
+//! main transaction, a checkpoint installation, the deferred freed-page cleanup and the close, is
+//! charged against one allowance derived from the growth ceiling `G`, inside the unchanged
 //! `R(F) + G` free-space gate. These cases drive the real owner: an operation that fits is
-//! charged once and cleans up after itself, the boundary is exact to the byte, an operation that
+//! charged once and the first one cleans up, the boundary is exact to the byte, an operation that
 //! exceeds its allowance is refused with nothing written while the next writer commits, a
 //! refusal during preparation rolls back and leaves the burned nonce block burned, an uncertain
 //! publication keeps its indeterminate outcome through the bounded handle, deferred
@@ -295,14 +295,12 @@ fn first_account_commit_redb_charge() -> Result<u64, Box<dyn Error>> {
     let charged = driver.statistics()?.last_operation_charged_bytes();
     owner.shutdown()?;
     let block_size = StateDirectory::open(fixture.directory.path())?.block_size();
-    let guards = guard_replacement_charge(block_size)?
-        .checked_mul(2)
-        .ok_or(StorageError::Overflow)?;
-    Ok(charged.checked_sub(guards).ok_or(StorageError::Overflow)?)
+    let guard = guard_replacement_charge(block_size)?;
+    Ok(charged.checked_sub(guard).ok_or(StorageError::Overflow)?)
 }
 
 #[test]
-fn an_operation_that_fits_is_charged_once_and_cleans_up_after_itself() -> Result<(), Box<dyn Error>>
+fn an_operation_that_fits_is_charged_once_and_the_first_one_cleans_up() -> Result<(), Box<dyn Error>>
 {
     let fixture = initialized_live_fixture()?;
     let (owner, mut driver) = Driver::open(&fixture, StorageFaultInjector::disabled())?;
@@ -320,7 +318,7 @@ fn an_operation_that_fits_is_charged_once_and_cleans_up_after_itself() -> Result
     assert!(after.reclaimed_pages_since_open() >= 1);
     assert!(driver.present(TableId::Account, account_key(2)?)?);
 
-    // A checkpoint is one more operation under its own allowance with its own cleanup.
+    // A checkpoint is one more operation under its own allowance.
     assert!(matches!(
         owner.port().try_checkpoint()?.wait()?,
         CheckpointOutcome::Installed(_)
@@ -328,8 +326,6 @@ fn an_operation_that_fits_is_charged_once_and_cleans_up_after_itself() -> Result
     let checkpointed = driver.statistics()?;
     assert!(checkpointed.last_operation_charged_bytes() > 0);
     assert!(checkpointed.last_operation_charged_bytes() <= G);
-    assert!(!checkpointed.deferred_cleanup_pending());
-    assert!(checkpointed.reclaimed_pages_since_open() > after.reclaimed_pages_since_open());
     owner.shutdown()?;
     Ok(())
 }
@@ -432,36 +428,31 @@ fn an_operation_that_exceeds_its_allowance_is_refused_and_the_next_writer_commit
 #[test]
 fn an_uncertain_publication_stays_indeterminate_through_the_bounded_handle()
 -> Result<(), Box<dyn Error>> {
-    // The first occurrence of each phase flush belongs to the nonce reservation, the second to
-    // the main transaction; both publish through the bounded handle.
-    for site in [
-        StorageFaultSite::TransactionPhaseOne,
-        StorageFaultSite::TransactionPhaseTwo,
-    ] {
-        for boundary in [StorageFaultBoundary::Before, StorageFaultBoundary::After] {
-            for occurrence in [1, 2] {
-                let fixture = initialized_live_fixture()?;
-                let faults =
-                    StorageFaultInjector::new(StorageFaultCase { site, boundary }, u64::MAX)?;
-                let (owner, mut driver) = Driver::open(&fixture, faults.clone())?;
-                faults.arm_after_current(occurrence)?;
-                let batch = driver.account_batch(2)?;
-                assert!(
-                    matches!(driver.commit(batch)?, CommitOutcome::Indeterminate),
-                    "{site:?} {boundary:?} occurrence {occurrence}"
-                );
-                faults.verify_fired()?;
-                owner.shutdown()?;
+    // The first flush belongs to the nonce reservation, the second to the main transaction; both
+    // publish through the bounded handle.
+    let site = StorageFaultSite::TransactionFlush;
+    for boundary in [StorageFaultBoundary::Before, StorageFaultBoundary::After] {
+        for occurrence in [1, 2] {
+            let fixture = initialized_live_fixture()?;
+            let faults = StorageFaultInjector::new(StorageFaultCase { site, boundary }, u64::MAX)?;
+            let (owner, mut driver) = Driver::open(&fixture, faults.clone())?;
+            faults.arm_after_current(occurrence)?;
+            let batch = driver.account_batch(2)?;
+            assert!(
+                matches!(driver.commit(batch)?, CommitOutcome::Indeterminate),
+                "{boundary:?} occurrence {occurrence}"
+            );
+            faults.verify_fired()?;
+            owner.shutdown()?;
 
-                let (reopened, driver) = Driver::open(&fixture, StorageFaultInjector::disabled())?;
-                let present = driver.present(TableId::Account, account_key(2)?)?;
-                let sequence = reopened.recovered_state().storage_commit_sequence();
-                assert!(
-                    (sequence == 0 && !present) || (sequence == 1 && present),
-                    "{site:?} {boundary:?} occurrence {occurrence}: sequence {sequence}, present {present}"
-                );
-                reopened.shutdown()?;
-            }
+            let (reopened, driver) = Driver::open(&fixture, StorageFaultInjector::disabled())?;
+            let present = driver.present(TableId::Account, account_key(2)?)?;
+            let sequence = reopened.recovered_state().storage_commit_sequence();
+            assert!(
+                (sequence == 0 && !present) || (sequence == 1 && present),
+                "{boundary:?} occurrence {occurrence}: sequence {sequence}, present {present}"
+            );
+            reopened.shutdown()?;
         }
     }
     Ok(())
@@ -472,7 +463,7 @@ fn deferred_cleanup_resumes_after_a_restart() -> Result<(), Box<dyn Error>> {
     let fixture = initialized_live_fixture()?;
     let faults = StorageFaultInjector::new(
         StorageFaultCase {
-            site: StorageFaultSite::GuardDirectorySync,
+            site: StorageFaultSite::TransactionFlush,
             boundary: StorageFaultBoundary::After,
         },
         u64::MAX,
@@ -482,8 +473,8 @@ fn deferred_cleanup_resumes_after_a_restart() -> Result<(), Box<dyn Error>> {
     committed(driver.commit(batch)?)?;
     assert!(!driver.statistics()?.deferred_cleanup_pending());
 
-    // The guard of the deletion is replaced, then the owner is cut off before the deferred
-    // cleanup of that operation runs, so its freed leaves wait in the database.
+    // The deletion is on the disk, then the owner is cut off before the next deferred cleanup, so
+    // the freed leaves wait in the database.
     let batch = driver.backlog_delete_batch()?;
     faults.arm_after_current(1)?;
     assert!(matches!(

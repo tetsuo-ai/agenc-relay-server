@@ -1,7 +1,7 @@
 //! A relay that ends without warning.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -11,7 +11,9 @@ use agenc_relay_conversations::policy::ConversationPolicy;
 use agenc_relay_conversations::service::Failure;
 use agenc_relay_testkit::chats::{Dice, Heard};
 
-use crate::support::{Friend, NodeFixture, OnlinePhone, TestResult, failure, now, start_node};
+use crate::support::{
+    Friend, NodeFixture, OnlinePhone, TestResult, failure, now, start_node, wait_until,
+};
 
 /// How often the relay ends.
 const ENDS: usize = 6;
@@ -23,6 +25,8 @@ struct Talker<'a> {
     /// The texts that the relay has accepted from it, with their numbers.
     said: BTreeMap<u64, String>,
     heard: BTreeMap<u64, Heard>,
+    /// How many texts the relay has accepted since its last start.
+    accepted: &'a AtomicUsize,
 }
 
 impl Talker<'_> {
@@ -33,7 +37,10 @@ impl Talker<'_> {
             let text = format!("{number}");
             let message = self.online.phone.say(self.id, &text, now()?);
             match self.online.ask(&message)? {
-                Ok(accepted) => drop(self.said.insert(accepted.sequence, text)),
+                Ok(accepted) => {
+                    self.said.insert(accepted.sequence, text);
+                    self.accepted.fetch_add(1, Ordering::SeqCst);
+                }
                 Err(Failure::Stale { .. }) => self.catch_up()?,
                 Err(other) => return Err(failure(format!("a message: {other:?}"))),
             }
@@ -80,17 +87,19 @@ fn what_a_relay_has_accepted_survives_its_end() -> TestResult {
     let mut records = [(); 2].map(|()| (BTreeMap::new(), BTreeMap::new()));
     let mut dice = Dice(now()?);
     for _ in 0..ENDS {
-        let pause = Duration::from_millis(100 + u64::try_from(dice.roll(500))?);
+        let pause = Duration::from_millis(u64::try_from(dice.roll(500))?);
         let is_over = AtomicBool::new(false);
+        let accepted = [const { AtomicUsize::new(0) }; 2];
         thread::scope(|scope| -> TestResult {
-            let talkers = people.iter_mut().zip(&mut records);
+            let talkers = people.iter_mut().zip(&mut records).zip(&accepted);
             let talkers: Vec<_> = talkers
-                .map(|(friend, (said, heard))| {
+                .map(|((friend, (said, heard)), accepted)| {
                     let mut talker = Talker {
                         online: &mut friend.phones[0],
                         id,
                         said: std::mem::take(said),
                         heard: std::mem::take(heard),
+                        accepted,
                     };
                     let is_over = &is_over;
                     scope.spawn(move || {
@@ -100,13 +109,18 @@ fn what_a_relay_has_accepted_survives_its_end() -> TestResult {
                     })
                 })
                 .collect();
+            let both_talk = wait_until("both phones have said something", || {
+                Ok(accepted
+                    .iter()
+                    .all(|count| count.load(Ordering::SeqCst) > 1))
+            });
             thread::sleep(pause);
             is_over.store(true, Ordering::SeqCst);
             daemon.kill()?;
             for talker in talkers {
                 talker.join().map_err(|_| failure("a phone gave up"))?;
             }
-            Ok(())
+            both_talk
         })?;
         daemon = start_node(&node)?;
         for (friend, (_, heard)) in people.iter_mut().zip(&mut records) {
@@ -116,6 +130,7 @@ fn what_a_relay_has_accepted_survives_its_end() -> TestResult {
                 id,
                 said: BTreeMap::new(),
                 heard: std::mem::take(heard),
+                accepted: &AtomicUsize::new(0),
             };
             // Whether the last commit was accepted is in the log.
             talker.catch_up()?;

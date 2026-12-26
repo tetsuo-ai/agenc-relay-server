@@ -170,9 +170,7 @@ fn revocations() -> [EdgeEdit; 7] {
 
 fn bump_membership(edge: &mut EdgeFederation) -> TestResult {
     reinstall(edge, |_, membership| {
-        if let Ok(revision) = Revision::new(2) {
-            membership.membership_revision = revision;
-        }
+        membership.membership_revision = Revision::new(2);
     })
 }
 

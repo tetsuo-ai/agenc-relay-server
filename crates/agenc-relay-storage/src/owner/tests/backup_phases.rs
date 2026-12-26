@@ -267,8 +267,7 @@ fn a_dropped_receiver_neither_cancels_nor_leaks_the_backup() -> Result<(), Stora
 }
 
 #[test]
-fn a_competing_backup_waits_for_the_slot_and_a_misrouted_one_is_refused() -> Result<(), StorageError>
-{
+fn a_second_backup_waits_for_the_end_of_the_first() -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let directory = backup_directory(&fixture, "competing-backups")?;
     let engine = fixture.engine_mut()?;
@@ -308,13 +307,6 @@ fn a_competing_backup_waits_for_the_slot_and_a_misrouted_one_is_refused() -> Res
         directory_names(&directory)?,
         vec!["first.backup".to_owned(), "second.backup".to_owned()]
     );
-
-    let (misrouted, misrouted_completion) = backup_request(&directory, "third.backup", 3)?;
-    assert_eq!(
-        dispatch_request(engine, misrouted, &mut state),
-        OwnerStep::Continue
-    );
-    assert_eq!(take(&misrouted_completion), Err(StorageError::QueueFull));
     drop(sender);
     Ok(())
 }

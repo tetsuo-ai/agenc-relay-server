@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 /// `alice` belongs to `#c7`; `bob` is logged in and does not.
 fn replica() -> Result<(EdgeReplica, SessionRecord, SessionRecord), Box<dyn Error>> {
     let alice = session(1, LOCAL, None)?;
-    let bob = session(2, LOCAL, Some((account_id(), Generation::new(2)?)))?;
+    let bob = session(2, LOCAL, Some((account_id(), Generation::new(2))))?;
     let mut entries = vec![
         ProjectionRecord::Session(alice.clone()),
         ProjectionRecord::Session(bob.clone()),
@@ -16,7 +16,7 @@ fn replica() -> Result<(EdgeReplica, SessionRecord, SessionRecord), Box<dyn Erro
         ProjectionRecord::Membership(membership(7, 1, 3)),
         ProjectionRecord::Account(AccountRecord {
             account_id: account_id(),
-            account_session_generation: Generation::new(2)?,
+            account_session_generation: Generation::new(2),
             account_revision: revision(1),
         }),
     ];

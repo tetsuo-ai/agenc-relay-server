@@ -52,7 +52,7 @@ fn a_shutdown_session_close_without_one_hidden_session_is_refused() -> TestResul
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let context = fixture.context_mut()?;
     let plan = account_plan(context, 7)?;
-    let refused = context.stage_shutdown_session_close(plan, FanoutRequest::empty());
+    let refused = context.stage_session_ends(plan, FanoutRequest::empty());
     assert!(
         matches!(
             refused,

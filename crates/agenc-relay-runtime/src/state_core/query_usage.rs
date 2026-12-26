@@ -68,16 +68,12 @@ impl QueryUsageLedger {
         Ok(owner)
     }
 
-    pub(super) fn global(
-        &self,
-        base: ClientQueueSnapshot,
-        local_count: impl Fn(UserId) -> u64,
-    ) -> ClientQueueSnapshot {
+    pub(super) fn global(&self, base: ClientQueueSnapshot) -> ClientQueueSnapshot {
         let owner = lock(&self.shared);
         let Some(owner) = owner.as_ref() else {
             return base;
         };
-        lock(&owner.records).global(base, local_count)
+        lock(&owner.records).global(base)
     }
 
     pub(super) fn session(&self, user: UserId, base: ClientQueueSnapshot) -> ClientQueueSnapshot {
@@ -131,52 +127,14 @@ impl Records {
             .iter()
             .filter(|entry| entry.user == user)
             .fold(base, |usage, entry| {
-                let count = usage.query_snapshots().saturating_add(1);
-                ClientQueueSnapshot::with_query_usage(
-                    usage.queued_bytes(),
-                    usage.capacity_bytes(),
-                    count,
-                    usage.query_rows().saturating_add(entry.rows),
-                    usage.query_bytes().saturating_add(entry.bytes),
-                    usage.largest_query_rows().max(entry.rows),
-                    count,
-                )
+                usage.with_queries(1, entry.rows, entry.bytes)
             })
     }
 
-    fn global(
-        &self,
-        base: ClientQueueSnapshot,
-        local_count: impl Fn(UserId) -> u64,
-    ) -> ClientQueueSnapshot {
-        let mut snapshots = base.query_snapshots();
-        let mut rows = base.query_rows();
-        let mut bytes = base.query_bytes();
-        let mut largest = base.largest_query_rows();
-        let mut maximum = base.max_query_snapshots_per_session();
-        let mut previous = None;
-        let mut session_count = 0_u64;
-        for entry in &self.entries {
-            rows = rows.saturating_add(entry.rows);
-            bytes = bytes.saturating_add(entry.bytes);
-            largest = largest.max(entry.rows);
-            snapshots = snapshots.saturating_add(1);
-            if previous != Some(entry.user) {
-                previous = Some(entry.user);
-                session_count = local_count(entry.user);
-            }
-            session_count = session_count.saturating_add(1);
-            maximum = maximum.max(session_count);
-        }
-        ClientQueueSnapshot::with_query_usage(
-            base.queued_bytes(),
-            base.capacity_bytes(),
-            snapshots,
-            rows,
-            bytes,
-            largest,
-            maximum,
-        )
+    fn global(&self, base: ClientQueueSnapshot) -> ClientQueueSnapshot {
+        self.entries.iter().fold(base, |usage, entry| {
+            usage.with_queries(1, entry.rows, entry.bytes)
+        })
     }
 }
 
@@ -226,7 +184,7 @@ impl<'a> QueryReservationPort<'a> {
         }
         let shared = self.ledger.owner(&self.backing)?;
         let mut records = lock(&shared.records);
-        let global = records.global(self.sessions.permitted_queries(), |_| 0);
+        let global = records.global(self.sessions.permitted_queries());
         let session = records.session(self.user, self.sessions.base_query_usage(self.user));
         if !self.limits.admits_query(session, global, rows, bytes) {
             return Err(RuntimeError::LimitExceeded);
@@ -251,10 +209,7 @@ impl<'a> QueryReservationPort<'a> {
 
 impl super::StateCoreContext {
     pub(crate) fn query_reservations(&self, user: UserId) -> QueryReservationPort<'_> {
-        self.sessions.query_reservations(
-            user,
-            self.runtime_resource_limits,
-            self.backing_reservations(),
-        )
+        self.sessions
+            .query_reservations(user, self.resource_limits, self.backing_reservations())
     }
 }

@@ -1,11 +1,11 @@
 //! The listener for browsers, whose pages speak the same protocol inside a WebSocket.
 
-use std::io::{BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::SocketAddr;
 
 use crate::support::{
     ACCOUNT_CAPS, AdminClient, ArcClient, Frames, NodeFixture, TestDevice, TestResult,
-    connect_https, protected_path_text, read_line, reserve_loopback_address, start_node,
+    connect_https, protected_path_text, reserve_loopback_address, start_node,
 };
 
 /// Adds a listener for the pages of one site.
@@ -84,7 +84,9 @@ fn ask_to_enter(node: &NodeFixture, address: SocketAddr, origin: &str) -> TestRe
     ];
     stream.write_all(request.join("\r\n").as_bytes())?;
     stream.flush()?;
-    read_line(&mut BufReader::new(stream))
+    let mut status = String::new();
+    BufReader::new(stream).read_line(&mut status)?;
+    Ok(status.trim_end().to_owned())
 }
 
 /// Pages that are connected already stay.

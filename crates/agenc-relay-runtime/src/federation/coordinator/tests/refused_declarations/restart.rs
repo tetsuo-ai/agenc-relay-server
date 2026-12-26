@@ -1,11 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! A refused declaration across a coordinator restart: the origin's closure is its durable row, written before the
-//! sessions it owned close through cleanup; the reloaded coordinator refuses
-//! a replay of the refused declaration again and READY follows; the edge's
-//! deletion naming the refused generation is acknowledged during the reset
-//! and after READY; and a session whose cleanup never committed is swept at
-//! READY.
+//! The coordinator starts again after it has refused a declaration. It refuses the same
+//! declaration once more, and the edge gets ready all the same. The edge deletes the connection
+//! with the refused generation, before it is ready or afterwards.
 
 use agenc_relay_domain::federation::{OriginKey, OriginStatus};
 
@@ -75,16 +72,9 @@ impl Restartable {
         Err("staged batches kept coming".into())
     }
 
-    /// Hands the coordinator one declaration of `origin`, naming `account`,
-    /// and returns its object identity.
-    fn declare(
-        &mut self,
-        origin: &Origin,
-        update: bool,
-        account: Option<OriginAccount>,
-    ) -> TestResult<[u8; 32]> {
-        let mut record = origin.record(&self.edge);
-        record.account = account;
+    /// Hands the coordinator one declaration of `origin`, and returns its object identity.
+    fn declare(&mut self, origin: &Origin, update: bool) -> TestResult<[u8; 32]> {
+        let record = origin.record(&self.edge);
         let bytes = record.to_object()?.encode_canonical()?.as_slice().to_vec();
         let object_id = federation_object_id(&bytes);
         let descriptor = OriginDescriptor {
@@ -185,11 +175,9 @@ fn ready(frames: &[FederationFrame]) -> bool {
         .any(|frame| matches!(frame, FederationFrame::OriginReady { .. }))
 }
 
-/// Refuses the declaration of a session that is live but does not have the
-/// account that it names, and stops before the session's
-/// cleanup commits. Returns the fixture, the refused origin at its refused
-/// generation, another live origin, and the session's user.
-async fn refused_before_cleanup() -> TestResult<(Restartable, Origin, Origin, UserId)> {
+/// Refuses the declaration of a session that has ended, and starts the coordinator again. Returns
+/// the fixture, the refused origin at its refused generation, and another live origin.
+async fn refused_and_restarted() -> TestResult<(Restartable, Origin, Origin)> {
     let mut fixture = Restartable::new()?;
     fixture.link(1)?;
     fixture.declared_all()?;
@@ -197,42 +185,20 @@ async fn refused_before_cleanup() -> TestResult<(Restartable, Origin, Origin, Us
     let mut origin = Origin::new(57);
     let mut other = Origin::new(58);
     for declared in [&mut origin, &mut other] {
-        declared.object_id = fixture.declare(declared, false, None)?;
+        declared.object_id = fixture.declare(declared, false)?;
         fixture.settle().await?;
     }
     let user = host_session(&mut fixture.core, fixture.edge.server_id, "kate").await?;
-    let session = fixture
-        .core
-        .context_mut()?
-        .domain()
-        .session(user)
-        .ok_or("hosted session")?
-        .session_id();
+    let domain = fixture.core.context_mut()?.domain();
+    let session = domain.session(user).ok_or("hosted session")?.session_id();
+    let ended = domain.plan_session_disconnected(user)?;
+    fixture.core.store_plan(ended).await?;
     origin.session = Some((session, user));
     assert!(acknowledges(&fixture.frames().await?, &origin, 0));
     origin.advance_generation();
-    let account = OriginAccount {
-        account_id: AccountId::from_random(AccountRandomId::from_bytes([59; 16])),
-        account_session_generation: 1,
-    };
-    let _refused = fixture.declare(&origin, true, Some(account))?;
-    // The refusal stages the origin's row alone; once it commits, the
-    // session's cleanup is staged as a batch of its own, which never commits
-    // here: the coordinator restarts first.
-    fixture.core.commit_staged_batch().await?;
-    fixture
-        .coordinator
-        .batch_applied(fixture.core.context_mut()?);
-    if fixture.core.context_mut()?.is_storing() {
-        fixture
-            .core
-            .state_mut()?
-            .reject_fixture_batch_before_submission(
-                agenc_relay_storage::StorageError::Unavailable,
-            )?;
-    }
+    let _refused = fixture.declare(&origin, true)?;
+    fixture.settle().await?;
     assert!(!acknowledges(&fixture.frames().await?, &origin, 1));
-    assert!(fixture.core.context_mut()?.domain().session(user).is_some());
     fixture.restart()?;
     // The closure is durable: the origin was reloaded deleted at the
     // generation and next sequence it held.
@@ -243,35 +209,26 @@ async fn refused_before_cleanup() -> TestResult<(Restartable, Origin, Origin, Us
         .ok_or("reloaded origin")?;
     assert_eq!(entry.status, OriginStatus::Deleted);
     assert_eq!((entry.generation, entry.deleted_after), (0, Some(0)));
-    Ok((fixture, origin, other, user))
+    Ok((fixture, origin, other))
 }
 
 #[tokio::test]
 async fn a_refusal_replayed_after_a_restart_is_refused_again_and_its_deletion_acknowledged()
 -> TestResult {
-    let (mut fixture, origin, other, user) = Box::pin(refused_before_cleanup()).await?;
+    let (mut fixture, origin, other) = Box::pin(refused_and_restarted()).await?;
     fixture.link(2)?;
     fixture.settle().await?;
     // The replayed refused declaration is refused again: nothing is staged
     // or acknowledged.
-    let _replayed = fixture.declare(
-        &origin,
-        true,
-        Some(OriginAccount {
-            account_id: AccountId::from_random(AccountRandomId::from_bytes([59; 16])),
-            account_session_generation: 1,
-        }),
-    )?;
+    let _replayed = fixture.declare(&origin, true)?;
     assert!(!fixture.core.context_mut()?.is_storing());
-    let _other = fixture.declare(&other, false, None)?;
+    let _other = fixture.declare(&other, false)?;
     fixture.declared_all()?;
     fixture.settle().await?;
     let frames = fixture.frames().await?;
     assert!(acknowledges(&frames, &other, 0));
     assert!(!acknowledges(&frames, &origin, 1));
     assert!(ready(&frames), "the closed origin does not hold READY back");
-    // READY swept the session no live origin binds.
-    assert!(fixture.core.context_mut()?.domain().session(user).is_none());
     // The edge's deletion after READY names the refused generation.
     fixture.delete(&origin, 1)?;
     fixture.settle().await?;
@@ -281,7 +238,7 @@ async fn a_refusal_replayed_after_a_restart_is_refused_again_and_its_deletion_ac
 
 #[tokio::test]
 async fn a_refused_origin_deleted_during_the_reset_after_a_restart_is_acknowledged() -> TestResult {
-    let (mut fixture, origin, other, user) = Box::pin(refused_before_cleanup()).await?;
+    let (mut fixture, origin, other) = Box::pin(refused_and_restarted()).await?;
     fixture.link(2)?;
     fixture.settle().await?;
     // The edge's connection ended while the coordinator was away: it deletes
@@ -289,12 +246,11 @@ async fn a_refused_origin_deleted_during_the_reset_after_a_restart_is_acknowledg
     fixture.delete(&origin, 1)?;
     fixture.settle().await?;
     assert!(acknowledges(&fixture.frames().await?, &origin, 1));
-    let _other = fixture.declare(&other, false, None)?;
+    let _other = fixture.declare(&other, false)?;
     fixture.declared_all()?;
     fixture.settle().await?;
     let frames = fixture.frames().await?;
     assert!(acknowledges(&frames, &other, 0));
     assert!(ready(&frames));
-    assert!(fixture.core.context_mut()?.domain().session(user).is_none());
     Ok(())
 }

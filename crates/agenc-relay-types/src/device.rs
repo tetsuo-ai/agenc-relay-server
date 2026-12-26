@@ -1,7 +1,7 @@
 //! The devices of an account, as a relay knows them.
 //!
-//! A relay keeps two fingerprints per device and never a key. The keys
-//! themselves arrive with the messages that they authenticate.
+//! A relay keeps two fingerprints of each device and never a key. The keys arrive with the
+//! messages that they have signed.
 
 use std::fmt;
 

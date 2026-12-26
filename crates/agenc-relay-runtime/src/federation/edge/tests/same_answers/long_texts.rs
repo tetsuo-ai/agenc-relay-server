@@ -13,7 +13,7 @@ fn longest_text() -> String {
 
 fn prepare(fixture: &mut StateCoreFixture) -> TestResult {
     let context = fixture.context_mut()?;
-    context.use_default_limits_for_test()?;
+    context.use_default_limits_for_test();
     context.set_motd_for_test(Some(&longest_text()));
     Ok(())
 }

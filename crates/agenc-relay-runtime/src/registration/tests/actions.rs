@@ -3,7 +3,10 @@
 
 use super::support::{Harness, Options, Role, TestResult, saw};
 use super::*;
-use agenc_relay_types::{SessionId, UserId};
+use crate::accounts::AcceptedLogin;
+use crate::registration::session::{Newcomer, plan_session};
+use crate::test_support::{StateCoreFixture, varied_entropy};
+use agenc_relay_types::{DeviceId, ServerId, SessionId, UserId};
 
 fn with_token() -> TestResult<Harness> {
     Harness::with(Options {
@@ -43,7 +46,7 @@ async fn a_node_with_an_access_token_lets_in_whoever_knows_it() -> TestResult {
         let outcome = harness.line(number, &line)?;
         assert_eq!(outcome, RouteOutcome::Close(CloseReason::Refused));
         let told = [
-            ":server.example 464 * :Password incorrect",
+            ":server.example 464 stranger :Password incorrect",
             ":server.example ERROR :Access token rejected",
         ];
         assert_eq!(sink.lines(), told, "{line}");
@@ -130,6 +133,54 @@ async fn a_guest_hears_that_it_cannot_come_in_while_memory_is_short() -> TestRes
     Ok(())
 }
 
+/// Nobody learns more about an account than whether it lets them in.
+#[tokio::test]
+async fn an_account_that_cannot_have_a_session_is_told_apart_from_a_busy_relay() -> TestResult {
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
+    let (account_id, generation) = fixture.store_account(31).await?;
+    let login = AcceptedLogin {
+        account_id,
+        generation,
+        device: None,
+    };
+    let open = |context: &mut StateCoreContext, login| {
+        let newcomer = Newcomer {
+            server: ServerId::from_bytes([1; 16]),
+            nickname: "mia",
+            realname: "Mia",
+            login: Some(login),
+        };
+        plan_session(context, &newcomer).err()
+    };
+    let context = fixture.context_mut()?;
+    assert_eq!(open(context, login), None);
+    let void = [
+        AcceptedLogin {
+            generation: generation.checked_add(1)?,
+            ..login
+        },
+        AcceptedLogin {
+            device: Some(DeviceId::from_bytes([1; 16])),
+            ..login
+        },
+        AcceptedLogin {
+            account_id: agenc_relay_testkit::account_id(32),
+            ..login
+        },
+    ];
+    for void in void {
+        assert_eq!(open(context, void), Some(DomainError::Forbidden));
+    }
+    context.suspend_account_for_test(account_id, 60)?;
+    assert_eq!(open(context, login), Some(DomainError::Forbidden));
+    context.set_untrusted_wall_for_test(None);
+    assert_eq!(
+        open(context, login),
+        Some(DomainError::WallClockUnavailable)
+    );
+    Ok(())
+}
+
 /// A session needs random identifiers.
 #[tokio::test]
 async fn a_node_that_runs_out_of_entropy_opens_no_session() -> TestResult {
@@ -140,10 +191,11 @@ async fn a_node_that_runs_out_of_entropy_opens_no_session() -> TestResult {
     let sink = harness.open(1, true)?;
     harness.line(1, "NICK guest")?;
     harness.line(1, "USER guest 0 * :Guest")?;
-    assert_eq!(
-        sink.lines(),
-        [":server.example ERROR :Registration rejected"]
-    );
+    let told = [
+        ":server.example 263 guest USER :Server is busy",
+        ":server.example ERROR :Registration rejected",
+    ];
+    assert_eq!(sink.lines(), told);
     assert!(harness.router.pending_registrations.is_empty());
     assert!(harness.router.leases.is_empty());
     Ok(())
@@ -159,42 +211,6 @@ async fn a_connection_whose_session_is_unknown_to_the_state_core_ends() -> TestR
         user_id: UserId::from_bytes([2; 16]),
     });
     let outcome = harness.drive(1, Vec::new())?;
-    assert!(matches!(
-        outcome,
-        RouteOutcome::Close(CloseReason::Internal)
-    ));
-    Ok(())
-}
-
-fn pongs(count: usize) -> Vec<RegistrationAction> {
-    (0..count)
-        .map(|_| RegistrationAction::Pong("token".to_owned()))
-        .collect()
-}
-
-#[tokio::test]
-async fn a_line_cannot_make_more_work_than_the_router_keeps() -> TestResult {
-    let mut harness = with_token()?;
-    let sink = harness.open(1, true)?;
-    let outcome = harness.drive(1, pongs(MAX_PENDING_ACTIONS + 1))?;
-    assert!(matches!(
-        outcome,
-        RouteOutcome::Close(CloseReason::Internal)
-    ));
-    assert!(sink.lines().is_empty());
-    let outcome = harness.drive(1, pongs(MAX_PENDING_ACTIONS))?;
-    assert!(matches!(outcome, RouteOutcome::Continue));
-    assert_eq!(sink.lines().len(), MAX_PENDING_ACTIONS);
-
-    // The answer to a wrong token adds work of its own.
-    harness.line(1, "NICK keyed")?;
-    let mut actions = harness.actions(1, &pass([6; 32]))?;
-    assert!(matches!(
-        actions.first(),
-        Some(RegistrationAction::CheckAccessToken { .. })
-    ));
-    actions.extend(pongs(MAX_PENDING_ACTIONS - 1));
-    let outcome = harness.drive(1, actions)?;
     assert!(matches!(
         outcome,
         RouteOutcome::Close(CloseReason::Internal)

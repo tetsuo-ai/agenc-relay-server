@@ -1,8 +1,9 @@
-//! Long work of the coordinator and what the links bring take turns.
+//! Long work of the coordinator and everything else take turns.
 #![forbid(unsafe_code)]
 
 use super::declared_together::{many, send_declaration};
 use super::*;
+use crate::federation::edge::Client;
 
 /// So many that their end takes ten batches.
 const CONNECTIONS: u16 = 1_280;
@@ -55,6 +56,44 @@ async fn the_requests_of_an_edge_and_the_end_of_another_one_take_turns() -> Test
         }
         // The first batch stores the command. Then one of the long work comes before each answer.
         assert_eq!(answered, [3, 5, 7, 9, 11]);
+        Ok(())
+    })
+    .await
+}
+
+/// Whoever has left should not be seen for long.
+#[tokio::test]
+async fn a_client_that_leaves_is_gone_before_the_end_of_long_work() -> TestResult {
+    let identities = [
+        peer_identity(ServerId::from_bytes([44; 16]), "edge-a.example"),
+        peer_identity(ServerId::from_bytes([45; 16]), "edge-b.example"),
+    ];
+    run_coordinator_with_clients(&identities, |ends| async move {
+        let leaving = crowded(Edge::new(ends.links.clone(), 44)).await?;
+        let mut staying = Edge::new(ends.links, 45);
+        staying.establish().await?;
+        let mut guest = Origin::new(70);
+        synchronize_ok(&mut staying, &mut [&mut guest]).await?;
+        open_session(&mut staying, &mut guest, "guest", &mut Vec::new()).await?;
+        enter(&mut staying, &mut guest, "#lounge").await?;
+        let mut client = Client::open(ends.clients, 1).await?;
+        client.line("NICK neighbour").await?;
+        client.line("USER neighbour 0 * :Neighbour").await?;
+        client.line("JOIN #lounge").await?;
+        let mut before = 0;
+        while !client.sink.has_line(" 366 ") {
+            let (joined, _) = next_event(&mut staying).await?;
+            before = joined.coordinator_state_generation;
+        }
+        // Nothing that an edge has said waits any more when this is answered.
+        assert!(ends.operator.links().await.is_ok());
+        assert_eq!(ends.operator.lock_out(leaving.server_id).await, Ok(()));
+        client.close(&ends.closes)?;
+        let (gone, event) = next_event(&mut staying).await?;
+        assert!(matches!(event, ProjectedEvent::SessionHidden { .. }));
+        // The work for the edge takes more than ten batches.
+        let batches = gone.coordinator_state_generation - before;
+        assert!(batches < 5, "{batches}");
         Ok(())
     })
     .await

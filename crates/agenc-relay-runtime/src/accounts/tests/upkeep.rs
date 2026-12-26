@@ -56,7 +56,7 @@ async fn rows_whose_time_is_over_go_in_batches() -> TestResult {
     // The next look is in an hour.
     let context = desk.context()?;
     let next = context.now().checked_add(HOUR * 1_000)?;
-    let before = next.checked_sub(1)?;
+    let before = context.now().checked_add(HOUR * 1_000 - 1)?;
     assert!(context.timers_mut().pop_due(before).is_none());
     let timer = context.timers_mut().pop_due(next).ok_or("no timer")?;
     assert_eq!(timer.kind, TimerKind::ExpiredRows);
@@ -79,24 +79,26 @@ async fn rows_whose_time_is_over_go_when_the_database_is_full() -> TestResult {
 
 #[tokio::test]
 async fn a_sweep_that_storage_refuses_goes_on_after_a_pause() -> TestResult {
-    let mut rows = Vec::new();
-    for number in 0..300 {
-        rows.push(spent(number, NOW)?);
-    }
-    let mut desk = Desk::with_records(RegistrationPolicy::Open, rows)?;
-    let context = desk.fixture.context_mut()?;
-    desk.service.startup(context);
-    desk.reject(StorageError::LimitExceeded)?;
-    let context = desk.fixture.context_mut()?;
-    desk.service.sweep(context);
-    assert!(!context.is_storing(), "others have their turn");
+    for (count, batches) in [(1, 1), (300, 2)] {
+        let mut rows = Vec::new();
+        for number in 0..count {
+            rows.push(spent(number, NOW)?);
+        }
+        let mut desk = Desk::with_records(RegistrationPolicy::Open, rows)?;
+        let context = desk.fixture.context_mut()?;
+        desk.service.startup(context);
+        desk.reject(StorageError::LimitExceeded)?;
+        let context = desk.fixture.context_mut()?;
+        desk.service.sweep(context);
+        assert!(!context.is_storing(), "others have their turn");
 
-    desk.advance(1)?;
-    desk.fixture.state_mut()?.step_wake();
-    let context = desk.fixture.context_mut()?;
-    desk.service.sweep(context);
-    assert_eq!(desk.commit_sweeps().await?, 2);
-    assert!(desk.keys(TableId::SpentInvite)?.is_empty());
+        desk.advance(1)?;
+        desk.fixture.state_mut()?.step_wake();
+        let context = desk.fixture.context_mut()?;
+        desk.service.sweep(context);
+        assert_eq!(desk.commit_sweeps().await?, batches, "{count} rows");
+        assert!(desk.keys(TableId::SpentInvite)?.is_empty());
+    }
     Ok(())
 }
 

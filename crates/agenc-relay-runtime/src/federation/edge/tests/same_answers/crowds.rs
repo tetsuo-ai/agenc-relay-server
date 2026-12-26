@@ -23,7 +23,7 @@ const OTHERS: u16 = 1_023;
 fn prepare(fixture: &mut StateCoreFixture) -> TestResult {
     let is_edge = fixture.identity.server_id == EDGE;
     let context = fixture.context_mut()?;
-    context.use_default_limits_for_test()?;
+    context.use_default_limits_for_test();
     if is_edge {
         return Ok(());
     }
@@ -69,25 +69,16 @@ fn the_default_limits_hold_the_longest_who() -> TestResult {
     let rows = u64::try_from(rows_of(&answer))?;
     let bytes = u64::try_from(kept_bytes(&answer)?)?;
     let others = values.get(LimitKey::QuerySnapshotsPerSession) - 1;
-    let kept = ClientQueueSnapshot::with_query_usage(
-        0,
-        0,
-        others,
-        others * rows,
-        others * bytes,
-        rows,
-        others,
-    );
-    let limits = RuntimeResourceLimits::defaults().ok_or("the defaults are refused")?;
+    let kept = ClientQueueSnapshot::default().with_queries(others, others * rows, others * bytes);
     assert!(
-        limits.admits_query(kept, kept, rows, bytes),
+        RuntimeResourceLimits::defaults().admits_query(kept, kept, rows, bytes),
         "{bytes} bytes"
     );
     Ok(())
 }
 
 fn longest_row() -> TestResult<WireMessage> {
-    let relay = "s".repeat(127);
+    let relay = format!("{0}.{0}", "s".repeat(63));
     let nickname = "n".repeat(MAX_NICKNAME_BYTES);
     let channel = "c".repeat(MAX_CHANNEL_BYTES);
     let cloak = VisibleCloak::new(&cloak(1)?)?;

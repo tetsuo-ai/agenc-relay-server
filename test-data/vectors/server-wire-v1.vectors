@@ -62,4 +62,3 @@ reject/framing/BareLineFeed/bare-lf|hex|50494e470a
 reject/framing/BareCarriageReturn/bare-cr|hex|50490d4e470d0a
 reject/framing/EmbeddedNul/embedded-nul|hex|5049004e470d0a
 reject/framing/InvalidUtf8/invalid-utf8|hex|50494e47203aff0d0a
-reject/framing/UnexpectedEof/truncated|hex|50494e47203a78

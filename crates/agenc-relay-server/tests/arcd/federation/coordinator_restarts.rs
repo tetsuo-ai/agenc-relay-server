@@ -14,7 +14,9 @@ fn a_channel_goes_on_after_a_crash_that_took_some_of_its_members() -> TestResult
         nodes.start_member(network, Member::Coordinator)?;
         let links = [&network.edge_a, &network.edge_b].map(links_established);
         for client in [&mut writer, &mut reader] {
-            client.read_until(|line| is_departure(line, "gone"))?;
+            let lines = client.read_until(|line| is_departure(line, "gone"))?;
+            let is_told = |line: &String| line.ends_with(" QUIT :connection closed");
+            assert!(lines.last().is_some_and(is_told), "{lines:?}");
         }
         let said = writer.exchange("said", "PRIVMSG #crash :go on")?;
         assert!(said.to("said")?.is_acknowledgement(), "{said:?}");

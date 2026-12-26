@@ -95,7 +95,7 @@ async fn all_memory_comes_back_however_a_connection_ends() -> TestResult {
         ),
         (
             "the client quits",
-            |it| drop(it.sink.close_after_flush(CloseReason::SessionEnded)),
+            |it| it.sink.close_after_flush(CloseReason::SessionEnded),
             CloseReason::SessionEnded,
         ),
     ];
@@ -143,7 +143,7 @@ async fn a_client_that_quits_gets_the_last_lines_of_the_chat_and_no_more_of_its_
     for text in ["one", "two", "goodbye"] {
         connection.say(text)?;
     }
-    let _flushed = connection.sink.close_after_flush(CloseReason::SessionEnded);
+    connection.sink.close_after_flush(CloseReason::SessionEnded);
     let lines = connection.read_to_end().await?;
     let (first, chat) = lines.split_first().ok_or("no lines")?;
     assert!(first.starts_with(":relay.test CONV 1 655360 0 :"));
@@ -169,7 +169,7 @@ async fn closing_connection() -> TestResult<Connection> {
     for _ in 0..5 {
         connection.say(&"x".repeat(400))?;
     }
-    let _flushed = connection.sink.close_after_flush(CloseReason::SessionEnded);
+    connection.sink.close_after_flush(CloseReason::SessionEnded);
     Ok(connection)
 }
 

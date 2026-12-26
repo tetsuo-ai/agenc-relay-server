@@ -139,15 +139,6 @@ fn sign_all(contents: &[AdminAuditEventTbs]) -> TestResult<Vec<AdminAuditEvent>>
     })
 }
 
-/// The two ways in which one `REHASH` can end: well, and badly.
-pub(crate) fn rehash_outcomes() -> TestResult<(AdminAuditEvent, AdminAuditEvent)> {
-    let command = signed_command("REHASH :reload now")?;
-    Ok((
-        audit_event_of(AdminAuditPhase::OutcomeSuccess, &command, 50)?,
-        audit_event_of(AdminAuditPhase::OutcomeFailure, &command, 50)?,
-    ))
-}
-
 /// What the audit log is read with.
 pub(crate) struct AuditFixtureSource {
     pub(crate) scope: MaintenanceAuditScope,

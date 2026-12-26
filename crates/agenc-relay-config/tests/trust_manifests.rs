@@ -35,7 +35,7 @@ fn row(public_key: &[u8]) -> String {
 }
 
 #[test]
-fn trust_manifests_parse_and_reject_every_malformed_shape() -> TestResult {
+fn a_manifest_with_any_mistake_is_refused() -> TestResult {
     let two = format!(
         "{}{}",
         trust_manifest("backup_trust_version", 7),
@@ -124,7 +124,7 @@ fn a_manifest_file_has_room_for_all_keys_that_are_allowed() -> TestResult {
 }
 
 #[test]
-fn trust_manifest_files_must_be_protected() -> TestResult {
+fn others_cannot_write_to_a_manifest() -> TestResult {
     let sandbox = Sandbox::create()?;
     let backup = sandbox.file(
         "trust/backup.toml",
@@ -166,7 +166,7 @@ fn trust_manifest_files_must_be_protected() -> TestResult {
 }
 
 #[test]
-fn load_config_resolves_relative_paths_against_the_file_parent() -> TestResult {
+fn a_relative_path_in_a_loaded_file_begins_at_its_directory() -> TestResult {
     let sandbox = Sandbox::create()?;
     let text = sandbox.localize(PUBLIC);
     let root = sandbox.root().display().to_string();

@@ -1,19 +1,17 @@
-//! Listener set for the TLS, onion, and administrative endpoints.
+//! The listeners: they accept connections, decide whether to take them, and complete TLS.
 //!
-//! Every listener runs one accept loop. Before it accepts, it holds one of
-//! its own connection slots and one global handshake slot, so both ceilings
-//! pause accepts instead of growing tasks. After it accepts, it needs the
-//! global client-count slot, the admission hook's verdict, and the fixed
-//! memory charges; any failure closes the just-accepted socket before TLS
-//! begins and never spawns a task. The raw address is reduced to its
-//! admission key inside this module and goes nowhere else.
+//! A listener accepts the next connection only when it has a place of its own for it and one among
+//! the handshakes. So a connection too many waits in the kernel and costs the relay nothing. One
+//! that was accepted also needs a place among all clients, memory, and the consent of the limits
+//! for its address. Without them its socket is closed before TLS begins.
+//!
+//! The address of a client does not leave this module. The rest of the relay gets a
+//! [`SourceAddressKey`].
 
 mod accept_failures;
 pub mod prefix;
 pub mod socket;
 
-use std::error::Error;
-use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -23,14 +21,14 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::{JoinError, JoinSet};
+use tokio::time::timeout;
 
 use agenc_relay_admin::{ADMIN_EXPORTER_LABEL, AdminPeer};
 use agenc_relay_config::ListenerName;
 use agenc_relay_conversations::login::{CHANNEL_BINDING_LABEL, ChannelBinding};
-use agenc_relay_transport::certificate_key_sha256;
-use agenc_relay_types::MonotonicTick;
+use agenc_relay_transport::{TlsHandshakeError, TlsStream, certificate_key_sha256};
 
-pub use prefix::{PREFIX_ERASURE_DELAY, source_key};
+pub use prefix::source_key;
 pub use socket::{
     BoundAddress, ListenerError, ListenerSource, UNIX_SOCKET_DIRECTORY_MODE, UNIX_SOCKET_MODE,
 };
@@ -55,19 +53,17 @@ use crate::purpose::{ListenerPurpose, alpn};
 use crate::runtime_config::RuntimeConfigHandle;
 use crate::state_core::inbox::{ConnectionClosePort, SourceAddressKey, StateCoreMessage};
 use crate::sync::Arc;
-use crate::tls::{
-    ACCEPT_TO_TLS_DEADLINE, HandshakeLimiter, TlsHandshakeError, TlsStream, close_with_notice,
-};
+use crate::tls::{ACCEPT_TO_TLS_DEADLINE, HandshakeLimiter, close_with_notice};
 
-/// Hard maximum client connections.
+/// The most connections of clients.
 pub const MAX_CLIENT_CONNECTIONS: usize = 250_000;
-/// Hard maximum connections on one administrative listener.
+/// The most connections of one listener for administration.
 pub const MAX_ADMIN_CONNECTIONS: usize = 64;
-/// Pause after a transient accept failure so a descriptor shortage cannot
-/// spin the listener.
+/// How long a listener waits after an accept that failed, for example because the process has too
+/// many files open. The next one would fail as well.
 pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Listener-local operating-system credential admission for `admin_local`.
+/// Which users and groups of the operating system may connect to the listener `admin_local`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalAdminAdmission {
     allowed_uids: Vec<u32>,
@@ -75,7 +71,7 @@ pub struct LocalAdminAdmission {
 }
 
 impl LocalAdminAdmission {
-    /// Validates the listener bounds and uniqueness rules.
+    /// Takes at least one user. Nobody is named twice.
     pub fn new(
         mut allowed_uids: Vec<u32>,
         mut allowed_gids: Vec<u32>,
@@ -109,36 +105,27 @@ impl LocalAdminAdmission {
     }
 }
 
-/// Whether the admission hook lets an accepted socket proceed.
+/// Whether a connection may come from its address now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionVerdict {
-    /// Proceed to the memory charges and the connection supervisor.
+    /// It may.
     Admit,
-    /// Close the socket before TLS begins.
+    /// There are too many from there, or too many in a short time.
     Refuse,
 }
 
-/// The rate and quota hook consulted for every accepted socket.
-///
-/// The admission module supplies the bucket-backed implementation; until it
-/// is composed, [`PermissiveAdmission`] admits everything.
+/// The limits for the addresses that connections come from.
 pub trait AcceptAdmission: Send + Sync {
-    /// Decides whether a socket from `source` may proceed on `purpose`.
+    /// Decides about a connection from `source`, and counts it if it may come.
     fn admit(&self, purpose: ListenerPurpose, source: SourceAddressKey) -> AdmissionVerdict;
 
-    /// Records that a connection from `source` closed and returns the
-    /// admission owner's physical-close tick when it owns one.
-    fn released(
-        &self,
-        purpose: ListenerPurpose,
-        source: SourceAddressKey,
-    ) -> Option<MonotonicTick> {
+    /// A connection from `source` that was admitted has ended.
+    fn released(&self, purpose: ListenerPurpose, source: SourceAddressKey) {
         let _ = (purpose, source);
-        None
     }
 }
 
-/// Admits every socket; the default before admission buckets exist.
+/// Admits everybody. Only tests use it.
 pub struct PermissiveAdmission;
 
 impl AcceptAdmission for PermissiveAdmission {
@@ -147,55 +134,39 @@ impl AcceptAdmission for PermissiveAdmission {
     }
 }
 
-/// Why an accepted socket was closed before a connection existed.
+/// Why the relay did not take a connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RefusalReason {
-    /// The global client-count ceiling was reached.
+    /// There are too many clients, or too many other relays.
     GlobalCeiling,
-    /// The admission hook refused the source.
+    /// The limits for its address did not admit it, or the relay stops.
     Admission,
-    /// The memory budget refused the fixed charges.
+    /// There is no memory for it.
     MemoryExhausted,
-    /// The TLS handshake failed, timed out, or negotiated the wrong ALPN.
+    /// The TLS handshake failed, or named another protocol.
     TlsHandshake(TlsHandshakeError),
-    /// The local peer's credentials could not be read, or the listener does not admit them.
+    /// The TLS handshake took too long.
+    TlsTimeout,
+    /// The listener does not admit the user and the group of the local process.
     PeerCredentials,
-    /// The mutual-TLS peer presented no usable certificate.
+    /// The administrator has no certificate that can be read.
     ClientCertificate,
-    /// No isolated administrative owner was available.
+    /// Nobody serves administrators.
     AdminOwner,
-    /// Nobody was there who owns the links to other relays.
+    /// Nobody makes links to other relays.
     LinkOwner,
-    /// The cancellation tree could not admit another child.
+    /// Too many tasks have to be told to end, or to report their end.
     TaskTree,
 }
 
-impl fmt::Display for RefusalReason {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::GlobalCeiling => formatter.write_str("global connection ceiling reached"),
-            Self::Admission => formatter.write_str("admission refused the source"),
-            Self::MemoryExhausted => formatter.write_str("memory budget refused the connection"),
-            Self::TlsHandshake(error) => write!(formatter, "TLS handshake refused: {error}"),
-            Self::PeerCredentials => formatter.write_str("peer credentials refused"),
-            Self::ClientCertificate => formatter.write_str("client certificate unusable"),
-            Self::AdminOwner => formatter.write_str("administrative owner unavailable"),
-            Self::LinkOwner => formatter.write_str("owner of the relay links unavailable"),
-            Self::TaskTree => formatter.write_str("task tree is full"),
-        }
-    }
-}
-
-impl Error for RefusalReason {}
-
-/// Observes admissions, refusals, and closes for the log and the figures.
+/// Hears what happens to connections, for the log and the figures.
 pub trait ConnectionObserver: Send + Sync {
-    /// A configured listener began accepting its closed purpose.
+    /// A listener has opened.
     fn listener_opened(&self, purpose: ListenerPurpose) {
         let _ = purpose;
     }
 
-    /// A configured listener stopped accepting and joined its children.
+    /// A listener has closed, and all its connections have ended.
     fn listener_closed(&self, purpose: ListenerPurpose) {
         let _ = purpose;
     }
@@ -209,24 +180,23 @@ pub trait ConnectionObserver: Send + Sync {
         let _ = (purpose, failures, last);
     }
 
-    /// A TLS handshake began after the global permit was acquired.
+    /// A TLS handshake has begun.
     fn tls_started(&self) {}
 
-    /// A TLS handshake released its permit, successfully or otherwise.
+    /// A TLS handshake has ended, whatever became of it.
     fn tls_finished(&self) {}
 
-    /// A connection was admitted and its supervisor started.
+    /// The relay has taken the connection of a client.
     fn admitted(&self, connection: &AdmittedConnection) {
         let _ = connection;
     }
 
-    /// An administrative connection was admitted after its raw source key
-    /// had been discarded.
+    /// The relay has taken the connection of an administrator.
     fn admin_admitted(&self, purpose: ListenerPurpose) {
         let _ = purpose;
     }
 
-    /// An accepted socket was closed before a connection existed.
+    /// The relay has not taken a connection.
     fn refused(&self, purpose: ListenerPurpose, reason: RefusalReason) {
         let _ = (purpose, reason);
     }
@@ -237,64 +207,46 @@ pub trait ConnectionObserver: Send + Sync {
     }
 }
 
-/// One configured endpoint.
+/// A listener that is to be opened.
 pub struct ListenerSpec {
-    /// Stable configured name used to select live listener policy.
+    /// Its name in the configuration, by which its limits are found after a reload.
     pub name: ListenerName,
-    /// The listener purpose.
+    /// Whom it is for.
     pub purpose: ListenerPurpose,
-    /// Where its socket comes from.
+    /// Where it listens.
     pub source: ListenerSource,
-    /// The listener's own connection ceiling.
+    /// The most connections that it takes.
     pub max_connections: usize,
-    /// The TLS configuration; required for TLS purposes, forbidden for
-    /// local administration.
+    /// Its TLS. Only the one for local administration has none.
     pub tls: Option<Arc<ServerConfig>>,
-    /// UID/GID admission for `admin_local`; absent for every other purpose.
+    /// Who may connect to the one for local administration.
     pub local_admin: Option<LocalAdminAdmission>,
 }
 
-/// Everything listeners share with the rest of the runtime.
+/// What the listeners share with each other and with the rest of the relay.
 pub struct ListenerContext {
-    /// The process-wide memory budget.
+    /// The memory for all connections.
     pub budget: Arc<MemoryBudget>,
-    /// The global handshake semaphore.
+    /// The places for TLS handshakes.
     pub handshakes: HandshakeLimiter,
-    /// The global client-count ceiling.
+    /// The places for clients.
     pub client_slots: Arc<Semaphore>,
-    /// The admission hook.
+    /// The limits for addresses.
     pub admission: Arc<dyn AcceptAdmission>,
-    /// The observer for admissions, refusals, and closes.
+    /// Hears what happens.
     pub observer: Arc<dyn ConnectionObserver>,
-    /// The StateCore inbox.
+    /// Where StateCore gets new connections from.
     pub inbox: mpsc::Sender<StateCoreMessage>,
-    /// Reserved physical-close delivery to StateCore.
+    /// Where StateCore hears of their ends.
     pub connection_closes: ConnectionClosePort,
-    /// Isolated administrative owner, absent when no admin listener is enabled.
+    /// Who serves administrators.
     pub admin: Option<AdminTransportPort>,
-    /// Per-connection reader and queue ceilings.
+    /// The limits of one connection.
     pub limits: ConnectionLimits,
-    /// Published live policy; absent only at an embedding or test seam.
+    /// The configuration in force, with the limits after a reload. Only tests do without it.
     pub runtime_config: Option<RuntimeConfigHandle>,
-    /// The federation link owner's accept queue; absent when no federation
-    /// listener is enabled, in which case a federation socket is refused.
+    /// Who makes links to other relays. There is nobody if no listener is for them.
     pub federation_accepts: Option<mpsc::Sender<AcceptedFederationSocket>>,
-}
-
-/// How one listener task ended.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ListenerExit {
-    /// The listener purpose.
-    pub purpose: ListenerPurpose,
-    /// Connections that reached their supervisor over the listener's
-    /// lifetime; counted when the supervisor exits.
-    pub admitted: u64,
-    /// Sockets refused before a connection existed, handshake failures
-    /// included.
-    pub refused: u64,
-    /// A connection task panicked or was aborted; diagnostic only. The
-    /// listener continues serving other connections.
-    pub task_failed: bool,
 }
 
 struct ListenerShared {
@@ -323,16 +275,14 @@ struct ValidatedSpec {
     local_admin: Option<LocalAdminAdmission>,
 }
 
-/// The set of open listeners and their connection supervisors.
+/// The open listeners with their connections.
 pub struct ListenerSet {
-    tasks: JoinSet<ListenerExit>,
+    tasks: JoinSet<()>,
     addresses: Vec<(ListenerPurpose, BoundAddress)>,
-    accept_token: CancellationToken,
-    connection_token: CancellationToken,
-    accept_barrier: Arc<AcceptBarrier>,
+    control: ListenerControl,
 }
 
-/// Cloneable shutdown authority for a listener set owned by another task.
+/// Ends the listeners and their connections.
 #[derive(Clone)]
 pub struct ListenerControl {
     accept_token: CancellationToken,
@@ -340,6 +290,7 @@ pub struct ListenerControl {
     accept_barrier: Arc<AcceptBarrier>,
 }
 
+/// Counts the listeners that still listen.
 struct AcceptBarrier {
     remaining: AtomicUsize,
     notify: tokio::sync::Notify,
@@ -377,12 +328,12 @@ impl AcceptBarrier {
 }
 
 impl ListenerControl {
-    /// Stops every accept loop while existing connections continue.
+    /// Lets nobody in any more. The connections stay.
     pub fn stop_accepting(&self) {
         self.accept_token.cancel();
     }
 
-    /// Waits until every accept loop has dropped its listening socket.
+    /// Waits until every listening socket is closed.
     pub async fn wait_accept_stopped(&self) {
         self.accept_barrier.wait().await;
     }
@@ -394,10 +345,8 @@ impl ListenerControl {
 }
 
 impl ListenerSet {
-    /// Binds every source first, then starts one accept loop per listener.
-    ///
-    /// Binding all sockets before any accept means a configuration that
-    /// cannot open fails without ever admitting a connection.
+    /// Opens all sockets and then lets clients in. If one of them cannot be opened, nobody ever gets
+    /// in.
     pub fn start(
         specs: Vec<ListenerSpec>,
         context: ListenerContext,
@@ -450,46 +399,32 @@ impl ListenerSet {
         Ok(Self {
             tasks,
             addresses,
-            accept_token,
-            connection_token,
-            accept_barrier,
+            control: ListenerControl {
+                accept_token,
+                connection_token,
+                accept_barrier,
+            },
         })
     }
 
-    /// Returns the bound address of every listener in configuration order.
+    /// The addresses of the listeners, in the order in which they were given.
     #[must_use]
     pub fn addresses(&self) -> &[(ListenerPurpose, BoundAddress)] {
         &self.addresses
     }
 
-    /// Returns shutdown authority that may outlive this owner handle.
+    /// What ends the listeners.
     #[must_use]
     pub fn control(&self) -> ListenerControl {
-        ListenerControl {
-            accept_token: self.accept_token.clone(),
-            connection_token: self.connection_token.clone(),
-            accept_barrier: Arc::clone(&self.accept_barrier),
-        }
+        self.control.clone()
     }
 
-    /// Stops every accept loop; connections keep running (quiesce).
-    pub fn stop_accepting(&self) {
-        self.accept_token.cancel();
-    }
-
-    /// Cancels every connection supervisor (stop).
-    pub fn cancel_connections(&self) {
-        self.connection_token.cancel();
-    }
-
-    /// Waits for every listener task, each of which joins its connections.
-    pub async fn join(mut self) -> Result<Vec<ListenerExit>, RuntimeError> {
-        let mut exits = Vec::with_capacity(self.addresses.len());
+    /// Waits until the listeners and all their connections have ended.
+    pub async fn join(mut self) -> Result<(), RuntimeError> {
         while let Some(joined) = self.tasks.join_next().await {
-            let exit = joined.map_err(|_| RuntimeError::InvalidValue)?;
-            exits.push(exit);
+            joined.map_err(|_| RuntimeError::InvalidValue)?;
         }
-        Ok(exits)
+        Ok(())
     }
 }
 
@@ -529,7 +464,7 @@ fn purpose_ceiling(purpose: ListenerPurpose) -> usize {
     }
 }
 
-/// A socket accepted with the listener and handshake slots already held.
+/// A connection that has a place at its listener and among the handshakes.
 struct Accepted {
     transport: AcceptedTransport,
     listener_slot: OwnedSemaphorePermit,
@@ -541,9 +476,12 @@ enum AcceptedTransport {
     Unix(UnixStream),
 }
 
+/// How a connection has ended, or why the relay did not take it.
+type Outcome = Result<ConnectionExit, RefusalReason>;
+
 enum ListenerStep {
     Stop,
-    Joined(Result<ConnectionOutcome, JoinError>),
+    Joined(Result<Outcome, JoinError>),
     Accepted(io::Result<Option<Accepted>>),
     ReportFailures,
 }
@@ -555,7 +493,7 @@ async fn run_listener(
     accept_token: CancellationToken,
     connection_token: CancellationToken,
     accept_barrier: Arc<AcceptBarrier>,
-) -> ListenerExit {
+) {
     shared.observer.listener_opened(spec.purpose);
     let slot_capacity = if shared.runtime_config.is_some() {
         purpose_ceiling(spec.purpose)
@@ -564,13 +502,7 @@ async fn run_listener(
     };
     let slots = Arc::new(Semaphore::new(slot_capacity));
     let mut failures = AcceptFailures::new(spec.purpose, Arc::clone(&shared.observer));
-    let mut connections: JoinSet<ConnectionOutcome> = JoinSet::new();
-    let mut exit = ListenerExit {
-        purpose: spec.purpose,
-        admitted: 0,
-        refused: 0,
-        task_failed: false,
-    };
+    let mut connections: JoinSet<Outcome> = JoinSet::new();
     loop {
         let step = tokio::select! {
             () = accept_token.cancelled() => ListenerStep::Stop,
@@ -582,18 +514,18 @@ async fn run_listener(
         };
         match step {
             ListenerStep::Stop => break,
-            ListenerStep::Joined(outcome) => {
-                record_outcome(&shared, spec.purpose, outcome, &mut exit);
-            }
+            ListenerStep::Joined(outcome) => report(&shared, spec.purpose, outcome),
             ListenerStep::Accepted(Ok(Some(accepted))) => {
-                admit(
+                let taken = admit(
                     accepted,
                     &spec,
                     &shared,
                     &connection_token,
                     &mut connections,
-                    &mut exit,
                 );
+                if let Err(reason) = taken {
+                    shared.observer.refused(spec.purpose, reason);
+                }
             }
             ListenerStep::Accepted(Ok(None)) => tokio::time::sleep(ACCEPT_BACKOFF).await,
             ListenerStep::Accepted(Err(error)) => {
@@ -606,38 +538,24 @@ async fn run_listener(
     drop(listener);
     accept_barrier.arrived();
     while let Some(outcome) = connections.join_next().await {
-        record_outcome(&shared, spec.purpose, outcome, &mut exit);
+        report(&shared, spec.purpose, outcome);
     }
     shared.observer.listener_closed(spec.purpose);
-    exit
 }
 
-fn record_outcome(
-    shared: &ListenerShared,
-    purpose: ListenerPurpose,
-    outcome: Result<ConnectionOutcome, JoinError>,
-    exit: &mut ListenerExit,
-) {
-    match outcome {
-        Ok(ConnectionOutcome::Served(connection)) => {
-            exit.admitted = exit.admitted.saturating_add(1);
-            shared.observer.closed(&connection);
-        }
-        Ok(ConnectionOutcome::Refused(reason)) => {
-            exit.refused = exit.refused.saturating_add(1);
-            shared.observer.refused(purpose, reason);
-        }
-        Err(_error) => {
-            exit.refused = exit.refused.saturating_add(1);
-            exit.task_failed = true;
-            shared.observer.refused(purpose, RefusalReason::TaskTree);
-        }
+/// Tells what became of a connection. A task that has panicked says nothing, because the relay has
+/// ended with it.
+fn report(shared: &ListenerShared, purpose: ListenerPurpose, joined: Result<Outcome, JoinError>) {
+    match joined {
+        Ok(Ok(exit)) => shared.observer.closed(&exit),
+        Ok(Err(reason)) => shared.observer.refused(purpose, reason),
+        Err(_) => {}
     }
 }
 
-/// Holds a listener slot and, for TLS listeners, a handshake slot, then
-/// accepts one socket; `None` means that a reload has lowered a ceiling
-/// below what is in use.
+/// Waits for a place at the listener, for one among the handshakes and then for a connection. `None`
+/// means that as many are in use as the configuration in force allows, and that the listener has to
+/// look again a little later.
 async fn next_accept(
     listener: &BoundListener,
     slots: &Arc<Semaphore>,
@@ -673,8 +591,7 @@ async fn next_accept(
             AcceptedTransport::Unix(stream)
         }
     };
-    // Reload can lower either ceiling while the socket accept is pending.
-    // Refuse before TLS or task admission without disturbing existing permits.
+    // A reload may have lowered a limit while the listener waited for the connection.
     if !listener_slot_within_limit(slots, slot_capacity, shared, spec)
         || (handshake_slot.is_some() && !handshake_slot_within_limit(shared))
     {
@@ -711,56 +628,28 @@ fn handshake_slot_within_limit(shared: &ListenerShared) -> bool {
         .handshakes
         .capacity()
         .saturating_sub(shared.handshakes.available());
-    runtime
-        .load()
-        .tls_handshake_ceiling()
-        .is_some_and(|ceiling| active <= ceiling)
+    active <= runtime.load().tls_handshake_ceiling()
 }
 
-/// The accept-path checks; a refusal drops the
-/// socket here, before TLS and before any task exists.
+/// Gives an accepted connection a task of its own, unless it is refused.
 fn admit(
     accepted: Accepted,
     spec: &ValidatedSpec,
     shared: &Arc<ListenerShared>,
     connection_token: &CancellationToken,
-    connections: &mut JoinSet<ConnectionOutcome>,
-    exit: &mut ListenerExit,
-) {
+    connections: &mut JoinSet<Outcome>,
+) -> Result<(), RefusalReason> {
     if spec.purpose == ListenerPurpose::Federation {
-        hand_off_federation(accepted, spec, shared, exit);
-        return;
+        return hand_off_federation(accepted, spec, shared);
     }
     let source = match &accepted.transport {
         AcceptedTransport::Tcp(_, source) => *source,
         AcceptedTransport::Unix(_) => SourceAddressKey::onion_listener(),
     };
-    let (tls, limits) = match connection_policy(shared, spec) {
-        Ok(policy) => policy,
-        Err(reason) => {
-            exit.refused = exit.refused.saturating_add(1);
-            shared.observer.refused(spec.purpose, reason);
-            return;
-        }
-    };
-    let admission = match prepare_admission(shared, spec, connection_token, source, tls.is_some()) {
-        Ok(admission) => admission,
-        Err(AdmissionFailure { reason, lease }) => {
-            drop(accepted);
-            drop(lease);
-            exit.refused = exit.refused.saturating_add(1);
-            shared.observer.refused(spec.purpose, reason);
-            return;
-        }
-    };
-    let accepted = accepted;
-    let generation = ConnectionGeneration::new(shared.generations.fetch_add(1, Ordering::Relaxed));
-    let mut admission = admission;
-    if let Some(lease) = admission.lease.as_mut() {
-        lease.assign_generation(generation);
-    }
+    let (tls, limits) = connection_policy(shared, spec)?;
+    let admission = prepare_admission(shared, spec, connection_token, source, tls.is_some())?;
     let admitted = AdmittedConnection {
-        generation,
+        generation: ConnectionGeneration::new(shared.generations.fetch_add(1, Ordering::Relaxed)),
         purpose: spec.purpose,
         source: source.prefix_key(),
     };
@@ -772,42 +661,27 @@ fn admit(
         limits,
     };
     connections.spawn(serve(accepted, admitted, admission, endpoint));
+    Ok(())
 }
 
-/// Hands an accepted federation socket to the link owner before TLS; the
-/// owner completes the handshake, the hello, and every later frame.
+/// Hands the connection of another relay to the owner of the links, who also completes TLS.
 fn hand_off_federation(
     accepted: Accepted,
     spec: &ValidatedSpec,
-    shared: &Arc<ListenerShared>,
-    exit: &mut ListenerExit,
-) {
-    let refuse = |exit: &mut ListenerExit, reason: RefusalReason| {
-        exit.refused = exit.refused.saturating_add(1);
-        shared.observer.refused(spec.purpose, reason);
-    };
-    let (Some(sink), Some(tls)) = (&shared.federation_accepts, spec.tls.clone()) else {
-        refuse(exit, RefusalReason::LinkOwner);
-        return;
+    shared: &ListenerShared,
+) -> Result<(), RefusalReason> {
+    let (Some(owner), Some(tls)) = (&shared.federation_accepts, spec.tls.clone()) else {
+        return Err(RefusalReason::LinkOwner);
     };
     let AcceptedTransport::Tcp(stream, _) = accepted.transport else {
-        refuse(exit, RefusalReason::Admission);
-        return;
+        return Err(RefusalReason::Admission);
     };
     let socket =
         AcceptedFederationSocket::new(stream, tls, accepted.listener_slot, accepted.handshake_slot);
-    match sink.try_send(socket) {
-        Ok(()) => {}
-        Err(mpsc::error::TrySendError::Full(_)) => {
-            refuse(exit, RefusalReason::GlobalCeiling);
-            return;
-        }
-        Err(mpsc::error::TrySendError::Closed(_)) => {
-            refuse(exit, RefusalReason::LinkOwner);
-            return;
-        }
-    }
-    exit.admitted = exit.admitted.saturating_add(1);
+    owner.try_send(socket).map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => RefusalReason::GlobalCeiling,
+        mpsc::error::TrySendError::Closed(_) => RefusalReason::LinkOwner,
+    })
 }
 
 fn connection_policy(
@@ -829,18 +703,14 @@ fn connection_policy(
     Ok((tls, snapshot.connection_limits()))
 }
 
-/// What an admitted socket needs: the global slot, the memory charges, the child token and the
-/// lease of its source, taken in that order. The source is asked last, so that it does not pay for
-/// a connection that the relay cannot take.
+/// What a connection needs before it gets a task. It is taken in the order of the fields. The
+/// address is asked last, so that it does not pay for a connection that the relay cannot take.
 struct Admission {
     global_slot: Option<OwnedSemaphorePermit>,
     permits: MemoryPermitBatch,
     token: CancellationToken,
-    lease: Option<AdmissionLease>,
-}
-
-struct AdmissionFailure {
-    reason: RefusalReason,
+    /// Only clients have one. Administrators have no limits for their addresses, and StateCore does
+    /// not hear of them.
     lease: Option<AdmissionLease>,
 }
 
@@ -850,53 +720,23 @@ fn prepare_admission(
     connection_token: &CancellationToken,
     source: SourceAddressKey,
     tls: bool,
-) -> Result<Admission, AdmissionFailure> {
-    let global_slot = global_slot(shared, spec.purpose).map_err(|reason| AdmissionFailure {
-        reason,
-        lease: None,
-    })?;
-    let address_accounted = !matches!(
-        spec.purpose,
-        ListenerPurpose::AdminLocal | ListenerPurpose::AdminTls
-    );
+) -> Result<Admission, RefusalReason> {
     let purpose = spec.purpose;
-    let close_permit = if address_accounted {
-        Some(
-            shared
-                .connection_closes
-                .try_reserve()
-                .map_err(|_| AdmissionFailure {
-                    reason: RefusalReason::TaskTree,
-                    lease: None,
-                })?,
-        )
-    } else {
-        None
-    };
-    let Ok(permits) = acquire_charges(shared, spec.purpose, tls) else {
-        return Err(AdmissionFailure {
-            reason: RefusalReason::MemoryExhausted,
-            lease: None,
-        });
-    };
-    let Ok(token) = connection_token.child() else {
-        return Err(AdmissionFailure {
-            reason: RefusalReason::TaskTree,
-            lease: None,
-        });
-    };
-    let lease = if let Some(close_permit) = close_permit {
-        if shared.admission.admit(spec.purpose, source) == AdmissionVerdict::Refuse {
-            return Err(AdmissionFailure {
-                reason: RefusalReason::Admission,
-                lease: None,
-            });
+    let global_slot = global_slot(shared, purpose)?;
+    let permits =
+        acquire_charges(shared, purpose, tls).map_err(|_| RefusalReason::MemoryExhausted)?;
+    let token = connection_token
+        .child()
+        .map_err(|_| RefusalReason::TaskTree)?;
+    let lease = if purpose.is_client() {
+        let close_permit = shared.connection_closes.try_reserve();
+        let close_permit = close_permit.map_err(|()| RefusalReason::TaskTree)?;
+        if shared.admission.admit(purpose, source) == AdmissionVerdict::Refuse {
+            return Err(RefusalReason::Admission);
         }
         let admission = Arc::clone(&shared.admission);
-        Some(AdmissionLease::new(
-            Box::new(move || admission.released(purpose, source)),
-            close_permit,
-        ))
+        let release = Box::new(move || admission.released(purpose, source));
+        Some(AdmissionLease::new(release, close_permit))
     } else {
         None
     };
@@ -912,10 +752,7 @@ fn global_slot(
     shared: &ListenerShared,
     purpose: ListenerPurpose,
 ) -> Result<Option<OwnedSemaphorePermit>, RefusalReason> {
-    if !matches!(
-        purpose,
-        ListenerPurpose::ClientTls | ListenerPurpose::ClientOnion | ListenerPurpose::ClientWss
-    ) {
+    if !purpose.is_client() {
         return Ok(None);
     }
     let permit = Arc::clone(&shared.client_slots)
@@ -925,11 +762,7 @@ fn global_slot(
         let active = shared
             .client_slot_capacity
             .saturating_sub(shared.client_slots.available_permits());
-        let ceiling = runtime
-            .load()
-            .client_connection_ceiling()
-            .ok_or(RefusalReason::GlobalCeiling)?;
-        if active > ceiling {
+        if active > runtime.load().client_connection_ceiling() {
             return Err(RefusalReason::GlobalCeiling);
         }
     }
@@ -947,7 +780,7 @@ fn acquire_charges(
         .map_err(Into::into)
 }
 
-/// The fixed charges one accepted socket acquires before any task spawns.
+/// The memory that a connection takes before it gets a task.
 pub(crate) fn connection_charges(
     purpose: ListenerPurpose,
     tls: bool,
@@ -956,8 +789,7 @@ pub(crate) fn connection_charges(
         ListenerPurpose::AdminLocal | ListenerPurpose::AdminTls => ADMIN_CONNECTION_BASE_BYTES,
         _ => CLIENT_CONNECTION_BASE_BYTES,
     };
-    // Queue and input backing are charged on demand; an idle connection holds
-    // only its base charge once the setup increments are released.
+    // Only this stays after the handshake. Its queue takes more when it has something to send.
     let base = MemoryCharge::fixed(base);
     let charges = if purpose == ListenerPurpose::ClientWss {
         BoundedMemoryCharges::new(&[
@@ -973,12 +805,7 @@ pub(crate) fn connection_charges(
     Ok(charges)
 }
 
-enum ConnectionOutcome {
-    Served(ConnectionExit),
-    Refused(RefusalReason),
-}
-
-/// The listener facts one connection task carries.
+/// What a connection has from its listener.
 struct Endpoint {
     name: ListenerName,
     tls: Option<Arc<ServerConfig>>,
@@ -987,208 +814,217 @@ struct Endpoint {
     limits: ConnectionLimits,
 }
 
+impl Endpoint {
+    /// Whether a page of this origin may connect, or a program that names none.
+    fn admits_page_of(&self, origin: Option<&str>) -> bool {
+        let Some(runtime) = &self.shared.runtime_config else {
+            return false;
+        };
+        let snapshot = runtime.load();
+        let mut listeners = snapshot.config().listeners.iter();
+        let listener = listeners.find(|listener| listener.name == self.name);
+        let Some(policy) = listener.and_then(|listener| listener.wss.as_ref()) else {
+            return false;
+        };
+        origin.map_or(policy.allow_missing_origin, |origin| {
+            let mut allowed = policy.allowed_origins.iter();
+            allowed.any(|allowed| allowed.as_str() == origin)
+        })
+    }
+}
+
+/// One connection from its handshake to its end.
 async fn serve(
     accepted: Accepted,
     admitted: AdmittedConnection,
     admission: Admission,
     endpoint: Endpoint,
-) -> ConnectionOutcome {
-    match serve_inner(accepted, admitted, admission, endpoint).await {
-        Ok(exit) => ConnectionOutcome::Served(exit),
-        Err(reason) => ConnectionOutcome::Refused(reason),
+) -> Outcome {
+    let slots = (accepted.listener_slot, accepted.handshake_slot);
+    match accepted.transport {
+        AcceptedTransport::Tcp(stream, _) => {
+            serve_tls(stream, slots, admitted, admission, endpoint).await
+        }
+        AcceptedTransport::Unix(stream) if endpoint.tls.is_some() => {
+            serve_tls(stream, slots, admitted, admission, endpoint).await
+        }
+        AcceptedTransport::Unix(stream) => {
+            let peer = local_admin_peer(&stream, endpoint.local_admin.as_ref())?;
+            let admin = endpoint.shared.admin.as_ref();
+            let port = admin.cloned().ok_or(RefusalReason::AdminOwner)?;
+            let access = (port, peer);
+            Ok(serve_admin(stream, slots.0, admitted, admission, &endpoint, access).await)
+        }
     }
 }
 
-async fn serve_inner(
-    accepted: Accepted,
+async fn serve_tls<S>(
+    stream: S,
+    (listener_slot, handshake_slot): (OwnedSemaphorePermit, Option<OwnedSemaphorePermit>),
+    admitted: AdmittedConnection,
+    mut admission: Admission,
+    endpoint: Endpoint,
+) -> Outcome
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mut stream = negotiate(
+        stream,
+        handshake_slot,
+        admitted.purpose,
+        &mut admission.permits,
+        &endpoint,
+    )
+    .await?;
+    let started = Instant::now();
+    if admitted.purpose == ListenerPurpose::AdminTls {
+        let access = match tls_admin_access(&stream, &endpoint.shared) {
+            Ok(access) => access,
+            Err(reason) => return Err(turn_away(&mut stream, reason).await),
+        };
+        return Ok(serve_admin(
+            stream,
+            listener_slot,
+            admitted,
+            admission,
+            &endpoint,
+            access,
+        )
+        .await);
+    }
+    let binding = match channel_binding(&stream) {
+        Ok(binding) => binding,
+        Err(reason) => return Err(turn_away(&mut stream, reason).await),
+    };
+    let policy = ConnectionPolicy {
+        started: Some(started),
+        channel_binding: Some(binding),
+        limits: endpoint.limits,
+        runtime_config: endpoint.shared.runtime_config.clone(),
+    };
+    if admitted.purpose == ListenerPurpose::ClientWss {
+        let stream = crate::wss::upgrade(
+            stream,
+            started,
+            &endpoint.shared.budget,
+            |origin| endpoint.admits_page_of(origin),
+            &endpoint.shared.accept_token,
+        )
+        .await?;
+        // The upgrade and its buffer are gone now.
+        drop(
+            admission
+                .permits
+                .split_exact(WEBSOCKET_SETUP_INCREMENT_BYTES),
+        );
+        return serve_client(
+            stream,
+            listener_slot,
+            admitted,
+            admission,
+            &endpoint,
+            policy,
+        )
+        .await;
+    }
+    serve_client(
+        stream,
+        listener_slot,
+        admitted,
+        admission,
+        &endpoint,
+        policy,
+    )
+    .await
+}
+
+async fn serve_client<T>(
+    transport: T,
+    listener_slot: OwnedSemaphorePermit,
     admitted: AdmittedConnection,
     admission: Admission,
-    endpoint: Endpoint,
-) -> Result<ConnectionExit, RefusalReason> {
-    let Admission {
-        global_slot,
-        mut permits,
-        token,
-        mut lease,
-    } = admission;
-    let Accepted {
-        transport,
-        listener_slot,
-        handshake_slot,
-    } = accepted;
-    let resources = move |permits| ConnectionResources {
-        permits,
-        global_slot,
+    endpoint: &Endpoint,
+    policy: ConnectionPolicy,
+) -> Outcome
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let lease = admission.lease.ok_or(RefusalReason::Admission)?;
+    let resources = ConnectionResources {
+        permits: admission.permits,
+        global_slot: admission.global_slot,
         listener_slot,
     };
-    match (transport, endpoint.tls, alpn(admitted.purpose)) {
-        (AcceptedTransport::Tcp(stream, _), Some(config), Some(alpn)) => {
-            let stream = observe_handshake(&endpoint.shared, async {
-                negotiate(stream, config, alpn, handshake_slot, &mut permits).await
-            })
-            .await?;
-            let tls_completed = Instant::now();
-            if admitted.purpose == ListenerPurpose::ClientWss {
-                let binding = match channel_binding(&stream) {
-                    Ok(binding) => binding,
-                    Err(reason) => return Err(turn_away(stream, reason).await),
-                };
-                let origin_allowed = |origin: Option<&str>| {
-                    let Some(runtime) = endpoint.shared.runtime_config.as_ref() else {
-                        return false;
-                    };
-                    let snapshot = runtime.load();
-                    let Some(policy) = snapshot
-                        .config()
-                        .listeners
-                        .iter()
-                        .find(|listener| listener.name == endpoint.name)
-                        .and_then(|listener| listener.wss.as_ref())
-                    else {
-                        return false;
-                    };
-                    match origin {
-                        Some(origin) => policy
-                            .allowed_origins
-                            .iter()
-                            .any(|allowed| allowed.as_str() == origin),
-                        None => policy.allow_missing_origin,
-                    }
-                };
-                let stream = crate::wss::upgrade(
-                    stream,
-                    tls_completed,
-                    &endpoint.shared.budget,
-                    origin_allowed,
-                    &endpoint.shared.accept_token,
-                )
-                .await?;
-                // The upgrade future and its header buffer are gone now.
-                drop(permits.split_exact(WEBSOCKET_SETUP_INCREMENT_BYTES));
-                let lease = lease.take().ok_or(RefusalReason::Admission)?;
-                endpoint.shared.observer.admitted(&admitted);
-                let policy =
-                    ConnectionPolicy::new(endpoint.limits, endpoint.shared.runtime_config.clone())
-                        .with_registration_started(tls_completed)
-                        .with_channel_binding(binding);
-                return Ok(run_connection(
-                    stream,
-                    admitted,
-                    resources(permits),
-                    policy,
-                    endpoint.shared.inbox.clone(),
-                    token,
-                    lease,
-                )
-                .await);
-            }
-            if admitted.purpose == ListenerPurpose::AdminTls {
-                let (port, peer) = match tls_admin_access(&stream, &endpoint.shared) {
-                    Ok(access) => access,
-                    Err(reason) => return Err(turn_away(stream, reason).await),
-                };
-                return Ok(finish_admin_serving(
-                    stream,
-                    admitted,
-                    resources(permits),
-                    endpoint.shared,
-                    token,
-                    peer,
-                    port,
-                )
-                .await);
-            }
-            let lease = lease.take().ok_or(RefusalReason::Admission)?;
-            finish_serving(
-                stream,
-                admitted,
-                resources(permits),
-                endpoint.shared,
-                endpoint.limits,
-                token,
-                lease,
-            )
-            .await
-        }
-        (AcceptedTransport::Unix(stream), Some(config), Some(alpn)) => {
-            let stream = observe_handshake(&endpoint.shared, async {
-                negotiate(stream, config, alpn, handshake_slot, &mut permits).await
-            })
-            .await?;
-            let lease = lease.take().ok_or(RefusalReason::Admission)?;
-            finish_serving(
-                stream,
-                admitted,
-                resources(permits),
-                endpoint.shared,
-                endpoint.limits,
-                token,
-                lease,
-            )
-            .await
-        }
-        (AcceptedTransport::Unix(stream), None, None) => {
-            let peer = local_admin_peer(&stream, endpoint.local_admin.as_ref())?;
-            let port = endpoint
-                .shared
-                .admin
-                .clone()
-                .ok_or(RefusalReason::AdminOwner)?;
-            Ok(finish_admin_serving(
-                stream,
-                admitted,
-                resources(permits),
-                endpoint.shared,
-                token,
-                peer,
-                port,
-            )
-            .await)
-        }
-        _ => Err(RefusalReason::TlsHandshake(TlsHandshakeError::Protocol)),
-    }
+    endpoint.shared.observer.admitted(&admitted);
+    let inbox = endpoint.shared.inbox.clone();
+    let token = admission.token;
+    Ok(run_connection(transport, admitted, resources, policy, inbox, token, lease).await)
 }
 
-/// Counts a TLS handshake while it lasts. It is given up when the relay lets nobody in any more.
-async fn observe_handshake<T>(
-    shared: &ListenerShared,
-    handshake: impl Future<Output = Result<T, RefusalReason>>,
-) -> Result<T, RefusalReason> {
-    shared.observer.tls_started();
-    let negotiated = tokio::select! {
-        negotiated = handshake => negotiated,
-        () = shared.accept_token.cancelled() => Err(RefusalReason::Admission),
+async fn serve_admin<T>(
+    transport: T,
+    listener_slot: OwnedSemaphorePermit,
+    admitted: AdmittedConnection,
+    admission: Admission,
+    endpoint: &Endpoint,
+    (port, peer): (AdminTransportPort, AdminPeer),
+) -> ConnectionExit
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    endpoint.shared.observer.admin_admitted(admitted.purpose);
+    let start = AdminConnectionStart {
+        generation: admitted.generation,
+        purpose: admitted.purpose,
+        resources: ConnectionResources {
+            permits: admission.permits,
+            global_slot: admission.global_slot,
+            listener_slot,
+        },
+        peer,
+        port,
+        token: admission.token,
     };
-    shared.observer.tls_finished();
-    negotiated
+    run_admin_connection(transport, start).await
 }
 
-/// Completes the handshake, then releases the handshake slot and the TLS
-/// setup increment.
+/// Completes TLS, and gives back what only the handshake needs. The handshake is given up when the
+/// relay lets nobody in any more.
 async fn negotiate<S>(
     stream: S,
-    config: Arc<ServerConfig>,
-    alpn: &[u8],
     handshake_slot: Option<OwnedSemaphorePermit>,
+    purpose: ListenerPurpose,
     permits: &mut MemoryPermitBatch,
+    endpoint: &Endpoint,
 ) -> Result<TlsStream<S>, RefusalReason>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let stream = TlsStream::handshake(stream, config, alpn, ACCEPT_TO_TLS_DEADLINE)
-        .await
-        .map_err(RefusalReason::TlsHandshake)?;
+    let (Some(config), Some(alpn)) = (endpoint.tls.clone(), alpn(purpose)) else {
+        return Err(RefusalReason::TlsHandshake(TlsHandshakeError::Protocol));
+    };
+    let shared = &endpoint.shared;
+    shared.observer.tls_started();
+    let handshake = TlsStream::accept(stream, config, alpn);
+    let negotiated = tokio::select! {
+        negotiated = timeout(ACCEPT_TO_TLS_DEADLINE, handshake) => match negotiated {
+            Ok(negotiated) => negotiated.map_err(RefusalReason::TlsHandshake),
+            Err(_) => Err(RefusalReason::TlsTimeout),
+        },
+        () = shared.accept_token.cancelled() => Err(RefusalReason::Admission),
+    };
     drop(handshake_slot);
     drop(permits.split_exact(TLS_SETUP_INCREMENT_BYTES));
-    Ok(stream)
+    shared.observer.tls_finished();
+    negotiated
 }
 
 /// Ends the TLS connection of somebody whom the relay does not let in, and passes on why.
-async fn turn_away<S>(mut stream: TlsStream<S>, reason: RefusalReason) -> RefusalReason
+async fn turn_away<S>(stream: &mut TlsStream<S>, reason: RefusalReason) -> RefusalReason
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    close_with_notice(&mut stream).await;
+    close_with_notice(stream).await;
     reason
 }
 
@@ -1250,64 +1086,6 @@ fn local_admin_peer(
     Ok(AdminPeer::Local { uid, gid })
 }
 
-async fn finish_admin_serving<T>(
-    transport: T,
-    admitted: AdmittedConnection,
-    resources: ConnectionResources,
-    shared: Arc<ListenerShared>,
-    token: CancellationToken,
-    peer: AdminPeer,
-    port: AdminTransportPort,
-) -> ConnectionExit
-where
-    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    shared.observer.admin_admitted(admitted.purpose);
-    run_admin_connection(
-        transport,
-        AdminConnectionStart {
-            generation: admitted.generation,
-            purpose: admitted.purpose,
-            resources,
-            peer,
-            port,
-            token,
-        },
-    )
-    .await
-}
-
-async fn finish_serving<S>(
-    stream: TlsStream<S>,
-    admitted: AdmittedConnection,
-    resources: ConnectionResources,
-    shared: Arc<ListenerShared>,
-    limits: ConnectionLimits,
-    token: CancellationToken,
-    lease: AdmissionLease,
-) -> Result<ConnectionExit, RefusalReason>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let binding = match channel_binding(&stream) {
-        Ok(binding) => binding,
-        Err(reason) => return Err(turn_away(stream, reason).await),
-    };
-    let policy =
-        ConnectionPolicy::new(limits, shared.runtime_config.clone()).with_channel_binding(binding);
-    shared.observer.admitted(&admitted);
-    Ok(run_connection(
-        stream,
-        admitted,
-        resources,
-        policy,
-        shared.inbox.clone(),
-        token,
-        lease,
-    )
-    .await)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1352,27 +1130,17 @@ mod tests {
         runtime: &RuntimeConfigHandle,
         ceiling: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use crate::runtime_config::{ConfigRevision, RuntimeConfigSnapshot};
+        use crate::runtime_config::RuntimeConfigSnapshot;
 
-        let previous = runtime.load();
-        let mut config = previous.config().clone();
+        let mut config = runtime.load().config().clone();
         let listener = config
             .listeners
             .iter_mut()
             .find(|listener| listener.name.as_str() == "public")
             .ok_or(RuntimeError::InvalidValue)?;
         listener.max_connections = ceiling;
-        let revision = previous
-            .revision()
-            .get()
-            .checked_add(1)
-            .ok_or(RuntimeError::InvalidValue)?;
-        let candidate = Arc::new(RuntimeConfigSnapshot::from_parts(
-            ConfigRevision::new(revision)?,
-            config,
-            crate::test_support::golden_parts("example", None)?,
-        ));
-        runtime.publish_after(previous.revision(), candidate, || Ok(()))?;
+        let parts = crate::test_support::golden_parts("example", None)?;
+        runtime.publish(Arc::new(RuntimeConfigSnapshot::from_parts(config, parts)));
         Ok(())
     }
 
@@ -1459,8 +1227,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(20), third_failure).await?;
         accept_token.cancel();
         barrier.wait().await;
-        let exit = running.await?;
-        assert_eq!((exit.admitted, exit.refused), (0, 0));
+        running.await?;
         assert_eq!(shared.handshakes.available(), 2);
         assert_eq!(told.reported.load(Ordering::Relaxed), 1);
         Ok(())
@@ -1525,7 +1292,7 @@ mod tests {
     #[tokio::test]
     async fn a_pending_accept_rechecks_a_lowered_handshake_ceiling()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::runtime_config::{ConfigRevision, RuntimeConfigSnapshot};
+        use crate::runtime_config::RuntimeConfigSnapshot;
         use agenc_relay_config::LimitKey;
         use agenc_relay_transport::{CLIENT_ALPN, TlsIdentity, server_config};
         use std::future::Future as _;
@@ -1550,15 +1317,10 @@ mod tests {
         assert!(first_poll.is_pending());
         assert_eq!(shared.handshakes.available(), 0);
 
-        let previous = runtime.load();
-        let mut config = previous.config().clone();
+        let mut config = runtime.load().config().clone();
         config.limits.values = config.limits.values.with(LimitKey::TlsHandshakes, 1);
-        let candidate = Arc::new(RuntimeConfigSnapshot::from_parts(
-            ConfigRevision::new(2)?,
-            config,
-            crate::test_support::golden_parts("example", None)?,
-        ));
-        runtime.publish_after(previous.revision(), candidate, || Ok(()))?;
+        let parts = crate::test_support::golden_parts("example", None)?;
+        runtime.publish(Arc::new(RuntimeConfigSnapshot::from_parts(config, parts)));
         let _client = TcpStream::connect(address).await?;
         assert!(
             pending.await?.is_none(),
@@ -1571,147 +1333,86 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn websocket_setup_is_reserved_before_spawn_and_released_after_upgrade()
-    -> Result<(), RuntimeError> {
-        let budget = MemoryBudget::new(16 * 1_048_576);
-        let charges = connection_charges(ListenerPurpose::ClientWss, true)?;
-        assert_eq!(
-            charges.total(),
-            CLIENT_CONNECTION_BASE_BYTES
-                + TLS_SETUP_INCREMENT_BYTES
-                + WEBSOCKET_SETUP_INCREMENT_BYTES
-        );
-        let mut held = budget.try_acquire_batch(charges)?;
-        let tls = held
-            .split_exact(TLS_SETUP_INCREMENT_BYTES)
-            .ok_or(RuntimeError::InvalidValue)?;
-        drop(tls);
-        let upgrade = held
-            .split_exact(WEBSOCKET_SETUP_INCREMENT_BYTES)
-            .ok_or(RuntimeError::InvalidValue)?;
-        assert_eq!(
-            budget.charged(),
-            CLIENT_CONNECTION_BASE_BYTES + WEBSOCKET_SETUP_INCREMENT_BYTES
-        );
-        drop(upgrade);
-        assert_eq!(budget.charged(), CLIENT_CONNECTION_BASE_BYTES);
-        drop(held);
-        assert_eq!(budget.charged(), 0);
-        let insufficient = MemoryBudget::new(charges.total() - 1);
-        assert!(insufficient.try_acquire_batch(charges).is_err());
-        assert_eq!(insufficient.charged(), 0);
-        Ok(())
-    }
+    /// One client sends nothing at all, and one sends a byte each second.
+    #[tokio::test(start_paused = true)]
+    async fn a_tls_handshake_has_ten_seconds() -> Result<(), Box<dyn std::error::Error>> {
+        use agenc_relay_transport::{CLIENT_ALPN, TlsIdentity, server_config};
+        use tokio::io::AsyncWriteExt as _;
 
-    #[test]
-    fn specs_pair_purposes_with_transports_and_ceilings() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let tcp = || ListenerSource::Tcp(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
-        let local_policy = || LocalAdminAdmission {
-            allowed_uids: vec![1],
-            allowed_gids: Vec::new(),
-        };
-        let plain = ListenerSpec {
-            name: ListenerName::parse("test")?,
-            purpose: ListenerPurpose::ClientTls,
-            source: tcp(),
-            max_connections: 1,
-            tls: None,
+        let runtime =
+            RuntimeConfigHandle::new(crate::test_support::golden_snapshot("example", None)?);
+        let (shared, spec) = reload_accept_fixture(runtime)?;
+        let identity = TlsIdentity::self_signed(&[51; 32])?;
+        let endpoint = Endpoint {
+            name: spec.name,
+            tls: Some(server_config(identity, CLIENT_ALPN, None)?),
+            limits: shared.limits,
+            shared: Arc::new(shared),
             local_admin: None,
         };
-        assert_eq!(validate_spec(&plain).err(), Some(ListenerError::MissingTls));
-        let wss = ListenerSpec {
-            name: ListenerName::parse("test")?,
-            purpose: ListenerPurpose::ClientWss,
-            source: tcp(),
-            max_connections: 1,
-            tls: None,
-            local_admin: None,
-        };
-        assert_eq!(validate_spec(&wss).err(), Some(ListenerError::MissingTls));
-        let federation = ListenerSpec {
-            name: ListenerName::parse("test")?,
-            purpose: ListenerPurpose::Federation,
-            source: tcp(),
-            max_connections: 1,
-            tls: None,
-            local_admin: None,
-        };
-        assert_eq!(
-            validate_spec(&federation).err(),
-            Some(ListenerError::MissingTls)
-        );
-        let oversized_federation = ListenerSpec {
-            max_connections: MAX_FEDERATION_PEERS + 1,
-            ..federation
-        };
-        assert_eq!(
-            validate_spec(&oversized_federation).err(),
-            Some(ListenerError::ConnectionCeiling)
-        );
-        let zero = ListenerSpec {
-            name: ListenerName::parse("test")?,
-            purpose: ListenerPurpose::AdminLocal,
-            source: ListenerSource::Unix("/tmp/x".into()),
-            max_connections: 0,
-            tls: None,
-            local_admin: Some(local_policy()),
-        };
-        assert_eq!(
-            validate_spec(&zero).err(),
-            Some(ListenerError::ConnectionCeiling)
-        );
-        let too_many = ListenerSpec {
-            name: ListenerName::parse("test")?,
-            purpose: ListenerPurpose::AdminLocal,
-            source: ListenerSource::Unix("/tmp/x".into()),
-            max_connections: MAX_ADMIN_CONNECTIONS + 1,
-            tls: None,
-            local_admin: Some(local_policy()),
-        };
-        assert_eq!(
-            validate_spec(&too_many).err(),
-            Some(ListenerError::ConnectionCeiling)
-        );
-        let admin = ListenerSpec {
-            name: ListenerName::parse("test")?,
-            purpose: ListenerPurpose::AdminLocal,
-            source: ListenerSource::Unix("/tmp/x".into()),
-            max_connections: MAX_ADMIN_CONNECTIONS,
-            tls: None,
-            local_admin: Some(local_policy()),
-        };
-        let validated = validate_spec(&admin).ok();
-        assert!(validated.is_some_and(|spec| spec.tls.is_none()));
-        assert_eq!(
-            PermissiveAdmission.admit(
-                ListenerPurpose::ClientTls,
-                SourceAddressKey::onion_listener()
-            ),
-            AdmissionVerdict::Admit
-        );
-        let _closed_at = PermissiveAdmission.released(
-            ListenerPurpose::ClientTls,
-            SourceAddressKey::onion_listener(),
-        );
-        for reason in [
-            RefusalReason::GlobalCeiling,
-            RefusalReason::Admission,
-            RefusalReason::MemoryExhausted,
-            RefusalReason::TlsHandshake(TlsHandshakeError::Timeout),
-            RefusalReason::PeerCredentials,
-            RefusalReason::ClientCertificate,
-            RefusalReason::LinkOwner,
-            RefusalReason::TaskTree,
-        ] {
-            assert!(reason.to_string().is_ascii());
+        let shared = &endpoint.shared;
+        // The beginning of a TLS record that never becomes complete.
+        let record = [[0x16, 0x03, 0x01, 0x20, 0x00].as_slice(), &[0; 256]].concat();
+        for sent in [&[][..], &record] {
+            let (local, mut remote) = tokio::io::duplex(4_096);
+            let client = async {
+                for byte in sent {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if remote.write_all(&[*byte]).await.is_err() {
+                        break;
+                    }
+                }
+                std::future::pending::<()>().await;
+            };
+            let purpose = ListenerPurpose::ClientTls;
+            let slot = shared.handshakes.acquire().await?;
+            let mut permits = acquire_charges(shared, purpose, true)?;
+            let started = tokio::time::Instant::now();
+            let outcome = tokio::select! {
+                outcome = negotiate(local, Some(slot), purpose, &mut permits, &endpoint) => outcome,
+                () = client => return Err("the client does not end".into()),
+            };
+            assert_eq!(outcome.err(), Some(RefusalReason::TlsTimeout));
+            assert_eq!(started.elapsed().as_secs(), 10);
+            assert_eq!(shared.handshakes.available(), 2);
+            assert_eq!(shared.budget.charged(), CLIENT_CONNECTION_BASE_BYTES);
         }
         Ok(())
     }
 
     #[test]
-    fn the_local_admin_allow_list_is_nonempty_bounded_and_unique() {
+    fn a_listener_has_the_tls_and_the_limits_of_its_purpose()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let check = |purpose, max_connections| -> Result<_, Box<dyn std::error::Error>> {
+            let is_local = purpose == ListenerPurpose::AdminLocal;
+            let spec = ListenerSpec {
+                name: ListenerName::parse("test")?,
+                purpose,
+                source: ListenerSource::Unix("/tmp/x".into()),
+                max_connections,
+                tls: None,
+                local_admin: is_local.then_some(LocalAdminAdmission {
+                    allowed_uids: vec![1],
+                    allowed_gids: Vec::new(),
+                }),
+            };
+            Ok(validate_spec(&spec).err())
+        };
+        for purpose in ListenerPurpose::ALL {
+            let most = purpose_ceiling(purpose);
+            for count in [0, most + 1] {
+                let refused = check(purpose, count)?;
+                assert_eq!(refused, Some(ListenerError::ConnectionCeiling));
+            }
+            let needs_tls = purpose != ListenerPurpose::AdminLocal;
+            let refused = needs_tls.then_some(ListenerError::MissingTls);
+            assert_eq!(check(purpose, most)?, refused);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn local_administration_needs_a_user_and_no_number_twice() {
         assert!(LocalAdminAdmission::new(Vec::new(), vec![1]).is_err());
         assert!(
             LocalAdminAdmission::new((0..=MAX_ADMIN_CONNECTIONS as u32).collect(), Vec::new())
@@ -1726,7 +1427,7 @@ mod tests {
     }
 
     #[test]
-    fn the_local_admin_allow_list_admits_by_user_or_group() -> Result<(), ListenerError> {
+    fn a_user_or_a_group_is_enough_for_local_administration() -> Result<(), ListenerError> {
         let admission = LocalAdminAdmission::new(vec![3, 1], vec![9])?;
         assert!(admission.admits(1, 0));
         assert!(

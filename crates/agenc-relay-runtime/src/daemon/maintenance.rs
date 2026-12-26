@@ -12,7 +12,7 @@ use crate::sync::Arc;
 const MAINTENANCE_MINUTE: Duration = Duration::from_secs(60);
 const MAINTENANCE_HOUR: Duration = Duration::from_secs(3_600);
 
-/// Wakes the state owner for the work that comes with time.
+/// Wakes the state owner for the work that comes with time, and lets the listeners forget.
 pub(super) async fn run_maintenance(
     token: crate::cancel::CancellationToken,
     inbox: mpsc::Sender<MaintenanceEvent>,
@@ -51,11 +51,8 @@ pub(super) async fn maintenance_iteration(
         () = token.cancelled() => Ok(false),
         () = inbox.closed() => Ok(false),
         _ = minute.tick() => {
+            admission.forget_networks();
             pending.minute = true;
-            Ok(true)
-        },
-        () = wait_for_prefix_erasure(admission) => {
-            admission.erase_idle();
             Ok(true)
         },
         _ = hour.tick() => {
@@ -95,20 +92,5 @@ impl PendingMaintenance {
             return Some(MaintenanceEvent::Hour);
         }
         None
-    }
-}
-
-async fn wait_for_prefix_erasure(admission: &TransportAdmission) {
-    loop {
-        let changed = admission.prefix_expiry_changed();
-        tokio::pin!(changed);
-        let Some(delay) = admission.prefix_erasure_delay() else {
-            changed.as_mut().await;
-            continue;
-        };
-        tokio::select! {
-            () = tokio::time::sleep(delay) => return,
-            () = changed.as_mut() => {}
-        }
     }
 }

@@ -1,6 +1,4 @@
-//! The rules that connect several tables: stages 5 through 8.
-//!
-//! Every violation is reported together with what the operator has to do.
+//! The rules between several settings. A report says what the operator has to do.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -18,7 +16,7 @@ use crate::paths::{
 };
 use crate::scalar::PeerEndpoint;
 
-/// Checks all rules and reports every violation, not only the first.
+/// Checks all rules and reports every mistake, not only the first.
 pub(crate) fn validate(config: &Config, sink: &mut IssueSink) {
     let mut rules = Rules {
         stage: ValidationStage::LocalIdentity,
@@ -484,6 +482,17 @@ fn limits(config: &Config, rules: &mut Rules<'_>) {
         SchemaKey::new("limits", "client_output_bytes"),
         "use at least client_control_output_bytes + response_batch_bytes; otherwise a large answer disconnects its client",
     );
+    // A listener keeps a place for the handshake of its next client.
+    let with_tls = config
+        .listeners
+        .iter()
+        .filter(|listener| listener.enabled && listener.purpose != ListenerPurpose::AdminLocal)
+        .count();
+    rules.require(
+        u64::try_from(with_tls).is_ok_and(|count| count <= get(LimitKey::TlsHandshakes)),
+        SchemaKey::new("limits", "tls_handshakes"),
+        "use at least the number of enabled listeners with TLS; otherwise one of them can hold back the others",
+    );
     rules.require(
         get(LimitKey::InvitesPerChannel) <= get(LimitKey::InvitesGlobal),
         SchemaKey::new("limits", "invites_per_channel"),
@@ -528,11 +537,11 @@ fn memory(config: &Config, rules: &mut Rules<'_>) {
     let budget = SchemaKey::new("server", "memory_budget_bytes");
     let pool = memory_pool(server.memory_budget_bytes, server.crypto_worker_threads);
     rules.require(
-        pool.is_ok(),
+        pool.is_some(),
         budget,
         "raise this or lower crypto_worker_threads",
     );
-    let Ok(pool) = pool else {
+    let Some(pool) = pool else {
         return;
     };
     let arena = config.limits.values.get(LimitKey::ParsedArenaBytes);

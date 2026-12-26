@@ -4,7 +4,7 @@
 //! the channel as it is then, so nobody is told to try again.
 
 use super::*;
-use crate::admission::RateLimits;
+use crate::test_support::generous_rates;
 
 const ROUNDS: usize = 4;
 
@@ -52,7 +52,7 @@ async fn does(operator: &mut Client, deeds: &[(String, String); 4]) -> TestResul
 async fn what_two_operators_do_at_the_same_time_from_two_relays_is_all_done() -> TestResult {
     let prepare = |fixture: &mut StateCoreFixture| {
         let buckets = fixture.context_mut()?.buckets_mut();
-        buckets.reload(RateLimits::generous());
+        buckets.reload(generous_rates());
         Ok(())
     };
     run_network(prepare, async move |hub: Relay, edge: Relay| {

@@ -1,4 +1,4 @@
-//! The `[limits]` table and its closed `[limits.rate.<name>]` tables.
+//! The table `[limits]` and its tables `[limits.rate.<name>]`.
 
 use toml::Table;
 
@@ -7,7 +7,7 @@ use crate::document::{check_keys, optional_unsigned, table as sub_table, unsigne
 use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::scalar::Bound;
 
-/// Every resource limit key in registry order.
+/// The limits that are numbers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum LimitKey {
     /// `client_connections`.
@@ -62,21 +62,21 @@ pub enum LimitKey {
     QuerySnapshotBytesGlobal,
 }
 
-/// Number of resource limit keys.
+/// So many limits are numbers.
 pub const LIMIT_COUNT: usize = 25;
 
-/// One resource limit row: key, name, and inclusive bounds with default.
+/// A limit with its name and its range.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LimitRow {
-    /// The typed key.
+    /// The limit.
     pub key: LimitKey,
-    /// The configuration key name.
+    /// Its name in the configuration.
     pub name: &'static str,
-    /// Minimum, default, maximum.
+    /// Its range and its default.
     pub bound: Bound,
 }
 
-/// The exact resource table.
+/// The names, ranges and defaults of all limits.
 pub const LIMIT_ROWS: [LimitRow; LIMIT_COUNT] = [
     row(
         LimitKey::ClientConnections,
@@ -245,18 +245,18 @@ const fn row(
     }
 }
 
-/// The resolved resource limit values indexed by [`LimitKey`].
+/// The value of every limit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LimitValues([u64; LIMIT_COUNT]);
 
 impl LimitValues {
-    /// Returns one resolved limit.
+    /// The value of this limit.
     #[must_use]
     pub fn get(&self, key: LimitKey) -> u64 {
         self.0.get(key as usize).copied().unwrap_or(0)
     }
 
-    /// Builds the default table.
+    /// The defaults.
     #[must_use]
     pub fn defaults() -> Self {
         let mut values = [0_u64; LIMIT_COUNT];
@@ -266,7 +266,7 @@ impl LimitValues {
         Self(values)
     }
 
-    /// Returns a copy with one key replaced, for reload diff construction and tests.
+    /// The same values, but this one for this limit.
     #[must_use]
     pub fn with(mut self, key: LimitKey, value: u64) -> Self {
         if let Some(slot) = self.0.get_mut(key as usize) {
@@ -276,15 +276,13 @@ impl LimitValues {
     }
 }
 
-/// Every rate-limit key in registry order.
+/// The rates.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum RateKey {
     /// `new_direct`.
     NewDirect,
     /// `new_onion`.
     NewOnion,
-    /// `tls_handshake`.
-    TlsHandshake,
     /// `preauth_command`.
     PreauthCommand,
     /// `registered_command`.
@@ -305,22 +303,23 @@ pub enum RateKey {
     OpaqueAttempt,
 }
 
-/// Number of rate-limit keys.
-pub const RATE_COUNT: usize = 12;
+/// So many rates.
+pub const RATE_COUNT: usize = 11;
 
-/// One rate specification: `refill_tokens` per `refill_seconds` with `burst`.
+/// How often something may happen: `burst` times at once, and then `refill_tokens` times in every
+/// `refill_seconds`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct RateSpec {
-    /// Tokens refilled per interval.
+    /// So many more times in each interval.
     pub refill_tokens: u64,
-    /// Refill interval in seconds.
+    /// The interval in seconds.
     pub refill_seconds: u64,
-    /// Bucket capacity.
+    /// So many times at once.
     pub burst: u64,
 }
 
 impl RateSpec {
-    /// Builds one specification.
+    /// `refill_tokens` times in every `refill_seconds`, and `burst` times at once.
     #[must_use]
     pub const fn new(refill_tokens: u64, refill_seconds: u64, burst: u64) -> Self {
         Self {
@@ -330,44 +329,33 @@ impl RateSpec {
         }
     }
 
-    /// Returns whether this rate is no faster than `hard` by checked cross
-    /// multiplication and no burstier.
-    pub fn within(self, hard: Self) -> Result<bool, ConfigError> {
-        let lhs = self
-            .refill_tokens
-            .checked_mul(hard.refill_seconds)
-            .ok_or(ConfigError::Overflow)?;
-        let rhs = hard
-            .refill_tokens
-            .checked_mul(self.refill_seconds)
-            .ok_or(ConfigError::Overflow)?;
-        Ok(lhs <= rhs && self.burst <= hard.burst)
+    /// Returns whether this rate is no faster than the other one and allows no larger burst.
+    fn within(self, hard: Self) -> bool {
+        let product = |tokens: u64, seconds: u64| u128::from(tokens) * u128::from(seconds);
+        // Both sides of tokens / seconds <= tokens / seconds, times both seconds.
+        product(self.refill_tokens, hard.refill_seconds)
+            <= product(hard.refill_tokens, self.refill_seconds)
+            && self.burst <= hard.burst
     }
 }
 
-/// One rate row: key, name, default, and hard ceiling.
+/// A rate with its name, its default and its maximum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RateRow {
-    /// The typed key.
+    /// The rate.
     pub key: RateKey,
-    /// The configuration table name.
+    /// Its name in the configuration.
     pub name: &'static str,
-    /// The default rate.
+    /// Its default.
     pub default: RateSpec,
-    /// The hard ceiling.
+    /// No configuration can allow more.
     pub hard: RateSpec,
 }
 
-/// The exact rate table.
+/// The names, defaults and maximums of all rates.
 pub const RATE_ROWS: [RateRow; RATE_COUNT] = [
     rate(RateKey::NewDirect, "new_direct", (1, 1, 8), (16, 1, 64)),
     rate(RateKey::NewOnion, "new_onion", (8, 1, 32), (64, 1, 256)),
-    rate(
-        RateKey::TlsHandshake,
-        "tls_handshake",
-        (4, 1, 16),
-        (32, 1, 128),
-    ),
     rate(
         RateKey::PreauthCommand,
         "preauth_command",
@@ -438,12 +426,12 @@ const fn rate(
     }
 }
 
-/// The resolved rate table indexed by [`RateKey`].
+/// The value of every rate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RateTable([RateSpec; RATE_COUNT]);
 
 impl RateTable {
-    /// Returns one resolved rate.
+    /// The value of this rate.
     #[must_use]
     pub fn get(&self, key: RateKey) -> RateSpec {
         self.0
@@ -452,7 +440,7 @@ impl RateTable {
             .unwrap_or(RateSpec::new(1, 1, 1))
     }
 
-    /// Builds the default table.
+    /// The defaults.
     #[must_use]
     pub fn defaults() -> Self {
         let mut values = [RateSpec::new(1, 1, 1); RATE_COUNT];
@@ -462,7 +450,7 @@ impl RateTable {
         Self(values)
     }
 
-    /// Returns a copy with one key replaced.
+    /// The same values, but this one for this rate.
     #[must_use]
     pub fn with(mut self, key: RateKey, spec: RateSpec) -> Self {
         if let Some(slot) = self.0.get_mut(key as usize) {
@@ -472,12 +460,12 @@ impl RateTable {
     }
 }
 
-/// The validated `[limits]` table.
+/// The table `[limits]`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LimitsConfig {
-    /// Resource limits.
+    /// The limits that are numbers.
     pub values: LimitValues,
-    /// Rate limits.
+    /// The rates.
     pub rates: RateTable,
 }
 
@@ -521,7 +509,6 @@ pub(crate) const RATE_NAMES: &[&str] = &[
     "opaque_attempt",
     "preauth_command",
     "registered_command",
-    "tls_handshake",
 ];
 pub(crate) const RATE_KEYS: &[&str] = &["burst", "refill_seconds", "refill_tokens"];
 
@@ -580,14 +567,13 @@ fn parse_rates(table: &Table, sink: &mut IssueSink) -> Option<RateTable> {
 
 fn parse_rate(rate_table: &Table, row: &RateRow) -> Result<RateSpec, ConfigError> {
     let entry = sub_table(rate_table, row.name)?;
-    // Each rate table carries exactly the three positive fields.
     crate::document::require_exact_keys(entry, RATE_KEYS)?;
     let spec = RateSpec::new(
         RATE_REFILL_TOKENS.resolve(Some(unsigned(entry, "refill_tokens")?))?,
         RATE_REFILL_SECONDS.resolve(Some(unsigned(entry, "refill_seconds")?))?,
         RATE_BURST.resolve(Some(unsigned(entry, "burst")?))?,
     );
-    if !spec.within(row.hard)? {
+    if !spec.within(row.hard) {
         return Err(ConfigError::InvalidValue);
     }
     Ok(spec)

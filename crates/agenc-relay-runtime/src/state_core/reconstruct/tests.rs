@@ -1,6 +1,6 @@
 //! What the scan accepts and refuses, row by row.
 
-use agenc_relay_crypto::{DatabaseBinding, LoginIndexDigest, LoginIndexKeyId, StorageMasterKey};
+use agenc_relay_crypto::{DatabaseBinding, LoginIndexKeyId, StorageMasterKey};
 use agenc_relay_domain::{
     AccountState, ChannelModes, ChannelNameValue, DirectMessagePolicy, DisplayNameValue,
     DurableWrite, GuestDirectMessagePolicy, HistoryPolicy, NicknameValue, PersistencePolicy,
@@ -16,7 +16,7 @@ use agenc_relay_types::{
 use super::*;
 use crate::state_core::fanout::FanoutRequest;
 use crate::test_support::{
-    StateCoreFixture, TestResult, login_rows, opaque_record, varied_entropy,
+    StateCoreFixture, TestResult, login_key, login_rows, opaque_record, varied_entropy,
 };
 
 const MASTER_BYTES: [u8; 32] = [7; 32];
@@ -108,10 +108,10 @@ fn scan_with_account(
     Ok(scan)
 }
 
-fn account_seeded(seed: u8) -> Result<DurableAccount, RuntimeError> {
-    let mut account = account(None)?;
+fn account_seeded(seed: u8) -> DurableAccount {
+    let mut account = account(None);
     account.account_id = account_id(seed);
-    Ok(account)
+    account
 }
 
 fn channel(seed: u8, name: &str) -> Result<DurableChannel, RuntimeError> {
@@ -122,7 +122,7 @@ fn channel(seed: u8, name: &str) -> Result<DurableChannel, RuntimeError> {
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(account_id(seed)),
         created_at: UtcSecond::from_unix_seconds(1),
-        revision: Revision::new(1).map_err(|_| RuntimeError::InvalidValue)?,
+        revision: Revision::new(1),
         modes: ChannelModes::default(),
         key_verifier: None,
         member_limit: None,
@@ -168,8 +168,8 @@ fn channel_name_row(
     )?)
 }
 
-fn account(nickname: Option<NicknameValue>) -> Result<DurableAccount, RuntimeError> {
-    Ok(DurableAccount {
+fn account(nickname: Option<NicknameValue>) -> DurableAccount {
+    DurableAccount {
         account_id: account_id(1),
         root: [11; 32],
         roster_number: 0,
@@ -180,10 +180,10 @@ fn account(nickname: Option<NicknameValue>) -> Result<DurableAccount, RuntimeErr
         direct_messages: DirectMessagePolicy::Allow,
         contacts: Vec::new(),
         reserved_nicknames: nickname.into_iter().collect(),
-        session_generation: Generation::new(1).map_err(|_| RuntimeError::InvalidValue)?,
-        revision: Revision::new(1).map_err(|_| RuntimeError::InvalidValue)?,
+        session_generation: Generation::new(1),
+        revision: Revision::new(1),
         admin_suspension_expires_at: None,
-    })
+    }
 }
 
 fn account_value(account: &DurableAccount) -> Result<PersistentRecordValue, RuntimeError> {
@@ -205,7 +205,7 @@ fn session(joined_channels: Vec<ChannelInstanceId>) -> Result<DurableSession, Ru
         home_server_id: ServerId::from_bytes([43; 16]),
         account_id: None,
         device: None,
-        account_session_generation: Generation::new(0).map_err(|_| RuntimeError::InvalidValue)?,
+        account_session_generation: Generation::new(0),
         nickname: NicknameValue::parse("Restarted").map_err(|_| RuntimeError::InvalidValue)?,
         display_name: DisplayNameValue::prepare("Restarted")
             .map_err(|_| RuntimeError::InvalidValue)?,
@@ -213,7 +213,7 @@ fn session(joined_channels: Vec<ChannelInstanceId>) -> Result<DurableSession, Ru
         away: Some("back soon".to_owned()),
         joined_channels,
         created_at_utc: UtcSecond::from_unix_seconds(900),
-        revision: Revision::new(2).map_err(|_| RuntimeError::InvalidValue)?,
+        revision: Revision::new(2),
     })
 }
 
@@ -251,7 +251,7 @@ fn reservation_value(
 fn live_account_and_reservation_bind_to_their_keyed_rows() -> Result<(), RuntimeError> {
     let keys = keys()?;
     let nickname = NicknameValue::parse("Alice").map_err(|_| RuntimeError::InvalidValue)?;
-    let account = account(Some(nickname.clone()))?;
+    let account = account(Some(nickname.clone()));
     let account_key = KeyDeriver::account_key(account.account_id)?;
     let nickname_key = keys.nickname_key(&nickname)?;
     let mut scan = Scan::default();
@@ -281,7 +281,7 @@ fn live_account_and_reservation_bind_to_their_keyed_rows() -> Result<(), Runtime
 fn semantic_secondary_key_and_dangling_reference_are_rejected() -> Result<(), RuntimeError> {
     let keys = keys()?;
     let nickname = NicknameValue::parse("Alice").map_err(|_| RuntimeError::InvalidValue)?;
-    let account = account(Some(nickname.clone()))?;
+    let account = account(Some(nickname.clone()));
     let account_key = KeyDeriver::account_key(account.account_id)?;
     let wrong_key = StoredKey::new(vec![9; 32])?;
     let mut nickname_scan = Scan::default();
@@ -338,7 +338,7 @@ fn semantic_secondary_key_and_dangling_reference_are_rejected() -> Result<(), Ru
 #[test]
 fn the_revision_of_the_envelope_must_match_the_body() -> Result<(), RuntimeError> {
     let keys = keys()?;
-    let account = account(None)?;
+    let account = account(None);
     let account_key = KeyDeriver::account_key(account.account_id)?;
     let mismatched = PersistentRecordValue::new(
         TableId::Account,
@@ -376,7 +376,7 @@ fn live_sessions_restore_and_plan_one_durable_restart_cleanup() -> Result<(), Ru
         &seal(TableId::Session, &key, &value, 40)?,
     )?;
     let mut domain = DomainState::restore(
-        Revision::new(2).map_err(|_| RuntimeError::InvalidValue)?,
+        Revision::new(2),
         Vec::new(),
         scan.sessions.into_values().collect(),
         Vec::new(),
@@ -444,7 +444,7 @@ fn account_service_scan() -> Result<AccountServiceScan, RuntimeError> {
 
 #[test]
 fn the_login_of_a_deleted_account_has_an_end_and_no_owner() -> Result<(), RuntimeError> {
-    let login_key = LoginIndexStoredKey::new(3, LoginIndexDigest::from_storage_key([23; 32]))?;
+    let login_key = login_key(3, 23)?;
     let deleted = LoginIndexValueKind::Deleted {
         expires_at: 2_592_100,
     };
@@ -474,9 +474,9 @@ fn the_login_of_a_deleted_account_has_an_end_and_no_owner() -> Result<(), Runtim
 #[test]
 fn live_login_and_opaque_rows_restore_one_cross_bound_account_key() -> Result<(), RuntimeError> {
     let keys = keys()?;
-    let account = account(None)?;
+    let account = account(None);
     let account_key = KeyDeriver::account_key(account.account_id)?;
-    let login_key = LoginIndexStoredKey::new(1, LoginIndexDigest::from_storage_key([31; 32]))?;
+    let login_key = login_key(1, 31)?;
     let stored_login_key = login_key.encode()?;
     let login_value = LoginIndexValue::new(
         &login_key,
@@ -626,7 +626,7 @@ fn live_login_and_opaque_rows_restore_one_cross_bound_account_key() -> Result<()
 
 /// The rows of one account that is complete.
 fn complete_account() -> Result<AccountServiceScan, RuntimeError> {
-    let login_key = LoginIndexStoredKey::new(3, LoginIndexDigest::from_storage_key([50; 32]))?;
+    let login_key = login_key(3, 50)?;
     let owner = LoginOwner {
         account_id: account_id(1),
         credential_id: OpaqueCredentialId::from_bytes([51; 32]),
@@ -675,7 +675,7 @@ fn an_account_needs_its_login_its_password_and_its_devices() -> Result<(), Runti
 #[test]
 fn a_device_list_belongs_to_an_account_that_published_one() -> Result<(), RuntimeError> {
     let keys = keys()?;
-    let mut account = account(None)?;
+    let mut account = account(None);
     account.roster_number = 7;
     let device = AccountDevice {
         leaf_hash: [60; 32],
@@ -734,7 +734,7 @@ fn login_index_generation_counts_must_match_the_key_state() -> Result<(), Runtim
 #[test]
 fn foreign_record_schema_is_rejected_before_decoding() -> Result<(), RuntimeError> {
     let keys = keys()?;
-    let account = account(None)?;
+    let account = account(None);
     let key = KeyDeriver::account_key(account.account_id)?;
     let sealed = seal_with_schema(
         TableId::Account,
@@ -802,7 +802,7 @@ fn login_row(
 #[test]
 fn login_index_rows_reject_duplicate_bindings() -> Result<(), RuntimeError> {
     let keys = keys()?;
-    let account = account(None)?;
+    let account = account(None);
     let mut scan = scan_with_account(&keys, &account, 85)?;
     let admit_login = |scan: &mut Scan, row: &(StoredKey, Vec<u8>), nonce: u8| {
         scan.admit(
@@ -814,7 +814,7 @@ fn login_index_rows_reject_duplicate_bindings() -> Result<(), RuntimeError> {
     };
     let live = |digest: u8| {
         login_row(
-            &LoginIndexStoredKey::new(1, LoginIndexDigest::from_storage_key([digest; 32]))?,
+            &login_key(1, digest)?,
             LoginIndexValueKind::Live {
                 account_id: account.account_id,
                 opaque_credential_id: OpaqueCredentialId::from_bytes([digest; 32]),
@@ -886,7 +886,7 @@ fn spent_invitations_are_bare_rows_with_an_end() -> Result<(), RuntimeError> {
 #[test]
 fn live_opaque_records_bind_generation_reference_and_one_row() -> Result<(), RuntimeError> {
     let keys = keys()?;
-    let account = account(None)?;
+    let account = account(None);
     let account_key = KeyDeriver::account_key(account.account_id)?;
     let opaque = |generation: u64, expires_at: Option<u64>, reference: RecordReference| {
         PersistentRecordValue::new(
@@ -987,8 +987,8 @@ fn restored(
 #[test]
 fn a_restored_account_keeps_its_password() -> Result<(), RuntimeError> {
     let keys = keys()?;
-    let mut original = account(None)?;
-    original.revision = Revision::new(9).map_err(|_| RuntimeError::InvalidValue)?;
+    let mut original = account(None);
+    original.revision = Revision::new(9);
     let key = KeyDeriver::account_key(original.account_id)?;
     let password = |generation: u64, revision: u64| {
         PersistentRecordValue::new(
@@ -1040,7 +1040,7 @@ async fn revisions_do_not_go_back_when_the_relay_starts_again() -> TestResult {
         let applied = context.apply_unstored(plan);
         assert!(applied.is_ok());
     }
-    let (id, generation) = (account_id(1), Generation::new(1)?);
+    let (id, generation) = (account_id(1), Generation::new(1));
     let account = AccountState::new(id, [1; 32], generation, context.domain().revision());
     let plan = context.domain().plan_account_created(account)?;
     let created_at = plan.resulting_revision();
@@ -1073,7 +1073,7 @@ async fn revisions_do_not_go_back_when_the_relay_starts_again() -> TestResult {
 
 #[test]
 fn a_restored_channel_comes_back_without_members_and_invitations() -> Result<(), RuntimeError> {
-    let owner = account_seeded(171)?;
+    let owner = account_seeded(171);
     let user_id = UserId::from_bytes([172; 16]);
     let mut original = channel(171, "#restore-memberships")?;
     original
@@ -1103,7 +1103,7 @@ fn a_restored_channel_comes_back_without_members_and_invitations() -> Result<(),
     assert_eq!(channel.revision.get(), original.revision.get() + 1);
     assert_eq!(channel.role_grants, original.role_grants);
     let restored = DomainState::restore(
-        Revision::new(0).map_err(|_| RuntimeError::InvalidValue)?,
+        Revision::new(0),
         vec![owner],
         Vec::new(),
         vec![channel],
@@ -1122,7 +1122,7 @@ fn a_restored_channel_comes_back_without_members_and_invitations() -> Result<(),
 #[test]
 fn live_accounts_bind_key_generation_and_one_row() -> Result<(), RuntimeError> {
     let keys = keys()?;
-    let account = account(None)?;
+    let account = account(None);
     let account_key = KeyDeriver::account_key(account.account_id)?;
 
     let foreign_key = KeyDeriver::account_key(account_id(2))?;
@@ -1292,7 +1292,7 @@ fn live_sessions_bind_identity_counters_and_one_row() -> Result<(), RuntimeError
 #[test]
 fn session_account_references_must_name_the_live_account_exactly() -> Result<(), RuntimeError> {
     let keys = keys()?;
-    let account = account(None)?;
+    let account = account(None);
     let account_key = KeyDeriver::account_key(account.account_id)?;
     let mut linked = session(Vec::new())?;
     linked.account_id = Some(account.account_id);
@@ -1382,7 +1382,7 @@ fn nickname_rows_must_match_account_reservations_exactly() -> Result<(), Runtime
     let keys = keys()?;
     let nickname = NicknameValue::parse("Alice").map_err(|_| RuntimeError::InvalidValue)?;
     let nickname_key = keys.nickname_key(&nickname)?;
-    let reserving = account(Some(nickname.clone()))?;
+    let reserving = account(Some(nickname.clone()));
     let account_key = KeyDeriver::account_key(reserving.account_id)?;
 
     let mut missing_row = scan_with_account(&keys, &reserving, 153)?;
@@ -1408,7 +1408,7 @@ fn nickname_rows_must_match_account_reservations_exactly() -> Result<(), Runtime
     )?;
     assert!(stale(no_reference.bind_nicknames(&keys)));
 
-    let unreserved = account(None)?;
+    let unreserved = account(None);
     let mut not_reserved = scan_with_account(&keys, &unreserved, 156)?;
     admit_sealed(
         &mut not_reserved,

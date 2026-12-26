@@ -6,9 +6,10 @@
 //! does in the audit log. Every connection is a task of its listener that carries lines to the
 //! owner and answers back.
 //!
-//! When the relay stops, it gives up the command that is running. Only a reload that the state
-//! owner has begun goes on to its end. If the command was an action outside the database, the log
-//! announces it without saying how it went. The next start finds out and completes the log.
+//! When the relay stops, it gives up the command that is running. If the command was an action
+//! outside the database, the log announces it without saying how it went. The next start finds out
+//! and completes the log. If the database takes no events, because the disk is full, the outcome of
+//! an action waits and is stored before anything else.
 
 mod audit;
 mod backup;
@@ -16,7 +17,6 @@ mod commands;
 mod connection;
 mod lifecycle;
 mod owner;
-mod reload;
 mod show;
 
 use agenc_relay_storage::StorageError;

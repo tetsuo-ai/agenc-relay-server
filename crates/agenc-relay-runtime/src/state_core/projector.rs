@@ -366,14 +366,6 @@ impl FederationProjector {
     }
 }
 
-impl PendingProjection {
-    /// Returns the number of reserved events.
-    #[must_use]
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-}
-
 fn outbox_write(event: &OutboundEvent, revision: u64) -> Result<RecordWrite, RuntimeError> {
     let body = OutboxEventRecord {
         event_id: *event.event_id.as_bytes(),

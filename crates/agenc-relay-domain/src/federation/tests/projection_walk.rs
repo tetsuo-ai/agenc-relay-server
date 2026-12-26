@@ -22,7 +22,6 @@ enum Step {
     Device,
     Disconnect,
     Outage,
-    Quit,
     Join,
     Part,
     Kick,
@@ -43,13 +42,12 @@ enum Step {
 
 /// How often each step is chosen. Most steps build something up, so that
 /// accounts have several sessions and channels when something ends them.
-const WEIGHTS: [(Step, usize); 22] = [
+const WEIGHTS: [(Step, usize); 21] = [
     (Step::Guest, 4),
     (Step::Password, 4),
     (Step::Device, 8),
-    (Step::Disconnect, 1),
+    (Step::Disconnect, 2),
     (Step::Outage, 1),
-    (Step::Quit, 1),
     (Step::Join, 16),
     (Step::Part, 1),
     (Step::Kick, 4),
@@ -101,7 +99,7 @@ struct Walk {
 impl Walk {
     fn new(seed: u64) -> Result<Self, DomainError> {
         let mut walk = Self {
-            harness: Harness::new()?,
+            harness: Harness::new(),
             random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)),
             accounts: Vec::new(),
             next_session: 1,
@@ -188,7 +186,6 @@ impl Walk {
         let channel_id = state.resolve_channel(&channel);
         let build = || {
             Ok(match step {
-                Step::Quit => CanonicalCommand::quit(None),
                 Step::Join => {
                     CanonicalCommand::join(vec![ChannelTarget::new(channel.clone(), false)])?
                 }
@@ -227,7 +224,6 @@ impl Walk {
         let context = MutationContext {
             actor: Some(user),
             kicked: step == Step::Kick,
-            hide_kind: (step == Step::Quit).then_some(SessionHideKind::ClientQuit),
             ..MutationContext::default()
         };
         Ok((plan, context))

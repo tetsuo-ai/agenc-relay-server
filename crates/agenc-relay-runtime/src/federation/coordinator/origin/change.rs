@@ -99,9 +99,7 @@ impl OriginChange {
         held.expires_at = self.expires_at;
         coordinator.logins.forget(&self.key);
         coordinator.retention.ended(self.key, self.expires_at);
-        if self.entry.status == OriginStatus::Deleted {
-            close_sessions(coordinator, context, &self.key);
-        }
+        close_sessions(coordinator, context, &self.key);
     }
 }
 

@@ -8,14 +8,13 @@ use agenc_relay_client_wire::{
     LoginAnswer, RegistrationAction, RegistrationEvent, ReplyKind, SaslAction, SaslNumeric,
     WireMessage, standard_reply,
 };
-use agenc_relay_config::RegistrationPolicy;
+use agenc_relay_config::{RateKey, RegistrationPolicy};
 use agenc_relay_types::{LoginMechanism, PublicErrorCode};
 
 use super::line::ClientLine;
 use super::{ActionStep, ConnectionState, RegistrationRouter};
 use crate::RuntimeError;
 use crate::accounts::{AcceptedLogin, Asker, LoginReply, Question};
-use crate::admission::BucketKind;
 use crate::client_render::description;
 use crate::connection::ConnectionGeneration;
 use crate::observe::events::AccountRefusalReason;
@@ -90,10 +89,8 @@ impl RegistrationRouter {
                 if let Err(reason) = self.ask(context, generation, attempt, question) {
                     context.account_request_refused(reason);
                     let answer = LoginAnswer::Unavailable;
-                    return state.report(
-                        context,
-                        RegistrationEvent::LoginAnswered { attempt, answer },
-                    );
+                    let answered = RegistrationEvent::LoginAnswered { attempt, answer };
+                    return Ok(state.report(context, answered));
                 }
                 let observation = line.hand_over().ok_or(RuntimeError::InvalidValue)?;
                 let question = (mechanism, observation);
@@ -145,7 +142,7 @@ impl RegistrationRouter {
         let source = context.sessions().connection(generation);
         source
             .map(|connection| connection.source_bucket())
-            .is_some_and(|source| context.charge(BucketKind::AccountCreation, source))
+            .is_some_and(|source| context.charge(RateKey::AccountCreation, source))
     }
 
     /// Passes the questions of edges to the account service, and every answer to whoever asked.
@@ -208,7 +205,7 @@ impl RegistrationRouter {
         let now = context.now().get();
         self.advance(context, generation, |state| {
             let answered = RegistrationEvent::LoginAnswered { attempt, answer };
-            let actions = state.registration.event(answered, now)?;
+            let actions = state.registration.event(answered, now);
             // The state machine drops an answer that comes too late.
             if actions.iter().any(is_success) {
                 state.login = Some(login);

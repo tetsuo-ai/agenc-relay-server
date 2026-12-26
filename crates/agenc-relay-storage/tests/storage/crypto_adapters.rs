@@ -9,8 +9,8 @@ use agenc_relay_crypto::{
     authenticate_nonce_reservation, authenticate_rollback_guard, authenticate_state_meta,
     database_header_hash, database_key_check, derive_storage_index, derive_storage_integrity_keys,
     derive_storage_record_key, integrity_checkpoint_hash, integrity_manifest_hash,
-    nonce_reservation_hash, open_storage_record, rollback_guard_hash, seal_storage_record,
-    sealed_record_id, storage_operation_id, tracked_record_commitment, tracked_state_digest,
+    nonce_reservation_hash, open_storage_record, seal_storage_record, sealed_record_id,
+    storage_operation_id, tracked_record_commitment, tracked_state_digest,
 };
 use agenc_relay_storage::TableId;
 use agenc_relay_types::{DatabaseId, NetworkId, ServerId, ServerIncarnation};
@@ -40,13 +40,12 @@ fn storage_crypto_adapters_cover_every_public_boundary() -> Result<(), Box<dyn E
     let record_key = derive_storage_record_key(&master, binding, table, 1)?;
     assert!(derive_storage_index(&master, binding, table, 0, b"key").is_err());
     assert!(derive_storage_index(&master, binding, table, 1, &vec![0; 4_097]).is_err());
-    let first_index = derive_storage_index(&master, binding, table, 1, b"key")?;
-    let same_index = derive_storage_index(&master, binding, table, 1, b"key")?;
-    let other_index = derive_storage_index(&master, binding, table, 1, b"other")?;
-    assert!(first_index.matches(&same_index));
-    assert!(first_index == same_index);
-    assert!(!first_index.matches(&other_index));
-    assert_eq!(first_index.expose_for_storage_key().len(), 32);
+    let index = |name: &[u8]| {
+        derive_storage_index(&master, binding, table, 1, name)
+            .map(|index| *index.expose_for_storage_key())
+    };
+    assert_eq!(index(b"key")?, index(b"key")?);
+    assert_ne!(index(b"key")?, index(b"other")?);
 
     let nonce_bytes = [7; 24];
     let sealed = seal_storage_record(
@@ -132,7 +131,6 @@ fn storage_crypto_adapters_cover_every_public_boundary() -> Result<(), Box<dyn E
         database_header_hash(small)?,
         database_key_check(small)?,
         nonce_reservation_hash(small)?,
-        rollback_guard_hash(small)?,
         sealed_record_id(small)?,
         integrity_manifest_hash(small)?,
         integrity_checkpoint_hash(small)?,

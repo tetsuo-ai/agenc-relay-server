@@ -1,10 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Validated shared types and the protocol registries.
+//! The values that all parts of the relay share, and the names and numbers of its protocols.
 //!
-//! Constructors validate hostile input before allocation. Domain-separated
-//! identifiers, units, names, and masks do not provide implicit cross-domain
-//! conversions.
+//! A value of these types is always valid: it is checked before it is copied. Values that mean
+//! different things have different types, and none becomes another one by itself.
 
 mod admin;
 mod bounded;

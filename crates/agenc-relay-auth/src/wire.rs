@@ -163,7 +163,7 @@ pub enum AccountAnswer {
     /// The password was right, but the account is the only owner of a registered channel. It is not
     /// deleted, and nobody is logged in.
     OwnsChannel,
-    /// The login is unknown, the password wrong or the exchange too old.
+    /// The proof is wrong, the account suspended or the exchange too old.
     LoginRefused,
 }
 

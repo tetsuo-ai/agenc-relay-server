@@ -1281,6 +1281,14 @@ impl Database {
             return Ok(None);
         }
 
+        // Every commit reads the lists of freed pages. A damaged one would stop the first of them,
+        // and again after each opening, because then no repair takes place
+        if !system_table_tree.verify_checksums()? {
+            return Err(StorageError::Corrupted(
+                "A system table does not fit its checksums".to_string(),
+            ));
+        }
+
         Ok(Some(tree))
     }
 

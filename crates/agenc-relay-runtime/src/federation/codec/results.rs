@@ -209,12 +209,13 @@ pub(crate) fn encode_result(
 }
 
 /// What an edge learns of a request that failed: the nickname is taken, there is no such session
-/// or none may be opened, something went wrong inside the coordinator, or it cannot carry it out
-/// now.
+/// or login, something went wrong inside the coordinator, or it cannot carry it out now.
 pub(crate) const fn failure_code(error: DomainError) -> PublicErrorCode {
     match error {
         DomainError::BadState => PublicErrorCode::BADSTATE,
-        DomainError::NotFound | DomainError::Forbidden => PublicErrorCode::NOTALLOWED,
+        DomainError::NotFound | DomainError::Forbidden | DomainError::StaleGeneration => {
+            PublicErrorCode::NOTALLOWED
+        }
         DomainError::ExternalInputMismatch | DomainError::InvariantViolation => {
             PublicErrorCode::UNAVAILABLE
         }

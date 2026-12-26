@@ -343,10 +343,6 @@ fn an_installation_that_ends_in_the_middle_stops_the_owner() -> Result<(), Stora
         StorageFaultBoundary::After,
     )?;
     let mut owner = Owner::create(1, faults.clone())?;
-    let values = owner.engine()?.statistics()?.values();
-    let (limits, reader) =
-        storage_limit_pair(StorageRuntimeLimits::new(values[3], values[5], 10_000)?);
-    owner.engine()?.replace_runtime_limit_reader(reader);
     faults.arm_after_current(1)?;
     owner.start_due_scan()?;
     owner.finish_scan()?;
@@ -357,7 +353,6 @@ fn an_installation_that_ends_in_the_middle_stops_the_owner() -> Result<(), Stora
         answered(&checkpoint)?,
         CheckpointOutcome::Indeterminate
     ));
-    assert_eq!(limits.checkpoint_ready(), Err(StorageError::Unavailable));
     Ok(())
 }
 
@@ -405,26 +400,19 @@ fn a_stop_waits_for_no_scan_and_makes_no_checkpoint() -> Result<(), StorageError
 fn new_limits_are_taken_during_a_scan() -> Result<(), StorageError> {
     let mut owner = Owner::create(3, StorageFaultInjector::disabled())?;
     let values = owner.engine()?.statistics()?.values();
-    let present = StorageRuntimeLimits::new(values[3], values[5], 10_000)?;
-    let (cell, reader) = storage_limit_pair(present);
-    owner.engine()?.replace_runtime_limit_reader(reader);
-    let writer = StorageLimitWriter {
-        limits: cell,
+    let control = StorageControl {
+        engine: owner.engine()?.control(),
         requests: owner.sender.clone(),
     };
     owner.start_due_scan()?;
     let larger = StorageRuntimeLimits::new(values[3] * 2, values[5] * 2, 20_000)?;
-    writer.activate(larger)?;
-    let token = TransactionId::from_bytes([88; 16]);
-    writer.reserve(token, larger)?;
-    owner.step()?;
+    control.set_limits(larger);
     owner.step()?;
     assert!(owner.engine()?.checkpoint_is_scanning());
     assert_eq!(
         owner.engine()?.statistics()?.values().get(3),
         Some(&(values[3] * 2))
     );
-    writer.finalize(token)?;
     owner.finish_scan()?;
     let checkpoint = owner.queue_checkpoint()?;
     while owner.engine()?.checkpoint_is_scanned() {

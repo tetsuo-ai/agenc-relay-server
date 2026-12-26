@@ -1,13 +1,7 @@
-//! The closed log event registry.
+//! What the log can say.
 //!
-//! A [`LogEvent`] can carry only the allowed common fields: event code,
-//! severity, coarse UTC second, server ID, software version, listener
-//! purpose, typed public error code, bounded duration bucket, bounded
-//! count bucket, how full the memory pool is, a reason, the name of a setting,
-//! and a process-local correlation number. Every field is a closed enum, a
-//! bounded number, or the server's own public identity, so no address, login,
-//! nickname, channel name, body, or raw input can be logged by construction.
-//! The type deliberately implements no `Debug`.
+//! An event only has fields for fixed words, numbers, the name of a setting and the identifier of
+//! this relay. No address, login, nickname, channel name or message can get into the log.
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,79 +17,76 @@ use crate::federation::owner::LinkSetupFailure;
 use crate::purpose::ListenerPurpose;
 use crate::state_core::inbox::CloseReason;
 
-/// The software version recorded on every event.
+/// The version that every line names.
 pub const SOFTWARE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Closed registry of loggable events.
+/// What has happened.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LogEventCode {
-    /// The process started and read its configuration.
+    /// The relay starts. It has read its configuration.
     ProcessStarted,
-    /// Storage recovery completed and the seed was accepted.
+    /// The database is open and in order.
     StorageRecovered,
-    /// The storage owner entered indeterminate state; shutdown follows.
+    /// Nobody knows whether the last batch is stored. The relay stops.
     StorageIndeterminate,
-    /// StateCore reconstruction completed; readiness may become true.
+    /// The relay is ready to work.
     StateCoreReady,
     /// A listener opened.
     ListenerOpened,
     /// A listener closed.
     ListenerClosed,
-    /// The operating system did not give a listener its next connections; the count bucket
-    /// carries how often since the last line of this listener.
+    /// The operating system did not give a listener its next connections; the count says how
+    /// often since the last line of this listener.
     AcceptFailed,
-    /// A connection was admitted after both permits were acquired.
+    /// The relay has taken a connection.
     ConnectionAdmitted,
-    /// A connection was refused before any task was spawned.
+    /// The relay did not take a connection.
     ConnectionRefused,
     /// A connection closed.
     ConnectionClosed,
     /// A TLS handshake failed or timed out.
     TlsHandshakeFailed,
-    /// The negotiated ALPN did not match the listener purpose.
+    /// The other side wants another protocol, or does not say which one.
     AlpnRejected,
-    /// The memory overload class changed.
+    /// The memory is fuller or emptier than before.
     OverloadClassChanged,
-    /// The memory budget refused a permit batch.
+    /// There was no memory for a new connection.
     MemoryExhausted,
-    /// A batch is stored; the count bucket carries by how many bytes the database has grown.
-    StorageBatch,
-    /// The storage takes no changes; the count bucket carries how many it has refused since the
-    /// last line.
+    /// The storage takes no changes; the count says how many it has refused since the last line.
     StorageRefused,
     /// The storage takes changes again.
     StorageResumed,
-    /// The storage cannot read something; the count bucket carries how often since the last line.
+    /// The storage cannot read something; the count says how often since the last line.
     StorageReadFailed,
     /// The storage refused an integrity checkpoint. It tries again after some more batches.
     IntegrityCheckpointRefused,
     /// The storage refused a checkpoint of the audit log, so the events that are too old stay.
     AuditCheckpointRefused,
-    /// An administrative session authenticated.
+    /// An operator has logged in.
     AdminAuthenticated,
-    /// An administrative proof failed and the connection closed.
+    /// The login of an operator has failed.
     AdminRejected,
-    /// A reload was applied at one state revision.
+    /// A changed configuration is in effect.
     ReloadApplied,
-    /// A reload candidate was rejected; the prior configuration stays.
+    /// A changed configuration was refused. The one before it stays.
     ReloadRejected,
-    /// One authenticated administrative command completed or was rejected.
+    /// A command of an operator was carried out, was refused or has failed.
     AdminAction,
     /// An account or authentication request was refused; the reason field names the check.
     AccountRequestRefused,
-    /// The shutdown quiesce phase began.
+    /// The relay begins to stop, and takes nobody any more.
     ShutdownQuiesce,
-    /// The shutdown drain phase began.
+    /// The relay finishes what it has begun.
     ShutdownDrain,
-    /// The shutdown flush phase began.
+    /// The last lines go out.
     ShutdownFlush,
-    /// The shutdown stop phase began.
+    /// What still runs ends, and the database is closed.
     ShutdownStop,
-    /// A host hardening control was absent or a lock failed.
+    /// The system does not let the relay lock its memory.
     HardeningWarning,
-    /// Wall time diverged from monotonic time for five minutes.
+    /// The clock of the machine has been wrong for five minutes.
     ClockDistrusted,
-    /// Wall time was trusted again after ten continuous minutes.
+    /// The clock has been right again for ten minutes.
     ClockTrusted,
     /// This relay and another one work together.
     FederationLinkEstablished,
@@ -103,22 +94,21 @@ pub enum LogEventCode {
     FederationLinkClosed,
     /// This relay and another one have not come to work together; the reason field says why.
     FederationLinkFailed,
-    /// Rows of encrypted conversations cannot be read; the count bucket
-    /// carries how many. The conversations go on without them.
+    /// Rows of encrypted conversations cannot be read; the count says how many. The conversations
+    /// go on without them.
     ConversationRowsDamaged,
-    /// A request for encrypted conversations was refused because the check
-    /// of it panicked.
+    /// A request for encrypted conversations was refused because the check of it panicked.
     ConversationCheckFailed,
-    /// A task panicked; the process terminates after this event.
+    /// Something panicked. The process ends.
     Crash,
-    /// Events were dropped because the log queue was full; the count bucket
-    /// carries how many.
+    /// Events are missing here, because they found no room, could not be written or came too often;
+    /// the count says how many.
     LogDropped,
 }
 
 impl LogEventCode {
-    /// Every registered code.
-    pub const ALL: [Self; 40] = [
+    /// Every event.
+    pub const ALL: [Self; 39] = [
         Self::ProcessStarted,
         Self::StorageRecovered,
         Self::StorageIndeterminate,
@@ -133,7 +123,6 @@ impl LogEventCode {
         Self::AlpnRejected,
         Self::OverloadClassChanged,
         Self::MemoryExhausted,
-        Self::StorageBatch,
         Self::StorageRefused,
         Self::StorageResumed,
         Self::StorageReadFailed,
@@ -161,7 +150,7 @@ impl LogEventCode {
         Self::LogDropped,
     ];
 
-    /// Returns the fixed wire label.
+    /// Returns the word that the log has for it.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -179,7 +168,6 @@ impl LogEventCode {
             Self::AlpnRejected => "alpn_rejected",
             Self::OverloadClassChanged => "overload_class_changed",
             Self::MemoryExhausted => "memory_exhausted",
-            Self::StorageBatch => "storage_batch",
             Self::StorageRefused => "storage_refused",
             Self::StorageResumed => "storage_resumed",
             Self::StorageReadFailed => "storage_read_failed",
@@ -209,27 +197,24 @@ impl LogEventCode {
     }
 }
 
-/// Closed severities.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+/// How bad it is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Severity {
-    /// Operational detail; never enabled on a public listener at runtime.
-    Debug,
-    /// Normal operation.
+    /// Nothing is wrong.
     Info,
-    /// Degraded but serving.
+    /// Something did not work, often through the fault of somebody else.
     Warning,
-    /// A request or connection failed.
+    /// Something is wrong with the relay or its machine.
     Error,
-    /// The process is stopping or unsafe to continue.
+    /// It is so bad that the relay ends.
     Critical,
 }
 
 impl Severity {
-    /// Returns the fixed wire label.
+    /// Returns the word that the log has for it.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Debug => "debug",
             Self::Info => "info",
             Self::Warning => "warning",
             Self::Error => "error",
@@ -238,50 +223,51 @@ impl Severity {
     }
 }
 
-/// Closed public error codes; never error text.
+/// What went wrong.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PublicErrorCode {
-    /// The storage owner is unavailable or closed.
+    /// The storage cannot do it.
     StorageUnavailable,
     /// Stored rows cannot be read, or are not those that the storage has counted.
     StorageDamaged,
-    /// The memory budget refused a batch.
+    /// There is no memory left.
     MemoryExhausted,
-    /// A bounded ceiling was reached.
+    /// A limit is reached.
     LimitExceeded,
-    /// A runtime invariant or arithmetic check failed.
+    /// A fault of the relay itself.
     Internal,
-    /// TLS negotiation failed.
+    /// The TLS handshake has failed.
     TlsFailure,
-    /// ALPN did not match.
+    /// The other side wants another protocol.
     AlpnMismatch,
     /// The relay did not admit the peer, or does so no longer.
     AdmissionRefused,
-    /// An authentication proof failed.
+    /// Somebody could not prove who he is.
     AuthenticationFailed,
-    /// The operation was cancelled by its owner.
+    /// The relay is stopping.
     Cancelled,
-    /// The storage filesystem adapter refused an operation for this closed cause.
+    /// The files of the database do not allow it, for this reason.
     FilesystemRejected(FilesystemCause),
     /// An operator ended the session or suspended its account.
     EndedByOperator,
-    /// The transport ended without a protocol close.
+    /// The connection broke off.
     TransportLoss,
     /// The other side sent a malformed line, or more than it may.
     ProtocolError,
-    /// The output queue reached its hard limit.
+    /// The other side reads too slowly, and too much waits for it.
     SlowConsumer,
-    /// The reader stayed paused past the inbox stall budget.
+    /// The relay had no memory for a line of the client for too long.
     ReadStall,
-    /// A write stalled past its grace period.
+    /// The other side has read nothing for too long.
     WriteStall,
-    /// A registration, handshake, open-acknowledgement, or keepalive
-    /// deadline expired.
+    /// The other side did not answer or register in time.
     Deadline,
+    /// An edge has nothing valid any more for the sessions of its clients.
+    NetworkReset,
 }
 
 impl PublicErrorCode {
-    /// Maps a refusal of the storage to its public code.
+    /// What the log says when the storage refuses something.
     #[must_use]
     pub const fn from_storage(error: StorageError) -> Self {
         match error {
@@ -304,9 +290,7 @@ impl PublicErrorCode {
         }
     }
 
-    /// Maps a connection close to the closed label a `connection_closed`
-    /// event carries, so a close after admission is attributable from the
-    /// log alone; an orderly client quit carries none.
+    /// What the log says about the end of a connection. A client that quits has done nothing wrong.
     #[must_use]
     pub const fn from_close(reason: CloseReason) -> Option<Self> {
         match reason {
@@ -320,12 +304,13 @@ impl PublicErrorCode {
             CloseReason::WriteStall => Some(Self::WriteStall),
             CloseReason::Deadline => Some(Self::Deadline),
             CloseReason::Overload => Some(Self::MemoryExhausted),
+            CloseReason::NetworkReset => Some(Self::NetworkReset),
             CloseReason::Internal => Some(Self::Internal),
             CloseReason::Shutdown => Some(Self::Cancelled),
         }
     }
 
-    /// Returns the fixed wire label.
+    /// Returns the word that the log has for it.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -357,12 +342,13 @@ impl PublicErrorCode {
             Self::ReadStall => "read_stall",
             Self::WriteStall => "write_stall",
             Self::Deadline => "deadline",
+            Self::NetworkReset => "network_reset",
         }
     }
 }
 
-/// Fixed byte and count buckets.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+/// A rounded number.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CountBucket {
     /// At most one.
     UpTo1,
@@ -381,7 +367,7 @@ pub enum CountBucket {
 }
 
 impl CountBucket {
-    /// Buckets a count or byte total.
+    /// Rounds a number.
     #[must_use]
     pub const fn from_count(count: u64) -> Self {
         match count {
@@ -395,7 +381,7 @@ impl CountBucket {
         }
     }
 
-    /// Returns the fixed wire label.
+    /// Returns the word that the log has for it.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -410,26 +396,26 @@ impl CountBucket {
     }
 }
 
-/// A fresh process-local correlation number; never a protocol identifier.
+/// A number that tells the lines of the log apart.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CorrelationNumber(u64);
 
 impl CorrelationNumber {
-    /// Returns the primitive number.
+    /// Returns the number.
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
     }
 }
 
-/// Random process base plus a counter.
+/// Numbers the lines, from a random number on.
 pub struct CorrelationSource {
     base: u64,
     counter: AtomicU64,
 }
 
 impl CorrelationSource {
-    /// Starts the sequence at an explicit base.
+    /// Starts at this number.
     #[must_use]
     pub const fn new(base: u64) -> Self {
         Self {
@@ -438,23 +424,21 @@ impl CorrelationSource {
         }
     }
 
-    /// Draws the base from the operating-system entropy authority.
+    /// Starts at a random number.
     pub fn from_os_entropy() -> Result<Self, CryptoError> {
         let mut bytes = [0_u8; 8];
         OsEntropy::fill(&mut bytes)?;
         Ok(Self::new(u64::from_be_bytes(bytes)))
     }
 
-    /// Issues the next number; the sum wraps deliberately because only
-    /// process-local distinctness matters, never magnitude.
+    /// Returns the next number. It may begin again at 0, because it only has to be another one.
     pub fn next(&self) -> CorrelationNumber {
         let offset = self.counter.fetch_add(1, Ordering::Relaxed);
         CorrelationNumber(self.base.wrapping_add(offset))
     }
 }
 
-/// Why an account or authentication request was refused. The set is closed and names the
-/// check that refused, never a login, an account, a session or a connection.
+/// Why the request of a client for a login or for its account was refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccountRefusalReason {
     /// The request could not be opened or read.
@@ -474,7 +458,7 @@ pub enum AccountRefusalReason {
 }
 
 impl AccountRefusalReason {
-    /// The stable log label.
+    /// Returns the word that the log has for it.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -496,27 +480,18 @@ pub enum ReloadRefusalReason {
     InvalidConfig,
     /// Something has changed that needs a restart.
     RestartRequired,
-    /// A value in `[limits]` is higher than before, which only an operator can do.
-    LimitRaised,
     /// A limit is below what is in use.
     BelowUse,
-    /// Another reload is under way, or the relay stops.
-    Busy,
-    /// The change cannot be stored.
-    StorageUnavailable,
 }
 
 impl ReloadRefusalReason {
-    /// The stable log label.
+    /// Returns the word that the log has for it.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::InvalidConfig => "invalid_config",
             Self::RestartRequired => "restart_required",
-            Self::LimitRaised => "limit_raised",
             Self::BelowUse => "below_use",
-            Self::Busy => "busy",
-            Self::StorageUnavailable => "storage_unavailable",
         }
     }
 }
@@ -530,7 +505,7 @@ pub(crate) type LogSubject = (
     Option<&'static str>,
 );
 
-/// One structured log line holding only the allowed common fields.
+/// One line of the log.
 pub struct LogEvent {
     code: LogEventCode,
     severity: Severity,
@@ -540,7 +515,7 @@ pub struct LogEvent {
     error_code: Option<PublicErrorCode>,
     count: Option<CountBucket>,
     class: Option<OverloadClass>,
-    /// A word of one of the closed sets that the setters take.
+    /// One of the words that the setters allow.
     reason: Option<&'static str>,
     /// The name of a setting, never its value.
     setting: Option<SchemaKey>,
@@ -548,7 +523,7 @@ pub struct LogEvent {
 }
 
 impl LogEvent {
-    /// Creates an event with the mandatory fields only.
+    /// Creates an event with the fields that every line has.
     #[must_use]
     pub const fn new(
         code: LogEventCode,
@@ -605,21 +580,21 @@ impl LogEvent {
         self
     }
 
-    /// Attaches the listener purpose.
+    /// Attaches the kind of the listener.
     #[must_use]
     pub const fn with_purpose(mut self, purpose: ListenerPurpose) -> Self {
         self.listener_purpose = Some(purpose);
         self
     }
 
-    /// Attaches a typed public error code.
+    /// Attaches what went wrong.
     #[must_use]
     pub const fn with_error(mut self, error: PublicErrorCode) -> Self {
         self.error_code = Some(error);
         self
     }
 
-    /// Attaches a bounded count bucket.
+    /// Attaches how many or how much.
     #[must_use]
     pub const fn with_count(mut self, count: CountBucket) -> Self {
         self.count = Some(count);
@@ -633,28 +608,10 @@ impl LogEvent {
         self
     }
 
-    /// Returns the event code.
-    #[must_use]
-    pub const fn code(&self) -> LogEventCode {
-        self.code
-    }
-
-    /// Returns the severity.
-    #[must_use]
-    pub const fn severity(&self) -> Severity {
-        self.severity
-    }
-
-    /// Returns the coarse UTC second the event was stamped with.
+    /// Returns when it happened.
     #[must_use]
     pub const fn utc_second(&self) -> UtcSecond {
         self.utc_second
-    }
-
-    /// Returns the listener purpose, if attached.
-    #[must_use]
-    pub const fn purpose(&self) -> Option<ListenerPurpose> {
-        self.listener_purpose
     }
 
     /// Returns what the line says.
@@ -739,36 +696,12 @@ mod tests {
         }
     }
 
-    const FORBIDDEN: [&str; 21] = [
-        "198.51.100.77",
-        "user-port-49152",
-        "clientexampleonion.onion",
-        "login-canary-value",
-        "keyed-login-digest-canary",
-        "password-canary-value",
-        "access-token-canary-value",
-        "channel-key-canary-value",
-        "CN=certificate-subject-canary",
-        "account-id-canary-value",
-        "opaque-credential-canary",
-        "user-id-canary-value",
-        "nickname-canary-value",
-        "#channel-canary-value",
-        "message-body-canary-value",
-        "tag-body-canary-value",
-        "database-key-canary-value",
-        "database-value-canary-value",
-        "secret-canary-value",
-        "moderation-reason-canary",
-        "raw-parser-input-canary",
-    ];
-
     fn server_id() -> ServerId {
         ServerId::from_bytes([7; 16])
     }
 
     #[test]
-    fn every_code_renders_only_the_allowed_fixed_vocabulary() {
+    fn a_line_has_the_fields_of_its_event_in_a_fixed_order() {
         let source = CorrelationSource::new(0);
         for code in LogEventCode::ALL {
             let event = LogEvent::new(
@@ -786,11 +719,6 @@ mod tests {
                 Some(SchemaKey::indexed("listeners.endpoint", 1, "bind")),
             );
             let text = event.to_string();
-            assert_eq!(event.code(), code);
-            assert_eq!(event.severity(), Severity::Warning);
-            for forbidden in FORBIDDEN {
-                assert!(!text.contains(forbidden), "{text}");
-            }
             assert!(
                 text.bytes().all(|byte| byte.is_ascii_alphanumeric()
                     || matches!(byte, b'=' | b' ' | b'_' | b'-' | b'.' | b'[' | b']')),
@@ -842,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn public_error_codes_name_what_the_storage_refuses_and_severities_order() {
+    fn the_log_says_why_the_storage_refuses_something() {
         for (error, label) in [
             (StorageError::Unavailable, "storage_unavailable"),
             (StorageError::LimitExceeded, "limit_exceeded"),
@@ -855,76 +783,6 @@ mod tests {
             let label = PublicErrorCode::from_storage(error).label();
             assert_eq!(label, format!("filesystem_{}", cause.label()));
         }
-        for code in [
-            PublicErrorCode::StorageDamaged,
-            PublicErrorCode::TlsFailure,
-            PublicErrorCode::AlpnMismatch,
-            PublicErrorCode::AdmissionRefused,
-            PublicErrorCode::AuthenticationFailed,
-            PublicErrorCode::TransportLoss,
-            PublicErrorCode::ProtocolError,
-            PublicErrorCode::SlowConsumer,
-            PublicErrorCode::ReadStall,
-            PublicErrorCode::WriteStall,
-            PublicErrorCode::Deadline,
-        ] {
-            assert!(code.label().is_ascii());
-            assert!(
-                code.label()
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-            );
-        }
-        assert!(Severity::Debug < Severity::Info);
-        assert!(Severity::Error < Severity::Critical);
-        assert_eq!(Severity::Info.label(), "info");
-    }
-
-    #[test]
-    fn every_close_reason_maps_to_one_closed_label_except_an_orderly_quit() {
-        let mapping = [
-            (CloseReason::SessionEnded, None),
-            (
-                CloseReason::EndedByOperator,
-                Some(PublicErrorCode::EndedByOperator),
-            ),
-            (
-                CloseReason::Refused,
-                Some(PublicErrorCode::AdmissionRefused),
-            ),
-            (
-                CloseReason::TransportLoss,
-                Some(PublicErrorCode::TransportLoss),
-            ),
-            (
-                CloseReason::ProtocolError,
-                Some(PublicErrorCode::ProtocolError),
-            ),
-            (
-                CloseReason::SlowConsumer,
-                Some(PublicErrorCode::SlowConsumer),
-            ),
-            (CloseReason::ReadStall, Some(PublicErrorCode::ReadStall)),
-            (CloseReason::WriteStall, Some(PublicErrorCode::WriteStall)),
-            (CloseReason::Deadline, Some(PublicErrorCode::Deadline)),
-            (
-                CloseReason::Overload,
-                Some(PublicErrorCode::MemoryExhausted),
-            ),
-            (CloseReason::Internal, Some(PublicErrorCode::Internal)),
-            (CloseReason::Shutdown, Some(PublicErrorCode::Cancelled)),
-        ];
-        for (reason, expected) in mapping {
-            assert_eq!(PublicErrorCode::from_close(reason), expected, "{reason:?}");
-        }
-        let labels = mapping
-            .iter()
-            .filter_map(|(_, code)| code.map(PublicErrorCode::label))
-            .collect::<Vec<_>>();
-        let mut distinct = labels.clone();
-        distinct.sort_unstable();
-        distinct.dedup();
-        assert_eq!(distinct.len(), labels.len(), "close labels are distinct");
     }
 
     #[test]

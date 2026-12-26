@@ -20,10 +20,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use crate::federation::link::{FrameReader, ReadFailure, write_line};
 use crate::federation::{LocalIdentity, PeerIdentity};
 
-/// The one deadline applied to each hello message.
+/// How long each line of the greeting may take.
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(FHELLO_TIMEOUT_SECONDS);
 
-/// Why the hello exchange failed; every value is safe to log.
+/// Why a greeting has failed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HelloFailure {
     /// A message did not arrive within five seconds.
@@ -38,7 +38,7 @@ pub enum HelloFailure {
     WrongAddressee,
     /// The hello was not signed by the configured key.
     Signature,
-    /// One hello tuple field disqualified the peer.
+    /// The hello says something that this relay does not expect of the peer.
     Tuple(HelloRejection),
     /// FREADY did not have the number of our hello.
     NonceMismatch,
@@ -115,7 +115,7 @@ pub fn build_hello(
     })
 }
 
-/// Verifies one received peer hello against the local expectation.
+/// Checks the hello of a peer against what this relay knows of it.
 pub fn verify_hello(
     hello: &FederationHello,
     local: &LocalIdentity,

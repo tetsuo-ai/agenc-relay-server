@@ -27,10 +27,9 @@ impl OutputBudget for PermitCursor<'_> {
     type Permit = MemoryPermit;
 
     fn try_reserve_exact(&mut self, bytes: usize) -> Result<Self::Permit, RenderError> {
-        let capacity = u64::try_from(bytes).map_err(|_| RenderError::Overflow)?;
-        let charge = MemoryCharge::allocation(capacity).map_err(|_| RenderError::Overflow)?;
+        let charge = MemoryCharge::allocation_bytes(bytes as u64);
         self.batch
-            .split_exact(charge.bytes())
+            .split_exact(charge)
             .ok_or(RenderError::ReservationFailed)
     }
 }
@@ -59,7 +58,7 @@ mod tests {
         );
         assert_eq!(
             cursor.try_reserve_exact(usize::MAX).err(),
-            Some(RenderError::Overflow)
+            Some(RenderError::ReservationFailed)
         );
         drop(permit);
         drop(batch);

@@ -1,4 +1,5 @@
-//! Exact original selection replay and its one permitted terminal expiry transition.
+//! A page of the history that an edge asks for again. It is the same as before, byte for byte. If
+//! that is no longer possible, the edge is told so, and the stored result says it from then on.
 
 use agenc_relay_domain::federation::MutationContext;
 use agenc_relay_domain::{ChannelNameValue, HistorySelection};

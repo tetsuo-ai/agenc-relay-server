@@ -170,7 +170,9 @@ impl ArcClient {
         let answers = self
             .read_answers(&[label, &ping])
             .map_err(|error| failure(format!("{line}: {error}")))?;
-        if !answers.to(&ping)?.contains(&format!(" PONG :{ping}")) {
+        // A client that sends too much hears so instead.
+        let pong = answers.to(&ping)?;
+        if !pong.contains(&format!(" PONG :{ping}")) && !pong.contains(" FAIL PING SERVER_BUSY ") {
             return Err(failure(format!(
                 "{line}: another answer to PING: {answers:?}"
             )));

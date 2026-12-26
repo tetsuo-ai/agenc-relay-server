@@ -8,6 +8,8 @@ mod bulk;
 mod codec;
 mod construction;
 mod control;
+#[cfg(test)]
+mod disk_log;
 mod domain_records;
 mod engine;
 mod error;
@@ -80,9 +82,7 @@ pub use mutation::{
     ReadRecord, ReadResult, RecordMutation, StorageAccountingLimits, StorageMutationBatch,
     StorageMutationHead,
 };
-pub use owner::{
-    StorageCompletion, StorageLimitWriter, StorageOwner, StoragePort, StorageShutdown,
-};
+pub use owner::{StorageCompletion, StorageControl, StorageOwner, StoragePort, StorageShutdown};
 pub use platform::{
     BackupDestination, BackupDirectoryReader, FilesystemCapacity, InspectionStateDirectory,
     StateDirectory, rename_path_no_replace,

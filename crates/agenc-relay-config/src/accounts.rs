@@ -26,7 +26,7 @@ pub(crate) const ACCOUNTS_KEYS: &[&str] = &[
     "registration",
 ];
 
-/// Account registration policy.
+/// Who can create an account.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum RegistrationPolicy {
     /// Anyone may create an account.
@@ -49,7 +49,7 @@ impl RegistrationPolicy {
     }
 }
 
-/// Default direct-message policy copied at account creation.
+/// From whom a new account takes direct messages.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum DirectMessageDefault {
     /// Accept direct messages from anyone.
@@ -72,12 +72,12 @@ impl DirectMessageDefault {
     }
 }
 
-/// The validated `[accounts]` table.
+/// The table `[accounts]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AccountsConfig {
-    /// Registration policy after the onion-only default rule.
+    /// Who can create an account.
     pub registration: RegistrationPolicy,
-    /// Optional PASS admission token key.
+    /// File with the 32 bytes that clients have to present with `PASS`.
     pub access_token_key_file: Option<PathBuf>,
     /// The key to which clients seal their account messages. Every node announces it, only the
     /// coordinator can open what is sealed to it.
@@ -91,15 +91,15 @@ pub struct AccountsConfig {
     pub opaque_server_setup_file: Option<PathBuf>,
     /// File with the 32-byte key that invents credentials for unknown logins. Coordinator only.
     pub opaque_fake_credential_key_file: Option<PathBuf>,
-    /// Whether guests may register.
+    /// Whether guests can connect.
     pub allow_guests: bool,
-    /// Default public presence copied at creation.
+    /// Whether everybody sees if a new account is online.
     pub default_public_presence: bool,
-    /// Default guest direct-message policy copied at creation.
+    /// Whether a new account takes direct messages from guests.
     pub default_allow_guest_dm: bool,
-    /// Default direct-message policy copied at creation.
+    /// From whom a new account takes direct messages.
     pub default_direct_messages: DirectMessageDefault,
-    /// Contact ceiling per account.
+    /// Most contacts of an account.
     pub max_contacts: u64,
 }
 

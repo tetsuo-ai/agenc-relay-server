@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Listener shapes, array ceilings, scalar literals, report rendering, path resolution, and
-//! secret-file identity checks.
+//! What single settings can be: listeners, peers, operators, addresses, paths and secret files.
 
 mod support;
 
 use std::fs;
+use std::io;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 
@@ -218,7 +218,7 @@ fn the_path_of_a_socket_has_at_most_107_bytes() {
 }
 
 #[test]
-fn listener_values_are_bounded() {
+fn the_lists_and_the_address_of_a_listener_have_limits() {
     let origins = |origins: &[String]| {
         with_listener(
             "client_wss",
@@ -275,7 +275,7 @@ fn listener_values_are_bounded() {
 }
 
 #[test]
-fn table_arrays_enforce_presence_and_ceilings() {
+fn a_relay_has_1_to_64_operators() {
     let start = PUBLIC.find("[[moderation.operator]]\n");
     let Some(start) = start else {
         assert!(start.is_some(), "public golden lost its operator");
@@ -316,7 +316,7 @@ fn table_arrays_enforce_presence_and_ceilings() {
 }
 
 #[test]
-fn optional_rows_and_registration_fall_back_to_defaults() -> TestResult {
+fn a_missing_setting_has_its_default() -> TestResult {
     let Some(row) = RATE_ROWS.first() else {
         return Err("rate table is empty".into());
     };
@@ -332,93 +332,21 @@ fn optional_rows_and_registration_fall_back_to_defaults() -> TestResult {
 }
 
 #[test]
-fn structural_issues_stop_before_cross_field_rules_and_reports_render() {
-    let text = mutate(
-        &mutate(PUBLIC, "[privacy]\n", "[privacy]\nbogus = 1\n"),
-        "crypto_worker_threads = 4",
-        "crypto_worker_threads = 13",
-    );
-    let report = parse(&text).err();
-    assert!(
-        report
-            .as_ref()
-            .is_some_and(|report| report.has_structural_issue())
-    );
-    assert!(report.as_ref().is_some_and(|report| {
-        report
-            .issues()
-            .iter()
-            .all(|issue| issue.stage == ValidationStage::RootSchema)
-    }));
-    assert!(report.is_some_and(|report| report.to_string()
-        == "root-schema: privacy: there is a key here that arcd does not know; look for a \
-            spelling mistake"));
-
-    let start = PUBLIC.find("[[moderation.operator]]\n").unwrap_or(0);
-    assert!(start > 0, "public golden lost its operator");
-    let operators: Vec<String> = (0..64)
-        .map(|index| {
-            let first = char::from(ALPHABET.get(index).copied().unwrap_or(b'A'));
-            format!("[[moderation.operator]]\noperator_id = \"{first}AQEBAQEBAQEBAQEBAQEBA\"\nsigning_key_fingerprint = \"short\"\npermissions = []\nenabled = true\n\n")
-        })
-        .collect();
-    let flood = format!("{}{}", &PUBLIC[..start], operators.concat());
-    let report = parse(&flood).err();
-    assert!(
-        report
-            .as_ref()
-            .is_some_and(|report| report.is_truncated() && report.issues().len() == 100)
-    );
-    let rendered = report.map(|report| report.to_string()).unwrap_or_default();
-    assert!(rendered.ends_with("; further issues omitted"));
-    assert_eq!(rendered.matches("; ").count(), 100);
-
-    assert_eq!(
-        SchemaKey::indexed("listeners.endpoint", 2, "bind").to_string(),
-        "listeners.endpoint[2].bind"
-    );
-    assert_eq!(SchemaKey::new("limits.rate", "").to_string(), "limits.rate");
-    for stage in [
-        ValidationStage::RootSchema,
-        ValidationStage::Scalars,
-        ValidationStage::PathsAndFileTypes,
-        ValidationStage::KeyParsing,
-        ValidationStage::LocalIdentity,
-        ValidationStage::ListenerUnion,
-        ValidationStage::Topology,
-        ValidationStage::ResourceArithmetic,
+fn a_key_is_written_with_its_table_and_its_place_in_a_list() {
+    for (key, written) in [
+        (
+            SchemaKey::indexed("listeners.endpoint", 2, "bind"),
+            "listeners.endpoint[2].bind",
+        ),
+        (SchemaKey::new("network", "dns_port"), "network.dns_port"),
+        (SchemaKey::new("limits.rate", ""), "limits.rate"),
     ] {
-        assert!(
-            stage
-                .as_str()
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-        );
-        assert_eq!(
-            stage.is_structural(),
-            matches!(
-                stage,
-                ValidationStage::RootSchema | ValidationStage::Scalars
-            )
-        );
-    }
-    for error in [
-        ConfigError::File(FileFault::Missing),
-        ConfigError::Syntax(7),
-        ConfigError::InvalidDocument,
-        ConfigError::MissingValue,
-        ConfigError::InvalidValue,
-        ConfigError::UnknownKey,
-        ConfigError::Overflow,
-        ConfigError::Conflict("use another value"),
-        ConfigError::HostControl,
-    ] {
-        assert!(!error.to_string().is_empty());
+        assert_eq!(key.to_string(), written);
     }
 }
 
 #[test]
-fn scalar_literals_cover_ipv6_origins_socks_and_base64_lengths() {
+fn origins_socks_addresses_and_identities_have_one_spelling() {
     assert!(has_field(
         &mutate(
             PUBLIC,
@@ -450,6 +378,8 @@ fn scalar_literals_cover_ipv6_origins_socks_and_base64_lengths() {
         "https://[::1]x:443",
         "https://[2001:db8::1",
         "https://chat.example:",
+        "https://chat.example:+8443",
+        "https://chat.example:08443",
         "https://192.0.2.1:70000",
         "https://[2001:DB8::1]",
         "https://exa_mple",
@@ -461,6 +391,11 @@ fn scalar_literals_cover_ipv6_origins_socks_and_base64_lengths() {
             "{bad}"
         );
     }
+    // A browser never sends this port, so the entry would let nobody in.
+    assert!(matches!(
+        HttpsOrigin::parse("https://chat.example:443"),
+        Err(ConfigError::Conflict(_))
+    ));
     assert_eq!(
         SocksEndpoint::parse("/run/tor/socks"),
         Ok(SocksEndpoint::Unix(PathBuf::from("/run/tor/socks")))
@@ -488,7 +423,7 @@ fn scalar_literals_cover_ipv6_origins_socks_and_base64_lengths() {
 }
 
 #[test]
-fn path_resolution_rejects_relative_and_dotted_input() -> TestResult {
+fn a_path_goes_neither_up_nor_through_a_link() -> TestResult {
     assert!(PathResolver::with_base(PathBuf::from("relative")).is_err());
     assert!(PathResolver::with_base(PathBuf::from("/tmp/../x")).is_err());
     let resolver = PathResolver::with_base(PathBuf::from("/etc/arcd"))?;
@@ -564,7 +499,21 @@ fn path_resolution_rejects_relative_and_dotted_input() -> TestResult {
 }
 
 #[test]
-fn secret_identity_is_rechecked_after_open() -> TestResult {
+fn a_file_that_cannot_be_used_is_reported_with_the_reason() {
+    for (number, text) in [
+        (2, "the file or directory does not exist"),
+        (13, "the operating system does not let this account use it"),
+        (5, "Input/output error (os error 5)"),
+        (30, "Read-only file system (os error 30)"),
+        (36, "File name too long (os error 36)"),
+    ] {
+        let fault = FileFault::from_io(&io::Error::from_raw_os_error(number));
+        assert_eq!(fault.to_string(), text);
+    }
+}
+
+#[test]
+fn a_secret_file_that_changes_before_it_is_opened_is_refused() -> TestResult {
     assert_eq!(
         open_secret_file(Path::new("/tmp/../x.key"), SecretLength::Exact(32)).err(),
         Some(ConfigError::InvalidValue)

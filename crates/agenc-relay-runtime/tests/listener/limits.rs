@@ -7,8 +7,7 @@ use agenc_relay_runtime::budget::CLIENT_CONNECTION_BASE_BYTES;
 use agenc_relay_runtime::listener::{AcceptAdmission, AdmissionVerdict, RefusalReason};
 use agenc_relay_runtime::purpose::ListenerPurpose;
 use agenc_relay_runtime::state_core::inbox::{CloseReason, SourceAddressKey};
-use agenc_relay_runtime::tls::TlsHandshakeError;
-use agenc_relay_transport::{ADMIN_ALPN, CLIENT_ALPN};
+use agenc_relay_transport::{ADMIN_ALPN, CLIENT_ALPN, TlsHandshakeError};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
 
@@ -133,7 +132,7 @@ async fn many_connections_one_after_another_leave_nothing_behind() -> TestResult
             .write_all(format!("PING :{number}\r\n").as_bytes())
             .await?;
         assert_eq!(harness.line(generation).await?, format!("PING {number}"));
-        let _ = sink.close_after_flush(CloseReason::SessionEnded);
+        sink.close_after_flush(CloseReason::SessionEnded);
         assert_eq!(rest(&mut client).await?, "");
         assert_eq!(
             harness.event().await?,

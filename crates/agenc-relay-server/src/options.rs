@@ -166,17 +166,13 @@ impl Options {
         let Some(name) = self.text(SERVICE_USER)? else {
             return Ok(());
         };
-        trust_service_account(name)
-            .map(|_uid| ())
-            .map_err(|error| match error {
-                ConfigError::HostControl => {
-                    self.refuse(SERVICE_USER, "only root can use the files of others")
-                }
-                ConfigError::File(fault) => {
-                    self.refuse(SERVICE_USER, &format!("cannot use /etc/passwd: {fault}"))
-                }
-                _ => self.refuse(SERVICE_USER, "/etc/passwd has no such account"),
-            })
+        trust_service_account(name).map_err(|error| match error {
+            ConfigError::Conflict(reason) => self.refuse(SERVICE_USER, reason),
+            ConfigError::File(fault) => {
+                self.refuse(SERVICE_USER, &format!("cannot use /etc/passwd: {fault}"))
+            }
+            _ => self.refuse(SERVICE_USER, "/etc/passwd has no such account"),
+        })
     }
 }
 

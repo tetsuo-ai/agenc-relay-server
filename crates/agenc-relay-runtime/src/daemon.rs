@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use agenc_relay_admin::RelayIdentity;
 use agenc_relay_config::{
-    Config, ConfigError, HardeningOutcome, LimitKey, NodeRole, SecretSet, ValidationDepth,
+    Config, HardeningOutcome, LimitKey, NodeRole, SecretSet, ValidationDepth,
     apply_process_hardening, load_config,
 };
 use agenc_relay_crypto::OsEntropy;
@@ -41,6 +41,7 @@ use open_files::allow_open_files;
 use owners::{FederationOwner, FederationRoleOwner, Owners, RunningOwners};
 use prepare::{require_coordinator, runtime_parts, usize_value};
 use recovery::LiveStorage;
+use reload::Reloads;
 use shutdown::{
     RuntimeShutdownHooks, TrackedLogFlush, unwind_live_state_and_log, unwind_live_storage_and_log,
     validate_shutdown_report,
@@ -59,15 +60,12 @@ use crate::federation::link::INBOUND_QUEUE_ITEMS;
 use crate::federation::owner::LinkOwnerShared;
 use crate::listener::{ListenerContext, ListenerSpec, MAX_CLIENT_CONNECTIONS};
 use crate::observe::adapter::RuntimeObserver;
-use crate::observe::events::{CorrelationSource, Severity};
+use crate::observe::events::CorrelationSource;
 use crate::observe::health::{Liveness, ReadinessGate, ReadinessStage};
-use crate::observe::log::{
-    FileLogOwner, LogFilter, LogRetention, log_directory, prepare_log_directory,
-};
+use crate::observe::log::{FileLogOwner, log_directory, prepare_log_directory};
 use crate::observe::metrics::Metrics;
 use crate::runtime_config::{
-    ConfigRevision, ReloadPort, ReloadPreparationInbox, RuntimeConfigHandle, RuntimeConfigParts,
-    RuntimeConfigSnapshot, reload_channel, reload_preparation_channel,
+    RuntimeConfigHandle, RuntimeConfigParts, RuntimeConfigSnapshot, reload_channel, reload_orders,
 };
 use crate::state_core::admin_core_channel;
 use crate::state_core::inbox::{CLIENT_EVENT_CAPACITY, StateCoreMessage, connection_close_channel};
@@ -117,8 +115,7 @@ pub fn serve(config_path: &Path) -> Result<DaemonExit, DaemonError> {
         .map_err(|fault| DaemonError::File(log_directory.clone(), fault.into()))?;
     let (log_owner, log) = FileLogOwner::start(
         log_directory,
-        LogRetention::hours(config.privacy.log_retention_hours)?,
-        LogFilter::new(Severity::Info),
+        config.privacy.log_retention_hours,
         config.server.server_id,
         Arc::clone(&correlation),
     )
@@ -151,7 +148,7 @@ pub fn serve(config_path: &Path) -> Result<DaemonExit, DaemonError> {
 fn harden_process(config: &Config) -> Result<HardeningOutcome, DaemonError> {
     let outcome = apply_process_hardening(config.server.address_space_bytes());
     if !outcome.dumpable_disabled || !outcome.core_limit_zero {
-        return Err(DaemonError::HostControl(ConfigError::HostControl));
+        return Err(DaemonError::CoreDumps);
     }
     if config.server.require_locked_secrets && !outcome.secrets_locked {
         return Err(DaemonError::UnlockedMemory);
@@ -183,8 +180,7 @@ struct Orders {
     /// The state owner stops when nobody can send to it any more, so one sender lives as long as
     /// the daemon runs.
     _inbox: mpsc::Sender<StateCoreMessage>,
-    reload: ReloadPort,
-    reload_preparation: ReloadPreparationInbox,
+    reloads: Reloads,
     admin_process: AdminProcessInbox,
 }
 
@@ -222,23 +218,23 @@ impl Node {
             }
         };
         let connected = self.connect(&shared, federation, &mut live, admin_storage, listeners);
-        let (owners, mut orders) = match connected {
+        let (owners, orders) = match connected {
             Ok(connected) => connected,
             Err(error) => {
                 return Err(unwind_live_state_and_log(live, log_owner, deadline, error).await);
             }
         };
-        let storage = live.owner.port();
+        let Orders {
+            _inbox,
+            reloads,
+            mut admin_process,
+        } = orders;
         let mut running = Box::pin(owners.start(live, log_owner, deadline)).await?;
         self.observer.state_core_ready();
-        let wait = wait_for_shutdown(ShutdownWaitInputs {
-            config_path: &self.config_path,
-            runtime_config: &shared.runtime_config,
-            reload: &orders.reload,
-            reload_preparation: &mut orders.reload_preparation,
+        let trigger = wait_for_shutdown(ShutdownWaitInputs {
+            reloads,
             admin_exited: &mut running.admin_exited,
-            admin_process: &mut orders.admin_process,
-            storage: &storage,
+            admin_process: &mut admin_process,
             signals: &mut running.signals,
             maintenance_exited: &mut running.maintenance_exited,
             state_exited: &mut running.state_exited,
@@ -271,14 +267,13 @@ impl Node {
             readiness: shared.readiness,
             observer: self.observer,
             log_control,
-            log_shutdown: log_owner.into_shutdown(),
-            pending_reload: wait.pending_reload,
+            log_owner,
             log_flush: TrackedLogFlush::default(),
             stop_failure: None,
         };
         let plan = shared.runtime_config.load().shutdown_plan();
         let report = run_shutdown(plan, &mut hooks, &mut signals).await;
-        finish_daemon_run(wait.trigger, validate_shutdown_report(report))
+        finish_daemon_run(trigger, validate_shutdown_report(report))
     }
 
     /// Publishes the first configuration and prepares the part in the federation.
@@ -289,24 +284,14 @@ impl Node {
     ) -> Result<(Shared, Option<FederationSetup>), DaemonError> {
         let config = &self.config;
         let readiness = Arc::new(ReadinessGate::new());
-        readiness.mark(ReadinessStage::Configuration);
-        readiness.mark(ReadinessStage::Keys);
-        readiness.mark(ReadinessStage::StorageRecovered);
-        let snapshot = Arc::new(RuntimeConfigSnapshot::from_parts(
-            ConfigRevision::INITIAL,
-            config.clone(),
-            parts,
-        ));
-        let admission = Arc::new(TransportAdmission::new(
+        let snapshot = Arc::new(RuntimeConfigSnapshot::from_parts(config.clone(), parts));
+        let admission = TransportAdmission::new(
             snapshot.rates(),
-            config
-                .limits
-                .values
-                .get(LimitKey::DirectConnectionsPerAddress),
+            snapshot.direct_connections_per_address(),
             Arc::clone(&storage.budget),
             Box::new(self.clock),
-        )?);
-        admission.install_observer(Arc::clone(&self.observer));
+        );
+        let admission = Arc::new(admission.with_observer(Arc::clone(&self.observer)));
         let federation =
             FederationSetup::prepare(config, &self.secrets, &storage.seed, Arc::clone(&readiness))?;
         // An edge becomes ready with the link to its coordinator. Every other node has nothing to
@@ -344,12 +329,12 @@ impl Node {
         let (connection_closes, connection_close_inbox) = connection_close_channel();
         let (admin_port, admin_inbox) = admin_transport_channel(relay);
         let (admin_core, admin_core_inbox) = admin_core_channel();
-        let (reload, reload_inbox) =
+        let (reload_port, reload_inbox) =
             reload_channel(shared.runtime_config.clone(), Arc::clone(&shared.admission));
-        let (admin_reload, reload_preparation) = reload_preparation_channel(reload.clone());
+        let (reload_control, reload_orders) = reload_orders();
         let (admin_process, admin_process_inbox) = admin_process_channel();
-        live.state.install_admin_inbox(admin_core_inbox)?;
-        live.state.install_reload_inbox(reload_inbox)?;
+        live.state.install_admin_inbox(admin_core_inbox);
+        live.state.install_reload_inbox(reload_inbox);
         live.state.install_client_inputs()?;
         let admin = AdminOwner::new(
             admin_storage.audit,
@@ -357,7 +342,7 @@ impl Node {
                 relay,
                 core: admin_core,
                 config: shared.runtime_config.clone(),
-                reload: admin_reload,
+                reload: reload_control,
                 storage: live.owner.port(),
                 backups: admin_storage.backups,
                 restored_backup_time: live.owner.recovered_state().restored_backup_time(),
@@ -377,7 +362,7 @@ impl Node {
             None => None,
             Some(setup) => {
                 let (inbound, receiver) = mpsc::channel(INBOUND_QUEUE_ITEMS);
-                live.state.install_federation_inbox(receiver)?;
+                live.state.install_federation_inbox(receiver);
                 let role = match setup.dial {
                     Some(plan) => FederationRoleOwner::Dial(Box::new(plan)),
                     None => {
@@ -427,8 +412,13 @@ impl Node {
         };
         let orders = Orders {
             _inbox: inbox,
-            reload,
-            reload_preparation,
+            reloads: Reloads {
+                config_path: self.config_path.clone(),
+                config: shared.runtime_config.clone(),
+                state: reload_port,
+                orders: reload_orders,
+                observer: Arc::clone(&self.observer),
+            },
             admin_process: admin_process_inbox,
         };
         Ok((owners, orders))

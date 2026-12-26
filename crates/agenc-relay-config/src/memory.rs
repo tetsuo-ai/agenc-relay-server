@@ -3,7 +3,6 @@
 use agenc_relay_crypto::CRYPTO_WORKER_RESERVED_BYTES;
 use agenc_relay_types::CLIENT_PHYSICAL_LINE_BYTES;
 
-use crate::error::ConfigError;
 use crate::listeners::ListenerPurpose;
 
 /// The allocator gives memory in multiples of this.
@@ -39,16 +38,13 @@ pub fn uncounted_memory(budget_bytes: u64) -> u64 {
 }
 
 /// Returns the pool that the connections share: the rest of the budget after the parts that are
-/// set aside. It is an error if these do not fit into the budget.
-pub fn memory_pool(budget_bytes: u64, crypto_workers: u64) -> Result<u64, ConfigError> {
-    let crypto = crypto_workers
-        .checked_mul(CRYPTO_WORKER_RESERVED_BYTES)
-        .ok_or(ConfigError::Overflow)?;
+/// set aside. `None` means that these do not fit into the budget.
+#[must_use]
+pub fn memory_pool(budget_bytes: u64, crypto_workers: u64) -> Option<u64> {
     budget_bytes
-        .checked_sub(uncounted_memory(budget_bytes))
-        .and_then(|rest| rest.checked_sub(STORAGE_BATCHES * STORAGE_BATCH_BYTES))
-        .and_then(|rest| rest.checked_sub(crypto))
-        .ok_or(ConfigError::InvalidValue)
+        .checked_sub(uncounted_memory(budget_bytes))?
+        .checked_sub(STORAGE_BATCHES * STORAGE_BATCH_BYTES)?
+        .checked_sub(crypto_workers.checked_mul(CRYPTO_WORKER_RESERVED_BYTES)?)
 }
 
 /// Returns what one allocation costs. An empty one is free. `None` means that it is too large to
@@ -128,7 +124,7 @@ mod tests {
         ] {
             assert_eq!(
                 memory_pool(budget, workers),
-                Ok(budget - uncounted - storage - crypto),
+                Some(budget - uncounted - storage - crypto),
                 "{budget} bytes for {workers} workers"
             );
         }
@@ -137,12 +133,11 @@ mod tests {
     #[test]
     fn the_parts_that_are_set_aside_have_to_fit_into_the_budget() {
         let set_aside = 268_435_456 + 117_440_480 + 75_497_472;
-        assert_eq!(memory_pool(set_aside, 1), Ok(0));
+        assert_eq!(memory_pool(set_aside, 1), Some(0));
         for budget in [0, 268_435_455, 268_435_456 + 117_440_479, set_aside - 1] {
-            let pool = memory_pool(budget, 1);
-            assert_eq!(pool, Err(ConfigError::InvalidValue), "{budget} bytes");
+            assert_eq!(memory_pool(budget, 1), None, "{budget} bytes");
         }
-        assert_eq!(memory_pool(u64::MAX, u64::MAX), Err(ConfigError::Overflow));
+        assert_eq!(memory_pool(u64::MAX, u64::MAX), None);
     }
 
     #[test]

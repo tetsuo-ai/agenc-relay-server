@@ -2,9 +2,11 @@
 //! some have to wait.
 #![forbid(unsafe_code)]
 
+use agenc_relay_config::RateKey;
+
 use super::support::{Harness, Node, Role, TestResult, line_index, saw};
 use super::*;
-use crate::admission::{BucketKey, BucketKind};
+use crate::admission::BucketKey;
 use crate::budget::{ALLOCATION_BOOKKEEPING_BYTES, MEMORY_QUANTUM_BYTES, MemoryPermit};
 use crate::connection::ReaderLimits;
 use crate::state_core::inbox::MAX_PARSED_ARENA_BYTES;
@@ -89,7 +91,7 @@ async fn a_registered_client_pays_once_for_each_line() -> TestResult {
         let user = node.session(1)?.user_id;
         let context = node.context()?;
         let now = context.now();
-        let (kind, key) = (BucketKind::RegisteredCommand, BucketKey::Session(user));
+        let (kind, key) = (RateKey::RegisteredCommand, BucketKey::Session(user));
         let before = context.buckets_mut().available(now, kind, key);
         node.line(1, line)?;
         let context = node.context()?;

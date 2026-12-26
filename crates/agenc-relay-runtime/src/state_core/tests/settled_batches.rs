@@ -6,11 +6,9 @@ use std::sync::{Mutex, PoisonError};
 
 use agenc_relay_storage::{CommitOutcome, StorageError};
 
-use super::reload_barrier_fences::provisional;
 use super::support::{account_plan, submit_audit};
 use super::*;
 use crate::bridge::StorageCompletionMessage;
-use crate::runtime_config::ReloadCoreRequest;
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::{
     CommandObservation, CommandRouter, DefaultRouter, RouteOutcome, StagedOrigin, StateCore,
@@ -143,28 +141,6 @@ async fn storage_is_free_after_an_administrative_change() -> TestResult {
         outcome: CommitOutcome::Rejected(StorageError::QueueFull),
     };
     assert_eq!(state.step_completion(refused), None);
-    assert_eq!(heard.take(), ["free"]);
-    Ok(())
-}
-
-/// The storage limits of a reload hold only once it is final.
-#[tokio::test]
-async fn storage_is_free_after_a_reload_when_it_is_final() -> TestResult {
-    let (mut fixture, activation) = provisional()?;
-    let mut parts = fixture.take_run_parts()?;
-    let state = &mut parts.state;
-    let heard = listen(state);
-    let (reply, _answer) = oneshot::channel();
-    let store_outcome = ReloadCoreRequest::CommitOutcome { activation, reply };
-    assert_eq!(state.step_reload_request(store_outcome), None);
-    let stored = parts.storage.recv().await.ok_or("no answer")?;
-    assert_eq!(state.step_completion(stored), None);
-    assert_eq!(heard.take(), [""; 0]);
-
-    let (reply, mut answer) = oneshot::channel();
-    let finalize = ReloadCoreRequest::Finalize { activation, reply };
-    assert_eq!(state.step_reload_request(finalize), None);
-    assert!(answer.try_recv()?.is_ok());
     assert_eq!(heard.take(), ["free"]);
     Ok(())
 }

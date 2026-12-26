@@ -1,19 +1,16 @@
 //! Requests for the encrypted chats beside the lines of the chat.
 #![forbid(unsafe_code)]
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::task::Poll;
 use std::time::Duration;
 
 use agenc_relay_admin::StatsSelector;
 use agenc_relay_types::{MonotonicTick, ServerId};
 
-use super::run_loop_barriers::motd_reload;
 use super::support::{account_plan, run_parts};
 use super::*;
 use crate::connection::{ServiceObject, ServiceRequest};
 use crate::federation::{FederationInbound, LinkEvent, LinkId};
-use crate::runtime_config::{ReloadOutcome, RuntimeConfigHandle};
+use crate::runtime_config::{RuntimeConfigHandle, RuntimeConfigSnapshot};
 use crate::state_core::client_input::ClientInputPort;
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::inbox::{CloseReason, SERVICE_REQUEST_CAPACITY, connection_close_channel};
@@ -21,7 +18,7 @@ use crate::state_core::timers::{TimedId, TimerEntry, TimerKind};
 use crate::state_core::{
     CommandObservation, CommandRouter, RouteOutcome, StateCore, StateCoreContext,
 };
-use crate::test_support::{RunParts, golden_snapshot, report_closed, varied_entropy};
+use crate::test_support::{RunParts, begun, golden_snapshot, report_closed, varied_entropy};
 
 const CONNECTION: ConnectionGeneration = ConnectionGeneration::new(1);
 const OTHER_CONNECTION: ConnectionGeneration = ConnectionGeneration::new(2);
@@ -37,6 +34,7 @@ enum Event {
     /// The batch that was staged last is stored.
     Stored,
     Timer,
+    Reload,
 }
 
 /// A router that notes what the loop gives it.
@@ -47,8 +45,6 @@ struct Diary {
     /// How many pieces of work there are.
     work: usize,
     next_account: u8,
-    /// A reload has to wait until a timer has fired.
-    awaits_timer: Arc<AtomicBool>,
 }
 
 impl Diary {
@@ -99,12 +95,11 @@ impl CommandRouter for Diary {
     }
 
     fn timer_fired(&mut self, context: &mut StateCoreContext, _entry: TimerEntry) {
-        self.awaits_timer.store(false, Ordering::SeqCst);
         self.note(context, Event::Timer);
     }
 
-    fn reload_ready(&self) -> bool {
-        !self.awaits_timer.load(Ordering::SeqCst)
+    fn config_reloaded(&mut self, context: &mut StateCoreContext, _next: &RuntimeConfigSnapshot) {
+        self.note(context, Event::Reload);
     }
 }
 
@@ -116,7 +111,6 @@ struct Prepared {
     lines: usize,
     requests: mpsc::Sender<ServiceRequest>,
     events: mpsc::Receiver<Event>,
-    awaits_timer: Arc<AtomicBool>,
 }
 
 fn open(state: &mut StateCore, generation: ConnectionGeneration) -> TestResult<ClientInputPort> {
@@ -143,13 +137,11 @@ impl Prepared {
         let (requests, receiver) = mpsc::channel(2 * SERVICE_REQUEST_CAPACITY);
         state.requests = Some(receiver);
         let (events, observed) = mpsc::channel(4_096);
-        let awaits_timer = Arc::default();
         state.router = Box::new(Diary {
             events,
             stages,
             work,
             next_account: 0,
-            awaits_timer: Arc::clone(&awaits_timer),
         });
         let ports = [open(state, CONNECTION)?, open(state, OTHER_CONNECTION)?];
         Ok(Self {
@@ -158,7 +150,6 @@ impl Prepared {
             lines: 0,
             requests,
             events: observed,
-            awaits_timer,
         })
     }
 
@@ -204,19 +195,6 @@ impl Prepared {
         let id = TimedId::Sequence(u64::try_from(timers.len())?);
         timers.schedule(due, TimerKind::Batch, id)?;
         Ok(())
-    }
-
-    /// Asks for a reload that cannot take effect before a timer has fired.
-    async fn send_reload(&mut self) -> TestResult<impl Future<Output = ReloadOutcome> + use<>> {
-        self.awaits_timer.store(true, Ordering::SeqCst);
-        let handle = RuntimeConfigHandle::new(golden_snapshot("AgenC", None)?);
-        let (port, _admission) = self.fixture.install_reload_port(handle.clone())?;
-        let new = motd_reload(&handle, "New")?;
-        let mut reload = Box::pin(async move { port.activate_signal(new).await });
-        // The first poll sends it.
-        let sent = std::future::poll_fn(|context| Poll::Ready(reload.as_mut().poll(context)));
-        assert!(sent.await.is_pending());
-        Ok(reload)
     }
 
     /// Lets the state owner run until it has done so much.
@@ -375,16 +353,24 @@ async fn nothing_is_staged_beside_the_batch_of_a_request() -> TestResult {
     Ok(())
 }
 
-/// Nothing new begins between a reload and the moment when it takes effect.
+/// Neither for what is there already nor for a batch that is with storage.
 #[tokio::test]
-async fn requests_and_work_wait_for_a_reload() -> TestResult {
+async fn a_reload_waits_for_nothing() -> TestResult {
     let mut prepared = Prepared::new(1, |_| false)?;
+    stage(prepared.fixture.context_mut()?, 200)?;
+    prepared.send_lines(1)?;
     prepared.send_requests(1)?;
-    prepared.send_timer(Duration::from_millis(50))?;
-    let reload = prepared.send_reload().await?;
-    let expected = [Event::Timer, Event::Request(1), Event::Work];
-    assert_eq!(prepared.run(expected.len()).await?, expected);
-    assert!(matches!(reload.await, ReloadOutcome::Applied(_)));
+    let handle = RuntimeConfigHandle::new(golden_snapshot("AgenC", None)?);
+    let (port, _admission) = prepared.fixture.install_reload_port(handle)?;
+    let next = golden_snapshot("AgenC", Some("Welcome"))?;
+    let reload = begun(async move { port.apply(next).await }).await;
+    let mut parts = prepared.fixture.take_run_parts()?;
+    assert!(parts.state.step_batch().is_none());
+    let events = run(parts, prepared.events, 5).await?;
+    let others = [Event::Stored, Event::Line, Event::Request(1), Event::Work];
+    assert_eq!(events[0], Event::Reload);
+    assert_eq!(events[1..], others);
+    assert_eq!(reload.await, Ok(()));
     Ok(())
 }
 
@@ -394,18 +380,20 @@ async fn an_operator_sees_how_many_lines_and_requests_wait() -> TestResult {
     let mut prepared = Prepared::new(0, |_| false)?;
     prepared.send_lines(5)?;
     prepared.send_requests(6)?;
-    let _reload = prepared.send_reload().await?;
     let admin = prepared.fixture.install_admin_port()?;
+    let question = begun(async move { admin.snapshot().await }).await;
     let parts = prepared.fixture.take_run_parts()?;
     let (exit, shown, _state) = run_parts(parts, |controls| async move {
-        let shown = admin.snapshot().await;
+        let shown = question.await;
         let stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
         stopped.map_err(|_| "stop")?;
-        Ok(shown.map_err(|failure| format!("{failure:?}"))?)
+        let shown = shown.map_err(|failure| format!("{failure:?}"))?;
+        Ok((shown, controls.inbox))
     })
     .await?;
+    let (shown, _inbox) = shown;
     assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
-    assert_eq!(shown.values(StatsSelector::Queues).first(), Some(&11));
+    assert_eq!(shown.figure(StatsSelector::Queues, "waiting_input")?, 11);
     Ok(())
 }
 
@@ -414,7 +402,7 @@ fn everything_that_comes_in_counts_while_it_waits() -> TestResult {
     let mut prepared = Prepared::new(0, |_| false)?;
     let (links, messages) = mpsc::channel(1);
     let state = prepared.fixture.state_mut()?;
-    state.install_federation_inbox(messages)?;
+    state.install_federation_inbox(messages);
     let (inbox, lines) = mpsc::channel(1);
     let (closes, ends) = connection_close_channel();
     let mut waiting = Vec::new();

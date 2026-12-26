@@ -1,4 +1,7 @@
-//! Capability-aware client rendering with allocation gated by an exact output reservation.
+//! The lines that the relay sends to its clients.
+//!
+//! A line is checked while it is put together. Then it is measured, and written into memory that has
+//! been reserved for it.
 
 use std::error::Error;
 use std::fmt;
@@ -7,81 +10,69 @@ use agenc_relay_types::{
     AccountId, AccountLabel, CLIENT_COMMANDS, ChannelName, NetworkId, Nickname, PublicCloak,
     PublicErrorCode, SERVER_COMMANDS, SERVER_NUMERICS,
 };
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
-use crate::MAX_NICKNAME_BYTES;
 use crate::capability::is_mechanism_list;
 use crate::registration_command::validate_nickname;
+use crate::tags::{ClientOnlyBudget, encoded_tag_len, is_tag_key, write_tag};
 use crate::{
-    CapabilityState, MAX_CLIENT_ONLY_TAGS, MAX_CLIENT_ONLY_TOTAL_BYTES,
-    MAX_CLIENT_ONLY_VALUE_BYTES, MAX_CLIENT_TAG_DATA_BYTES, MAX_COMBINED_TAG_SECTION_BYTES,
-    MAX_COMMAND_BYTES, MAX_CORRELATION_TAG_BYTES, MAX_PARAMETERS, MAX_PHYSICAL_LINE_BYTES,
-    MAX_SERVER_TAG_DATA_BYTES, relays_client_only_tags,
+    CapabilityState, MAX_CLIENT_TAG_DATA_BYTES, MAX_COMMAND_BYTES, MAX_CORRELATION_TAG_BYTES,
+    MAX_NICKNAME_BYTES, MAX_PARAMETERS, MAX_PHYSICAL_LINE_BYTES, MAX_SERVER_TAG_DATA_BYTES,
+    relays_client_only_tags,
 };
 
-const LABEL_TAG: &str = "label";
-const BATCH_TAG: &str = "batch";
+pub(crate) const LABEL_TAG: &str = "label";
+pub(crate) const BATCH_TAG: &str = "batch";
 const STANDARD_REPLIES_CAPABILITY: &str = "standard-replies";
 const MESSAGE_TAGS_CAPABILITY: &str = "message-tags";
 const MAX_STANDARD_REPLY_DESCRIPTION_BYTES: usize = 256;
 
-/// Authority that reserves the exact bytes requested by the renderer.
-///
-/// Production implementations adapt the runtime memory-budget port and return
-/// its private, non-cloneable memory permit. Test implementations may return a
-/// deterministic stand-in, but callers cannot pass a self-declared byte count
-/// directly to [`MeasuredMessage::encode`].
+/// Gives the memory for finished lines.
 pub trait OutputBudget {
-    /// Reservation token kept alive by the encoded frame.
+    /// Stands for the reserved memory. The finished line keeps it.
     type Permit;
 
-    /// Reserves exactly `bytes` logical frame bytes before any frame buffer is
-    /// allocated.
+    /// Reserves the memory for a line of `bytes` bytes, before the line is written.
     fn try_reserve_exact(&mut self, bytes: usize) -> Result<Self::Permit, RenderError>;
 }
 
-/// Closed renderer failures.
+/// Why the relay cannot send a line.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RenderError {
-    /// A server prefix, command, parameter, or tag shape was invalid.
+    /// The prefix, a parameter, a tag or a text has a form that no line can have.
     InvalidSyntax,
-    /// A command, numeric, or standard-reply code was outside its registry.
+    /// The protocol has no such command, or no such numeric.
     UnknownRegistryValue,
-    /// Rendering requires a capability that was not negotiated.
+    /// The client has not enabled the capability that the line needs.
     CapabilityRequired,
-    /// A closed reply code is reserved for a different authority or context.
+    /// The numeric or the code of a standard reply does not go with these parameters.
     InapplicableReply,
-    /// A line or one side of its tag section exceeded its exact budget.
+    /// The line, or one kind of its tags, is too long.
     LineBudget,
-    /// The output budget rejected the exact measured reservation.
+    /// The memory for the line is not reserved.
     ReservationFailed,
-    /// A checked size calculation overflowed.
-    Overflow,
-    /// A bounded output allocation failed after the permit was supplied.
+    /// The system has no memory for the line.
     AllocationFailed,
-    /// More than 512 semantic replies were supplied.
+    /// One part of an answer has more than 512 messages.
     TooManyReplies,
-    /// A batch was opened twice or built outside of an answer.
+    /// Only an [`crate::Answer`] makes `BATCH` lines.
     InvalidBatch,
-    /// A label or batch name was empty or exceeded 64 bytes.
+    /// A label or the name of a batch is empty or has more than 64 bytes.
     InvalidCorrelation,
 }
 
 impl fmt::Display for RenderError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::InvalidSyntax => "client reply syntax is invalid",
-            Self::UnknownRegistryValue => "client reply registry value is unknown",
-            Self::CapabilityRequired => "required client rendering capability is not enabled",
-            Self::InapplicableReply => "standard reply code is not applicable here",
-            Self::LineBudget => "client reply exceeds an exact line or tag budget",
-            Self::ReservationFailed => "exact output reservation failed",
-            Self::Overflow => "client reply size calculation overflowed",
-            Self::AllocationFailed => "client reply output allocation failed",
-            Self::TooManyReplies => "logical response has more than 512 semantic replies",
-            Self::InvalidBatch => "response batch is open already or has no answer",
-            Self::InvalidCorrelation => "label or batch name is invalid",
+            Self::InvalidSyntax => "a part of the line has a wrong form",
+            Self::UnknownRegistryValue => "the protocol has no such command or numeric",
+            Self::CapabilityRequired => "the client has not enabled the capability",
+            Self::InapplicableReply => "the reply does not go with these parameters",
+            Self::LineBudget => "the line or its tags are too long",
+            Self::ReservationFailed => "no memory is reserved for the line",
+            Self::AllocationFailed => "there is no memory for the line",
+            Self::TooManyReplies => "one part of an answer has more than 512 messages",
+            Self::InvalidBatch => "only an answer makes BATCH lines",
+            Self::InvalidCorrelation => "the label or the name of the batch is wrong",
         };
         formatter.write_str(message)
     }
@@ -96,59 +87,17 @@ struct RenderTag {
 }
 
 impl RenderTag {
+    fn encoded_len(&self) -> usize {
+        encoded_tag_len(&self.key, self.value.as_deref())
+    }
+
     /// The memory that its texts take.
     fn memory_bytes(&self) -> usize {
         self.key.capacity() + self.value.as_ref().map_or(0, String::capacity)
     }
 }
 
-struct ExactOutput {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-
-impl ExactOutput {
-    fn new(limit: usize) -> Result<Self, RenderError> {
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(limit)
-            .map_err(|_| RenderError::AllocationFailed)?;
-        Ok(Self { bytes, limit })
-    }
-
-    fn push(&mut self, byte: u8) -> Result<(), RenderError> {
-        self.ensure_additional(1)?;
-        self.bytes.push(byte);
-        Ok(())
-    }
-
-    fn extend(&mut self, value: &[u8]) -> Result<(), RenderError> {
-        self.ensure_additional(value.len())?;
-        self.bytes.extend_from_slice(value);
-        Ok(())
-    }
-
-    fn ensure_additional(&self, additional: usize) -> Result<(), RenderError> {
-        let next = self
-            .bytes
-            .len()
-            .checked_add(additional)
-            .ok_or(RenderError::Overflow)?;
-        if next > self.limit {
-            return Err(RenderError::LineBudget);
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> Result<Vec<u8>, RenderError> {
-        if self.bytes.len() != self.limit {
-            return Err(RenderError::LineBudget);
-        }
-        Ok(self.bytes)
-    }
-}
-
-/// One validated server-to-client message plan.
+/// One line for a client.
 #[derive(Eq, Hash, PartialEq)]
 pub struct WireMessage {
     prefix: String,
@@ -173,9 +122,7 @@ impl fmt::Debug for WireMessage {
 }
 
 impl WireMessage {
-    /// Creates a registry-bounded server message plan.
-    ///
-    /// Numeric frames are owned by [`numeric_reply`], and `BATCH` frames by
+    /// Puts a line together. Numerics come from [`numeric_reply`], and `BATCH` lines from
     /// [`crate::Answer`].
     pub fn new(
         prefix: &str,
@@ -186,89 +133,59 @@ impl WireMessage {
         if command == "BATCH" {
             return Err(RenderError::InvalidBatch);
         }
-        validate_command(command)?;
-        if command.len() == 3 && command.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(RenderError::InapplicableReply);
+        if !SERVER_COMMANDS.contains(&command) {
+            return Err(RenderError::UnknownRegistryValue);
         }
-        Self::new_registered(prefix, command, middle, trailing)
+        Self::with_any_command(prefix, command, middle, trailing)
     }
 
-    pub(crate) fn new_registered(
+    /// Puts a line together whose `command` the caller has looked at.
+    pub(crate) fn with_any_command(
         prefix: &str,
         command: &str,
         middle: &[&str],
         trailing: Option<&str>,
     ) -> Result<Self, RenderError> {
-        validate_command(command)?;
-        validate_parameter_count(middle, trailing)?;
         if command_bytes(prefix, command, middle, trailing) > MAX_COMMAND_BYTES {
             return Err(RenderError::LineBudget);
         }
-        validate_prefix(prefix)?;
-        validate_parameters(middle, trailing)?;
-        let prefix = copy_string(prefix)?;
-        let command = copy_string(command)?;
-        let middle = copy_strings(middle)?;
-        let trailing = trailing.map(copy_string).transpose()?;
+        check_prefix(prefix)?;
+        check_parameters(middle, trailing)?;
         Ok(Self {
-            prefix,
-            command,
-            middle,
-            trailing,
+            prefix: prefix.to_owned(),
+            command: command.to_owned(),
+            middle: middle.iter().copied().map(str::to_owned).collect(),
+            trailing: trailing.map(str::to_owned),
             server_tags: Vec::new(),
             client_tags: Vec::new(),
         })
     }
 
-    fn from_owned(
-        prefix: &str,
-        command: &str,
-        middle: Vec<String>,
-        trailing: Option<String>,
-    ) -> Result<Self, RenderError> {
-        validate_parameters(&middle, trailing.as_deref())?;
-        if command_bytes(prefix, command, &middle, trailing.as_deref()) > MAX_COMMAND_BYTES {
-            return Err(RenderError::LineBudget);
-        }
-        validate_prefix(prefix)?;
-        validate_command(command)?;
-        Ok(Self {
-            prefix: copy_string(prefix)?,
-            command: copy_string(command)?,
-            middle,
-            trailing,
-            server_tags: Vec::new(),
-            client_tags: Vec::new(),
-        })
-    }
-
-    /// Returns who the message is from.
+    /// Who the message is from.
     #[must_use]
     pub fn prefix(&self) -> &str {
         &self.prefix
     }
 
-    /// Borrows the command or numeric.
+    /// The command or numeric.
     #[must_use]
     pub fn command(&self) -> &str {
         &self.command
     }
 
-    /// Borrows the middle parameters in order.
+    /// The parameters before the trailing one.
     #[must_use]
     pub fn middle(&self) -> &[String] {
         &self.middle
     }
 
-    /// Borrows the trailing parameter.
+    /// The last parameter, if a colon stands before it.
     #[must_use]
     pub fn trailing(&self) -> Option<&str> {
         self.trailing.as_deref()
     }
 
-    /// Adds one ordinary server-originated tag.
-    ///
-    /// The correlation tags `label` and `batch` are owned by [`crate::Answer`].
+    /// Adds a tag of the relay. The tags `label` and `batch` come from [`crate::Answer`].
     pub fn add_server_tag(&mut self, key: &str, value: Option<&str>) -> Result<(), RenderError> {
         if key.starts_with('+') || matches!(key, LABEL_TAG | BATCH_TAG) {
             return Err(RenderError::InvalidSyntax);
@@ -276,7 +193,7 @@ impl WireMessage {
         insert_tag(&mut self.server_tags, key, value, MAX_SERVER_TAG_DATA_BYTES)
     }
 
-    /// Adds one validated client-only tag after all server-originated tags.
+    /// Adds a tag of the client that has sent the message. These come behind those of the relay.
     pub fn add_client_only_tag(
         &mut self,
         capabilities: &CapabilityState,
@@ -289,7 +206,12 @@ impl WireMessage {
         if !key.starts_with('+') || !relays_client_only_tags(&self.command) {
             return Err(RenderError::InvalidSyntax);
         }
-        validate_client_tag_budget(&self.client_tags, key, value)?;
+        let mut budget = ClientOnlyBudget::default();
+        let tags = self.client_tags.iter();
+        tags.map(|tag| (tag.key.as_str(), tag.value.as_deref()))
+            .chain([(key, value)])
+            .try_for_each(|(key, value)| budget.admit(key, value.map_or(0, str::len)))
+            .map_err(|_| RenderError::LineBudget)?;
         insert_tag(&mut self.client_tags, key, value, MAX_CLIENT_TAG_DATA_BYTES)
     }
 
@@ -298,7 +220,7 @@ impl WireMessage {
         key: &'static str,
         value: &str,
     ) -> Result<(), RenderError> {
-        if value.is_empty() {
+        if value.is_empty() || value.len() > MAX_CORRELATION_TAG_BYTES {
             return Err(RenderError::InvalidCorrelation);
         }
         insert_tag(
@@ -314,34 +236,26 @@ impl WireMessage {
     pub fn memory_bytes(&self) -> usize {
         let texts = [&self.prefix, &self.command].into_iter();
         let texts = texts.chain(&self.middle).chain(&self.trailing);
-        let tags = self.server_tags.iter().chain(&self.client_tags);
         size_of::<Self>()
             + self.middle.capacity() * size_of::<String>()
             + (self.server_tags.capacity() + self.client_tags.capacity()) * size_of::<RenderTag>()
             + texts.map(String::capacity).sum::<usize>()
-            + tags.map(RenderTag::memory_bytes).sum::<usize>()
+            + self.tags().map(RenderTag::memory_bytes).sum::<usize>()
     }
 
-    /// Performs heap-free checked measurement of the complete CRLF frame.
+    /// All tags in the order of the line.
+    fn tags(&self) -> impl Iterator<Item = &RenderTag> {
+        self.server_tags.iter().chain(&self.client_tags)
+    }
+
+    /// Measures the line with its tags and its line end.
     pub fn measure(&self) -> Result<MeasuredMessage<'_>, RenderError> {
-        let server_bytes = tag_data_bytes(&self.server_tags)?;
-        let client_bytes = tag_data_bytes(&self.client_tags)?;
-        if server_bytes > MAX_SERVER_TAG_DATA_BYTES || client_bytes > MAX_CLIENT_TAG_DATA_BYTES {
-            return Err(RenderError::LineBudget);
-        }
+        // One character stands before every tag, and a space behind the last one.
+        let tags: usize = self.tags().map(|tag| 1 + tag.encoded_len()).sum();
+        let tags = tags + usize::from(tags > 0);
         let trailing = self.trailing.as_deref();
-        let command_bytes = command_bytes(&self.prefix, &self.command, &self.middle, trailing);
-        if command_bytes > MAX_COMMAND_BYTES {
-            return Err(RenderError::LineBudget);
-        }
-        let tag_section = combined_tag_section(server_bytes, client_bytes)?;
-        if tag_section > MAX_COMBINED_TAG_SECTION_BYTES {
-            return Err(RenderError::LineBudget);
-        }
-        let bytes = tag_section
-            .checked_add(command_bytes)
-            .and_then(|value| value.checked_add(2))
-            .ok_or(RenderError::Overflow)?;
+        let command = command_bytes(&self.prefix, &self.command, &self.middle, trailing);
+        let bytes = tags + command + 2;
         if bytes > MAX_PHYSICAL_LINE_BYTES {
             return Err(RenderError::LineBudget);
         }
@@ -351,79 +265,80 @@ impl WireMessage {
         })
     }
 
-    fn encode_into(&self, output: &mut ExactOutput) -> Result<(), RenderError> {
-        if !self.server_tags.is_empty() || !self.client_tags.is_empty() {
-            output.push(b'@')?;
-            encode_tag_list(&self.server_tags, output, false)?;
-            encode_tag_list(&self.client_tags, output, !self.server_tags.is_empty())?;
-            output.push(b' ')?;
+    fn write_to(&self, line: &mut String) {
+        for (position, tag) in self.tags().enumerate() {
+            line.push(if position == 0 { '@' } else { ';' });
+            write_tag(&tag.key, tag.value.as_deref(), line);
         }
-        output.push(b':')?;
-        output.extend(self.prefix.as_bytes())?;
-        output.push(b' ')?;
-        output.extend(self.command.as_bytes())?;
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        for part in [":", &self.prefix, " ", &self.command] {
+            line.push_str(part);
+        }
         for parameter in &self.middle {
-            output.push(b' ')?;
-            output.extend(parameter.as_bytes())?;
+            line.push(' ');
+            line.push_str(parameter);
         }
         if let Some(trailing) = &self.trailing {
-            output.extend(b" :")?;
-            output.extend(trailing.as_bytes())?;
+            line.push_str(" :");
+            line.push_str(trailing);
         }
-        output.extend(b"\r\n")
+        line.push_str("\r\n");
     }
 }
 
-/// A checked, heap-free measurement tied to one immutable message plan.
+/// A line whose length is known.
 pub struct MeasuredMessage<'a> {
     message: &'a WireMessage,
     bytes: usize,
 }
 
 impl MeasuredMessage<'_> {
-    /// Returns the exact encoded byte count including CRLF.
+    /// The bytes of the line with its tags and its line end.
     #[must_use]
     pub const fn bytes(&self) -> usize {
         self.bytes
     }
 
-    /// Reserves the exact measured bytes, then allocates and encodes.
+    /// Reserves the memory of the line and writes the line.
     pub fn encode<B: OutputBudget>(
         self,
         budget: &mut B,
     ) -> Result<RenderedMessage<B::Permit>, RenderError> {
         let permit = budget.try_reserve_exact(self.bytes)?;
-        let mut output = ExactOutput::new(self.bytes)?;
-        self.message.encode_into(&mut output)?;
-        let bytes = output.finish()?;
+        let mut line = String::new();
+        line.try_reserve_exact(self.bytes)
+            .map_err(|_| RenderError::AllocationFailed)?;
+        self.message.write_to(&mut line);
+        debug_assert_eq!(line.len(), self.bytes);
+        let bytes = line.into_bytes();
         Ok(RenderedMessage { bytes, permit })
     }
 }
 
-/// An encoded frame that owns the memory permit for its full lifetime.
-///
-/// Field order is intentional: Rust drops the byte allocation before it drops
-/// the permit that accounts for that allocation.
+/// A finished line, which keeps the reservation of its memory. The order of the fields is the order
+/// in which Rust drops them, so the memory is free before its reservation is.
 pub struct RenderedMessage<P> {
     bytes: Vec<u8>,
     permit: P,
 }
 
 impl<P> RenderedMessage<P> {
-    /// Borrows exact wire bytes including CRLF.
+    /// The bytes to send.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes
     }
 
-    /// Borrows the opaque permit for accounting assertions and queue adapters.
+    /// The reservation of the memory.
     #[must_use]
     pub const fn permit(&self) -> &P {
         &self.permit
     }
 }
 
-/// Standard reply command selector.
+/// The command of a standard reply.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReplyKind {
     /// FAIL.
@@ -441,12 +356,8 @@ impl ReplyKind {
     }
 }
 
-/// Static, validated human text that is safe to expose in a standard reply.
-///
-/// Requiring a static value prevents request-owned text and internal error
-/// strings from being passed through this API accidentally. The constructor is
-/// still the trust boundary: descriptions must describe a fixed public result,
-/// not a leaked secret promoted to static storage.
+/// The text of a standard reply. It is a fixed text of the program, so nothing that somebody has
+/// sent and nothing secret can come into it by mistake.
 ///
 /// ```compile_fail
 /// use agenc_relay_client_wire::SafeReplyDescription;
@@ -458,7 +369,7 @@ impl ReplyKind {
 pub struct SafeReplyDescription(&'static str);
 
 impl SafeReplyDescription {
-    /// Validates one nonempty, bounded, control-free static description.
+    /// Takes a text of 1 to 256 bytes without control characters.
     pub fn new(description: &'static str) -> Result<Self, RenderError> {
         if description.is_empty()
             || description.len() > MAX_STANDARD_REPLY_DESCRIPTION_BYTES
@@ -469,26 +380,38 @@ impl SafeReplyDescription {
         Ok(Self(description))
     }
 
-    /// Borrows the fixed public text.
+    /// The text.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         self.0
     }
 }
 
-/// One provenance-carrying public standard-reply context value.
+/// A parameter of a standard reply between its code and its text.
 #[derive(Clone, Copy)]
 pub enum SafeReplyContext<'a> {
-    /// A validated public channel name.
+    /// The name of a channel.
     Channel(&'a ChannelName),
-    /// A validated public nickname.
+    /// A nickname.
     Nickname(&'a Nickname),
-    /// A public account authority identifier.
+    /// The ID of an account.
     AccountId(AccountId),
     /// The public label of an account, `*` for an account without one.
     AccountLabel(Option<&'a AccountLabel>),
     /// A fixed word that the reply table lists for its place.
     Word(&'static str),
+}
+
+impl SafeReplyContext<'_> {
+    fn text(&self) -> String {
+        match self {
+            Self::Channel(channel) => channel.presentation().to_owned(),
+            Self::Nickname(nickname) => nickname.presentation().to_owned(),
+            Self::AccountId(account_id) => account_id.to_text(),
+            Self::AccountLabel(label) => label.map_or("*", AccountLabel::as_str).to_owned(),
+            Self::Word(word) => (*word).to_owned(),
+        }
+    }
 }
 
 impl fmt::Debug for SafeReplyContext<'_> {
@@ -504,9 +427,8 @@ impl fmt::Debug for SafeReplyContext<'_> {
     }
 }
 
-/// Builds one public-listener standard reply with an applicable shape.
-///
-/// A code without an explicit mapping to the command and context is refused.
+/// Builds a standard reply. Only the codes and parameters that the protocol lists for the command are
+/// possible.
 pub fn standard_reply(
     capabilities: &CapabilityState,
     prefix: &str,
@@ -526,24 +448,24 @@ pub fn standard_reply(
     )
 }
 
-/// The original connection's standard-replies decision, small enough to retain with a request.
+/// Whether a client gets standard replies. A request keeps it from the moment it comes in.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StandardReplies(bool);
 
 impl StandardReplies {
-    /// Capture exactly the negotiated capability at admission.
+    /// What a client with these capabilities gets.
     #[must_use]
     pub fn negotiated(capabilities: &CapabilityState) -> Self {
         Self(capabilities.enabled(STANDARD_REPLIES_CAPABILITY))
     }
 
-    /// Whether this request uses standard replies.
+    /// Whether the client gets standard replies.
     #[must_use]
     pub const fn enabled(self) -> bool {
         self.0
     }
 
-    /// Render under the captured decision and the ordinary closed command/code/context registry.
+    /// Builds a standard reply, as [`standard_reply`] does.
     pub fn render(
         self,
         prefix: &str,
@@ -553,14 +475,8 @@ impl StandardReplies {
         context: &[SafeReplyContext<'_>],
         description: SafeReplyDescription,
     ) -> Result<WireMessage, RenderError> {
-        if operation != "*"
-            && !CLIENT_COMMANDS.contains(&operation)
-            && !SERVER_COMMANDS.contains(&operation)
-        {
-            return Err(RenderError::UnknownRegistryValue);
-        }
         if operation != "*" && !CLIENT_COMMANDS.contains(&operation) {
-            return Err(RenderError::InapplicableReply);
+            return Err(RenderError::UnknownRegistryValue);
         }
         if !self.enabled() {
             return Err(RenderError::CapabilityRequired);
@@ -568,7 +484,11 @@ impl StandardReplies {
         if !standard_reply_is_applicable(kind, operation, code, context) {
             return Err(RenderError::InapplicableReply);
         }
-        standard_reply_unrestricted(prefix, kind, operation, code, context, description)
+        let context: Vec<String> = context.iter().map(SafeReplyContext::text).collect();
+        let mut middle = vec![operation, code.as_str()];
+        middle.extend(context.iter().map(String::as_str));
+        let description = Some(description.as_str());
+        WireMessage::with_any_command(prefix, kind.command(), &middle, description)
     }
 }
 
@@ -598,7 +518,7 @@ fn failed_standard_reply_is_applicable(
     context: &[SafeReplyContext<'_>],
 ) -> bool {
     // No error may answer a NOTICE.
-    if operation == "NOTICE" || !CLIENT_COMMANDS.contains(&operation) {
+    if matches!(operation, "*" | "NOTICE") {
         return false;
     }
     matches!(
@@ -675,84 +595,23 @@ fn note_standard_reply_is_applicable(
     )
 }
 
-fn standard_reply_unrestricted(
-    prefix: &str,
-    kind: ReplyKind,
-    operation: &str,
-    code: PublicErrorCode,
-    context: &[SafeReplyContext<'_>],
-    description: SafeReplyDescription,
-) -> Result<WireMessage, RenderError> {
-    let parameter_count = context.len().checked_add(2).ok_or(RenderError::Overflow)?;
-    if parameter_count >= MAX_PARAMETERS {
-        return Err(RenderError::InvalidSyntax);
-    }
-    let mut middle = Vec::new();
-    middle
-        .try_reserve_exact(parameter_count)
-        .map_err(|_| RenderError::AllocationFailed)?;
-    middle.push(copy_string(operation)?);
-    middle.push(copy_string(code.as_str())?);
-    for value in context {
-        middle.push(reply_context_text(*value)?);
-    }
-    WireMessage::from_owned(
-        prefix,
-        kind.command(),
-        middle,
-        Some(copy_string(description.as_str())?),
-    )
-}
-
-fn reply_context_text(context: SafeReplyContext<'_>) -> Result<String, RenderError> {
-    match context {
-        SafeReplyContext::Channel(channel) => copy_string(channel.presentation()),
-        SafeReplyContext::Nickname(nickname) => copy_string(nickname.presentation()),
-        SafeReplyContext::AccountId(account_id) => Ok(account_id.to_text()),
-        SafeReplyContext::AccountLabel(label) => {
-            copy_string(label.map_or("*", AccountLabel::as_str))
-        }
-        SafeReplyContext::Word(word) => copy_string(word),
-    }
-}
-
-fn encode_public_identifier(bytes: &[u8]) -> Result<String, RenderError> {
-    let mut encoded = [0_u8; 43];
-    let written = URL_SAFE_NO_PAD
-        .encode_slice(bytes, &mut encoded)
-        .map_err(|_| RenderError::Overflow)?;
-    let encoded = encoded.get(..written).ok_or(RenderError::Overflow)?;
-    copy_string(std::str::from_utf8(encoded).map_err(|_| RenderError::InvalidSyntax)?)
-}
-
 const CLOAK_USER_COMPONENT_BYTES: usize = 10;
 const CLOAK_HOST_COMPONENT_BYTES: usize = 16;
 pub(crate) const CLOAK_USER_FRAME: &str = "u-";
 pub(crate) const CLOAK_HOST_FRAME: &str = "h-";
 pub(crate) const CLOAK_HOST_SUFFIX: &str = ".invalid";
 
-/// Bytes of a public cloak's visible user field: `u-` and the ten base32
-/// characters of its user component.
+/// Bytes of the user that clients see: `u-` and ten characters.
 pub const VISIBLE_CLOAK_USER_BYTES: usize = CLOAK_USER_FRAME.len() + CLOAK_USER_COMPONENT_BYTES;
-/// Bytes of a public cloak's visible host field: `h-`, the sixteen base32
-/// characters of its host component, and `.invalid`.
+/// Bytes of the host that clients see: `h-`, sixteen characters and `.invalid`.
 pub const VISIBLE_CLOAK_HOST_BYTES: usize =
     CLOAK_HOST_FRAME.len() + CLOAK_HOST_COMPONENT_BYTES + CLOAK_HOST_SUFFIX.len();
-/// Bytes of the longest visible user mask: a 32-byte nickname, `!`, the
-/// visible user field, `@`, and the visible host field.
+/// Bytes of the longest `<nickname>!<user>@<host>`.
 pub const MAX_USER_MASK_BYTES: usize =
     MAX_NICKNAME_BYTES + 1 + VISIBLE_CLOAK_USER_BYTES + 1 + VISIBLE_CLOAK_HOST_BYTES;
 
-/// One public cloak in its visible spelling.
-///
-/// A [`PublicCloak`] holds only its two random lowercase base32 components,
-/// and stored and federated cloaks keep that form. Every client-visible
-/// rendering frames them: the user field is `u-<10 base32>`, the host field
-/// is `h-<16 base32>.invalid`, and a user mask is
-/// `<nickname>!<user field>@<host field>`. Renderers take the mask of every
-/// user source prefix and `userhost-in-names` token, and the separate fields
-/// of the `WHO`, `WHOIS`, `WHOWAS` and `USERHOST` replies, from here, so
-/// every surface spells one user the same way.
+/// The user and the host of a person as clients see them. A [`PublicCloak`] has only the random
+/// characters of both, and all lines take the rest from here.
 #[derive(Clone, Eq, PartialEq)]
 pub struct VisibleCloak {
     user: String,
@@ -760,7 +619,7 @@ pub struct VisibleCloak {
 }
 
 impl VisibleCloak {
-    /// Frames both components of one public cloak.
+    /// Adds what stands around the random characters.
     pub fn new(cloak: &PublicCloak) -> Result<Self, RenderError> {
         let user: &[u8; CLOAK_USER_COMPONENT_BYTES] = cloak.user_component();
         let host: &[u8; CLOAK_HOST_COMPONENT_BYTES] = cloak.host_component();
@@ -770,61 +629,36 @@ impl VisibleCloak {
         })
     }
 
-    /// Borrows the visible user field, `u-<10 base32>`.
+    /// The user, `u-` and ten characters.
     #[must_use]
     pub fn user(&self) -> &str {
         &self.user
     }
 
-    /// Borrows the visible host field, `h-<16 base32>.invalid`.
+    /// The host, `h-`, sixteen characters and `.invalid`.
     #[must_use]
     pub fn host(&self) -> &str {
         &self.host
     }
 
-    /// Renders the user mask `<nickname>!<user field>@<host field>`.
-    ///
-    /// The nickname must match the nickname grammar, so a mask is
-    /// never longer than [`MAX_USER_MASK_BYTES`].
+    /// The mask `<nickname>!<user>@<host>`, which has at most [`MAX_USER_MASK_BYTES`].
     pub fn mask(&self, nickname: &str) -> Result<String, RenderError> {
         validate_nickname(nickname).map_err(|_| RenderError::InvalidSyntax)?;
-        let mut mask = String::new();
-        mask.try_reserve_exact(nickname.len() + 2 + self.user.len() + self.host.len())
-            .map_err(|_| RenderError::AllocationFailed)?;
-        mask.push_str(nickname);
-        mask.push('!');
-        mask.push_str(&self.user);
-        mask.push('@');
-        mask.push_str(&self.host);
-        Ok(mask)
+        Ok(format!("{nickname}!{}@{}", self.user, self.host))
     }
 }
 
-/// Renders the visible user mask of one session,
-/// `<nickname>!u-<10 base32>@h-<16 base32>.invalid`.
-///
-/// This is the source prefix of every line a user originates, on every node
-/// and in every history replay.
+/// The mask of a person, with which every line begins that comes from them.
 pub fn user_mask(nickname: &str, cloak: &PublicCloak) -> Result<String, RenderError> {
     VisibleCloak::new(cloak)?.mask(nickname)
 }
 
 fn framed_cloak_field(frame: &str, component: &[u8], suffix: &str) -> Result<String, RenderError> {
     let component = std::str::from_utf8(component).map_err(|_| RenderError::InvalidSyntax)?;
-    let mut field = String::new();
-    field
-        .try_reserve_exact(frame.len() + component.len() + suffix.len())
-        .map_err(|_| RenderError::AllocationFailed)?;
-    field.push_str(frame);
-    field.push_str(component);
-    field.push_str(suffix);
-    Ok(field)
+    Ok(format!("{frame}{component}{suffix}"))
 }
 
-/// Builds one three-digit numeric.
-///
-/// Registry membership alone is insufficient: a numeric whose parameter shape
-/// is not listed here is refused.
+/// Builds a numeric. Only the parameters that the protocol lists for the numeric are possible.
 pub fn numeric_reply(
     prefix: &str,
     code: u16,
@@ -838,23 +672,9 @@ pub fn numeric_reply(
     if !numeric_shape_is_applicable(code, middle, trailing) {
         return Err(RenderError::InapplicableReply);
     }
-    let command_bytes = [
-        b'0' + u8::try_from(code / 100).map_err(|_| RenderError::Overflow)?,
-        b'0' + u8::try_from((code / 10) % 10).map_err(|_| RenderError::Overflow)?,
-        b'0' + u8::try_from(code % 10).map_err(|_| RenderError::Overflow)?,
-    ];
-    let command = std::str::from_utf8(&command_bytes).map_err(|_| RenderError::InvalidSyntax)?;
-    let parameter_count = middle.len().checked_add(1).ok_or(RenderError::Overflow)?;
-    if parameter_count > MAX_PARAMETERS.saturating_sub(usize::from(trailing.is_some())) {
-        return Err(RenderError::InvalidSyntax);
-    }
-    let mut parameters = Vec::new();
-    parameters
-        .try_reserve_exact(parameter_count)
-        .map_err(|_| RenderError::AllocationFailed)?;
-    parameters.push(target);
+    let mut parameters = vec![target];
     parameters.extend_from_slice(middle);
-    WireMessage::new_registered(prefix, command, &parameters, trailing)
+    WireMessage::with_any_command(prefix, &format!("{code:03}"), &parameters, trailing)
 }
 
 fn numeric_shape_is_applicable(code: u16, middle: &[&str], trailing: Option<&str>) -> bool {
@@ -952,25 +772,15 @@ fn is_isupport_token(value: &str) -> bool {
         })
 }
 
-/// Builds the mandatory 005 token set in stable, budgeted groups.
+/// Builds the `005` lines with the limits of the relay and the names of its network.
 pub fn isupport_messages(
     prefix: &str,
     target: &str,
     display_name: &str,
     network_id: &NetworkId,
 ) -> Result<Vec<WireMessage>, RenderError> {
-    let maximum_display_name = MAX_COMMAND_BYTES
-        .checked_sub("NETWORK=".len())
-        .ok_or(RenderError::Overflow)?;
-    if display_name.is_empty()
-        || display_name.len() > maximum_display_name
-        || !display_name.bytes().all(|byte| byte.is_ascii_graphic())
-    {
-        return Err(RenderError::InvalidSyntax);
-    }
-    let network_id = encode_public_identifier(network_id.as_bytes())?;
-    let network = prefixed_value("NETWORK=", display_name)?;
-    let agencnet = prefixed_value("AGENCNET=", &network_id)?;
+    let network = format!("NETWORK={display_name}");
+    let agencnet = format!("AGENCNET={}", network_id.to_base64url());
     let groups: [&[&str]; 3] = [
         &[
             "AWAYLEN=256",
@@ -997,63 +807,27 @@ pub fn isupport_messages(
         ],
         &[network.as_str(), agencnet.as_str()],
     ];
-    let mut messages = Vec::new();
-    messages
-        .try_reserve_exact(groups.len())
-        .map_err(|_| RenderError::AllocationFailed)?;
-    for group in groups {
-        messages.push(numeric_reply(
-            prefix,
-            5,
-            target,
-            group,
-            Some("are supported by this server"),
-        )?);
-    }
-    Ok(messages)
+    let text = Some("are supported by this server");
+    let lines = groups.map(|tokens| numeric_reply(prefix, 5, target, tokens, text));
+    lines.into_iter().collect()
 }
 
-fn validate_prefix(prefix: &str) -> Result<(), RenderError> {
-    if prefix.is_empty()
-        || prefix
-            .bytes()
-            .any(|byte| !byte.is_ascii_graphic() || byte == b':')
-    {
+fn check_prefix(prefix: &str) -> Result<(), RenderError> {
+    let is_part = |byte: u8| byte.is_ascii_graphic() && byte != b':';
+    if prefix.is_empty() || !prefix.bytes().all(is_part) {
         return Err(RenderError::InvalidSyntax);
     }
     Ok(())
 }
 
-fn validate_command(command: &str) -> Result<(), RenderError> {
-    let numeric = command.len() == 3
-        && command.bytes().all(|byte| byte.is_ascii_digit())
-        && command
-            .parse::<u16>()
-            .is_ok_and(|value| SERVER_NUMERICS.contains(&value));
-    if numeric || SERVER_COMMANDS.contains(&command) {
-        return Ok(());
-    }
-    Err(RenderError::UnknownRegistryValue)
-}
-
-fn validate_parameter_count<T>(middle: &[T], trailing: Option<&str>) -> Result<(), RenderError> {
-    if middle.len() + usize::from(trailing.is_some()) > MAX_PARAMETERS {
-        return Err(RenderError::InvalidSyntax);
-    }
-    Ok(())
-}
-
-fn validate_parameters<T: AsRef<str>>(
-    middle: &[T],
-    trailing: Option<&str>,
-) -> Result<(), RenderError> {
-    validate_parameter_count(middle, trailing)?;
+fn check_parameters(middle: &[&str], trailing: Option<&str>) -> Result<(), RenderError> {
     let ends_line = |byte: u8| matches!(byte, 0 | b'\r' | b'\n');
-    let is_middle = |value: &str| {
+    let is_middle = |value: &&str| {
         let ends_parameter = |byte: u8| ends_line(byte) || byte == b' ';
         !value.is_empty() && !value.starts_with(':') && !value.bytes().any(ends_parameter)
     };
-    if middle.iter().all(|value| is_middle(value.as_ref()))
+    if middle.len() + usize::from(trailing.is_some()) <= MAX_PARAMETERS
+        && middle.iter().all(is_middle)
         && !trailing.is_some_and(|value| value.bytes().any(ends_line))
     {
         Ok(())
@@ -1062,160 +836,30 @@ fn validate_parameters<T: AsRef<str>>(
     }
 }
 
+/// Adds a tag where it belongs in the order of the keys. Together the tags have at most `maximum`
+/// bytes.
 fn insert_tag(
     tags: &mut Vec<RenderTag>,
     key: &str,
     value: Option<&str>,
-    maximum_encoded_bytes: usize,
+    maximum: usize,
 ) -> Result<(), RenderError> {
-    if key.len() > maximum_encoded_bytes
-        || value.is_some_and(|value| value.len() > maximum_encoded_bytes)
-    {
-        return Err(RenderError::LineBudget);
-    }
-    if key.is_empty()
-        || key
-            .bytes()
-            .any(|byte| matches!(byte, 0 | b'\r' | b'\n' | b' ' | b';' | b'='))
+    if !is_tag_key(key)
+        || value.is_some_and(|value| value.contains('\0'))
         || tags.iter().any(|tag| tag.key == key)
     {
         return Err(RenderError::InvalidSyntax);
     }
-    if matches!(key, "label" | "batch")
-        && value.is_some_and(|value| value.len() > MAX_CORRELATION_TAG_BYTES)
-    {
-        return Err(RenderError::InvalidCorrelation);
-    }
-    if value.is_some_and(|value| value.bytes().any(|byte| byte == 0)) {
-        return Err(RenderError::InvalidSyntax);
-    }
-    if tag_data_bytes_with(tags, key, value)? > maximum_encoded_bytes {
+    let others: usize = tags.iter().map(|tag| tag.encoded_len() + 1).sum();
+    if others + encoded_tag_len(key, value) > maximum {
         return Err(RenderError::LineBudget);
     }
-    tags.try_reserve(1)
-        .map_err(|_| RenderError::AllocationFailed)?;
+    let position = tags.partition_point(|tag| tag.key.as_str() < key);
     let tag = RenderTag {
-        key: copy_string(key)?,
-        value: value.map(copy_string).transpose()?,
+        key: key.to_owned(),
+        value: value.map(str::to_owned),
     };
-    let position = tags.partition_point(|tag| tag.key.as_bytes() < key.as_bytes());
     tags.insert(position, tag);
-    Ok(())
-}
-
-fn validate_client_tag_budget(
-    tags: &[RenderTag],
-    key: &str,
-    value: Option<&str>,
-) -> Result<(), RenderError> {
-    let count = tags.len().checked_add(1).ok_or(RenderError::Overflow)?;
-    if count > MAX_CLIENT_ONLY_TAGS {
-        return Err(RenderError::LineBudget);
-    }
-    if value.is_some_and(|value| value.len() > MAX_CLIENT_ONLY_VALUE_BYTES) {
-        return Err(RenderError::LineBudget);
-    }
-    let mut decoded = key.len().checked_add(value.map_or(0, str::len));
-    for tag in tags {
-        decoded = decoded
-            .and_then(|total| total.checked_add(tag.key.len()))
-            .and_then(|total| total.checked_add(tag.value.as_ref().map_or(0, String::len)));
-    }
-    if decoded.ok_or(RenderError::Overflow)? > MAX_CLIENT_ONLY_TOTAL_BYTES {
-        return Err(RenderError::LineBudget);
-    }
-    Ok(())
-}
-
-fn tag_data_bytes_with(
-    tags: &[RenderTag],
-    key: &str,
-    value: Option<&str>,
-) -> Result<usize, RenderError> {
-    let mut bytes = tag_data_bytes(tags)?
-        .checked_add(usize::from(!tags.is_empty()))
-        .and_then(|total| total.checked_add(key.len()))
-        .ok_or(RenderError::Overflow)?;
-    if let Some(value) = value {
-        bytes = bytes
-            .checked_add(1)
-            .and_then(|total| escaped_len(value).ok()?.checked_add(total))
-            .ok_or(RenderError::Overflow)?;
-    }
-    Ok(bytes)
-}
-
-fn tag_data_bytes(tags: &[RenderTag]) -> Result<usize, RenderError> {
-    let mut bytes = tags.len().saturating_sub(1);
-    for tag in tags {
-        bytes = bytes
-            .checked_add(tag.key.len())
-            .ok_or(RenderError::Overflow)?;
-        if let Some(value) = &tag.value {
-            let value_bytes = escaped_len(value)?;
-            bytes = bytes
-                .checked_add(1)
-                .and_then(|total| total.checked_add(value_bytes))
-                .ok_or(RenderError::Overflow)?;
-        }
-    }
-    Ok(bytes)
-}
-
-fn combined_tag_section(server_bytes: usize, client_bytes: usize) -> Result<usize, RenderError> {
-    if server_bytes == 0 && client_bytes == 0 {
-        return Ok(0);
-    }
-    let separator = usize::from(server_bytes != 0 && client_bytes != 0);
-    server_bytes
-        .checked_add(client_bytes)
-        .and_then(|value| value.checked_add(separator))
-        .and_then(|value| value.checked_add(2))
-        .ok_or(RenderError::Overflow)
-}
-
-fn escaped_len(value: &str) -> Result<usize, RenderError> {
-    let mut bytes = 0usize;
-    for byte in value.bytes() {
-        let width = if matches!(byte, b';' | b' ' | b'\\' | b'\r' | b'\n') {
-            2
-        } else {
-            1
-        };
-        bytes = bytes.checked_add(width).ok_or(RenderError::Overflow)?;
-    }
-    Ok(bytes)
-}
-
-fn encode_tag_list(
-    tags: &[RenderTag],
-    output: &mut ExactOutput,
-    leading_separator: bool,
-) -> Result<(), RenderError> {
-    for (position, tag) in tags.iter().enumerate() {
-        if leading_separator || position != 0 {
-            output.push(b';')?;
-        }
-        output.extend(tag.key.as_bytes())?;
-        if let Some(value) = &tag.value {
-            output.push(b'=')?;
-            encode_escaped(value, output)?;
-        }
-    }
-    Ok(())
-}
-
-fn encode_escaped(value: &str, output: &mut ExactOutput) -> Result<(), RenderError> {
-    for byte in value.bytes() {
-        match byte {
-            b';' => output.extend(b"\\:")?,
-            b' ' => output.extend(b"\\s")?,
-            b'\\' => output.extend(b"\\\\")?,
-            b'\r' => output.extend(b"\\r")?,
-            b'\n' => output.extend(b"\\n")?,
-            other => output.push(other)?,
-        }
-    }
     Ok(())
 }
 
@@ -1228,66 +872,4 @@ fn command_bytes<T: AsRef<str>>(
 ) -> usize {
     let middle: usize = middle.iter().map(|value| 1 + value.as_ref().len()).sum();
     2 + prefix.len() + command.len() + middle + trailing.map_or(0, |value| 2 + value.len())
-}
-
-fn copy_string(value: &str) -> Result<String, RenderError> {
-    let mut owned = String::new();
-    owned
-        .try_reserve_exact(value.len())
-        .map_err(|_| RenderError::AllocationFailed)?;
-    owned.push_str(value);
-    Ok(owned)
-}
-
-fn copy_strings(values: &[&str]) -> Result<Vec<String>, RenderError> {
-    let mut owned = Vec::new();
-    owned
-        .try_reserve_exact(values.len())
-        .map_err(|_| RenderError::AllocationFailed)?;
-    for value in values {
-        owned.push(copy_string(value)?);
-    }
-    Ok(owned)
-}
-
-fn prefixed_value(prefix: &str, value: &str) -> Result<String, RenderError> {
-    let length = prefix
-        .len()
-        .checked_add(value.len())
-        .ok_or(RenderError::Overflow)?;
-    let mut output = String::new();
-    output
-        .try_reserve_exact(length)
-        .map_err(|_| RenderError::AllocationFailed)?;
-    output.push_str(prefix);
-    output.push_str(value);
-    Ok(output)
-}
-
-#[cfg(test)]
-mod display_tests {
-    use super::RenderError;
-
-    #[test]
-    fn every_discriminant_renders_a_distinct_message() {
-        let variants = [
-            RenderError::InvalidSyntax,
-            RenderError::UnknownRegistryValue,
-            RenderError::CapabilityRequired,
-            RenderError::InapplicableReply,
-            RenderError::LineBudget,
-            RenderError::ReservationFailed,
-            RenderError::Overflow,
-            RenderError::AllocationFailed,
-            RenderError::TooManyReplies,
-            RenderError::InvalidBatch,
-            RenderError::InvalidCorrelation,
-        ];
-        let rendered: Vec<String> = variants.iter().map(ToString::to_string).collect();
-        assert!(rendered.iter().all(|text| !text.is_empty()));
-        let mut unique = rendered.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), rendered.len(), "{rendered:?}");
-    }
 }

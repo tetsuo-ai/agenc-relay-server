@@ -128,6 +128,6 @@ async fn a_session_whose_end_may_not_be_stored_stops_the_core_without_an_answer(
         exit,
         StateCoreExit::Indeterminate(IndeterminateCause::StorageIndeterminate)
     );
-    assert_eq!(flushed, Err(LifecycleFailure::Unavailable));
+    assert_eq!(flushed, Err(LifecycleFailure));
     Ok(())
 }

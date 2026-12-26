@@ -1,22 +1,12 @@
-//! Reduction of a raw source address to its admission key.
-//!
-//! The socket address exists only inside the listener task. This module
-//! turns it into a [`SourceAddressKey`] and nothing else in the runtime ever
-//! sees the address, so it cannot reach protocol state, persistence, logs,
-//! metrics, replies, or audit events.
+//! What the relay keeps of the address of a client. Nothing but the listener ever sees the address
+//! itself, so it cannot get into the database, the log or an answer.
 
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
 
 use crate::state_core::inbox::SourceAddressKey;
 
-/// A direct prefix bucket is erased no later than ten minutes after the
-/// last connection using it closes.
-pub const PREFIX_ERASURE_DELAY: Duration = Duration::from_secs(600);
-
-/// Reduces a direct peer address to its host key; IPv4-mapped IPv6 peers
-/// are keyed as IPv4 so a dual-stack listener cannot split one host across
-/// two families.
+/// Makes the key of an address. An IPv4 address that a socket for both families shows as an IPv6
+/// address has the same key as elsewhere.
 #[must_use]
 pub fn source_key(peer: SocketAddr) -> SourceAddressKey {
     match peer.ip() {
@@ -50,6 +40,5 @@ mod tests {
         )));
         assert_eq!(v6.family(), AddressFamily::Ipv6);
         assert!(v6 != v4);
-        assert_eq!(PREFIX_ERASURE_DELAY, Duration::from_secs(600));
     }
 }

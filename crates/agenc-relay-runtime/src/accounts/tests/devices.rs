@@ -61,7 +61,7 @@ async fn the_first_device_brings_the_first_list() -> TestResult {
         let expected = AcceptedLogin {
             account_id: account,
             device: Some(phone.id()),
-            generation: Generation::new(1)?,
+            generation: Generation::new(1),
         };
         assert_eq!(login, Some(expected));
         assert_eq!(desk.take_steps(), steps);

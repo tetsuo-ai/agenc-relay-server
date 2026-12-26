@@ -1,80 +1,58 @@
-//! Server-to-client CRLF framing: the line bounds a client applies to the
-//! stream a server sends.
+//! The lines of a relay, as a client finds them in the stream. The relay itself does not use this.
 //!
-//! [`StreamFramer`](crate::StreamFramer) and [`FramedLine`](crate::FramedLine)
-//! frame what a client sends: at most 4,094 bytes of tag data, and an empty
-//! line is skipped. A server's line may carry the server's own tags beside
-//! relayed tags of clients. So a client allows the same 8,703 bytes for a
-//! line, a tag section of at most 8,191 bytes with its `@` and space, and no
-//! empty line. Each side's 4,094-byte share of the section depends on the
-//! keys, so [`parse_server_tags`](crate::parse_server_tags) checks it.
+//! A line of a relay can have its own tags beside those of a client, so its limits are different
+//! from those of a client's line, which are in `framing.rs`. How much each side may take of the
+//! tags depends on their keys, so [`parse_server_tags`](crate::parse_server_tags) checks that.
 
 use std::error::Error;
 use std::fmt;
 
-use crate::{MAX_COMBINED_TAG_SECTION_BYTES, MAX_PHYSICAL_LINE_BYTES};
+use zeroize::Zeroize as _;
 
-/// The CRLF that ends a stream line.
-const CRLF_BYTES: usize = 2;
-/// The `@` and the space around a tag section's data.
-const TAG_SECTION_FRAME_BYTES: usize = 2;
-/// Line content before the CRLF.
-const LINE_CONTENT_BYTES: usize = MAX_PHYSICAL_LINE_BYTES - CRLF_BYTES;
-/// Tag data of a server line, between its `@` and its space.
-pub(crate) const SERVER_TAG_SECTION_DATA_BYTES: usize =
-    MAX_COMBINED_TAG_SECTION_BYTES - TAG_SECTION_FRAME_BYTES;
+use crate::{MAX_COMBINED_TAG_SECTION_BYTES, MAX_COMMAND_BYTES};
 
-/// Closed failures at the server-to-client stream boundary.
+/// The longest tags without their `@` and the space behind them.
+pub(crate) const SERVER_TAG_SECTION_DATA_BYTES: usize = MAX_COMBINED_TAG_SECTION_BYTES - 2;
+
+/// What is wrong with a stream of lines from a relay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ServerFramingError {
-    /// A line contained LF without a preceding CR.
+    /// A line feed has no carriage return before it.
     BareLineFeed,
-    /// A CR was not immediately followed by LF.
+    /// A carriage return has no line feed behind it.
     BareCarriageReturn,
-    /// A line contained an embedded NUL byte.
+    /// A line has a NUL in it.
     EmbeddedNul,
-    /// A complete line was not valid UTF-8.
+    /// A line is not UTF-8.
     InvalidUtf8,
-    /// A line exceeded 8,701 content bytes before its CRLF.
+    /// A line is too long.
     LineTooLong,
-    /// A tag section exceeded 8,191 bytes with its `@` and space.
+    /// The tags of a line are too long.
     TagSectionTooLong,
-    /// A line was empty; a server never sends one.
+    /// A line is empty. A relay never sends one.
     EmptyLine,
-    /// The stream ended in the middle of a line.
-    UnexpectedEof,
-    /// A caller-owned framing deadline expired with a partial line buffered.
-    TimedOut,
-    /// The bounded framing buffer could not reserve its fixed capacity.
+    /// The system has no memory for the longest line.
     AllocationFailed,
 }
 
 impl fmt::Display for ServerFramingError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let message = match self {
-            Self::BareLineFeed => "server stream contains a bare line feed",
-            Self::BareCarriageReturn => "server stream contains a bare carriage return",
-            Self::EmbeddedNul => "server stream contains an embedded NUL",
-            Self::InvalidUtf8 => "server line is not valid UTF-8",
-            Self::LineTooLong => "server line exceeds its physical limit",
-            Self::TagSectionTooLong => "server tag section exceeds its combined budget",
-            Self::EmptyLine => "server stream contains an empty line",
-            Self::UnexpectedEof => "server stream ended with a partial line",
-            Self::TimedOut => "server stream framing deadline expired",
-            Self::AllocationFailed => "server stream buffer allocation failed",
-        };
-        formatter.write_str(message)
+        formatter.write_str(match self {
+            Self::BareLineFeed => "a line feed without a carriage return",
+            Self::BareCarriageReturn => "a carriage return without a line feed",
+            Self::EmbeddedNul => "a line with a NUL",
+            Self::InvalidUtf8 => "a line that is not UTF-8",
+            Self::LineTooLong => "a line that is too long",
+            Self::TagSectionTooLong => "tags that are too long",
+            Self::EmptyLine => "an empty line",
+            Self::AllocationFailed => "no memory for a line",
+        })
     }
 }
 
 impl Error for ServerFramingError {}
 
-/// Borrowed proof that one UTF-8 server line passed the server-to-client line
-/// bounds.
-///
-/// The text excludes the CRLF. Its private field keeps
-/// [`parse_server_message`](crate::parse_server_message) from reading a line
-/// that skipped these checks.
+/// A line of a relay without its line end. It is UTF-8 and within the limits.
 #[derive(Clone, Copy)]
 #[must_use]
 pub struct ServerFramedLine<'a> {
@@ -82,7 +60,7 @@ pub struct ServerFramedLine<'a> {
 }
 
 impl<'a> ServerFramedLine<'a> {
-    /// Validates one already delimited server line, given without its CRLF.
+    /// Checks a line that did not come out of a stream.
     pub fn new(line: &'a str) -> Result<Self, ServerFramingError> {
         let bytes = line.as_bytes();
         if bytes.contains(&0) {
@@ -94,11 +72,25 @@ impl<'a> ServerFramedLine<'a> {
         if bytes.contains(&b'\n') {
             return Err(ServerFramingError::BareLineFeed);
         }
-        check_server_line(bytes)?;
+        if bytes.is_empty() {
+            return Err(ServerFramingError::EmptyLine);
+        }
+        let tags = bytes.strip_prefix(b"@").unwrap_or_default();
+        if tags
+            .split(|byte| *byte == b' ')
+            .next()
+            .map_or(0, <[u8]>::len)
+            > SERVER_TAG_SECTION_DATA_BYTES
+        {
+            return Err(ServerFramingError::TagSectionTooLong);
+        }
+        if bytes.len() > MAX_COMMAND_BYTES {
+            return Err(ServerFramingError::LineTooLong);
+        }
         Ok(Self { line })
     }
 
-    /// Borrows the validated line without its CRLF.
+    /// The text of the line.
     #[must_use]
     pub const fn as_str(&self) -> &'a str {
         self.line
@@ -114,244 +106,119 @@ impl fmt::Debug for ServerFramedLine<'_> {
     }
 }
 
-/// The bounds of one complete server line without its CRLF: not empty, a tag
-/// section of at most 8,191 bytes with its `@` and space, and at most 8,701
-/// bytes. The tag section is checked first because a stream reaches its
-/// limit first.
-fn check_server_line(line: &[u8]) -> Result<(), ServerFramingError> {
-    if line.is_empty() {
-        return Err(ServerFramingError::EmptyLine);
-    }
-    if line.first() == Some(&b'@') {
-        let section_end = line
-            .iter()
-            .position(|byte| *byte == b' ')
-            .unwrap_or(line.len());
-        if section_end.saturating_sub(1) > SERVER_TAG_SECTION_DATA_BYTES {
-            return Err(ServerFramingError::TagSectionTooLong);
-        }
-    }
-    if line.len() > LINE_CONTENT_BYTES {
-        return Err(ServerFramingError::LineTooLong);
-    }
-    Ok(())
-}
-
-/// Incremental server-to-client CRLF framer with one fixed allocation.
-///
-/// It follows [`StreamFramer`](crate::StreamFramer)'s design: one buffer
-/// reserved at construction and never grown, CR, LF and NUL checked byte by
-/// byte, each limit enforced as soon as it is exceeded rather than when the
-/// line ends, and buffered bytes wiped whenever they are discarded. It frames
-/// what a server sends: an empty line is an error, and the first failure is
-/// final, because a client cannot resynchronize a server stream it failed to
-/// frame.
+/// Finds the lines in the stream of a relay. The first failure is final, because a client cannot
+/// tell what the relay wanted to say. It has the memory for the longest line from the beginning.
 pub struct ServerStreamFramer {
     buffer: Vec<u8>,
-    tag_section_open: bool,
+    is_past_tags: bool,
     pending_carriage_return: bool,
     failure: Option<ServerFramingError>,
 }
 
 impl ServerStreamFramer {
-    /// Allocates the one fixed-capacity framing buffer.
+    /// Reserves the memory for the longest line.
     pub fn new() -> Result<Self, ServerFramingError> {
         let mut buffer = Vec::new();
         buffer
-            .try_reserve_exact(LINE_CONTENT_BYTES)
+            .try_reserve_exact(MAX_COMMAND_BYTES)
             .map_err(|_| ServerFramingError::AllocationFailed)?;
         Ok(Self {
             buffer,
-            tag_section_open: false,
+            is_past_tags: false,
             pending_carriage_return: false,
             failure: None,
         })
     }
 
-    /// Bytes retained for the unfinished line, including a trailing CR.
+    /// The line that has begun, without a carriage return.
     #[must_use]
-    pub fn buffered_bytes(&self) -> usize {
-        self.buffer.len() + usize::from(self.pending_carriage_return)
+    pub fn buffered(&self) -> &[u8] {
+        &self.buffer
     }
 
-    /// The failure that ended this stream, if any.
-    #[must_use]
-    pub const fn failure(&self) -> Option<ServerFramingError> {
-        self.failure
-    }
-
-    /// Feeds arbitrary stream fragments and emits complete borrowed lines.
+    /// Takes the next bytes of the stream and calls `emit` for each line that ends in them.
     ///
-    /// The callback must consume each line before returning. Returns the
-    /// number of lines emitted. After a failure every call returns that
-    /// failure again.
+    /// # Errors
+    ///
+    /// Fails if the stream does not consist of lines, and from then on always in the same way.
     pub fn feed(
         &mut self,
         bytes: &[u8],
         mut emit: impl FnMut(ServerFramedLine<'_>),
-    ) -> Result<usize, ServerFramingError> {
-        if let Some(failure) = self.failure {
-            return Err(failure);
-        }
-        let mut lines = 0_usize;
+    ) -> Result<(), ServerFramingError> {
         for byte in bytes {
-            if self.accept_byte(*byte, &mut emit)? {
-                lines = lines.saturating_add(1);
+            if self.failure.is_none() {
+                self.failure = self.accept_byte(*byte, &mut emit).err();
             }
         }
-        Ok(lines)
-    }
-
-    /// Ends the stream: a partial line is [`ServerFramingError::UnexpectedEof`].
-    pub fn finish(&mut self) -> Result<(), ServerFramingError> {
-        self.end_with(ServerFramingError::UnexpectedEof)
-    }
-
-    /// Applies a caller-owned deadline: a partial line is
-    /// [`ServerFramingError::TimedOut`].
-    pub fn timeout(&mut self) -> Result<(), ServerFramingError> {
-        self.end_with(ServerFramingError::TimedOut)
-    }
-
-    fn end_with(&mut self, error: ServerFramingError) -> Result<(), ServerFramingError> {
-        if let Some(failure) = self.failure {
-            return Err(failure);
+        match self.failure {
+            Some(failure) => {
+                self.clear();
+                Err(failure)
+            }
+            None => Ok(()),
         }
-        if self.buffer.is_empty() && !self.pending_carriage_return {
-            return Ok(());
-        }
-        self.fail(error)
     }
 
-    /// Takes one byte; returns whether it completed and emitted a line.
     fn accept_byte(
         &mut self,
         byte: u8,
         emit: &mut impl FnMut(ServerFramedLine<'_>),
-    ) -> Result<bool, ServerFramingError> {
-        if self.pending_carriage_return {
-            if byte != b'\n' {
-                return self.fail(ServerFramingError::BareCarriageReturn);
-            }
-            self.pending_carriage_return = false;
-            return self.emit_line(emit).map(|()| true);
+    ) -> Result<(), ServerFramingError> {
+        if self.pending_carriage_return && byte != b'\n' {
+            return Err(ServerFramingError::BareCarriageReturn);
         }
         match byte {
-            0 => self.fail(ServerFramingError::EmbeddedNul),
-            b'\n' => self.fail(ServerFramingError::BareLineFeed),
+            0 => Err(ServerFramingError::EmbeddedNul),
+            b'\n' if self.pending_carriage_return => self.end_line(emit),
+            b'\n' => Err(ServerFramingError::BareLineFeed),
             b'\r' => {
                 self.pending_carriage_return = true;
-                Ok(false)
+                Ok(())
             }
-            _ => self.push_content(byte).map(|()| false),
+            _ => self.push_content(byte),
         }
     }
 
     fn push_content(&mut self, byte: u8) -> Result<(), ServerFramingError> {
-        if self.buffer.is_empty() {
-            self.tag_section_open = byte == b'@';
-        } else if self.tag_section_open {
-            if byte == b' ' {
-                self.tag_section_open = false;
-            } else if self.buffer.len() > SERVER_TAG_SECTION_DATA_BYTES {
-                return self.fail(ServerFramingError::TagSectionTooLong);
-            }
+        let length = self.buffer.len();
+        let is_in_tags = !self.is_past_tags && self.buffer.first() == Some(&b'@');
+        if is_in_tags && byte != b' ' && length > SERVER_TAG_SECTION_DATA_BYTES {
+            return Err(ServerFramingError::TagSectionTooLong);
         }
-        if self.buffer.len() >= LINE_CONTENT_BYTES {
-            return self.fail(ServerFramingError::LineTooLong);
+        if length >= MAX_COMMAND_BYTES {
+            return Err(ServerFramingError::LineTooLong);
         }
+        self.is_past_tags |= byte == b' ';
         self.buffer.push(byte);
         Ok(())
     }
 
-    fn emit_line(
+    fn end_line(
         &mut self,
         emit: &mut impl FnMut(ServerFramedLine<'_>),
     ) -> Result<(), ServerFramingError> {
-        if let Err(error) = check_server_line(&self.buffer) {
-            return self.fail(error);
+        if self.buffer.is_empty() {
+            return Err(ServerFramingError::EmptyLine);
         }
         let Ok(line) = std::str::from_utf8(&self.buffer) else {
-            return self.fail(ServerFramingError::InvalidUtf8);
+            return Err(ServerFramingError::InvalidUtf8);
         };
         emit(ServerFramedLine { line });
         self.clear();
         Ok(())
     }
 
-    fn fail<T>(&mut self, error: ServerFramingError) -> Result<T, ServerFramingError> {
-        self.clear();
-        self.failure = Some(error);
-        Err(error)
-    }
-
     fn clear(&mut self) {
-        self.buffer.fill(0);
+        self.buffer.as_mut_slice().zeroize();
         self.buffer.clear();
-        self.tag_section_open = false;
+        self.is_past_tags = false;
         self.pending_carriage_return = false;
-    }
-}
-
-impl fmt::Debug for ServerStreamFramer {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ServerStreamFramer")
-            .field("buffered_bytes", &self.buffered_bytes())
-            .field("failure", &self.failure)
-            .finish()
     }
 }
 
 impl Drop for ServerStreamFramer {
     fn drop(&mut self) {
         self.clear();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{ServerFramingError, ServerStreamFramer};
-
-    #[test]
-    fn every_discriminant_renders_a_distinct_message() {
-        let variants = [
-            ServerFramingError::BareLineFeed,
-            ServerFramingError::BareCarriageReturn,
-            ServerFramingError::EmbeddedNul,
-            ServerFramingError::InvalidUtf8,
-            ServerFramingError::LineTooLong,
-            ServerFramingError::TagSectionTooLong,
-            ServerFramingError::EmptyLine,
-            ServerFramingError::UnexpectedEof,
-            ServerFramingError::TimedOut,
-            ServerFramingError::AllocationFailed,
-        ];
-        let rendered: Vec<String> = variants.iter().map(ToString::to_string).collect();
-        assert!(rendered.iter().all(|text| !text.is_empty()));
-        let mut unique = rendered.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), rendered.len(), "{rendered:?}");
-    }
-
-    #[test]
-    fn a_failure_wipes_the_buffer_and_is_final() -> Result<(), ServerFramingError> {
-        let mut framer = ServerStreamFramer::new()?;
-        assert_eq!(framer.feed(b"PING :partial", |_| {})?, 0);
-        assert_eq!(framer.buffered_bytes(), 13);
-        assert_eq!(
-            framer.feed(b"\0", |_| {}),
-            Err(ServerFramingError::EmbeddedNul)
-        );
-        assert_eq!(framer.buffered_bytes(), 0);
-        assert_eq!(framer.failure(), Some(ServerFramingError::EmbeddedNul));
-        assert_eq!(
-            framer.feed(b"PING :x\r\n", |_| {}),
-            Err(ServerFramingError::EmbeddedNul)
-        );
-        assert_eq!(framer.finish(), Err(ServerFramingError::EmbeddedNul));
-        assert_eq!(framer.timeout(), Err(ServerFramingError::EmbeddedNul));
-        Ok(())
     }
 }

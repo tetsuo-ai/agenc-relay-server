@@ -5,10 +5,10 @@
 //! the directory metadata they need. The `R(F) + G` free-space gate makes room for `G` before an
 //! operation starts; the [`OperationAllowance`] here is what makes `G` exact. Every redb
 //! allocation of the operation is charged to it through the fork's bounded write transaction,
-//! which debits each page extent and file extension before allocating it, and the guard
-//! temporaries and their directory and inode headroom are charged at filesystem block
-//! granularity before the first transaction begins. Nothing is refunded, so the allowance bounds
-//! the operation's physical growth from above.
+//! which debits each page extent and file extension before allocating it, and one guard
+//! temporary and its directory and inode headroom are charged at filesystem block granularity
+//! before the first transaction begins, whether the operation comes to a new guard or not.
+//! Nothing is refunded, so the allowance bounds the operation's physical growth from above.
 //!
 //! A charge the allowance cannot admit is a determinate refusal with no side effects: the
 //! refused transaction is aborted before its irreversible commit began, every earlier root stays
@@ -61,10 +61,10 @@ pub(crate) fn live_database_builder(cache_bytes: usize) -> redb::Builder {
 
 /// Greatest number of freed-page records one deferred reclamation removes.
 ///
-/// Each record names at most one page of page numbers, so this bounds the reclamation to the
-/// handful of freed-table pages it rewrites, while a backlog that one maximum deletion leaves
-/// still drains within a few later operations.
-pub(crate) const MAX_DEFERRED_RECLAIM_RECORDS: usize = 64;
+/// A record names up to 400 pages. A small operation leaves one record and the largest ones about
+/// 130, so a reclamation always removes more than one operation adds, and no backlog stays. So many
+/// records of small operations take about 5 ms, and full ones about 40.
+pub(crate) const MAX_DEFERRED_RECLAIM_RECORDS: usize = 1_024;
 
 /// The unspent physical growth allowance of one durable operation, derived from `G`.
 ///
@@ -80,21 +80,19 @@ pub(crate) struct OperationAllowance {
 
 impl OperationAllowance {
     /// Derives the allowance of one durable operation on a filesystem with `block_size` bytes
-    /// per block, charging `guard_replacements` guard temporaries first.
+    /// per block, charging one guard temporary first. No operation replaces the guard twice.
     ///
     /// A guard replacement always costs the same fixed headroom, so it is charged before the
     /// first transaction rather than measured afterwards; the redb transactions receive what
     /// remains of `G`.
-    pub(crate) fn new(block_size: u64, guard_replacements: u64) -> Result<Self, StorageError> {
-        let guards = guard_replacement_charge(block_size)?
-            .checked_mul(guard_replacements)
-            .ok_or(StorageError::Overflow)?;
+    pub(crate) fn new(block_size: u64) -> Result<Self, StorageError> {
+        let guard = guard_replacement_charge(block_size)?;
         let remaining = MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH
-            .checked_sub(guards)
+            .checked_sub(guard)
             .ok_or(StorageError::Overflow)?;
         Ok(Self {
             remaining,
-            charged: guards,
+            charged: guard,
         })
     }
 
@@ -298,35 +296,28 @@ mod tests {
     }
 
     #[test]
-    fn an_operation_allowance_is_g_minus_its_guards_and_is_exact_at_the_boundary()
+    fn an_operation_allowance_is_g_minus_one_guard_and_is_exact_at_the_boundary()
     -> Result<(), StorageError> {
-        let guards = 2 * guard_replacement_charge(4_096)?;
-        let mut allowance = OperationAllowance::new(4_096, 2)?;
-        assert_eq!(allowance.allowance().bytes(), G - guards);
-        assert_eq!(allowance.charged(), guards);
-        assert_eq!(allowance.allowance().bytes(), G - guards);
+        let guard = guard_replacement_charge(4_096)?;
+        let mut allowance = OperationAllowance::new(4_096)?;
+        assert_eq!(allowance.allowance().bytes(), G - guard);
+        assert_eq!(allowance.charged(), guard);
+        assert_eq!(allowance.allowance().bytes(), G - guard);
 
-        allowance.charge(G - guards - 1)?;
+        allowance.charge(G - guard - 1)?;
         assert_eq!(allowance.allowance().bytes(), 1);
         allowance.charge(1)?;
         assert_eq!(allowance.allowance().bytes(), 0);
         assert_eq!(allowance.charged(), G);
         assert_eq!(allowance.charge(1), Err(StorageError::Overflow));
         assert_eq!(allowance.allowance().bytes(), 0);
-
-        let no_guards = OperationAllowance::new(4_096, 0)?;
-        assert_eq!(no_guards.allowance().bytes(), G);
-        assert_eq!(no_guards.charged(), 0);
-        assert_eq!(
-            OperationAllowance::new(4_096, u64::MAX),
-            Err(StorageError::Overflow)
-        );
+        assert_eq!(OperationAllowance::new(G), Err(StorageError::Overflow));
         Ok(())
     }
 
     #[test]
     fn a_cap_only_lowers_the_allowance() -> Result<(), StorageError> {
-        let allowance = OperationAllowance::new(4_096, 2)?;
+        let allowance = OperationAllowance::new(4_096)?;
         assert_eq!(allowance.capped(None), allowance);
         assert_eq!(allowance.capped(Some(u64::MAX)), allowance);
         assert_eq!(

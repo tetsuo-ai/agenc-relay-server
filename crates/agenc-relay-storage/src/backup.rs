@@ -10,19 +10,18 @@ use agenc_relay_crypto::{
 };
 
 use crate::codec::{Decoder, Encoder};
-use crate::control::verify_guard_pair;
+use crate::control::verify_header_binding;
 use crate::{
     DATABASE_HEADER_BYTES, DatabaseHeader, IntegrityCheckpoint, IntegrityManifest,
     LoginIndexKeyState, LoginIndexStoredKey, NONCE_RESERVATION_BYTES, NonceReservationState,
-    ROLLBACK_GUARD_BYTES, RollbackGuard, SealedRecord, StateMeta, StorageError,
-    StorageFaultBoundary, StorageFaultInjector, StorageFaultSite, StoredKey, TableId,
-    logical_record_charge,
+    SealedRecord, StateMeta, StorageError, StorageFaultBoundary, StorageFaultInjector,
+    StorageFaultSite, StoredKey, TableId, logical_record_charge,
 };
 
 const BACKUP_MAGIC: &[u8; 21] = b"AGENC-ARCD-BACKUP-V1\0";
 const BACKUP_FORMAT: u16 = 1;
 const BACKUP_HEADER_BYTES: usize =
-    2 + DATABASE_HEADER_BYTES + NONCE_RESERVATION_BYTES + ROLLBACK_GUARD_BYTES + 8 + 16 + 32;
+    2 + DATABASE_HEADER_BYTES + NONCE_RESERVATION_BYTES + 8 + 16 + 32;
 /// Record count, digest of the signed bytes, public key of the signer and its signature.
 const BACKUP_TRAILER_BYTES: usize = 8 + 32 + PUBLIC_KEY_BYTES + SIGNATURE_BYTES;
 pub(crate) const BACKUP_RECORDS_OFFSET: u64 = 21 + 4 + BACKUP_HEADER_BYTES as u64;
@@ -48,7 +47,6 @@ const KEY_CHECK_KEY: &[u8] = b"agenc-chat/key-check/v1";
 pub struct BackupHeader {
     source_header: DatabaseHeader,
     source_nonce_reservation: NonceReservationState,
-    source_rollback_guard: RollbackGuard,
     created_at: u64,
     backup_id: [u8; 16],
     signing_key: [u8; 32],
@@ -60,20 +58,14 @@ impl BackupHeader {
     pub fn new(
         source_header: DatabaseHeader,
         source_nonce_reservation: NonceReservationState,
-        source_rollback_guard: RollbackGuard,
         created_at: u64,
         backup_id: [u8; 16],
         signing_key: [u8; 32],
     ) -> Result<Self, StorageError> {
-        verify_guard_pair(
-            &source_header,
-            &source_nonce_reservation,
-            &source_rollback_guard,
-        )?;
+        verify_header_binding(&source_header, &source_nonce_reservation)?;
         Ok(Self {
             source_header,
             source_nonce_reservation,
-            source_rollback_guard,
             created_at,
             backup_id,
             signing_key,
@@ -86,7 +78,6 @@ impl BackupHeader {
         encoder.put_u16(BACKUP_FORMAT)?;
         encoder.put_fixed(&self.source_header.encode()?)?;
         encoder.put_fixed(&self.source_nonce_reservation.encode()?)?;
-        encoder.put_fixed(&self.source_rollback_guard.encode()?)?;
         encoder.put_u64(self.created_at)?;
         encoder.put_fixed(&self.backup_id)?;
         encoder.put_fixed(&self.signing_key)?;
@@ -114,21 +105,14 @@ impl BackupHeader {
             decoder.take(NONCE_RESERVATION_BYTES)?,
             &keys,
         )?;
-        let source_rollback_guard =
-            RollbackGuard::decode_and_verify(decoder.take(ROLLBACK_GUARD_BYTES)?, &keys)?;
         let created_at = decoder.u64()?;
         let backup_id = decoder.array()?;
         let signing_key = decoder.array()?;
         decoder.finish()?;
-        verify_guard_pair(
-            &source_header,
-            &source_nonce_reservation,
-            &source_rollback_guard,
-        )?;
+        verify_header_binding(&source_header, &source_nonce_reservation)?;
         Ok(Self {
             source_header,
             source_nonce_reservation,
-            source_rollback_guard,
             created_at,
             backup_id,
             signing_key,
@@ -145,12 +129,6 @@ impl BackupHeader {
     #[must_use]
     pub const fn source_nonce_reservation(&self) -> &NonceReservationState {
         &self.source_nonce_reservation
-    }
-
-    /// Returns the embedded rollback guard.
-    #[must_use]
-    pub const fn source_rollback_guard(&self) -> &RollbackGuard {
-        &self.source_rollback_guard
     }
 
     /// Returns the fingerprint of the key that signs the backup.
@@ -415,8 +393,8 @@ impl BackupTrustKey {
     /// time. The interval therefore limits which claims a retained key may
     /// vouch for; it is not protection against a key compromised after
     /// `not_after`. The independent controls are the protected trust manifest
-    /// itself (a key whose row is removed verifies nothing), the exact
-    /// current rollback-guard boundary the restore command compares against,
+    /// itself (a key whose row is removed verifies nothing), the exact state
+    /// of the current database that the restore command compares against,
     /// backup custody, and the disaster-recovery generation pins.
     pub const fn new(
         fingerprint: [u8; 32],
@@ -1214,8 +1192,7 @@ mod tests {
     use super::*;
     use crate::{
         DatabaseHeaderTbs, IntegrityCheckpointTbs, IntegrityManifestTbs, IntegrityRecordMutation,
-        IntegrityRecordVersion, NonceReservationTbs, RollbackGuardTbs, StateMetaTbs,
-        StorageSealContext,
+        IntegrityRecordVersion, NonceReservationTbs, StateMetaTbs, StorageSealContext,
     };
 
     const ZERO: StorageDigest = StorageDigest::from_bytes([0; 32]);
@@ -1367,19 +1344,13 @@ mod tests {
                 storage_commit_sequence: 0,
                 database_header_hash: header.complete_hash()?,
                 state_meta_record_id,
-                previous_guard_hash: ZERO,
             },
-            &integrity_keys,
-        )?;
-        let guard = RollbackGuard::authenticate(
-            RollbackGuardTbs::new(&header, &reservation)?,
             &integrity_keys,
         )?;
         let signing_key = SigningKey::from_seed(&[69; 64]);
         let backup_header = BackupHeader::new(
             header,
             reservation,
-            guard,
             123,
             [70; 16],
             signing_key.public_key().fingerprint(),

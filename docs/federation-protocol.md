@@ -175,8 +175,9 @@ is broken here to fit the page:
 
 An object has at most 262,144 bytes. Up to 32 objects of a link can be unfinished at a time, with
 8,388,608 bytes together. The next part of an object must come within 15 seconds, and the last one
-within 120. The receiver then checks the object ID, decodes the structure, and compares its fields
-with the parameters of the line. If they do not say the same, the link ends.
+within 120. Time in which the receiver itself reads nothing does not count. When it has all parts,
+it checks the object ID, decodes the structure, and compares its fields with the parameters of the
+line. If they do not say the same, the link ends.
 
 ### 3.4 Encoding
 
@@ -388,9 +389,9 @@ struct {
 
 ### 6.2 Going on with a copy
 
-After the greeting the edge asks with `FRESUME` how to go on. It names the projection generation of
-its copy and the last event that it has stored. If the copy has had no event yet, both parameters of
-the event are `*`.
+After the greeting the edge asks with `FRESUME` how to go on, once on each link. It names the
+projection generation of its copy and the last event that it has stored. If the copy has had no
+event yet, both parameters of the event are `*`.
 
 The coordinator keeps the events that the edge has not confirmed. If the event is the last confirmed
 one or a later one of this copy, it answers `FRESUME OK` with the number of the next event, and
@@ -406,7 +407,8 @@ projection generation from which it may have stored something, or 0.
 1. The coordinator takes all entries at one moment. The copy gets a projection generation that is
    higher than its last one for this edge and than the one in `FRESUME`, and a token of 32 random
    bytes. From this moment on each change is an event of the new generation. The coordinator keeps
-   these events for step 4.
+   these events for step 4. It stores the generation before it sends anything of the copy, so that
+   no other copy ever gets the same one, not even after a crash.
 2. It sends `FRESUME SNAPSHOT`, `FSNAPSHOT BEGIN`, one `FSNAPSHOT ENTRY` for each entry and
    `FSNAPSHOT END`. The entries are sorted by `projection_kind` and then as the table above says.
    `<entry-index>` counts from 0.
@@ -452,7 +454,8 @@ struct {
 } FederationOrigin;
 ```
 
-After `FRESUME OK` or `FSNAPSHOT ACTIVE` the edge declares all connections that it has:
+After `FRESUME OK` or `FSNAPSHOT ACTIVE` the edge declares all connections that it has, once on each
+link:
 
 1. It sends `FORIGIN RESET`.
 2. It sends `FORIGIN ADD` for each connection without a session, with generation 0, and
@@ -468,9 +471,10 @@ waits until the first declaration is confirmed. When the connection has ended, t
 coordinator answers `FORIGIN ACK` with `*` in the place of the object ID, and ends the session if
 there is one.
 
-A declaration that the coordinator has already is confirmed again. A session that an edge declares
-may have ended at the coordinator a moment before. Such a declaration is not confirmed. The origin
-ends, and the edge hears of the end of the session by an event.
+A declaration that the coordinator has already is confirmed again. One that names another user or
+another account than the session has ends the link. A session that an edge declares may have ended
+at the coordinator a moment before. Such a declaration is not confirmed. The origin ends, and the
+edge hears of the end of the session by an event.
 
 ## 8. Requests and results
 
@@ -506,10 +510,10 @@ What the coordinator does depends on the number:
 - **One whose result it has deleted.** It answers `failed` with the code `ORIGIN_EXPIRED` and ends
   the origin.
 
-Everything else ends the link: a gap, another request with a used number, or a `request_id` that was
-used before. `first_unanswered` is the lowest number of this generation whose result the edge still
-needs. The coordinator deletes the results before it. What is left when a connection has ended goes
-a day later.
+Everything else ends the link: a gap, another request with a used number, or the `request_id` of
+another request whose result it still has. `first_unanswered` is the lowest number of this
+generation whose result the edge still needs. The coordinator deletes the results before it. What is
+left when a connection has ended goes a day later.
 
 The coordinator carries out one request of an edge at a time, in the order in which they come. If
 one has to wait, for example until a password is checked, the later ones of this edge wait as well.
@@ -524,7 +528,8 @@ one has to wait, for example until a password is checked, the later ones of this
 | `session_close` | with a session | `failed`, `answered` |
 
 **`login`** passes on one message of a [login](client-protocol.md#6-logins). The coordinator
-remembers an accepted login until the origin ends or it is started again itself.
+remembers an accepted login until the origin ends or it is started again itself. The login does not
+count any more when the account has a new password, is suspended or deleted, or has lost the device.
 
 ```text
 enum { password(1), device(2), create(3), (65535) } LoginMechanism;
@@ -621,10 +626,10 @@ struct { opaque reply_code<1..64>; } Failed;
 | Code | Meaning |
 | --- | --- |
 | `BAD_STATE` | the nickname of a `session_open` is in use |
-| `NOT_ALLOWED` | the session has ended, or the coordinator does not know the login any more |
+| `NOT_ALLOWED` | the session has ended, or the login does not count any more |
 | `ORIGIN_EXPIRED` | the result was deleted already |
 | `QUERY_EXPIRED` | the question for the next page came too late |
-| `SERVER_BUSY` | the coordinator has no room for the request now |
+| `SERVER_BUSY` | the coordinator cannot do it now, for example because it has no room |
 | `UNAVAILABLE` | the coordinator made a fault with this request. The edge closes the connection of the client |
 
 **`session_registered`** has the new session:
@@ -703,7 +708,7 @@ struct {
     opaque message_id[16];
     uint64 channel_event_sequence;            // the place in the history
     uint64 received_unix_milliseconds;
-    uint64 expires_unix_milliseconds;
+    uint64 expires_unix_milliseconds;         // whole seconds after that
     FederationMessageKind message_kind;       // never tagmsg
     FederationSourceView sender;              // see section 9.2
     FederationClientTag tags<0..16>;          // sorted by key
@@ -732,8 +737,8 @@ struct {
 ```
 
 The messages are sorted by `channel_event_sequence`. The edge makes the lines for the client from
-them. It first checks that all pages belong together, and that the client is still in the channel
-with the same membership. If not, the answer ends there. Cursors work as in section 8.4.
+them. If the client has left the channel since, or if the channel has no history any more, the edge
+ends the answer there. Cursors work as in section 8.4.
 
 If the coordinator gets such a request a second time, it reads the messages again. When it cannot
 make the same page any more, for example because a message has expired, the result is
@@ -882,8 +887,8 @@ struct { FederationAccountProjection account; } AccountStateChanged;
 
 | `hide_kind` | What has ended the session | `reason` |
 | --- | --- | --- |
-| `client_quit` | its client has sent `QUIT` | what the client has said, or nothing |
-| `transport_lost` | its connection is gone | `connection closed` |
+| `client_quit` | its client has sent `QUIT`, or its connection has ended | what the client has said, nothing, or why the connection has ended |
+| `transport_lost` | a client of the coordinator had it, and it was still open when the coordinator started again | `connection closed` |
 | `origin_expired` | its edge was away for too long | `connection closed` |
 | `account_deleted` | its account was deleted | `account deleted` |
 | `operator_removed` | an operator has removed it | `connection closed` |
@@ -1068,6 +1073,10 @@ An edge makes the lines for its clients from the events, as the coordinator does
 client that has given the command gets all lines from the result, so the edge does not show it the
 events of its own command. The one exception is a message with the capability `echo-message`: its
 text is only in the event.
+
+If the link is lost before the result comes, the client gets the lines of the events that the edge
+has read, and then the error. The edge does not wait for this result any more. If other events of
+the command come over the next link, it shows them to the client like those of others.
 
 ## 10. Lost links, restarts and restores
 

@@ -1,267 +1,274 @@
-//! A reload: what it reads again, what it refuses, and how a shutdown waits for it.
+//! A reload: what the daemon reads again, and what it refuses.
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::future::ready;
 use std::time::Duration;
 
-use agenc_relay_config::SchemaKey;
-use agenc_relay_storage::{
-    MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, StorageError, StorageFaultInjector,
-};
-use tokio::sync::oneshot;
+use agenc_relay_config::{RateTable, SchemaKey};
+use rustix::process::{Resource, Rlimit, setrlimit};
+use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use super::log::event_names;
 use super::relay::Start;
 use super::*;
-use crate::daemon::recovery::LiveStorage;
-use crate::daemon::reload::{
-    PendingReloadWork, map_reload_storage_error, reload_preparation_future,
-};
+use crate::admission::TransportAdmission;
+use crate::budget::MemoryBudget;
+use crate::clock::SystemMonotonicClock;
+use crate::daemon::reload::Reloads;
 use crate::runtime_config::{
-    ConfigRevision, PreparedReload, ReloadOutcome, ReloadPrepareFailure, ReloadRejection,
-    RuntimeConfigHandle,
+    ReloadControl, ReloadInbox, ReloadPort, ReloadRefusal, ReloadRequest, Reloaded,
+    RuntimeConfigHandle, RuntimeConfigSnapshot, reload_channel, reload_orders,
 };
 use crate::sync::Arc;
 use crate::test_support::observer;
 
-/// What a reload needs of a relay that runs.
-struct Running<'a> {
-    relay: &'a Relay,
-    storage: LiveStorage,
-    config: RuntimeConfigHandle,
+/// Longer than anything here takes, however much the computer has to do.
+const PATIENCE: Duration = Duration::from_secs(120);
+
+pub(super) const NAME: &str = r#"display_name = "Example""#;
+pub(super) const OTHER_NAME: &str = r#"display_name = "Elsewhere""#;
+
+/// A daemon that serves reloads. The test plays its administration and its state owner.
+struct Running {
+    operator: ReloadControl,
+    state: ReloadInbox,
 }
 
-impl<'a> Running<'a> {
-    fn start(relay: &'a Relay) -> TestResult<Self> {
-        Self::with(relay, Start::new(&relay.config()?)?.open_storage()?)
+impl Running {
+    /// Asks for a reload that the daemon refuses by itself.
+    async fn refusal(&self) -> TestResult<ReloadRefusal> {
+        let refused = self.operator.reload().await.err();
+        refused.ok_or_else(|| "not refused".into())
     }
 
-    fn with(relay: &'a Relay, storage: LiveStorage) -> TestResult<Self> {
-        let config = Start::new(&relay.config()?)?.snapshot()?;
-        Ok(Self {
-            relay,
-            storage,
-            config: RuntimeConfigHandle::new(Arc::new(config)),
-        })
-    }
-
-    async fn reload(&self) -> Result<PreparedReload, ReloadPrepareFailure> {
-        reload_preparation_future(
-            self.relay.config_file(),
-            &self.config,
-            &self.storage.owner.port(),
-        )
-        .await
-    }
-
-    /// Replaces a value and returns why the reload was refused.
-    async fn refusal(&self, old: &str, new: &str) -> TestResult<ReloadPrepareFailure> {
-        self.relay.edit(old, new)?;
-        let refusal = self.reload().await.err().ok_or("not refused")?;
-        self.relay.edit(new, old)?;
-        Ok(refusal)
+    /// Asks for a reload that the state owner takes over.
+    async fn change(&mut self) -> TestResult<Arc<RuntimeConfigSnapshot>> {
+        let (answer, next) =
+            tokio::join!(self.operator.reload(), use_next(&mut self.state, Ok(())));
+        assert_eq!(answer, Ok(Reloaded::Changed));
+        next
     }
 }
 
-const NAME: &str = r#"display_name = "Example""#;
+/// Plays the state owner, who gets another configuration and gives this answer.
+pub(super) async fn use_next(
+    state: &mut ReloadInbox,
+    answer: Result<(), ReloadRefusal>,
+) -> TestResult<Arc<RuntimeConfigSnapshot>> {
+    let request = state.requests.recv().await.ok_or("nobody asks")?;
+    let ReloadRequest { next, reply } = request;
+    if answer.is_ok() {
+        state.handle.publish(Arc::clone(&next));
+    }
+    reply.send(answer).map_err(|_| "nobody waits")?;
+    Ok(next)
+}
+
+/// The way from the daemon of this relay to a state owner that the test plays.
+pub(super) fn state_owner(relay: &Relay) -> TestResult<(ReloadPort, ReloadInbox)> {
+    let config = Start::new(&relay.config()?)?.snapshot()?;
+    let budget = Arc::new(MemoryBudget::new(64 << 20));
+    let clock = Box::new(SystemMonotonicClock::start());
+    let admission = TransportAdmission::new(RateTable::defaults(), 8, budget, clock);
+    let handle = RuntimeConfigHandle::new(Arc::new(config));
+    Ok(reload_channel(handle, Arc::new(admission)))
+}
+
+/// Serves reloads while something happens, and returns the events of the log.
+async fn serving(
+    relay: &Relay,
+    happens: impl AsyncFnOnce(&mut Running) -> TestResult,
+) -> TestResult<Vec<String>> {
+    let (port, state) = state_owner(relay)?;
+    let (operator, orders) = reload_orders();
+    let (observer, observed) = observer();
+    let reloads = Reloads {
+        config_path: relay.config_file().to_owned(),
+        config: state.handle.clone(),
+        state: port,
+        orders,
+        observer,
+    };
+    let no_signal = Notify::new();
+    let mut running = Running { operator, state };
+    tokio::select! {
+        never = reloads.serve(&no_signal) => match never {},
+        happened = timeout(PATIENCE, happens(&mut running)) => happened??,
+    }
+    event_names(&observed.log().await)
+}
 
 #[tokio::test]
 async fn a_reload_reads_the_configuration_again() -> TestResult {
     let relay = Relay::new()?;
-    let running = Running::start(&relay)?;
-    let unchanged = running.reload().await?;
-    assert!(unchanged.is_noop());
-    drop(unchanged);
-
-    relay.edit(NAME, r#"display_name = "Elsewhere""#)?;
-    let changed = running.reload().await?;
-    assert!(!changed.is_noop());
-    assert_eq!(changed.candidate().display_name(), "Elsewhere".into());
-    // Preparing alone changes nothing.
-    assert_eq!(running.config.load().display_name(), "Example".into());
+    let events = serving(&relay, async |running| {
+        // Nobody else hears of a reload that changes nothing.
+        assert_eq!(running.operator.reload().await, Ok(Reloaded::Unchanged));
+        relay.edit(NAME, OTHER_NAME)?;
+        assert_eq!(&*running.change().await?.display_name(), "Elsewhere");
+        assert_eq!(running.operator.reload().await, Ok(Reloaded::Unchanged));
+        Ok(())
+    });
+    assert_eq!(events.await?, ["reload_applied"; 3]);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_reload_waits_for_the_end_of_the_last_one() -> TestResult {
+async fn a_reload_reads_the_files_again_that_the_configuration_names() -> TestResult {
     let relay = Relay::new()?;
-    let running = Running::start(&relay)?;
-    let first = running.reload().await?;
-    let second = running.reload().await;
-    assert_eq!(second.err(), Some(ReloadPrepareFailure::Busy));
-    drop(first);
-    running.reload().await?;
+    let today = relay.secret_file("motd.txt", b"Good morning\n")?;
+    let setting = format!("[privacy]\nmotd_file = {today:?}\n");
+    relay.edit("[privacy]\n", &setting)?;
+    let events = serving(&relay, async |running| {
+        assert_eq!(running.state.handle.load().motd(), Some("Good morning\n"));
+        fs::write(&today, "Good evening\n")?;
+        assert_eq!(running.change().await?.motd(), Some("Good evening\n"));
+        Ok(())
+    });
+    assert_eq!(events.await?, ["reload_applied"]);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_reload_says_that_a_value_or_a_secret_needs_a_restart() -> TestResult {
     let relay = Relay::new()?;
-    let running = Running::start(&relay)?;
-    for (old, new, setting) in [
-        (
-            "memory_budget_bytes = 6442450944",
-            "memory_budget_bytes = 7516192768",
-            SchemaKey::new("server", "memory_budget_bytes"),
-        ),
-        (
-            "connect_timeout_seconds = 10",
-            "connect_timeout_seconds = 9",
-            SchemaKey::new("federation", "connect_timeout_seconds"),
-        ),
-        (
-            "[limits]\n",
-            "[limits]\nfederation_output_bytes = 8388608\n",
-            SchemaKey::new("limits", "federation_output_bytes"),
-        ),
-    ] {
-        assert_eq!(
-            running.refusal(old, new).await?,
-            ReloadPrepareFailure::RestartRequired(vec![setting])
-        );
-    }
     let key = relay.config()?.accounts.invitation_key_file;
-    fs::write(key.ok_or("no key for invitations")?, [7; 32])?;
-    assert_eq!(
-        running.reload().await.err(),
-        Some(ReloadPrepareFailure::RestartMaterialChanged)
-    );
+    let key = key.ok_or("no key for invitations")?;
+    let events = serving(&relay, async |running| {
+        for (old, new, setting) in [
+            (
+                "memory_budget_bytes = 6442450944",
+                "memory_budget_bytes = 7516192768",
+                SchemaKey::new("server", "memory_budget_bytes"),
+            ),
+            (
+                "connect_timeout_seconds = 10",
+                "connect_timeout_seconds = 9",
+                SchemaKey::new("federation", "connect_timeout_seconds"),
+            ),
+            (
+                "[limits]\n",
+                "[limits]\nfederation_output_bytes = 8388608\n",
+                SchemaKey::new("limits", "federation_output_bytes"),
+            ),
+        ] {
+            relay.edit(old, new)?;
+            let refusal = ReloadRefusal::RestartRequired(vec![setting]);
+            assert_eq!(running.refusal().await?, refusal);
+            relay.edit(new, old)?;
+        }
+        fs::write(key, [7; 32])?;
+        let refusal = running.refusal().await?;
+        assert_eq!(refusal, ReloadRefusal::RestartMaterialChanged);
+        Ok(())
+    });
+    assert_eq!(events.await?, ["reload_rejected"; 4]);
     Ok(())
 }
 
 #[tokio::test]
 async fn the_mistakes_of_a_configuration_are_told() -> TestResult {
     let relay = Relay::new()?;
-    let running = Running::start(&relay)?;
-    let unknown_key =
-        "server: there is a key here that arcd does not know; look for a spelling mistake";
-    assert_eq!(
-        running
-            .refusal("memory_budget_bytes = 6442450944", "memory_bytes = 1")
-            .await?,
-        ReloadPrepareFailure::InvalidConfig {
+    let events = serving(&relay, async |running| {
+        relay.edit("memory_budget_bytes = 6442450944", "memory_bytes = 1")?;
+        let unknown_key =
+            "server: there is a key here that arcd does not know; look for a spelling mistake";
+        let refusal = ReloadRefusal::InvalidConfig {
             setting: Some(SchemaKey::new("server", "")),
             mistakes: vec![unknown_key.to_owned()],
-        }
-    );
+        };
+        assert_eq!(running.refusal().await?, refusal);
+        Ok(())
+    });
+    assert_eq!(events.await?, ["reload_rejected"]);
     Ok(())
 }
 
+#[tokio::test]
+async fn a_mistake_that_is_in_no_setting_names_none() -> TestResult {
+    let relay = Relay::new()?;
+    let events = serving(&relay, async |running| {
+        fs::write(relay.config_file(), "= = =\n")?;
+        let refusal = ReloadRefusal::InvalidConfig {
+            setting: None,
+            mistakes: vec!["line 1 is not valid TOML".to_owned()],
+        };
+        assert_eq!(running.refusal().await?, refusal);
+        Ok(())
+    });
+    assert_eq!(events.await?, ["reload_rejected"]);
+    Ok(())
+}
+
+/// A reload is refused with everything that would keep the relay from starting again.
 #[tokio::test]
 async fn an_edge_cannot_go_on_without_a_coordinator() -> TestResult {
-    let coordinator = Relay::public()?;
-    let edge = coordinator.new_edge()?;
-    let running = Running::start(&edge)?;
-    let Some(ReloadPrepareFailure::InvalidConfig { setting, mistakes }) =
-        running.reload().await.err()
-    else {
-        return Err("not refused for a mistake".into());
-    };
-    assert_eq!(setting, None);
-    assert_eq!(mistakes, [DaemonError::NoCoordinator.to_string()]);
+    let edge = Relay::public()?.new_edge()?;
+    let events = serving(&edge, async |running| {
+        let refusal = ReloadRefusal::InvalidConfig {
+            setting: None,
+            mistakes: vec![DaemonError::NoCoordinator.to_string()],
+        };
+        assert_eq!(running.refusal().await?, refusal);
+        Ok(())
+    });
+    assert_eq!(events.await?, ["reload_rejected"]);
     Ok(())
-}
-
-#[tokio::test]
-async fn a_reload_needs_room_on_the_disk_for_the_next_change() -> TestResult {
-    let relay = Relay::new()?;
-    let config = relay.config()?;
-    let disk = StorageFaultInjector::disabled().with_capacity_headroom(1 << 40);
-    let running = Running::with(&relay, Start::new(&config)?.open_storage_with(&disk)?)?;
-    disk.set_capacity_headroom(MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH)?;
-    running.reload().await?;
-    disk.set_capacity_headroom(MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH - 1)?;
-    assert_eq!(
-        running.reload().await.err(),
-        Some(ReloadPrepareFailure::NoRoom)
-    );
-    // Room on the disk would not help here.
-    relay.edit("history_enabled = false", "history_enabled = true")?;
-    assert!(matches!(
-        running.reload().await,
-        Err(ReloadPrepareFailure::RestartRequired(_))
-    ));
-    // The storage writes a last time when it closes.
-    disk.set_capacity_headroom(1 << 40)?;
-    Ok(running.storage.owner.shutdown()?)
 }
 
 #[test]
-fn a_failure_of_the_storage_is_no_fault_of_the_configuration() {
-    for (error, failure) in [
-        (StorageError::QueueFull, ReloadPrepareFailure::Busy),
-        (StorageError::Unavailable, ReloadPrepareFailure::Unavailable),
-        (StorageError::StaleState, ReloadPrepareFailure::Unavailable),
-    ] {
-        assert_eq!(map_reload_storage_error(error), failure);
-    }
-}
-
-/// A shutdown that begins while the daemon carries out this reload.
-fn activating(outcome: impl Future<Output = ReloadOutcome> + Send + 'static) -> PendingReloadWork {
-    PendingReloadWork {
-        preparation: None,
-        observe_discarded_signal_preparation: false,
-        activation: Some(Box::pin(outcome)),
-    }
-}
-
-/// A shutdown that begins while the daemon prepares a reload that somebody asked for.
-fn preparing(by_signal: bool) -> PendingReloadWork {
-    PendingReloadWork {
-        preparation: Some(Box::pin(ready(Err(ReloadPrepareFailure::NoRoom)))),
-        observe_discarded_signal_preparation: by_signal,
-        activation: None,
-    }
-}
-
-#[tokio::test]
-async fn a_shutdown_tells_whether_the_last_reload_took_effect() -> TestResult {
-    let revision = ConfigRevision::INITIAL;
-    for (outcome, event) in [
-        (ReloadOutcome::Applied(revision), "reload_applied"),
-        (ReloadOutcome::NoChange(revision), "reload_applied"),
-        (
-            ReloadOutcome::Rejected(ReloadRejection::Quiescing),
-            "reload_rejected",
-        ),
-    ] {
-        assert_eq!(told_by(activating(ready(outcome))).await?, [event]);
-    }
-    Ok(())
+fn a_reload_allows_only_as_many_connections_as_the_relay_may_open_files() -> TestResult {
+    let name = "daemon::tests::reload::a_reload_allows_only_as_many_connections_as_the_relay_may_open_files";
+    alone(name, || {
+        let relay = Relay::new()?;
+        relay.edit("max_connections = 50000", "max_connections = 1000")?;
+        // Beside these there are 4 for operators, and 1,024 files for other things.
+        let files = Some(1_500 + 4 + 1_024);
+        let few = Rlimit {
+            current: files,
+            maximum: files,
+        };
+        setrlimit(Resource::Nofile, few)?;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let events = runtime.block_on(serving(&relay, async |running| {
+            relay.edit("max_connections = 1000", "max_connections = 1501")?;
+            let refusal = ReloadRefusal::InvalidConfig {
+                setting: None,
+                mistakes: vec![
+                    DaemonError::OpenFiles {
+                        allowed: 2_528,
+                        needed: 2_529,
+                    }
+                    .to_string(),
+                ],
+            };
+            assert_eq!(running.refusal().await?, refusal);
+            relay.edit("max_connections = 1501", "max_connections = 1500")?;
+            running.change().await?;
+            Ok(())
+        }))?;
+        assert_eq!(events, ["reload_rejected", "reload_applied"]);
+        Ok(())
+    })
 }
 
 #[tokio::test]
-async fn a_shutdown_gives_up_a_reload_that_is_not_prepared_yet() -> TestResult {
-    assert_eq!(told_by(preparing(true)).await?, ["reload_rejected"]);
-    // An operator who asked for it gets an answer of its own.
-    assert_eq!(told_by(preparing(false)).await?, [""; 0]);
+async fn whoever_asked_hears_why_the_state_owner_refuses() -> TestResult {
+    let relay = Relay::new()?;
+    let events = serving(&relay, async |running| {
+        relay.edit(NAME, OTHER_NAME)?;
+        let refusal = ReloadRefusal::BelowUse(SchemaKey::new("storage", "database_max_bytes"));
+        let (answer, next) = tokio::join!(
+            running.operator.reload(),
+            use_next(&mut running.state, Err(refusal.clone()))
+        );
+        next?;
+        assert_eq!(answer, Err(refusal));
+        Ok(())
+    });
+    assert_eq!(events.await?, ["reload_rejected"]);
     Ok(())
-}
-
-#[tokio::test]
-async fn a_reload_goes_on_when_a_phase_of_the_shutdown_runs_out_of_time() -> TestResult {
-    let (answer, outcome) = oneshot::channel();
-    let mut pending = activating(async { outcome.await.expect("an outcome") });
-    let (observer, observed) = observer();
-    let first_phase = timeout(Duration::ZERO, pending.finish(&observer)).await;
-    assert!(first_phase.is_err());
-    let applied = ReloadOutcome::Applied(ConfigRevision::INITIAL);
-    answer.send(applied).map_err(|_| "nobody waits")?;
-    for _ in 0..2 {
-        pending.finish(&observer).await;
-    }
-    drop(observer);
-    assert_eq!(event_names(&observed.log().await)?, ["reload_applied"]);
-    Ok(())
-}
-
-/// The events that the end of this reload leaves in the log.
-pub(super) async fn told_by(mut pending: PendingReloadWork) -> TestResult<Vec<String>> {
-    let (observer, observed) = observer();
-    pending.finish(&observer).await;
-    drop(observer);
-    event_names(&observed.log().await)
 }

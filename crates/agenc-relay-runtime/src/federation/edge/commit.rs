@@ -29,9 +29,6 @@ pub(super) enum PendingCommit {
 impl EdgeFederation {
     /// Finishes the batch that just committed.
     pub fn batch_applied(&mut self, context: &mut StateCoreContext) -> Vec<EdgeCompletion> {
-        if self.receipt_pending(context) {
-            return Vec::new();
-        }
         match self.commit.take() {
             Some(PendingCommit::OrdinaryBatch(pending)) => {
                 ordinary_batch::committed(self, context, &pending)
@@ -53,11 +50,6 @@ impl EdgeFederation {
             }
             Some(PendingCommit::OldRows) | None => Vec::new(),
         }
-    }
-
-    fn receipt_pending(&self, context: &StateCoreContext) -> bool {
-        matches!(&self.commit, Some(PendingCommit::OrdinaryBatch(pending))
-            if context.head().storage_commit_sequence <= pending.staged_after)
     }
 
     /// Whether something that the link has brought waits to be stored.
@@ -103,14 +95,7 @@ impl EdgeFederation {
     }
 
     /// Drops the work behind a rejected batch; the coordinator re-delivers.
-    pub fn batch_rejected(&mut self, context: &mut StateCoreContext) {
-        // Rejection callbacks drain after the old StateCore batch was
-        // removed. A live exclusive batch belongs to a newer receipt.
-        let is_newer =
-            matches!(self.commit, Some(PendingCommit::OrdinaryBatch(_))) && context.is_storing();
-        if is_newer {
-            return;
-        }
+    pub fn batch_rejected(&mut self) {
         match self.commit.take() {
             None => return,
             Some(PendingCommit::OldRows) => {
@@ -124,9 +109,6 @@ impl EdgeFederation {
             }
             Some(PendingCommit::SnapshotInstalled | PendingCommit::SnapshotActivated) => {
                 sync::rejected_install(self);
-                // No failed install may resume from its in-memory cut. A new
-                // authenticated link must negotiate another verified snapshot.
-                self.installed = None;
             }
         }
         self.fail_link(Violation::Ceiling);

@@ -121,7 +121,7 @@ fn channel(index: usize) -> Result<ChannelState, DomainError> {
         Principal::Guest(owner),
         Membership::new(owner, None, Role::Owner),
         UtcSecond::from_unix_seconds(1_000),
-        Revision::new(1)?,
+        Revision::new(1),
     ))
 }
 
@@ -131,7 +131,7 @@ fn invite(index: usize, target: UserId) -> Result<Invite, DomainError> {
         invite_id: invitation(index)?,
         target: Principal::Guest(target),
         inviter: user(0)?,
-        creation_revision: Revision::new(1)?,
+        creation_revision: Revision::new(1),
         expires_at: MonotonicTick::from_ticks(INVITE_LIFETIME_MILLIS),
         expires_at_utc: UtcSecond::from_unix_seconds(1_600),
     })
@@ -148,12 +148,12 @@ fn session(index: usize) -> Result<SessionState, DomainError> {
         home_server_id: ServerId::from_bytes(identity(6, 0)?),
         account_id,
         device: None,
-        account_session_generation: Generation::new(u64::from(account_id.is_some()))?,
+        account_session_generation: Generation::new(u64::from(account_id.is_some())),
         nickname: NicknameValue::parse(&format!("user{index:06}"))?,
         display_name: DisplayNameValue::prepare(&format!("User {index}"))?,
         public_cloak: cloak,
         created_at_utc: UtcSecond::from_unix_seconds(10),
-        revision: Revision::new(1)?,
+        revision: Revision::new(1),
     }))
 }
 
@@ -204,8 +204,8 @@ fn install_accounts(state: &mut DomainState, accounts: usize) -> Result<(), Doma
         state.insert_account(AccountState::new(
             account(index)?,
             [1; 32],
-            Generation::new(1)?,
-            Revision::new(0)?,
+            Generation::new(1),
+            Revision::new(0),
         ));
     }
     Ok(())
@@ -214,7 +214,7 @@ fn install_accounts(state: &mut DomainState, accounts: usize) -> Result<(), Doma
 /// Builds the advertised state: channels, the network invite population, one
 /// full channel, accounts, and sessions.
 fn advertised_state(population: Population) -> Result<DomainState, DomainError> {
-    let mut state = DomainState::new()?;
+    let mut state = DomainState::new();
     for index in 0..population.channels {
         let built = channel(index)?;
         state
@@ -243,21 +243,19 @@ fn advertised_state(population: Population) -> Result<DomainState, DomainError> 
 
 /// Every measured scan of one built state, in microseconds.
 struct Measurements {
-    operational_usage: u128,
     validate_new_invite_id: u128,
     invite_capacity: u128,
     close_session_invite_purge: u128,
 }
 
-/// Measures the three read-only scans, checking on the way that each one really
-/// saw the advertised population.
-fn measure_reads(state: &DomainState, population: Population) -> Result<[u128; 3], DomainError> {
-    let started = Instant::now();
-    let usage = state.operational_usage()?;
-    let usage_time = started.elapsed().as_micros();
-    assert_eq!(usage.channels, population.channels);
-    assert_eq!(usage.invites_global, population.network_invites);
-    assert_eq!(usage.members_per_channel, population.members);
+/// Measures the two read-only scans, after a check that the state has the advertised population.
+fn measure_reads(state: &DomainState, population: Population) -> Result<[u128; 2], DomainError> {
+    let channels = || state.channels.values();
+    let invites: usize = channels().map(|channel| channel.invites.len()).sum();
+    let members = channels().map(|channel| channel.memberships.len()).max();
+    assert_eq!(state.channels.len(), population.channels);
+    assert_eq!(invites, population.network_invites);
+    assert_eq!(members, Some(population.members));
 
     // The worst case of the per-command uniqueness check: an identifier no
     // channel holds, so every channel's invite map is probed.
@@ -283,7 +281,7 @@ fn measure_reads(state: &DomainState, population: Population) -> Result<[u128; 3
         MonotonicTick::from_ticks(0),
     );
     let capacity_time = started.elapsed().as_micros();
-    Ok([usage_time, invite_id_time, capacity_time])
+    Ok([invite_id_time, capacity_time])
 }
 
 /// Measures every scan the profiling matrix names.
@@ -291,10 +289,10 @@ fn measure_state(
     state: &mut DomainState,
     population: Population,
 ) -> Result<Measurements, DomainError> {
-    let [usage_time, invite_id_time, capacity_time] = measure_reads(state, population)?;
+    let [invite_id_time, capacity_time] = measure_reads(state, population)?;
     let leaving = user(0)?;
     let started = Instant::now();
-    state.apply_close_sessions(&[leaving], Revision::new(2)?);
+    state.apply_close_sessions(&[leaving], Revision::new(2));
     let purge_time = started.elapsed().as_micros();
     assert!(
         !state.sessions.contains_key(&leaving),
@@ -308,7 +306,6 @@ fn measure_state(
         "the invitations of the closed session were removed"
     );
     Ok(Measurements {
-        operational_usage: usage_time,
         validate_new_invite_id: invite_id_time,
         invite_capacity: capacity_time,
         close_session_invite_purge: purge_time,
@@ -319,21 +316,18 @@ fn measure_state(
 fn report(label: &str, population: Population, measured: &Measurements) {
     println!(
         "advertised scans [{label}]: channels={} invites={} members={} accounts={} sessions={} \
-         operational_usage_us={} validate_new_invite_id_us={} \
-         invite_capacity_us={} close_session_invite_purge_us={}",
+         validate_new_invite_id_us={} invite_capacity_us={} close_session_invite_purge_us={}",
         population.channels,
         population.network_invites,
         population.members,
         population.accounts,
         population.sessions,
-        measured.operational_usage,
         measured.validate_new_invite_id,
         measured.invite_capacity,
         measured.close_session_invite_purge
     );
     let ceiling = SCAN_CEILING.as_micros();
     for (name, value) in [
-        ("operational_usage", measured.operational_usage),
         ("validate_new_invite_id", measured.validate_new_invite_id),
         ("invite_capacity", measured.invite_capacity),
         (

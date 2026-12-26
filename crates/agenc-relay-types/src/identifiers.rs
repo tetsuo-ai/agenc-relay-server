@@ -1,4 +1,4 @@
-//! Domain-separated fixed-size identifiers and canonical text forms.
+//! Identifiers of a fixed length, and how they are written as text.
 
 use std::fmt;
 
@@ -8,8 +8,6 @@ use zeroize::Zeroize;
 
 use crate::{EntropyError, EntropySource, ValidationError};
 
-const MAX_IDENTIFIER_TEXT_BYTES: usize = 43;
-
 const fn unpadded_base64_len(bytes: usize) -> usize {
     (bytes * 4).div_ceil(3)
 }
@@ -18,23 +16,11 @@ fn parse_fixed<const SIZE: usize>(text: &str) -> Result<[u8; SIZE], ValidationEr
     if text.len() != unpadded_base64_len(SIZE) {
         return Err(ValidationError::IdentifierLength);
     }
+    // The decoder refuses bits at the end that mean nothing. So an identifier has only one text.
     let mut bytes = [0_u8; SIZE];
-    let decoded = URL_SAFE_NO_PAD
+    URL_SAFE_NO_PAD
         .decode_slice(text, &mut bytes)
         .map_err(|_| ValidationError::NonCanonical)?;
-    if decoded != SIZE {
-        return Err(ValidationError::IdentifierLength);
-    }
-    let mut canonical = [0_u8; MAX_IDENTIFIER_TEXT_BYTES];
-    let written = URL_SAFE_NO_PAD
-        .encode_slice(bytes, &mut canonical)
-        .map_err(|_| ValidationError::Overflow)?;
-    let Some(encoded) = canonical.get(..written) else {
-        return Err(ValidationError::Overflow);
-    };
-    if encoded != text.as_bytes() {
-        return Err(ValidationError::NonCanonical);
-    }
     Ok(bytes)
 }
 
@@ -49,31 +35,31 @@ macro_rules! identifier {
         pub struct $name([u8; $bytes]);
 
         impl $name {
-            /// Constructs the identifier from its complete binary representation.
+            /// The identifier with these bytes.
             #[must_use]
             pub const fn from_bytes(bytes: [u8; $bytes]) -> Self {
                 Self(bytes)
             }
 
-            /// Generates a fresh identifier through an injected entropy authority.
+            /// A new random identifier.
             pub fn generate(entropy: &mut impl EntropySource) -> Result<Self, EntropyError> {
                 let mut bytes = [0_u8; $bytes];
                 entropy.fill_exact(&mut bytes)?;
                 Ok(Self(bytes))
             }
 
-            /// Parses the one canonical unpadded URL-safe base64 form.
+            /// Reads the text that [`Self::to_base64url`] writes, and no other.
             pub fn parse(text: &str) -> Result<Self, ValidationError> {
                 parse_fixed(text).map(Self)
             }
 
-            /// Returns the complete binary representation.
+            /// Its bytes.
             #[must_use]
             pub const fn as_bytes(&self) -> &[u8; $bytes] {
                 &self.0
             }
 
-            /// Encodes the canonical unpadded URL-safe base64 form.
+            /// Its text in URL-safe base64 without padding.
             #[must_use]
             pub fn to_base64url(&self) -> String {
                 encode_fixed(&self.0)
@@ -88,71 +74,80 @@ macro_rules! identifier {
     };
 }
 
-identifier!(NetworkId, 32, "A permanent 32-byte network identity.");
-identifier!(ServerId, 16, "A permanent 16-byte server identity.");
+identifier!(NetworkId, 32, "The identity of a network.");
+identifier!(ServerId, 16, "The identity of a relay.");
 identifier!(
     ServerIncarnation,
     16,
-    "A 16-byte server-incarnation identity for durable replay state."
+    "The identity of the database of a relay for other relays. A restore gives a new one."
 );
 identifier!(
     RecoveryEpoch,
     16,
-    "A 16-byte continuous-state lineage identity."
+    "The identity of the unbroken history of a relay. A restore begins a new one."
 );
-identifier!(SessionId, 16, "A 16-byte accepted client-session identity.");
+identifier!(
+    SessionId,
+    16,
+    "The identity of a session of a client. Only relays see it."
+);
 identifier!(
     DeviceId,
     16,
     "The identity of a device: the first 16 bytes of the fingerprint of its leaf key."
 );
-identifier!(UserId, 16, "A 16-byte registered user-session identity.");
+identifier!(UserId, 16, "The identity of a session for other clients.");
 identifier!(
     ChannelInstanceId,
     16,
-    "A 16-byte identity for one channel creation."
+    "The identity of a channel. A later channel with the same name has another one."
+);
+identifier!(MessageId, 16, "The identity of a message.");
+identifier!(
+    RequestId,
+    16,
+    "The identity of a request of an edge. The same request twice has the same one."
 );
 identifier!(
-    MessageId,
+    EventId,
     16,
-    "A permanent 16-byte network message identity."
+    "The identity of an event that the coordinator tells its edges."
 );
-identifier!(RequestId, 16, "A 16-byte idempotent request identity.");
-identifier!(EventId, 16, "A 16-byte federation event identity.");
-identifier!(OriginId, 16, "A 16-byte federation origin identity.");
+identifier!(
+    OriginId,
+    16,
+    "The identity of a connection of a client to an edge."
+);
 identifier!(
     TransactionId,
     16,
-    "A 16-byte account-service transaction identity."
+    "The identity of an exchange that creates an account, logs in or changes a password."
 );
-identifier!(DatabaseId, 16, "A 16-byte durable database identity.");
-identifier!(InviteId, 16, "A 16-byte invitation identity.");
-identifier!(EntryId, 16, "A 16-byte list-mode entry identity.");
 identifier!(
-    OperatorId,
+    DatabaseId,
     16,
-    "A 16-byte administrative operator identity."
+    "The identity of a database. Its rows are bound to it. A restore gives a new one."
 );
+identifier!(InviteId, 16, "The identity of an invitation.");
+identifier!(
+    EntryId,
+    16,
+    "The identity of an entry in a list of a channel."
+);
+identifier!(OperatorId, 16, "The identity of an operator.");
 
-/// The immutable 16-byte random component of a public account identity.
+/// The random bytes that name an account.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct AccountRandomId([u8; 16]);
 
 impl AccountRandomId {
-    /// Constructs an account identity from its complete random component.
+    /// The account with these bytes.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 16]) -> Self {
         Self(bytes)
     }
 
-    /// Generates a fresh account identity through an injected entropy authority.
-    pub fn generate(entropy: &mut impl EntropySource) -> Result<Self, EntropyError> {
-        let mut bytes = [0_u8; 16];
-        entropy.fill_exact(&mut bytes)?;
-        Ok(Self(bytes))
-    }
-
-    /// Parses the exact `a_` plus 22-character canonical representation.
+    /// Reads the text that [`Self::to_text`] writes, and no other.
     pub fn parse(text: &str) -> Result<Self, ValidationError> {
         let Some(encoded) = text.strip_prefix("a_") else {
             return Err(ValidationError::InvalidPrefix);
@@ -160,13 +155,13 @@ impl AccountRandomId {
         parse_fixed(encoded).map(Self)
     }
 
-    /// Returns the complete random component.
+    /// The bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 16] {
         &self.0
     }
 
-    /// Returns the exact public account identity text.
+    /// `a_` and the bytes in URL-safe base64, 24 characters.
     #[must_use]
     pub fn to_text(&self) -> String {
         let mut text = String::with_capacity(24);
@@ -175,7 +170,7 @@ impl AccountRandomId {
         text
     }
 
-    /// Converts the random component into its domain-separated Account ID.
+    /// The account with these bytes.
     #[must_use]
     pub const fn to_account_id(self) -> AccountId {
         AccountId(self)
@@ -188,35 +183,35 @@ impl fmt::Debug for AccountRandomId {
     }
 }
 
-/// The exact textual 24-byte `a_` account authority identifier.
+/// The identity of an account. People see it as the text `a_...`.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct AccountId(AccountRandomId);
 
 impl AccountId {
-    /// Constructs an Account ID from its permanent random component.
+    /// The account with these random bytes.
     #[must_use]
     pub const fn from_random(random: AccountRandomId) -> Self {
         Self(random)
     }
 
-    /// Parses the exact `a_` plus canonical 22-character Base64url form.
+    /// Reads the text that [`Self::to_text`] writes, and no other.
     pub fn parse(text: &str) -> Result<Self, ValidationError> {
         AccountRandomId::parse(text).map(Self)
     }
 
-    /// Parses the exact 24 ASCII bytes carried by federation fields.
+    /// Reads the text as relays send it to each other.
     pub fn parse_wire_bytes(bytes: &[u8]) -> Result<Self, ValidationError> {
         let text = std::str::from_utf8(bytes).map_err(|_| ValidationError::InvalidUtf8)?;
         Self::parse(text)
     }
 
-    /// Returns the permanent 16-byte random component.
+    /// Its random bytes.
     #[must_use]
     pub const fn random(self) -> AccountRandomId {
         self.0
     }
 
-    /// Produces the exact 24-byte textual identity.
+    /// `a_` and the bytes in URL-safe base64, 24 characters.
     #[must_use]
     pub fn to_text(self) -> String {
         self.0.to_text()
@@ -229,18 +224,18 @@ impl fmt::Debug for AccountId {
     }
 }
 
-/// A private 32-byte account-service credential lookup identity.
+/// The name of a client in the proof of its password (OPAQUE). Only this client learns it.
 #[derive(Clone)]
 pub struct OpaqueCredentialId([u8; 32]);
 
 impl OpaqueCredentialId {
-    /// Constructs the private identity from account-service bytes.
+    /// The name with these bytes.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
-    /// Borrows the private binary value for an account-service operation.
+    /// Its bytes, which have to stay between the relay and this client.
     #[must_use]
     pub const fn expose_for_account_service(&self) -> &[u8; 32] {
         &self.0
@@ -259,7 +254,7 @@ mod tests {
     use crate::ValidationError;
 
     #[test]
-    fn identifier_text_rejects_each_length_and_prefix_boundary() {
+    fn an_identifier_has_only_one_text() {
         assert_eq!(
             NetworkId::parse("short"),
             Err(ValidationError::IdentifierLength)
@@ -274,6 +269,10 @@ mod tests {
         );
 
         let network = NetworkId::from_bytes([0_u8; 32]);
-        assert_eq!(NetworkId::parse(&network.to_base64url()), Ok(network));
+        let text = network.to_base64url();
+        assert_eq!(NetworkId::parse(&text), Ok(network));
+        // The last two bits of the text mean nothing.
+        let other = format!("{}B", &text[..42]);
+        assert_eq!(NetworkId::parse(&other), Err(ValidationError::NonCanonical));
     }
 }

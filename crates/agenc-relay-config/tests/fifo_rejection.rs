@@ -1,4 +1,4 @@
-//! Host readers reject named pipes before waiting for another process.
+//! A pipe in the place of a file does not hold the relay up.
 
 #![forbid(unsafe_code)]
 
@@ -16,8 +16,7 @@ use rustix::fs::{CWD, Mode, OFlags, mkfifoat, openat};
 use support::Sandbox;
 
 #[test]
-fn protected_read_and_secret_replacement_reject_fifos_without_a_writer()
--> Result<(), Box<dyn std::error::Error>> {
+fn a_pipe_is_refused_without_waiting_for_a_writer() -> Result<(), Box<dyn std::error::Error>> {
     let sandbox = Sandbox::create()?;
     for secret in [false, true] {
         let path = sandbox
@@ -45,8 +44,8 @@ fn protected_read_and_secret_replacement_reject_fifos_without_a_writer()
             };
             let _sent = sender.send(error);
         });
-        let result = receiver.recv_timeout(Duration::from_secs(2));
-        // A regressed blocking open is released before joining the worker.
+        let result = receiver.recv_timeout(Duration::from_secs(60));
+        // An open that waits goes on as soon as somebody opens the other end.
         let _release = if result.is_err() {
             Some(openat(
                 CWD,

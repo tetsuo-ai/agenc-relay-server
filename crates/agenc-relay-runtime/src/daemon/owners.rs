@@ -134,7 +134,7 @@ impl Owners {
         completions: Completions,
     ) -> Result<Handles, DaemonError> {
         let (maintenance, maintenance_inbox) = mpsc::channel(MAINTENANCE_EVENT_CAPACITY);
-        state.install_maintenance_inbox(maintenance_inbox)?;
+        state.install_maintenance_inbox(maintenance_inbox);
         let (admin_lifecycle, admin_lifecycle_inbox) = admin_lifecycle_channel();
         let (admin, admin_inbox) = (self.admin, self.admin_inbox);
         let (admin_exit, admin_exited) = oneshot::channel();
@@ -179,9 +179,9 @@ impl Owners {
         let control = listeners.control();
         let (listener_exit, listener_exited) = oneshot::channel();
         supervisor.spawn(ChildName::ListenerSet, |_token| async move {
-            let exits = listeners.join().await;
+            let ended = listeners.join().await;
             let _sent = listener_exit.send(());
-            exits.map(|_diagnostics| ())
+            ended
         })?;
         Ok(Handles {
             control,
@@ -273,9 +273,7 @@ impl StateOwner {
             .await;
         readiness.clear(ReadinessStage::StateCore);
         let (storage_bridge, crypto_bridge) = state.into_bridges();
-        let (storage, crypto) = join_bridges(storage_bridge, crypto_bridge).await;
-        storage?;
-        crypto?;
+        join_bridges(storage_bridge, crypto_bridge).await;
         let healthy = matches!(exit, StateCoreExit::Cancelled | StateCoreExit::Stopped);
         let _sent = exited.send(exit);
         if healthy {

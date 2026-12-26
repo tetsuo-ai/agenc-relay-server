@@ -1,7 +1,5 @@
-//! The four-phase shutdown runs to completion inside its budgets
-//! while federation recovery is live and acknowledgement work is still
-//! outstanding, and the reopened database holds the prior or a successor
-//! state. No test here drains the network first.
+//! A relay stops in time even if an edge is just coming back and has not confirmed everything. What
+//! it has stored is whole at the next start.
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
@@ -213,7 +211,7 @@ async fn a_four_phase_stop_completes_inside_its_budgets_while_recovery_is_outsta
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel(8);
     let (federation, federation_receiver) = mpsc::channel(64);
-    parts.state.install_federation_inbox(federation_receiver)?;
+    parts.state.install_federation_inbox(federation_receiver);
     let (_close_port, close_inbox) = connection_close_channel();
     let (lifecycle, lifecycle_receiver) = lifecycle_channel();
     let storage = &fixture;
@@ -350,7 +348,7 @@ async fn drain_waits_for_a_committed_outcome_that_still_owes_its_readback() -> T
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel(8);
     let (federation, federation_receiver) = mpsc::channel(64);
-    parts.state.install_federation_inbox(federation_receiver)?;
+    parts.state.install_federation_inbox(federation_receiver);
     let (_close_port, close_inbox) = connection_close_channel();
     let (lifecycle, lifecycle_receiver) = lifecycle_channel();
     let (storage_sender, storage_receiver) = mpsc::channel(8);

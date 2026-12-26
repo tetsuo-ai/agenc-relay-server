@@ -1,7 +1,7 @@
 //! The end of connections and of edges.
 //!
-//! An edge that stays away for too long, or that another incarnation replaces, first loses its
-//! authority, by a single row. Then its connections and their sessions end, many with each batch.
+//! An edge ends when it stays away for too long or when another incarnation takes its place. A
+//! single row says so first. Then its connections and their sessions end, many with each batch.
 //! When nothing of it is left, the edge can start again.
 
 use std::collections::BTreeSet;
@@ -29,7 +29,7 @@ pub(super) struct Ended {
     sessions: usize,
 }
 
-/// Takes the authority of an edge away, once no batch is open.
+/// Stores that an edge ends, once no batch is open.
 pub(super) fn continue_fence(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -46,7 +46,7 @@ pub(super) fn continue_fence(
     }
 }
 
-/// Stores that an edge is being ended, under the next projection generation, or that it has ended.
+/// Stores that an edge ends, under the next projection generation, or that it has ended.
 fn stage_phase(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -100,7 +100,7 @@ pub(super) fn stage_record(
         .map_err(|_| Violation::Ceiling)
 }
 
-/// The edge has no authority any more. Its connections and sessions end from now on.
+/// The end of an edge is stored. Its connections and sessions go from now on.
 pub(super) fn fence_committed(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -136,8 +136,8 @@ pub(super) fn fence_committed(
     }
 }
 
-/// Ends the next connections and sessions of an edge. After the last ones of an edge that has no
-/// authority, the edge itself has ended.
+/// Ends the next connections and sessions of an edge. After the last ones of an edge that ends,
+/// the edge itself has ended.
 pub(super) fn continue_ending(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -146,9 +146,6 @@ pub(super) fn continue_ending(
     let Some(state) = coordinator.peers.get_mut(&peer) else {
         return;
     };
-    if state.fence_pending {
-        return;
-    }
     let is_fenced = state.phase == PeerPhase::Expired;
     if is_fenced && state.ending_origins.is_empty() && state.ending_sessions.is_empty() {
         let hosted = context.domain().retained_peer_sessions(peer);
@@ -214,17 +211,15 @@ fn stage(
         context.domain().plan_sessions_disconnected(users)
     }
     .map_err(|_| Violation::Ceiling)?;
-    let kind = SessionHideKind::OriginExpired;
-    let fanout = render_ended_sessions(context, &plan, kind).map_err(|_| Violation::Ceiling)?;
+    let mutation = MutationContext::of_ends(SessionHideKind::OriginExpired);
+    let fanout =
+        render_ended_sessions(context, &plan, &mutation).map_err(|_| Violation::Ceiling)?;
     let revision = plan.resulting_revision().get();
     let writes = origins
         .iter()
         .map(|origin| origin.row(coordinator, revision))
         .collect::<Result<Vec<_>, _>>()?;
-    context.set_mutation_context(MutationContext {
-        hide_kind: Some(kind),
-        ..MutationContext::default()
-    });
+    context.set_mutation_context(mutation);
     context
         .stage_durable_with_records(plan, fanout, None, writes)
         .map_err(|_| Violation::Ceiling)?;

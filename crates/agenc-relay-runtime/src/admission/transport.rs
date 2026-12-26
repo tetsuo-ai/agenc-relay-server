@@ -1,15 +1,11 @@
-//! Transport admission before TLS and connection-task creation.
+//! Which clients may connect: not too many at once from one address, not too many in a short time
+//! from one network or through Tor, and none while the memory is short.
 
-use std::time::Duration;
-
-use agenc_relay_types::{MonotonicClock, MonotonicTick};
-use tokio::sync::Notify;
+use agenc_relay_config::{RateKey, RateTable};
+use agenc_relay_types::MonotonicClock;
 
 use super::buckets::AccountedHashTable;
-use super::{
-    BucketDemand, BucketKey, BucketKind, BucketTable, OverloadClass, PrefixRegistry, RateLimits,
-};
-use crate::RuntimeError;
+use super::{BucketDemand, BucketKey, BucketTable, OverloadClass};
 use crate::budget::MemoryBudget;
 use crate::listener::{AcceptAdmission, AdmissionVerdict, MAX_CLIENT_CONNECTIONS};
 use crate::observe::adapter::RuntimeObserver;
@@ -17,82 +13,63 @@ use crate::purpose::ListenerPurpose;
 use crate::state_core::inbox::SourceAddressKey;
 use crate::sync::{Arc, Mutex, lock};
 
-/// The rate, per-address, prefix-lifetime, and overload authority consulted
-/// before a client TLS handshake begins.
+/// The limits for the addresses that clients come from. All listeners share them.
 pub struct TransportAdmission {
     state: Mutex<TransportAdmissionState>,
     budget: Arc<MemoryBudget>,
-    observer: Mutex<Option<Arc<RuntimeObserver>>>,
-    prefix_expiry_changed: Notify,
+    observer: Option<Arc<RuntimeObserver>>,
 }
 
 struct TransportAdmissionState {
     clock: Box<dyn MonotonicClock + Send>,
     buckets: BucketTable,
-    prefixes: PrefixRegistry,
+    /// How many connections every address has.
     direct_hosts: AccountedHashTable<SourceAddressKey, u64>,
     direct_per_address: u64,
 }
 
 impl TransportAdmission {
-    /// Creates an empty transport-admission owner.
+    /// Nobody is connected yet.
+    #[must_use]
     pub fn new(
-        limits: RateLimits,
+        rates: RateTable,
         direct_per_address: u64,
         budget: Arc<MemoryBudget>,
         clock: Box<dyn MonotonicClock + Send>,
-    ) -> Result<Self, RuntimeError> {
-        if direct_per_address == 0 {
-            return Err(RuntimeError::InvalidValue);
-        }
-        Ok(Self {
+    ) -> Self {
+        Self {
             state: Mutex::new(TransportAdmissionState {
                 clock,
-                buckets: BucketTable::new(limits, Arc::clone(&budget)),
-                prefixes: PrefixRegistry::new(Arc::clone(&budget)),
+                buckets: BucketTable::new(rates, Arc::clone(&budget)),
                 direct_hosts: AccountedHashTable::new(MAX_CLIENT_CONNECTIONS, Arc::clone(&budget)),
                 direct_per_address,
             }),
             budget,
-            observer: Mutex::new(None),
-            prefix_expiry_changed: Notify::new(),
-        })
+            observer: None,
+        }
     }
 
-    /// Installs the process observer before listeners begin accepting.
-    pub(crate) fn install_observer(&self, observer: Arc<RuntimeObserver>) {
-        *lock(&self.observer) = Some(observer);
+    /// Tells this observer when the memory becomes short and when it is enough again.
+    pub(crate) fn with_observer(mut self, observer: Arc<RuntimeObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
-    /// Erases transport prefix rows that have been idle for ten minutes.
-    pub fn erase_idle(&self) {
+    /// Forgets the networks from which clients can connect as often as from any other.
+    pub(crate) fn forget_networks(&self) {
+        let state = &mut *lock(&self.state);
+        state.buckets.forget_full(state.clock.now());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn networks(&self) -> usize {
+        lock(&self.state).buckets.len()
+    }
+
+    /// Changes the rates, and how many connections an address may have. Those that are open stay.
+    pub(crate) fn reload(&self, rates: RateTable, direct_per_address: u64) {
         let mut state = lock(&self.state);
-        let now = state.clock.now();
-        state.erase_idle(now);
-    }
-
-    /// Returns the delay before the earliest address-derived row must be
-    /// erased, or `None` while no idle row exists.
-    pub(crate) fn prefix_erasure_delay(&self) -> Option<Duration> {
-        let state = lock(&self.state);
-        let now = state.clock.now();
-        state
-            .prefixes
-            .millis_until_next_erasure(now)
-            .map(Duration::from_millis)
-    }
-
-    /// Waits until a connection close may have changed the earliest prefix
-    /// erasure deadline. Notifications coalesce without consuming inbox space.
-    pub(crate) async fn prefix_expiry_changed(&self) {
-        self.prefix_expiry_changed.notified().await;
-    }
-
-    /// Atomically installs validated transport rates and the direct-host
-    /// ceiling without changing retained connection counts.
-    pub(crate) fn reload(&self, limits: RateLimits, direct_per_address: u64) {
-        let mut state = lock(&self.state);
-        state.buckets.reload(limits);
+        state.buckets.reload(rates);
         state.direct_per_address = direct_per_address;
     }
 }
@@ -100,7 +77,7 @@ impl TransportAdmission {
 impl AcceptAdmission for TransportAdmission {
     fn admit(&self, purpose: ListenerPurpose, source: SourceAddressKey) -> AdmissionVerdict {
         let overload = self.budget.overload(|class| {
-            if let Some(observer) = &*lock(&self.observer) {
+            if let Some(observer) = &self.observer {
                 observer.overload_transition(class);
             }
         });
@@ -108,15 +85,10 @@ impl AcceptAdmission for TransportAdmission {
             return AdmissionVerdict::Refuse;
         }
         let mut state = lock(&self.state);
-        let now = state.clock.now();
-        let admitted = match purpose {
-            ListenerPurpose::ClientTls | ListenerPurpose::ClientWss => {
-                state.admit_direct(source, now)
-            }
-            ListenerPurpose::ClientOnion => state.admit_onion(now),
-            ListenerPurpose::Federation
-            | ListenerPurpose::AdminLocal
-            | ListenerPurpose::AdminTls => false,
+        let admitted = if purpose == ListenerPurpose::ClientOnion {
+            state.takes(RateKey::NewOnion, BucketKey::OnionListener)
+        } else {
+            state.admit_direct(source)
         };
         if admitted {
             AdmissionVerdict::Admit
@@ -125,137 +97,45 @@ impl AcceptAdmission for TransportAdmission {
         }
     }
 
-    fn released(
-        &self,
-        purpose: ListenerPurpose,
-        source: SourceAddressKey,
-    ) -> Option<MonotonicTick> {
-        let mut state = lock(&self.state);
-        let now = state.clock.now();
-        let became_idle = match purpose {
-            ListenerPurpose::ClientTls | ListenerPurpose::ClientWss => {
-                state.release_direct(source, now)
-            }
-            ListenerPurpose::ClientOnion => state.release_onion(now),
-            ListenerPurpose::Federation
-            | ListenerPurpose::AdminLocal
-            | ListenerPurpose::AdminTls => false,
-        };
-        drop(state);
-        if became_idle {
-            self.prefix_expiry_changed.notify_one();
+    fn released(&self, purpose: ListenerPurpose, source: SourceAddressKey) {
+        if purpose != ListenerPurpose::ClientOnion {
+            lock(&self.state).release_direct(source);
         }
-        Some(now)
     }
 }
 
 impl TransportAdmissionState {
-    fn admit_direct(&mut self, source: SourceAddressKey, now: MonotonicTick) -> bool {
+    fn admit_direct(&mut self, source: SourceAddressKey) -> bool {
         let host = source.host_key();
-        let current = self.direct_hosts.get(&host).copied().unwrap_or(0);
-        if current >= self.direct_per_address {
+        let connections = self.direct_hosts.get(&host).copied().unwrap_or(0);
+        if connections >= self.direct_per_address
+            || self.direct_hosts.insert(host, connections + 1).is_err()
+        {
             return false;
         }
-        let Some(next) = current.checked_add(1) else {
-            return false;
-        };
-        let Ok(host_mutation) = self.direct_hosts.try_insert_transaction(host, next) else {
-            return false;
-        };
-        let prefix = source.prefix_key();
-        let evicted = {
-            let Ok(opening) = self.prefixes.begin_connection_open(prefix, now) else {
-                self.direct_hosts.rollback(host_mutation);
-                return false;
-            };
-            if !Self::charge_connection(
-                &mut self.buckets,
-                now,
-                BucketKind::NewDirectTcp,
-                BucketKey::Prefix(prefix),
-            ) {
-                self.direct_hosts.rollback(host_mutation);
-                return false;
-            }
-            opening.commit()
-        };
-        self.erase_evicted_prefix(evicted);
-        true
+        let network = BucketKey::Prefix(source.prefix_key());
+        let admitted = self.takes(RateKey::NewDirect, network);
+        if !admitted {
+            self.release_direct(source);
+        }
+        admitted
     }
 
-    fn admit_onion(&mut self, now: MonotonicTick) -> bool {
-        let source = SourceAddressKey::onion_listener();
-        let evicted = {
-            let Ok(opening) = self.prefixes.begin_connection_open(source, now) else {
-                return false;
-            };
-            if !Self::charge_connection(
-                &mut self.buckets,
-                now,
-                BucketKind::NewOnionConnection,
-                BucketKey::OnionListener,
-            ) {
-                return false;
-            }
-            opening.commit()
-        };
-        self.erase_evicted_prefix(evicted);
-        true
+    /// Whether the rate allows another connection now.
+    fn takes(&mut self, kind: RateKey, key: BucketKey) -> bool {
+        let demand = BucketDemand::new(kind, key, 1);
+        let now = self.clock.now();
+        self.buckets.charge_all_or_nothing(now, &[demand]).is_ok()
     }
 
-    fn charge_connection(
-        buckets: &mut BucketTable,
-        now: MonotonicTick,
-        connection_kind: BucketKind,
-        key: BucketKey,
-    ) -> bool {
-        let Ok(connection) = BucketDemand::new(connection_kind, key, 1) else {
-            return false;
-        };
-        let Ok(handshake) = BucketDemand::new(BucketKind::TlsHandshake, key, 1) else {
-            return false;
-        };
-        buckets
-            .charge_all_or_nothing(now, &[connection, handshake])
-            .is_ok()
-    }
-
-    fn release_direct(&mut self, source: SourceAddressKey, now: MonotonicTick) -> bool {
-        let prefix = source.prefix_key();
-        let became_idle =
-            self.prefixes.connection_closed(prefix, now).is_ok() && self.prefixes.live(prefix) == 0;
+    fn release_direct(&mut self, source: SourceAddressKey) {
         let host = source.host_key();
-        let remove = self.direct_hosts.get_mut(&host).is_some_and(|count| {
-            *count = count.saturating_sub(1);
-            *count == 0
-        });
-        if remove {
+        let Some(connections) = self.direct_hosts.get_mut(&host) else {
+            return;
+        };
+        *connections = connections.saturating_sub(1);
+        if *connections == 0 {
             self.direct_hosts.remove(&host);
-        }
-        became_idle
-    }
-
-    fn release_onion(&mut self, now: MonotonicTick) -> bool {
-        let source = SourceAddressKey::onion_listener();
-        self.prefixes.connection_closed(source, now).is_ok() && self.prefixes.live(source) == 0
-    }
-
-    fn erase_idle(&mut self, now: MonotonicTick) {
-        for prefix in self.prefixes.erase_idle(now) {
-            self.erase_prefix_buckets(prefix);
-        }
-    }
-
-    fn erase_evicted_prefix(&mut self, evicted: Option<SourceAddressKey>) {
-        if let Some(prefix) = evicted {
-            self.erase_prefix_buckets(prefix);
-        }
-    }
-
-    fn erase_prefix_buckets(&mut self, prefix: SourceAddressKey) {
-        self.buckets.erase_key(BucketKey::Prefix(prefix));
-        if prefix == SourceAddressKey::onion_listener() {
-            self.buckets.erase_key(BucketKey::OnionListener);
         }
     }
 }
@@ -264,15 +144,24 @@ impl TransportAdmissionState {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use crate::admission::BucketRate;
+    use agenc_relay_config::RateSpec;
+    use agenc_relay_types::MonotonicTick;
+
+    use crate::RuntimeError;
     use crate::budget::{BoundedMemoryCharges, MemoryBudgetPort as _, MemoryCharge};
 
     use super::*;
 
-    const TEST_BUDGET_BYTES: u64 = 1_048_576;
+    const TOR: SourceAddressKey = SourceAddressKey::onion_listener();
 
-    #[derive(Clone)]
+    #[derive(Clone, Default)]
     struct TestClock(Arc<AtomicU64>);
+
+    impl TestClock {
+        fn advance(&self, seconds: u64) {
+            self.0.fetch_add(seconds * 1_000, Ordering::Relaxed);
+        }
+    }
 
     impl MonotonicClock for TestClock {
         fn now(&self) -> MonotonicTick {
@@ -280,276 +169,129 @@ mod tests {
         }
     }
 
-    fn admission(
-        direct_per_address: u64,
-        capacity: u64,
-    ) -> Result<(TransportAdmission, Arc<AtomicU64>, Arc<MemoryBudget>), RuntimeError> {
-        admission_with_rates(direct_per_address, capacity, RateLimits::defaults())
+    fn admission(rates: RateTable, direct_per_address: u64) -> (TransportAdmission, TestClock) {
+        let clock = TestClock::default();
+        let budget = Arc::new(MemoryBudget::new(1_048_576));
+        let admission =
+            TransportAdmission::new(rates, direct_per_address, budget, Box::new(clock.clone()));
+        (admission, clock)
     }
 
-    fn admission_with_rates(
-        direct_per_address: u64,
-        capacity: u64,
-        limits: RateLimits,
-    ) -> Result<(TransportAdmission, Arc<AtomicU64>, Arc<MemoryBudget>), RuntimeError> {
-        let ticks = Arc::new(AtomicU64::new(0));
-        let budget = Arc::new(MemoryBudget::new(capacity));
-        let admission = TransportAdmission::new(
-            limits,
-            direct_per_address,
-            Arc::clone(&budget),
-            Box::new(TestClock(Arc::clone(&ticks))),
-        )?;
-        Ok((admission, ticks, budget))
+    fn admits(admission: &TransportAdmission, source: SourceAddressKey) -> bool {
+        admission.admit(purpose_of(source), source) == AdmissionVerdict::Admit
+    }
+
+    fn release(admission: &TransportAdmission, source: SourceAddressKey) {
+        admission.released(purpose_of(source), source);
+    }
+
+    fn purpose_of(source: SourceAddressKey) -> ListenerPurpose {
+        if source == TOR {
+            ListenerPurpose::ClientOnion
+        } else {
+            ListenerPurpose::ClientTls
+        }
     }
 
     #[test]
-    fn direct_hosts_obey_the_live_ceiling_and_release_exactly_once() -> Result<(), RuntimeError> {
-        let (admission, _, _) = admission(2, TEST_BUDGET_BYTES)?;
+    fn an_address_has_only_so_many_connections_at_the_same_time() {
+        let (admission, _) = admission(RateTable::defaults(), 2);
         let source = SourceAddressKey::ipv4([192, 0, 2, 7]);
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, source),
-            AdmissionVerdict::Admit
-        );
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, source),
-            AdmissionVerdict::Admit
-        );
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, source),
-            AdmissionVerdict::Refuse
-        );
-        let _closed_at = admission.released(ListenerPurpose::ClientTls, source);
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, source),
-            AdmissionVerdict::Admit
-        );
-        Ok(())
+        let neighbour = SourceAddressKey::ipv4([192, 0, 2, 8]);
+        assert!(admits(&admission, source));
+        assert!(admits(&admission, source));
+        assert!(!admits(&admission, source));
+        assert!(admits(&admission, neighbour));
+        release(&admission, source);
+        assert!(admits(&admission, source));
+        assert!(!admits(&admission, source));
     }
 
     #[test]
-    fn reload_changes_the_direct_host_ceiling_without_resetting_live_counts()
-    -> Result<(), RuntimeError> {
-        let (admission, _, _) = admission(3, TEST_BUDGET_BYTES)?;
+    fn a_new_limit_for_addresses_counts_the_connections_that_are_open() {
+        let (admission, _) = admission(RateTable::defaults(), 3);
         let source = SourceAddressKey::ipv4([192, 0, 2, 8]);
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, source),
-            AdmissionVerdict::Admit
-        );
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, source),
-            AdmissionVerdict::Admit
-        );
-
-        admission.reload(RateLimits::defaults(), 1);
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, source),
-            AdmissionVerdict::Refuse
-        );
-        let _closed_at = admission.released(ListenerPurpose::ClientTls, source);
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, source),
-            AdmissionVerdict::Refuse,
-            "the surviving connection still occupies the lowered ceiling"
-        );
-
-        admission.reload(RateLimits::defaults(), 2);
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, source),
-            AdmissionVerdict::Admit
-        );
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, source),
-            AdmissionVerdict::Refuse
-        );
-        Ok(())
+        assert!(admits(&admission, source));
+        assert!(admits(&admission, source));
+        admission.reload(RateTable::defaults(), 1);
+        assert!(!admits(&admission, source));
+        release(&admission, source);
+        assert!(!admits(&admission, source), "one is still open");
+        admission.reload(RateTable::defaults(), 2);
+        assert!(admits(&admission, source));
+        assert!(!admits(&admission, source));
     }
 
     #[test]
-    fn prefix_ceiling_eviction_erases_the_coupled_rate_bucket() -> Result<(), RuntimeError> {
-        let (admission, _, _) = admission(16, TEST_BUDGET_BYTES)?;
-        lock(&admission.state).prefixes =
-            PrefixRegistry::with_ceiling(1, Arc::clone(&admission.budget));
-        let first = SourceAddressKey::ipv4([192, 0, 2, 1]);
-        let second = SourceAddressKey::ipv4([198, 51, 100, 1]);
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, first),
-            AdmissionVerdict::Admit
-        );
-        let _closed_at = admission.released(ListenerPurpose::ClientTls, first);
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, second),
-            AdmissionVerdict::Admit
-        );
-
-        let mut state = lock(&admission.state);
-        let kind = BucketKind::NewDirectTcp;
-        let expected = state.buckets.limits().rate(kind).burst();
-        let available = state.buckets.available(
-            MonotonicTick::from_ticks(0),
-            kind,
-            BucketKey::Prefix(first.prefix_key()),
-        );
-        assert_eq!(available, expected);
-        Ok(())
-    }
-
-    #[test]
-    fn prefix_refusal_consumes_no_connection_or_handshake_credit() -> Result<(), RuntimeError> {
-        let mut limits = RateLimits::defaults();
-        limits.set(BucketKind::NewDirectTcp, BucketRate::new(1, 3_600, 1)?)?;
-        limits.set(BucketKind::TlsHandshake, BucketRate::new(1, 3_600, 1)?)?;
-        let (admission, _, _) = admission_with_rates(16, TEST_BUDGET_BYTES, limits)?;
-        lock(&admission.state).prefixes =
-            PrefixRegistry::with_ceiling(1, Arc::clone(&admission.budget));
-        let first = SourceAddressKey::ipv4([192, 0, 2, 1]);
-        let second = SourceAddressKey::ipv4([198, 51, 100, 1]);
-
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, first),
-            AdmissionVerdict::Admit
-        );
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, second),
-            AdmissionVerdict::Refuse
-        );
-        let _closed_at = admission.released(ListenerPurpose::ClientTls, first);
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, second),
-            AdmissionVerdict::Admit
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn direct_prefixes_share_the_new_connection_bucket() -> Result<(), RuntimeError> {
-        let (admission, _, _) = admission(16, TEST_BUDGET_BYTES)?;
+    fn all_addresses_of_a_network_share_one_rate() {
+        let (admission, clock) = admission(RateTable::defaults(), 16);
+        let network = |host| SourceAddressKey::ipv4([198, 51, 100, host]);
         for host in 1..=8 {
-            let source = SourceAddressKey::ipv4([198, 51, 100, host]);
-            assert_eq!(
-                admission.admit(ListenerPurpose::ClientTls, source),
-                AdmissionVerdict::Admit
-            );
-            let _closed_at = admission.released(ListenerPurpose::ClientTls, source);
+            assert!(admits(&admission, network(host)));
+            release(&admission, network(host));
         }
-        assert_eq!(
-            admission.admit(
-                ListenerPurpose::ClientTls,
-                SourceAddressKey::ipv4([198, 51, 100, 9]),
-            ),
-            AdmissionVerdict::Refuse
-        );
-        Ok(())
+        assert!(!admits(&admission, network(9)));
+        assert!(admits(
+            &admission,
+            SourceAddressKey::ipv4([198, 51, 101, 9])
+        ));
+        clock.advance(1);
+        assert!(admits(&admission, network(9)));
+        assert!(!admits(&admission, network(10)));
     }
 
     #[test]
-    fn onion_connections_share_the_global_tls_bucket() -> Result<(), RuntimeError> {
-        let (admission, _, _) = admission(16, TEST_BUDGET_BYTES)?;
-        let source = SourceAddressKey::onion_listener();
-        for _ in 0..16 {
-            assert_eq!(
-                admission.admit(ListenerPurpose::ClientOnion, source),
-                AdmissionVerdict::Admit
-            );
-            let _closed_at = admission.released(ListenerPurpose::ClientOnion, source);
+    fn all_clients_from_tor_share_one_rate_and_no_other_limit() {
+        let (admission, _) = admission(RateTable::defaults(), 1);
+        for _ in 0..32 {
+            assert!(admits(&admission, TOR));
         }
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientOnion, source),
-            AdmissionVerdict::Refuse
-        );
-        Ok(())
+        assert!(!admits(&admission, TOR));
     }
 
+    /// Otherwise an address that is too fast could never come back.
     #[test]
-    fn idle_erasure_drops_the_prefix_buckets_at_the_exact_boundary() -> Result<(), RuntimeError> {
-        let mut limits = RateLimits::defaults();
-        limits.set(BucketKind::NewDirectTcp, BucketRate::new(1, 3_600, 8)?)?;
-        let (admission, ticks, _) = admission_with_rates(16, TEST_BUDGET_BYTES, limits)?;
-        for host in 1..=8 {
-            let source = SourceAddressKey::ipv4([203, 0, 113, host]);
-            assert_eq!(
-                admission.admit(ListenerPurpose::ClientTls, source),
-                AdmissionVerdict::Admit
-            );
-            let _closed_at = admission.released(ListenerPurpose::ClientTls, source);
-        }
-        assert_eq!(
-            admission.prefix_erasure_delay(),
-            Some(Duration::from_millis(
-                crate::admission::prefix::PREFIX_ERASURE_MILLIS
-            ))
-        );
-        ticks.store(599_999, Ordering::Relaxed);
-        assert_eq!(
-            admission.prefix_erasure_delay(),
-            Some(Duration::from_millis(1))
-        );
-        admission.erase_idle();
-        assert_eq!(
-            admission.admit(
-                ListenerPurpose::ClientTls,
-                SourceAddressKey::ipv4([203, 0, 113, 9]),
-            ),
-            AdmissionVerdict::Refuse
-        );
-        ticks.store(600_000, Ordering::Relaxed);
-        admission.erase_idle();
-        assert_eq!(admission.prefix_erasure_delay(), None);
-        assert_eq!(
-            admission.admit(
-                ListenerPurpose::ClientTls,
-                SourceAddressKey::ipv4([203, 0, 113, 9]),
-            ),
-            AdmissionVerdict::Admit
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn idle_deadline_notifications_coalesce_without_losing_the_wakeup()
-    -> Result<(), RuntimeError> {
-        let (admission, _, _) = admission(16, TEST_BUDGET_BYTES)?;
-        let first = SourceAddressKey::ipv4([192, 0, 2, 1]);
-        let second = SourceAddressKey::ipv4([198, 51, 100, 1]);
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, first),
-            AdmissionVerdict::Admit
-        );
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, second),
-            AdmissionVerdict::Admit
-        );
-        let _closed_at = admission.released(ListenerPurpose::ClientTls, first);
-        let _closed_at = admission.released(ListenerPurpose::ClientTls, second);
-
-        tokio::time::timeout(Duration::from_secs(1), admission.prefix_expiry_changed())
-            .await
-            .map_err(|_| RuntimeError::Cancelled)?;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(5), admission.prefix_expiry_changed(),)
-                .await
-                .is_err(),
-            "Notify stores at most one pending maintenance wakeup"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn memory_overload_closes_new_connections_at_ninety_percent() -> Result<(), RuntimeError> {
-        let (admission, _, budget) = admission(16, TEST_BUDGET_BYTES)?;
-        let high_water = TEST_BUDGET_BYTES.saturating_mul(9).div_ceil(10);
-        let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(high_water)])?;
-        let permit = budget.try_acquire_batch(charges)?;
+    fn a_connection_above_the_rate_does_not_count_for_its_address() {
+        let rates = RateTable::defaults().with(RateKey::NewDirect, RateSpec::new(1, 1, 1));
+        let (admission, clock) = admission(rates, 2);
         let source = SourceAddressKey::ipv4([192, 0, 2, 1]);
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, source),
-            AdmissionVerdict::Refuse
-        );
+        assert!(admits(&admission, source));
+        for _ in 0..10 {
+            assert!(!admits(&admission, source));
+        }
+        clock.advance(1);
+        assert!(admits(&admission, source));
+    }
+
+    #[test]
+    fn a_network_is_forgotten_when_its_rate_is_full_again() {
+        let (admission, clock) = admission(RateTable::defaults(), 16);
+        let source = SourceAddressKey::ipv4([203, 0, 113, 1]);
+        for _ in 0..8 {
+            assert!(admits(&admission, source));
+            release(&admission, source);
+        }
+        clock.advance(7);
+        admission.forget_networks();
+        assert_ne!(admission.networks(), 0);
+        clock.advance(1);
+        admission.forget_networks();
+        assert_eq!(admission.networks(), 0);
+        assert!(admits(&admission, source));
+    }
+
+    #[test]
+    fn no_client_may_connect_while_the_memory_is_nearly_full() -> Result<(), RuntimeError> {
+        let (admission, _) = admission(RateTable::defaults(), 16);
+        let nearly_full = (admission.budget.capacity() * 9).div_ceil(10);
+        let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(nearly_full)])?;
+        let permit = admission.budget.try_acquire_batch(charges)?;
+        let source = SourceAddressKey::ipv4([192, 0, 2, 1]);
+        assert!(!admits(&admission, source));
+        assert!(!admits(&admission, TOR));
         drop(permit);
-        assert_eq!(
-            admission.admit(ListenerPurpose::ClientTls, source),
-            AdmissionVerdict::Admit
-        );
+        assert!(admits(&admission, source));
+        assert!(admits(&admission, TOR));
         Ok(())
     }
 }

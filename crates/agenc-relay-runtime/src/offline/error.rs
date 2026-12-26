@@ -108,14 +108,7 @@ pub fn describe_daemon_error(config_file: &Path, error: &DaemonError) -> String 
 
 /// The mistakes in a configuration, one line for each.
 pub(crate) fn report_lines(report: &ConfigReport) -> Vec<String> {
-    let mistakes = report.issues().iter().map(|issue| {
-        let key = issue.key.to_string();
-        if key.is_empty() {
-            issue.error.to_string()
-        } else {
-            format!("{key}: {}", issue.error)
-        }
-    });
+    let mistakes = report.issues().iter().map(ToString::to_string);
     let more = report.is_truncated().then(|| "and more".to_owned());
     mistakes.chain(more).collect()
 }

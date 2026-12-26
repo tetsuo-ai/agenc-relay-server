@@ -9,8 +9,8 @@ use agenc_relay_types::{MonotonicClock as _, ServerId};
 use super::TestResult;
 use crate::clock::SystemMonotonicClock;
 use crate::observe::adapter::RuntimeObserver;
-use crate::observe::events::{CorrelationSource, Severity};
-use crate::observe::log::{LogFilter, LogRetention, LogTarget, LogWriter};
+use crate::observe::events::CorrelationSource;
+use crate::observe::log::{LogTarget, LogWriter};
 use crate::observe::metrics::Metrics;
 use crate::sync::Arc;
 
@@ -27,9 +27,7 @@ impl LogTarget for LogLines {
         Ok(())
     }
 
-    fn retire_before(&mut self, _hour: u64, _limit: usize) -> io::Result<bool> {
-        Ok(true)
-    }
+    fn delete_before(&mut self, _hour: u64) {}
 }
 
 /// What an observer has counted and logged.
@@ -46,8 +44,7 @@ pub(crate) fn observer() -> (Arc<RuntimeObserver>, Observed) {
     let metrics = Arc::new(Metrics::new());
     let (log, handle) = LogWriter::start(
         LogLines(Vec::new()),
-        LogRetention::DEFAULT,
-        LogFilter::new(Severity::Debug),
+        24,
         server_id,
         Arc::clone(&correlation),
     );
@@ -89,7 +86,6 @@ impl Observed {
 
     /// The lines of the log. This waits until nobody has the observer any more.
     pub(crate) async fn log(self) -> Vec<String> {
-        let (LogLines(lines), _failures) = self.log.run().await;
-        lines
+        self.log.run().await.0
     }
 }

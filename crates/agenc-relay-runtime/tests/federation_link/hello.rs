@@ -8,9 +8,9 @@ use agenc_relay_runtime::federation::hello::{
     HELLO_DEADLINE, HelloFailure, HelloOutcome, build_hello, exchange_hello,
 };
 use agenc_relay_runtime::federation::link::{FrameReader, write_line};
-use agenc_relay_runtime::tls::{ACCEPT_TO_TLS_DEADLINE, TlsHandshakeError, TlsStream};
 use agenc_relay_transport::{
-    ClientTlsStream, FEDERATION_ALPN, ServerTrust, client_config, server_config,
+    CertificateFault, FEDERATION_ALPN, ServerTrust, TlsHandshakeError, TlsStream, client_config,
+    server_config,
 };
 use agenc_relay_types::{EventId, FederationRole, RecoveryEpoch};
 use rustls::pki_types::ServerName;
@@ -35,7 +35,7 @@ async fn connect(
     seed: u8,
 ) -> TestResult<(
     Result<TlsStream<tokio::io::DuplexStream>, TlsHandshakeError>,
-    ClientTlsStream<tokio::io::DuplexStream>,
+    TlsStream<tokio::io::DuplexStream>,
 )> {
     let known = vec![*configured_edge()?.tls_spki_sha256()];
     let server = server_config(
@@ -48,8 +48,8 @@ async fn connect(
     let name = ServerName::try_from(COORDINATOR_NAME)?;
     let (local, remote) = duplex(PIPE_BYTES);
     let (server, client) = tokio::join!(
-        TlsStream::handshake(local, server, FEDERATION_ALPN, ACCEPT_TO_TLS_DEADLINE),
-        ClientTlsStream::handshake(remote, client, name, FEDERATION_ALPN),
+        TlsStream::accept(local, server, FEDERATION_ALPN),
+        TlsStream::connect(remote, client, name, FEDERATION_ALPN),
     );
     Ok((server, client?))
 }
@@ -91,7 +91,8 @@ async fn two_relays_that_know_each_other_agree_on_who_they_are() -> TestResult {
 #[tokio::test]
 async fn a_relay_with_an_unknown_tls_key_does_not_get_as_far_as_a_hello() -> TestResult {
     let (server, _client) = connect(EDGE_SEED + 1).await?;
-    assert_eq!(server.err(), Some(TlsHandshakeError::Protocol));
+    let refusal = TlsHandshakeError::Certificate(CertificateFault::OtherKey);
+    assert_eq!(server.err(), Some(refusal));
     Ok(())
 }
 

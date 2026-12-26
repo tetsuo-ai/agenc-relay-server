@@ -1,22 +1,22 @@
-//! Closed, non-secret cryptographic failures.
+//! What can go wrong with cryptographic work. An error tells nothing about a secret.
 
 use std::error::Error;
 use std::fmt;
 
-/// Public-safe failures from a cryptographic adapter.
+/// Why a cryptographic function has no result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CryptoError {
-    /// The operating-system entropy authority was unavailable.
+    /// The operating system gives no random numbers.
     EntropyUnavailable,
-    /// A supplied encoding had the wrong fixed length or shape.
+    /// Something does not have the right length or form.
     InvalidEncoding,
-    /// Authenticated opening or strict signature verification failed.
+    /// A signature or a sealed text is not genuine.
     AuthenticationFailed,
-    /// A value exceeded a protocol limit.
+    /// Something is longer than the protocol allows.
     LimitExceeded,
-    /// A checked calculation overflowed.
+    /// A length or a number is too large for its type.
     Overflow,
-    /// A fallible bounded allocation was refused.
+    /// There is not enough memory.
     AllocationFailed,
 }
 
@@ -28,7 +28,7 @@ impl fmt::Display for CryptoError {
             Self::AuthenticationFailed => "cryptographic authentication failed",
             Self::LimitExceeded => "cryptographic input exceeds its protocol limit",
             Self::Overflow => "cryptographic length calculation overflowed",
-            Self::AllocationFailed => "bounded cryptographic allocation failed",
+            Self::AllocationFailed => "there is not enough memory for cryptographic work",
         };
         formatter.write_str(message)
     }
@@ -36,20 +36,18 @@ impl fmt::Display for CryptoError {
 
 impl Error for CryptoError {}
 
-/// Public-safe failures from the bounded cryptographic worker pool.
+/// Why a job has no result, or why there are no workers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CryptoWorkerError {
-    /// The selected bounded queue had no remaining admission capacity.
+    /// Too many jobs of this class wait already.
     QueueFull,
-    /// Work was cancelled before a worker started it.
+    /// The job was cancelled before a worker began with it.
     CancelledBeforeStart,
-    /// A worker panicked and the pool entered a permanent failed state.
-    WorkerPanicked,
-    /// The worker pool is shutting down or already stopped.
+    /// The worker has ended without a result.
     ShuttingDown,
-    /// Worker configuration was outside its closed limits.
+    /// The configuration may not have this number of workers or jobs.
     InvalidConfiguration,
-    /// The operating system refused to create a worker thread.
+    /// The operating system gives no thread for a worker.
     WorkerSpawnFailed,
 }
 
@@ -58,8 +56,7 @@ impl fmt::Display for CryptoWorkerError {
         let message = match self {
             Self::QueueFull => "cryptographic worker queue is full",
             Self::CancelledBeforeStart => "cryptographic job was cancelled before execution",
-            Self::WorkerPanicked => "cryptographic worker failed",
-            Self::ShuttingDown => "cryptographic worker pool is shutting down",
+            Self::ShuttingDown => "cryptographic worker has ended",
             Self::InvalidConfiguration => "cryptographic worker configuration is invalid",
             Self::WorkerSpawnFailed => "cryptographic worker thread could not be created",
         };

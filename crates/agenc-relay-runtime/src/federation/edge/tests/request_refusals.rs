@@ -35,8 +35,8 @@ pub(super) fn parsed(line: &str) -> TestResult<Box<ParsedMessage>> {
 /// What kind of command a line is.
 fn kind_of(line: &str) -> TestResult<RegisteredCommandKind> {
     let message = parsed(line)?;
-    let command = agenc_relay_client_wire::validate_post_registration_command(&message)?;
-    Ok(RegisteredCommandKind::Public(command.kind()))
+    let kind = agenc_relay_client_wire::validate_post_registration_command(&message)?;
+    Ok(RegisteredCommandKind::Public(kind))
 }
 
 /// Gives the edge a line of the client. The error is why it cannot be answered.

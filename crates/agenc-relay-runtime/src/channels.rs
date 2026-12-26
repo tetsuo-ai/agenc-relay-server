@@ -21,7 +21,6 @@ use agenc_relay_domain::federation::MutationContext;
 use agenc_relay_domain::{
     CanonicalCommand, CanonicalCommandView, DomainError, MutationPlan, PlanDecision,
 };
-use agenc_relay_types::{BoundedUtf8, ControlPolicy};
 
 use crate::RuntimeError;
 use crate::bridge::crypto::{ChannelKeyVerifier, ChannelKeyVerifierRecord, CryptoJobOutput};
@@ -56,13 +55,6 @@ struct ClientReply<'a> {
     generation: ConnectionGeneration,
     capabilities: &'a CapabilityState,
     request: TypedCommand<'a>,
-}
-
-struct SessionCommandInput<'a> {
-    reply: Option<ClientReply<'a>>,
-    command: CanonicalCommand,
-    close_reason: Option<&'a str>,
-    metered: Metered,
 }
 
 #[derive(Clone, Copy)]
@@ -149,8 +141,8 @@ impl RegisteredCommandExecutor {
         std::mem::take(&mut self.released)
     }
 
-    /// Returns whether no deferred registered command spans a reload.
-    pub(crate) fn reload_ready(&self) -> bool {
+    /// Whether no command waits for its keys or for its history. A stop waits for this.
+    pub(crate) fn is_settled(&self) -> bool {
         self.pending.is_empty()
             && self.by_connection.is_empty()
             && self.by_sequence.is_empty()
@@ -198,10 +190,7 @@ impl RegisteredCommandExecutor {
     ) -> Result<(u64, CapabilityState, KeyWork, CanonicalCommand), RuntimeError> {
         let (work, render_command) =
             KeyWork::prepare(context, origin.bound, message, plan, &self.keys)?;
-        let capabilities = origin
-            .capabilities
-            .try_clone()
-            .map_err(|_| RuntimeError::MemoryExhausted)?;
+        let capabilities = origin.capabilities.clone();
         let sequence = self.next_sequence;
         let next_sequence = sequence.checked_add(1).ok_or(RuntimeError::Overflow)?;
         let deadline = context
@@ -392,18 +381,7 @@ impl RegisteredCommandExecutor {
             CanonicalCommandView::Nick(nickname) => Some(nickname.presentation().to_owned()),
             _ => None,
         };
-        let channel_keys = channel_keys_of(&message);
-        match execute_session_command(
-            context,
-            bound,
-            SessionCommandInput {
-                reply: Some(reply),
-                command,
-                close_reason: None,
-                metered: Metered::Yes { channel_keys },
-            },
-            &mut observation,
-        ) {
+        match execute_session_command(context, bound, reply, command, &mut observation) {
             Ok(CommandExecution::Complete(result)) => {
                 complete_observation(context, &mut observation, result);
                 if result == ResultClass::Ok
@@ -520,7 +498,7 @@ fn finish_pending(
         Ok(decision) => execute_planned_command(
             context,
             bound,
-            Some(reply),
+            reply,
             &render_command,
             decision,
             &mut observation,
@@ -579,57 +557,23 @@ const fn result_for_domain_error(error: DomainError) -> ResultClass {
     }
 }
 
-/// Stages removal of one registered domain session after its transport ends.
-pub(crate) fn close_registered(context: &mut StateCoreContext, bound: BoundSession, reason: &str) {
-    let mut observation = None;
-    let _result = execute_session_command(
-        context,
-        bound,
-        SessionCommandInput {
-            reply: None,
-            command: quit(reason),
-            close_reason: Some(reason),
-            metered: Metered::No,
-        },
-        &mut observation,
-    );
-}
-
-/// The command that ends the session of a client that has left, with its last words.
-pub(crate) fn quit(reason: &str) -> CanonicalCommand {
-    let text = |reason| BoundedUtf8::try_from_str(reason, ControlPolicy::RejectAll);
-    let reason = text(reason).or_else(|_| text("connection closed"));
-    CanonicalCommand::quit(reason.ok())
-}
-
 fn execute_session_command(
     context: &mut StateCoreContext,
     bound: BoundSession,
-    input: SessionCommandInput<'_>,
+    reply: ClientReply<'_>,
+    command: CanonicalCommand,
     observation: &mut Option<CommandObservation>,
 ) -> Result<CommandExecution, RuntimeError> {
-    let SessionCommandInput {
-        reply,
-        command,
-        close_reason,
-        metered,
-    } = input;
-    let planned =
-        match plan_session_command(context, bound, command, reply.map(|r| r.request), metered) {
-            Ok(planned) => planned,
-            Err(error) => {
-                let reply = reply.ok_or(RuntimeError::InvalidValue)?;
-                return refuse(context, bound, reply, error).map(CommandExecution::Complete);
-            }
-        };
-    let decision = match planned {
-        PlannedCommand::Ready(decision) => decision,
-        PlannedCommand::Crypto(plan) => return Ok(CommandExecution::Crypto(plan)),
+    let channel_keys = channel_keys_of(reply.request.message);
+    let metered = Metered::Yes { channel_keys };
+    let decision = match plan_session_command(context, bound, command, reply.request, metered) {
+        Ok(PlannedCommand::Ready(decision)) => decision,
+        Ok(PlannedCommand::Crypto(plan)) => return Ok(CommandExecution::Crypto(plan)),
+        Err(error) => {
+            return refuse(context, bound, reply, error).map(CommandExecution::Complete);
+        }
     };
-    let render_command = match reply {
-        Some(reply) => reply.request.convert(context)?,
-        None => quit(close_reason.unwrap_or_default()),
-    };
+    let render_command = reply.request.convert(context)?;
     execute_planned_command(
         context,
         bound,
@@ -644,7 +588,7 @@ fn execute_session_command(
 fn execute_planned_command(
     context: &mut StateCoreContext,
     bound: BoundSession,
-    reply: Option<ClientReply<'_>>,
+    reply: ClientReply<'_>,
     render_command: &CanonicalCommand,
     decision: PlanDecision,
     observation: &mut Option<CommandObservation>,
@@ -652,7 +596,7 @@ fn execute_planned_command(
     let PlanDecision::Mutation(plan) = decision else {
         return complete_nonmutation(context, bound, reply, decision);
     };
-    let input = reply.map(|reply| reply.render_input(bound.user_id));
+    let input = reply.render_input(bound.user_id);
     let prepared = context.prepare_local_join(bound, input, render_command, &plan);
     let names_have_room = !matches!(
         prepared,
@@ -660,22 +604,20 @@ fn execute_planned_command(
     );
     let mut local_join = if names_have_room { prepared? } else { None };
     let result = (|| {
-        let fanout = match (local_join.as_mut(), input) {
-            (Some(prepared), Some(input)) => {
-                let asker = input.asker(context);
-                let (fanout, frames) =
-                    render_mutation_and_answer(context, bound, asker, render_command, &plan)?;
-                prepared.frames = frames;
-                fanout
-            }
-            (_, Some(input)) if !names_have_room => {
-                render_join_without_names(context, bound, input, render_command, &plan)?
-            }
-            _ => render_mutation(context, bound, input, render_command, &plan)?,
+        let fanout = if let Some(prepared) = local_join.as_mut() {
+            let asker = input.asker(context);
+            let (fanout, frames) =
+                render_mutation_and_answer(context, bound, asker, render_command, &plan)?;
+            prepared.frames = frames;
+            fanout
+        } else if names_have_room {
+            render_mutation(context, bound, input, render_command, &plan)?
+        } else {
+            render_join_without_names(context, bound, input, render_command, &plan)?
         };
         let mut description =
             MutationContext::of_command(context.domain(), bound.user_id, render_command);
-        if let (Some(_), Some(reply)) = (plan.message_batch(), reply) {
+        if plan.message_batch().is_some() {
             description.client_tags = reply.request.message.client_only_tags();
         }
         context.set_mutation_context(description);
@@ -693,16 +635,11 @@ fn stage_durable_command(
     bound: BoundSession,
     plan: MutationPlan,
     fanout: crate::state_core::fanout::FanoutRequest,
-    reply: Option<ClientReply<'_>>,
+    reply: ClientReply<'_>,
     observation: &mut Option<CommandObservation>,
 ) -> Result<ResultClass, RuntimeError> {
     let origin = durable_command_origin(context, bound, reply, observation)?;
-    let staged = if reply.is_none() {
-        context.stage_shutdown_session_close(plan, fanout)
-    } else {
-        context.stage_durable(plan, fanout, origin)
-    };
-    match staged {
+    match context.stage_durable(plan, fanout, Some(origin)) {
         Ok(_) => Ok(ResultClass::Ok),
         Err(error) => render_durable_stage_refusal(context, bound, reply, error),
     }
@@ -711,12 +648,9 @@ fn stage_durable_command(
 fn render_durable_stage_refusal(
     context: &mut StateCoreContext,
     bound: BoundSession,
-    reply: Option<ClientReply<'_>>,
+    reply: ClientReply<'_>,
     error: StageRefused,
 ) -> Result<ResultClass, RuntimeError> {
-    let Some(reply) = reply else {
-        return Err(stage_error(error));
-    };
     let error = durable_stage_refusal_error(error)?;
     let result = result_for_domain_error(error);
     crate::client_render::render_domain_failure(
@@ -744,12 +678,9 @@ fn durable_stage_refusal_error(error: StageRefused) -> Result<DomainError, Runti
 fn durable_command_origin(
     context: &StateCoreContext,
     bound: BoundSession,
-    reply: Option<ClientReply<'_>>,
+    reply: ClientReply<'_>,
     observation: &mut Option<CommandObservation>,
-) -> Result<Option<StagedOrigin>, RuntimeError> {
-    let Some(reply) = reply else {
-        return Ok(None);
-    };
+) -> Result<StagedOrigin, RuntimeError> {
     let nickname = crate::client_render::requester_nickname(context, bound.user_id);
     let refusal = crate::client_render::failure_frames(
         reply.capabilities,
@@ -764,31 +695,23 @@ fn durable_command_origin(
         reply.request.message,
         refusal,
     )?;
-    Ok(Some(
+    Ok(
         StagedOrigin::with_rejection_frames(reply.generation, frames)
             .with_observation(observation.take()),
-    ))
+    )
 }
 
 fn complete_nonmutation(
     context: &mut StateCoreContext,
     bound: BoundSession,
-    reply: Option<ClientReply<'_>>,
+    reply: ClientReply<'_>,
     decision: PlanDecision,
 ) -> Result<ResultClass, RuntimeError> {
+    let reply = reply.render_input(bound.user_id);
     match decision {
-        PlanDecision::Query(plan) => {
-            let reply = reply.ok_or(RuntimeError::InvalidValue)?;
-            answer_query(context, reply.render_input(bound.user_id), &plan)
-        }
+        PlanDecision::Query(plan) => answer_query(context, reply, &plan),
         PlanDecision::Rejected(plan) => {
-            if let Some(reply) = reply {
-                crate::client_render::render_rejected(
-                    context,
-                    reply.render_input(bound.user_id),
-                    &plan,
-                )?;
-            }
+            crate::client_render::render_rejected(context, reply, &plan)?;
             let result = if plan
                 .failures()
                 .iter()
@@ -828,14 +751,6 @@ fn answer_query(
     }
 }
 
-fn stage_error(error: StageRefused) -> RuntimeError {
-    match error {
-        StageRefused::Fanout(_) => RuntimeError::MemoryExhausted,
-        StageRefused::Busy | StageRefused::Quiescing => RuntimeError::LimitExceeded,
-        StageRefused::Domain(_) => RuntimeError::InvalidValue,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     mod deferred_revision;
@@ -846,7 +761,6 @@ mod tests {
     mod support;
 
     use super::*;
-    use crate::state_core::fanout::FanoutRefused;
 
     #[test]
     fn durable_stage_refusals_are_public_only_when_safe() {
@@ -867,33 +781,20 @@ mod tests {
     }
 
     #[test]
-    fn a_change_that_cannot_be_stored_is_an_error_of_its_own_kind() {
-        let no_memory = StageRefused::Fanout(FanoutRefused::MemoryExhausted);
-        let forbidden = StageRefused::Domain(DomainError::Forbidden);
-        assert_eq!(stage_error(StageRefused::Busy), RuntimeError::LimitExceeded);
-        assert_eq!(
-            stage_error(StageRefused::Quiescing),
-            RuntimeError::LimitExceeded
-        );
-        assert_eq!(stage_error(forbidden), RuntimeError::InvalidValue);
-        assert_eq!(stage_error(no_memory), RuntimeError::MemoryExhausted);
-    }
-
-    #[test]
-    fn executor_reload_fence_checks_each_owned_index() {
+    fn the_executor_has_work_while_a_key_is_being_checked() {
         let ChannelKeys { verifier, dummy } = support::keys();
         let mut executor = RegisteredCommandExecutor::new(verifier, dummy);
-        assert!(executor.reload_ready());
+        assert!(executor.is_settled());
 
         executor
             .by_connection
             .insert(ConnectionGeneration::new(1), CryptoJobId::new(1));
-        assert!(!executor.reload_ready());
+        assert!(!executor.is_settled());
         executor.by_connection.clear();
 
         executor.by_sequence.insert(1, CryptoJobId::new(1));
-        assert!(!executor.reload_ready());
+        assert!(!executor.is_settled());
         executor.by_sequence.clear();
-        assert!(executor.reload_ready());
+        assert!(executor.is_settled());
     }
 }

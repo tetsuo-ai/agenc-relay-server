@@ -27,7 +27,7 @@ use agenc_relay_auth::{
 use agenc_relay_conversations::login::ChannelBinding;
 use agenc_relay_crypto::{InvitationKey, LoginIndexKey, OpaqueFakeCredentialKey, SealingKey};
 use agenc_relay_domain::MutationPlan;
-use agenc_relay_domain::federation::{OperationKey, SessionHideKind};
+use agenc_relay_domain::federation::{MutationContext, OperationKey};
 use agenc_relay_types::{
     AccountId, DeviceId, Generation, LoginMechanism, NetworkId, RecoveryEpoch, ServerId,
 };
@@ -481,7 +481,7 @@ fn stage(
     plan: MutationPlan,
     writes: Vec<RecordWrite>,
 ) -> Result<StageAccepted, StageRefused> {
-    let fanout = render_ended_sessions(context, &plan, SessionHideKind::SecurityFenced)
+    let fanout = render_ended_sessions(context, &plan, &MutationContext::default())
         .map_err(|error| StageRefused::Fanout(error.into()))?;
     context.stage_durable_with_records(plan, fanout, None, writes)
 }

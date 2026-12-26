@@ -1,7 +1,6 @@
 //! Messages that reach StateCore through its bounded inbox.
 
 use agenc_relay_client_wire::{ConnectionEnd, ParsedMessage};
-use agenc_relay_types::MonotonicTick;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::RuntimeError;
@@ -44,32 +43,6 @@ pub struct ConnectionCloseInbox {
 
 pub(crate) type ConnectionClosePermit = mpsc::OwnedPermit<PhysicalCloseNotice>;
 
-/// Client base charge transferred to StateCore for close reconciliation.
-/// Dropping the guard returns the charge to the connection task when it is
-/// still live, including during abnormal StateCore exit.
-pub(crate) struct ConnectionStatePermit {
-    permit: Option<MemoryPermit>,
-    return_permit: Option<oneshot::Sender<MemoryPermit>>,
-}
-
-impl ConnectionStatePermit {
-    pub(crate) fn new(permit: MemoryPermit, return_permit: oneshot::Sender<MemoryPermit>) -> Self {
-        Self {
-            permit: Some(permit),
-            return_permit: Some(return_permit),
-        }
-    }
-}
-
-impl Drop for ConnectionStatePermit {
-    fn drop(&mut self) {
-        if let (Some(permit), Some(return_permit)) = (self.permit.take(), self.return_permit.take())
-        {
-            let _returned = return_permit.send(permit);
-        }
-    }
-}
-
 /// Constructs the bounded physical-close channel.
 #[must_use]
 pub fn connection_close_channel() -> (ConnectionClosePort, ConnectionCloseInbox) {
@@ -99,9 +72,10 @@ impl ConnectionCloseInbox {
 pub(crate) struct PhysicalCloseNotice {
     pub(crate) generation: ConnectionGeneration,
     pub(crate) reason: CloseReason,
-    pub(crate) closed_at: Option<MonotonicTick>,
     pub(crate) final_line_sequence: u64,
-    pub(crate) state_permit: ConnectionStatePermit,
+    /// The base charge of the connection. The state owner holds it until it has forgotten the
+    /// connection.
+    pub(crate) state_permit: MemoryPermit,
 }
 
 /// StateCore's closed response to one connection-open request.
@@ -226,6 +200,9 @@ pub enum CloseReason {
     /// The relay has too little memory to keep the connection or to answer it, or its limits
     /// leave no room for the answer.
     Overload,
+    /// What this edge knew of the network is void: it gets the state anew, or had no link for too
+    /// long. The client has to connect again.
+    NetworkReset,
     /// The relay failed to serve the connection.
     Internal,
     /// The daemon is shutting down.
@@ -267,16 +244,9 @@ pub enum LifecyclePhase {
     Stop,
 }
 
-/// A closed failure returned by the lifecycle owner boundary.
+/// The state owner has ended before the phase was over.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LifecycleFailure {
-    /// The StateCore lifecycle receiver is no longer available.
-    Unavailable,
-    /// Another request is already waiting for the same safe point.
-    Busy,
-    /// Stop superseded an earlier request before its safe point.
-    Superseded,
-}
+pub struct LifecycleFailure;
 
 /// Cloneable request handle held by the shutdown driver.
 #[derive(Clone)]
@@ -285,31 +255,21 @@ pub struct LifecycleControl {
 }
 
 impl LifecycleControl {
-    /// Requests one phase and waits for StateCore to acknowledge it.
+    /// Asks for a phase and returns when it is over.
     pub async fn request(&self, phase: LifecyclePhase) -> Result<(), LifecycleFailure> {
-        let (reply, response) = oneshot::channel();
+        let (reply, end) = oneshot::channel();
         self.sender
             .send(LifecycleRequest { phase, reply })
             .await
-            .map_err(|_| LifecycleFailure::Unavailable)?;
-        response.await.unwrap_or(Err(LifecycleFailure::Unavailable))
+            .map_err(|_| LifecycleFailure)?;
+        end.await.map_err(|_| LifecycleFailure)
     }
 }
 
-/// Result carried by a lifecycle acknowledgement.
-pub type LifecycleResult = Result<(), LifecycleFailure>;
-
-/// One lifecycle request consumed only by StateCore.
+/// A phase that the daemon asks for, and how it hears of its end.
 pub struct LifecycleRequest {
-    phase: LifecyclePhase,
-    reply: oneshot::Sender<LifecycleResult>,
-}
-
-impl LifecycleRequest {
-    /// Splits a request into its closed phase and response owner.
-    pub(crate) fn into_parts(self) -> (LifecyclePhase, oneshot::Sender<LifecycleResult>) {
-        (self.phase, self.reply)
-    }
+    pub(crate) phase: LifecyclePhase,
+    pub(crate) reply: oneshot::Sender<()>,
 }
 
 /// Constructs the one bounded lifecycle channel for a StateCore owner.

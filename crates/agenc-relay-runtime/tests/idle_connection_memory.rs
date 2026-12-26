@@ -29,7 +29,7 @@ use agenc_relay_runtime::state_core::inbox::{
 };
 use agenc_relay_runtime::tls::HandshakeLimiter;
 use agenc_relay_transport::{
-    CLIENT_ALPN, ClientTlsStream, ServerTrust, TlsIdentity, client_config, server_config,
+    CLIENT_ALPN, ServerTrust, TlsIdentity, TlsStream, client_config, server_config,
 };
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
@@ -69,7 +69,7 @@ async fn the_clients_of_the_other_tests() -> TestResult {
         for address in addresses.iter().cycle().take(count) {
             let socket = TcpStream::connect(address).await?;
             let tls = Arc::clone(&tls);
-            clients.push(ClientTlsStream::handshake(socket, tls, name.clone(), CLIENT_ALPN).await?);
+            clients.push(TlsStream::connect(socket, tls, name.clone(), CLIENT_ALPN).await?);
         }
         println!("{READY}{}", clients.len());
     }
@@ -142,7 +142,8 @@ struct Relay {
 
 impl Relay {
     fn start(listeners: usize, clients: usize) -> TestResult<Self> {
-        let pool = memory_pool(MEMORY_BUDGET_BYTES.default, CRYPTO_WORKER_THREADS.default)?;
+        let pool = memory_pool(MEMORY_BUDGET_BYTES.default, CRYPTO_WORKER_THREADS.default)
+            .ok_or("the default budget has no pool")?;
         let budget = Arc::new(MemoryBudget::new(pool));
         let (inbox, messages) = mpsc::channel(1_024);
         let (connection_closes, closes) = connection_close_channel();
@@ -194,8 +195,8 @@ impl Relay {
     }
 
     async fn finish(self) -> TestResult {
-        self.set.stop_accepting();
-        self.set.cancel_connections();
+        self.set.control().stop_accepting();
+        self.set.control().cancel_connections();
         tokio::time::timeout(Duration::from_secs(120), self.set.join()).await??;
         drop(self.closes);
         assert_eq!(self.budget.charged(), 0);

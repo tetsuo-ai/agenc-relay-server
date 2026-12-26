@@ -98,7 +98,7 @@ async fn delivery_before_commit(quiesce: bool) -> TestResult {
         kind: agenc_relay_domain::MessageKind::Privmsg,
         target: DeliveryTarget::User(identity.user_id, NicknameValue::parse("recipient")?),
         sender: source(UserId::from_bytes([19; 16]), "sender", 2)?,
-        target_revision: Revision::new(1)?,
+        target_revision: Revision::new(1),
         received_unix_milliseconds: 1_000,
         tags: Vec::new(),
         body: "must wait for storage".to_owned(),
@@ -254,7 +254,7 @@ async fn rejected_event_batch_restores_projection_and_accepts_retry() -> TestRes
         drop(fixture);
 
         let mut recovered = StateCoreFixture::new(varied_entropy())?;
-        edge.batch_rejected(recovered.context_mut()?);
+        edge.batch_rejected();
         assert_original_projection(&edge)?;
         edge.phase = Phase::Active;
         accept_and_complete_event(&mut edge, &mut recovered, &event)?;

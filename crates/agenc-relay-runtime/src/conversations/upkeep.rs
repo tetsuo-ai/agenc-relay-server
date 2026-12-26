@@ -12,7 +12,6 @@ use agenc_relay_conversations::stored::Member;
 use agenc_relay_types::UtcMillisecond;
 
 use super::rows::DeviceKey;
-use super::state::Conversations;
 use super::update::{Audience, Closing, Update};
 use super::view::View;
 use crate::RuntimeError;
@@ -27,7 +26,7 @@ const SWEEPS_PER_PASS: u32 = 60;
 const ROWS: usize = 1_024;
 /// Rows that are deleted at once of one conversation.
 const DELETED_ROWS: u16 = 1_024;
-/// Conversations that are looked at in one step.
+/// Conversations that are looked at in one step, and that one batch changes at most.
 const CONVERSATIONS: usize = 64;
 /// Devices whose key packages are looked at in one step.
 const DEVICES: usize = 4_096;
@@ -56,14 +55,19 @@ pub(super) struct Upkeep {
     damaged: Vec<Damage>,
     /// Conversations that have to be looked at.
     due: BTreeSet<ConversationId>,
-    /// Those of the last batch.
+    /// Those that the last batch changes.
     staged: Vec<ConversationId>,
+    /// Storage has refused a batch. Until the next sweep each one changes only one conversation, so
+    /// that one with a damaged page does not stop the others.
+    one_by_one: bool,
+    /// Storage has refused to change these. They wait for the next sweep.
+    refused: BTreeSet<ConversationId>,
     pass: Option<Pass>,
     /// Sweeps until the next pass.
     sweeps: u32,
     /// All conversations together are too large.
     is_full: bool,
-    /// Something went wrong. The next sweep goes on.
+    /// Something went wrong before storage had the batch. The next sweep goes on.
     rests: bool,
 }
 
@@ -72,7 +76,9 @@ impl Upkeep {
     pub(super) fn sweep(&mut self, context: &mut StateCoreContext) {
         let known = context.conversations_mut();
         self.due.append(&mut known.changed);
+        self.due.append(&mut self.refused);
         self.is_full = known.is_too_large();
+        self.one_by_one = false;
         self.rests = false;
         if self.sweeps == 0 {
             self.pass.get_or_insert(Pass::Conversations(None));
@@ -95,10 +101,14 @@ impl Upkeep {
         }
     }
 
-    pub(super) fn has_work(&self, known: &Conversations) -> bool {
+    pub(super) fn has_work(&self, context: &StateCoreContext) -> bool {
+        if self.rests || context.is_tidying_paused() {
+            return false;
+        }
+        let known = context.conversations();
         let has_step = self.is_full || self.pass.is_some() || !self.due.is_empty();
         let is_told = !self.damaged.is_empty() || !known.urgent.is_empty();
-        !self.rests && (has_step || is_told || known.closing().is_some())
+        has_step || is_told || known.closing(&self.refused).is_some()
     }
 
     /// The next batch. It is empty if a step has found nothing to do.
@@ -120,10 +130,10 @@ impl Upkeep {
                 step.repair(damage, &mut update)?;
             }
         } else if self.is_full {
-            self.is_full = step.shrink(&mut update)?;
+            self.is_full = self.shrink(&step, &mut update)?;
         } else if !self.due.is_empty() {
             self.tidy_due(&step, &mut update)?;
-        } else if let Some((id, is_empty)) = view.known.closing() {
+        } else if let Some((id, is_empty)) = view.known.closing(&self.refused) {
             update.go_on_closing(if is_empty {
                 Closing::Record(id)
             } else {
@@ -146,25 +156,64 @@ impl Upkeep {
                 Some(Pass::Packages(_)) | None => None,
             };
         }
+        self.staged.extend(update.conversations());
         Ok(update)
     }
 
     /// The last batch is not stored. What it was for is still to be done.
-    pub(super) fn rejected(&mut self) {
-        self.due.extend(self.staged.drain(..));
-        self.rests = true;
+    pub(super) fn rejected(&mut self, context: &StateCoreContext) {
+        let changed = std::mem::take(&mut self.staged);
+        if changed.len() == 1 {
+            self.refused.extend(changed);
+        } else {
+            self.due.extend(changed);
+            self.one_by_one = true;
+        }
+        self.is_full = context.conversations().is_too_large();
+        self.rests = !context.is_tidying_paused();
+    }
+
+    /// Whether a batch may change one more conversation.
+    fn has_room(&self, update: &Update) -> bool {
+        let most = if self.one_by_one { 1 } else { CONVERSATIONS };
+        update.drafts.len() < most
     }
 
     fn tidy_due(&mut self, step: &Step<'_>, update: &mut Update) -> Result<(), RuntimeError> {
-        let mut rows = 0;
+        let (mut looked_at, mut rows) = (0, 0);
         while rows < ROWS
-            && self.staged.len() < CONVERSATIONS
+            && looked_at < CONVERSATIONS
+            && self.has_room(update)
             && let Some(id) = self.due.pop_first()
         {
-            self.staged.push(id);
+            looked_at += 1;
             rows += step.tidy(id, step.view.known.limits.conversation, update)?;
         }
         Ok(())
+    }
+
+    /// Shortens the largest conversations, because all of them together are too large. Returns
+    /// whether there is more to do.
+    fn shrink(&self, step: &Step<'_>, update: &mut Update) -> Result<bool, RuntimeError> {
+        let known = step.view.known;
+        let mut excess = known.excess();
+        let mut rows = 0;
+        // The large ones are cut down to three quarters of the largest one.
+        let mut level = None;
+        for (bytes, id, conversation) in known.by_size() {
+            let is_empty = conversation.log().is_none_or(|log| log.is_empty());
+            if is_empty || self.refused.contains(&id) {
+                continue;
+            }
+            let level = *level.get_or_insert(bytes / 4 * 3);
+            if excess == 0 || rows >= ROWS || !self.has_room(update) || bytes <= level {
+                return Ok(excess > 0);
+            }
+            let limit = bytes.saturating_sub(excess).max(level);
+            rows += step.tidy(id, limit, update)?;
+            excess = excess.saturating_sub(bytes - limit);
+        }
+        Ok(excess > 0 && rows > 0)
     }
 }
 
@@ -216,29 +265,6 @@ impl Step<'_> {
             rows += usize::from(update.delete_old_rows(known, id, DELETED_ROWS)?);
         }
         Ok(rows)
-    }
-
-    /// Shortens the largest conversations, because all of them together are too large. Returns
-    /// whether there is more to do.
-    fn shrink(&self, update: &mut Update) -> Result<bool, RuntimeError> {
-        let known = self.view.known;
-        let mut excess = known.excess();
-        let mut rows = 0;
-        // The large ones are cut down to three quarters of the largest one.
-        let mut level = None;
-        for (bytes, id, conversation) in known.by_size() {
-            if conversation.log().is_none_or(|log| log.is_empty()) {
-                continue;
-            }
-            let level = *level.get_or_insert(bytes / 4 * 3);
-            if excess == 0 || rows >= ROWS || bytes <= level {
-                return Ok(excess > 0);
-            }
-            let limit = bytes.saturating_sub(excess).max(level);
-            rows += self.tidy(id, limit, update)?;
-            excess = excess.saturating_sub(bytes - limit);
-        }
-        Ok(excess > 0 && rows > 0)
     }
 
     /// Goes on without a row that cannot be read.

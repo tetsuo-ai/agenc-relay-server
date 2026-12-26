@@ -726,11 +726,11 @@ fn read_account_id(decoder: &mut Decoder<'_>) -> Result<AccountId, StorageError>
 }
 
 fn generation(decoder: &mut Decoder<'_>) -> Result<Generation, StorageError> {
-    Generation::new(decoder.u64()?).map_err(|_| StorageError::InvalidEncoding)
+    Ok(Generation::new(decoder.u64()?))
 }
 
 fn revision(decoder: &mut Decoder<'_>) -> Result<Revision, StorageError> {
-    Revision::new(decoder.u64()?).map_err(|_| StorageError::InvalidEncoding)
+    Ok(Revision::new(decoder.u64()?))
 }
 
 fn put_principal(encoder: &mut Encoder, principal: Principal) -> Result<(), StorageError> {
@@ -1097,7 +1097,7 @@ pub(crate) mod fixtures {
     /// tables whose live bodies remain opaque to storage.
     pub(crate) fn live_body(table: TableId, seed: u8) -> Result<Vec<u8>, StorageError> {
         match table {
-            TableId::Account => AccountRecordBody::encode(&account(seed)?),
+            TableId::Account => AccountRecordBody::encode(&account(seed)),
             TableId::Session => SessionRecordBody::encode(&session(seed)?),
             TableId::Channel => ChannelRecordBody::encode(&channel(seed)?),
             TableId::ChannelName => channel_name_body(seed, "#fixture"),
@@ -1114,16 +1114,13 @@ pub(crate) mod fixtures {
         AccountRandomId::from_bytes([seed; 16]).to_account_id()
     }
 
-    fn one() -> Result<(Generation, Revision), StorageError> {
-        Ok((
-            Generation::new(1).map_err(|_| StorageError::InvalidEncoding)?,
-            Revision::new(1).map_err(|_| StorageError::InvalidEncoding)?,
-        ))
+    fn one() -> (Generation, Revision) {
+        (Generation::new(1), Revision::new(1))
     }
 
-    pub(crate) fn account(seed: u8) -> Result<DurableAccount, StorageError> {
-        let (session_generation, revision) = one()?;
-        Ok(DurableAccount {
+    pub(crate) fn account(seed: u8) -> DurableAccount {
+        let (session_generation, revision) = one();
+        DurableAccount {
             account_id: account_id(seed),
             root: [seed; 32],
             roster_number: 0,
@@ -1137,11 +1134,11 @@ pub(crate) mod fixtures {
             session_generation,
             revision,
             admin_suspension_expires_at: None,
-        })
+        }
     }
 
     pub(crate) fn channel(seed: u8) -> Result<DurableChannel, StorageError> {
-        let (_, revision) = one()?;
+        let (_, revision) = one();
         Ok(DurableChannel {
             channel_id: ChannelInstanceId::from_bytes([seed; 16]),
             name: ChannelNameValue::parse("#fixture").map_err(|_| StorageError::InvalidEncoding)?,
@@ -1166,7 +1163,7 @@ pub(crate) mod fixtures {
     }
 
     pub(crate) fn session(seed: u8) -> Result<DurableSession, StorageError> {
-        let (account_session_generation, revision) = one()?;
+        let (account_session_generation, revision) = one();
         Ok(DurableSession {
             session_id: SessionId::from_bytes([seed; 16]),
             user_id: UserId::from_bytes([seed.wrapping_add(1); 16]),

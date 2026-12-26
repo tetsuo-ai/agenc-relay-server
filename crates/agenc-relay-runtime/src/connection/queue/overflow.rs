@@ -99,11 +99,6 @@ impl OverflowQueue {
         }
     }
 
-    /// Visits every queued response in no particular order.
-    pub(super) fn responses(&self) -> impl Iterator<Item = &Response> {
-        chain(&self.front).chain(chain(&self.back))
-    }
-
     fn front_node(&mut self) -> Option<&mut OverflowNode> {
         if self.front.is_vacant() {
             self.relink();
@@ -127,8 +122,4 @@ impl Drop for OverflowQueue {
     fn drop(&mut self) {
         self.clear();
     }
-}
-
-fn chain(cell: &OverflowCell) -> impl Iterator<Item = &Response> {
-    std::iter::successors(cell.0.first(), |node| node.next.0.first()).map(|node| &node.response)
 }

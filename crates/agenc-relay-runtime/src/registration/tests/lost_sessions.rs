@@ -13,7 +13,11 @@ use crate::test_support::remote_session_seed;
 const EDGE: ServerId = ServerId::from_bytes([90; 16]);
 
 /// Stores the session of a guest who is connected to this server.
-async fn store_session(harness: &mut Harness, home: ServerId, number: u8) -> TestResult<UserId> {
+pub(super) async fn store_session(
+    harness: &mut Harness,
+    home: ServerId,
+    number: u8,
+) -> TestResult<UserId> {
     let context = harness.fixture.context_mut()?;
     let identity = ServerId::from_bytes([number; 16]);
     let guest = remote_session_seed(context, identity, &format!("guest{number}"))?;
@@ -40,9 +44,13 @@ async fn start_with_lost_sessions(count: usize) -> TestResult<Harness> {
     Ok(harness)
 }
 
-fn open_sessions(harness: &mut Harness) -> TestResult<usize> {
+fn users(harness: &mut Harness) -> TestResult<Vec<UserId>> {
     let context = harness.fixture.context_mut()?;
-    Ok(context.domain().session_user_ids().count())
+    Ok(context.domain().session_user_ids().collect())
+}
+
+fn open_sessions(harness: &mut Harness) -> TestResult<usize> {
+    Ok(users(harness)?.len())
 }
 
 /// The clients of an edge may still be connected. A relay that has no edges any more ends their
@@ -120,10 +128,12 @@ async fn a_batch_that_was_too_large_is_tried_again_at_once_with_half_as_much() -
     Ok(())
 }
 
-/// The disk may have no room for a while.
+/// The disk may have no room for a while. And if storage never takes the end of one session, the
+/// others still end.
 #[tokio::test]
 async fn others_have_their_turn_when_not_even_one_session_can_end() -> TestResult {
     let mut harness = start_with_lost_sessions(3).await?;
+    let lost = users(&mut harness)?;
     let no_room = StorageError::DatabaseRejected;
     assert!(refuse(&mut harness, no_room)?);
     for _ in 0..2 {
@@ -135,9 +145,45 @@ async fn others_have_their_turn_when_not_even_one_session_can_end() -> TestResul
         harness.router.batch_settled(state.context_mut());
         assert!(state.context_mut().is_storing());
     }
-    for left in [2, 0] {
+    harness.settle().await?;
+    assert_eq!(users(&mut harness)?, lost[..2]);
+    harness.settle().await?;
+    assert_eq!(open_sessions(&mut harness)?, 0);
+    Ok(())
+}
+
+/// Ends the session of somebody on an edge. Returns whether there is one.
+fn remove(harness: &mut Harness, user: UserId) -> TestResult<bool> {
+    let context = harness.fixture.context_mut()?;
+    Ok(harness.router.remove_user_of_edge(context, user))
+}
+
+/// An operator does not see that the first command is still being carried out.
+#[tokio::test]
+async fn a_user_of_an_edge_can_be_removed_twice() -> TestResult {
+    let mut harness = Harness::new(Role::Coordinator)?;
+    let first = store_session(&mut harness, EDGE, 1).await?;
+    let second = store_session(&mut harness, EDGE, 2).await?;
+    for user in [first, second, second] {
+        assert!(remove(&mut harness, user)?);
+    }
+    for left in [1, 0] {
         harness.settle().await?;
         assert_eq!(open_sessions(&mut harness)?, left);
     }
+    assert!(!harness.fixture.context_mut()?.is_storing());
+    assert!(harness.router.ended.is_empty());
+    assert!(!remove(&mut harness, second)?);
+    Ok(())
+}
+
+/// The end of its connection ends its session too.
+#[tokio::test]
+async fn a_client_of_the_coordinator_is_no_user_of_an_edge() -> TestResult {
+    let mut harness = Harness::new(Role::Coordinator)?;
+    let own = harness.router.config.server_id;
+    let user = store_session(&mut harness, own, 1).await?;
+    assert!(!remove(&mut harness, user)?);
+    assert!(!harness.fixture.context_mut()?.is_storing());
     Ok(())
 }

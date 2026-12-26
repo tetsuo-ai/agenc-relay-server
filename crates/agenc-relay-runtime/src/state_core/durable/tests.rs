@@ -12,9 +12,9 @@ use agenc_relay_storage::{
     LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState, MIN_SEALED_RECORD_BYTES, STATE_META_STORED_KEY,
     logical_record_charge,
 };
-use agenc_relay_testkit::{account_id, deterministic_cloak, generation};
+use agenc_relay_testkit::{account_id, deterministic_cloak};
 use agenc_relay_types::{
-    DatabaseId, NetworkId, ServerId, ServerIncarnation, SessionId, UserId, UtcSecond,
+    DatabaseId, Generation, NetworkId, ServerId, ServerIncarnation, SessionId, UserId, UtcSecond,
 };
 
 use super::*;
@@ -68,13 +68,13 @@ fn stored(bytes: usize) -> TestResult<ExistingRecord> {
 }
 
 fn account_plan() -> TestResult<MutationPlan> {
-    let state = DomainState::new()?;
-    let account = AccountState::new(account_id(1), [1; 32], generation(1)?, state.revision());
+    let state = DomainState::new();
+    let account = AccountState::new(account_id(1), [1; 32], Generation::new(1), state.revision());
     Ok(state.plan_account_created(account)?)
 }
 
 fn session_plan() -> TestResult<(DomainState, MutationPlan, SessionId, UserId)> {
-    let state = DomainState::new()?;
+    let state = DomainState::new();
     let session_id = SessionId::from_bytes([40; 16]);
     let user_id = UserId::from_bytes([41; 16]);
     let plan = state.plan_session_opened(SessionSeed {
@@ -83,7 +83,7 @@ fn session_plan() -> TestResult<(DomainState, MutationPlan, SessionId, UserId)> 
         home_server_id: ServerId::from_bytes([42; 16]),
         account_id: None,
         device: None,
-        account_session_generation: generation(0)?,
+        account_session_generation: Generation::new(0),
         nickname: NicknameValue::parse("Projected")?,
         display_name: DisplayNameValue::prepare("Projected")?,
         public_cloak: deterministic_cloak(43)?,
@@ -349,7 +349,7 @@ fn spent_invitation(revision: u64) -> TestResult<RecordWrite> {
 
 #[test]
 fn an_encoded_row_advances_the_state_with_its_plan() -> TestResult {
-    let plan = DomainState::new()?.plan_account_service_checkpoint()?;
+    let plan = DomainState::new().plan_account_service_checkpoint()?;
     assert!(plan.durable_writes().is_empty());
     let write = spent_invitation(plan.resulting_revision().get())?;
     let projected = project(&plan, &[write], &DurableIndex::new(), head(0, 0))?;
@@ -360,7 +360,7 @@ fn an_encoded_row_advances_the_state_with_its_plan() -> TestResult {
 
 #[test]
 fn an_encoded_row_of_another_revision_is_refused() -> TestResult {
-    let plan = DomainState::new()?.plan_account_service_checkpoint()?;
+    let plan = DomainState::new().plan_account_service_checkpoint()?;
     let stale = spent_invitation(plan.resulting_revision().get() + 1)?;
     let projected = try_project(&plan, &[stale], &DurableIndex::new(), head(0, 0))?;
     assert_eq!(projected.err(), Some(STALE));
@@ -385,7 +385,7 @@ fn rows_with_a_format_of_their_own_are_stored_as_they_are() -> TestResult {
             state.encode()?,
         )?,
     ];
-    let plan = DomainState::new()?.plan_account_service_checkpoint()?;
+    let plan = DomainState::new().plan_account_service_checkpoint()?;
     let projected = project(&plan, &writes, &DurableIndex::new(), head(0, 0))?;
     assert_eq!(
         tables(&projected),

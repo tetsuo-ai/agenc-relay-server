@@ -65,20 +65,6 @@ impl ChannelKeyVerifier for Broken {
     }
 }
 
-/// Panics, which ends the relay outside of tests.
-struct Panicking;
-
-impl ChannelKeyVerifier for Panicking {
-    fn derive(
-        &self,
-        secret: &[u8],
-        _salt: &[u8; CHANNEL_KEY_SALT_BYTES],
-    ) -> Result<[u8; CHANNEL_KEY_HASH_BYTES], CryptoError> {
-        assert!(secret.is_empty(), "no key is empty");
-        Err(CryptoError::LimitExceeded)
-    }
-}
-
 /// Says that it has started, and goes on when the test lets it.
 struct Blocked {
     started: SyncSender<()>,
@@ -215,7 +201,7 @@ async fn a_key_matches_only_a_stored_record_and_costs_the_same_without_one() -> 
         "without a hash nothing matches"
     );
     assert_eq!(harness.bridge.in_flight(), 0);
-    harness.bridge.shutdown().await?;
+    harness.bridge.shutdown().await;
     Ok(())
 }
 
@@ -235,7 +221,7 @@ async fn a_new_record_holds_the_given_salt_and_the_derived_hash() -> TestResult 
         output.await?,
         CryptoJobOutput::ChannelKeyConstruct(Err(CryptoError::LimitExceeded))
     ));
-    harness.bridge.shutdown().await?;
+    harness.bridge.shutdown().await;
     Ok(())
 }
 
@@ -259,7 +245,7 @@ async fn jobs_wait_for_a_worker_in_the_order_in_which_they_came() -> TestResult 
         }
         assert_eq!(harness.bridge.in_flight(), 0);
         assert_eq!(verifier.salts(), salts);
-        harness.bridge.shutdown().await?;
+        harness.bridge.shutdown().await;
     }
     Ok(())
 }
@@ -291,7 +277,7 @@ async fn a_result_that_nobody_has_taken_yet_keeps_its_place() -> TestResult {
         assert!(harness.next().await?.output.is_ok());
     }
     assert_eq!(verifier.salts(), [1, 2, 3]);
-    harness.bridge.shutdown().await?;
+    harness.bridge.shutdown().await;
     Ok(())
 }
 
@@ -317,7 +303,7 @@ async fn only_so_many_channel_keys_wait() -> TestResult {
         assert!(harness.next().await?.output.is_ok());
     }
     assert_eq!(quick.salts().len(), MAX_WAITING_CHANNEL_KEYS + 1);
-    harness.bridge.shutdown().await?;
+    harness.bridge.shutdown().await;
     Ok(())
 }
 
@@ -348,29 +334,7 @@ async fn a_cancelled_job_never_runs_and_the_others_are_answered() -> TestResult 
     assert_eq!((message.job_id, message.output.is_ok()), (fourth, true));
     assert_eq!(harness.bridge.in_flight(), 0);
     assert!(started.try_recv().is_err());
-    harness.bridge.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_job_that_no_worker_can_take_any_more_is_answered_with_the_reason() -> TestResult {
-    let target = ChannelKeyTarget::Stored(record(1, 1));
-    let mut harness = Harness::start(1)?;
-    let mut jobs = vec![harness.submit(verify(Arc::new(Panicking), target, 1)?)?];
-    for _ in 0..3 {
-        jobs.push(harness.submit(verify(Arc::new(FirstByte::default()), target, 1)?)?);
-    }
-    let mut answered = Vec::new();
-    for _ in 0..jobs.len() {
-        let message = harness.next().await?;
-        let reason = message.output.err();
-        assert_eq!(reason, Some(CryptoWorkerError::WorkerPanicked));
-        answered.push(message.job_id);
-    }
-    answered.sort_unstable();
-    assert_eq!(answered, jobs);
-    assert_eq!(harness.bridge.in_flight(), 0);
-    harness.bridge.shutdown().await?;
+    harness.bridge.shutdown().await;
     Ok(())
 }
 
@@ -387,7 +351,7 @@ async fn shutdown_waits_for_the_running_job_and_drops_the_waiting_one() -> TestR
     let waiting = tokio::time::timeout(Duration::from_millis(200), &mut shutdown);
     assert!(waiting.await.is_err(), "the worker is still busy");
     release.send(())?;
-    tokio::time::timeout(PATIENCE, shutdown).await???;
+    tokio::time::timeout(PATIENCE, shutdown).await??;
     assert!(started.try_recv().is_err());
     Ok(())
 }

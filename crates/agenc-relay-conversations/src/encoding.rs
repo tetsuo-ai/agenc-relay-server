@@ -1,6 +1,6 @@
-//! Exact and bounded encoding.
+//! How the structures of this crate become bytes.
 //!
-//! Every structure of this crate has exactly one encoding: the TLS presentation language with the
+//! Every structure has exactly one encoding: the TLS presentation language with the
 //! variable-length vectors of RFC 9420. The structures derive it. The helpers of this module add
 //! what a derive cannot know: how long a vector may be, that a text is UTF-8, and how to write the
 //! types of other crates. A limit is checked before anything is read or allocated for it.

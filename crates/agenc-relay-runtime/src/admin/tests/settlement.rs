@@ -7,19 +7,15 @@ use std::path::Path;
 use agenc_relay_admin::AdminAuditPhase::{
     self, CommittedMutation, Intent, Observed, OutcomeFailure, OutcomeSuccess,
 };
-use agenc_relay_storage::StorageError;
 use agenc_relay_types::{AdminPermission, FederationRole, ServerId};
 
-use super::super::*;
-use super::operator::refused;
+use super::operator::{NO_CLOCK, STORAGE_UNAVAILABLE, done, refused};
 use super::running::Running;
 use super::support::{COLLEAGUE, NOW, OPERATOR, Relay, TestResult, soon};
 use super::tap::Step;
 use crate::federation::owner::FederationControl;
 use crate::state_core::admin::{AdminCoreFailure, AdminCoreResult};
 use crate::state_core::inbox::CloseReason;
-
-const UNAVAILABLE: Result<(), RuntimeError> = Err(RuntimeError::Storage(StorageError::Unavailable));
 
 /// Lets the relay lose its power as soon as the event with which this command begins is stored.
 async fn interrupt(relay: &mut Relay, command: &str, step: Step) -> TestResult {
@@ -61,28 +57,50 @@ async fn a_change_and_its_event_are_there_together() -> TestResult {
     Ok(())
 }
 
+/// The disk can fill up while the relay acts, for example with the backup that it makes.
 #[tokio::test]
-async fn a_relay_that_cannot_record_an_outcome_stops() -> TestResult {
+async fn an_outcome_that_could_not_be_stored_comes_before_anything_else() -> TestResult {
     let mut relay = Relay::new()?;
     let cast = relay.populate().await?;
+    let account = cast.account.to_text();
     let kill = format!("KILL {} :spam", cast.guest.user_id.to_base64url());
     let running = relay.start()?;
     let mut operator = running.operator().await?;
     let outcome = Step::Event(OutcomeSuccess);
-    running.tap.refuse(outcome, AdminCoreFailure::Busy);
-    operator.give(&kill).await?;
-    let end = operator.wire.end().await?;
-    assert_eq!(end, (String::new(), CloseReason::Shutdown));
-    let (result, _) = running.ended().await?;
-    assert_eq!(result, UNAVAILABLE);
+    let fill_disk = || {
+        let failure = AdminCoreFailure::StorageUnavailable;
+        running.tap.refuse(outcome, failure);
+    };
+    fill_disk();
+    let answer = operator.ask(&kill).await?;
+    assert_eq!(answer, done(&kill, "The connection is closed"));
+    running.tap.steps();
+    let export = "AUDIT EXPORT 0 100";
+    for command in [
+        "VERSION",
+        export,
+        &format!("ACCOUNT SUSPEND {account} 60 :spam"),
+        "BACKUP CREATE :daily",
+        "DIE :the end",
+    ] {
+        fill_disk();
+        let answer = operator.insist(command).await?;
+        assert_eq!(answer, refused(command, STORAGE_UNAVAILABLE));
+        assert_eq!(running.tap.steps(), [outcome], "{command}");
+    }
     assert_eq!(relay.log()?, [(Intent, kill.clone())]);
 
-    let running = relay.restart()?;
-    assert_eq!(last_phase(&relay, running).await?, Some(OutcomeSuccess));
-    assert_eq!(
-        relay.log()?,
-        [(Intent, kill.clone()), (OutcomeSuccess, kill)]
-    );
+    let answer = operator.ask(export).await?;
+    let last = "NOTE AUDIT OK :0 checkpoints, 3 events".to_owned();
+    assert_eq!(answer.last(), Some(&last));
+    assert_eq!(running.tap.steps(), [outcome, Step::Event(Observed)]);
+    running.stop().await?;
+    let log = [
+        (Intent, kill.clone()),
+        (OutcomeSuccess, kill),
+        (Observed, export.to_owned()),
+    ];
+    assert_eq!(relay.log()?, log);
     Ok(())
 }
 
@@ -152,7 +170,7 @@ async fn a_peer_is_locked_out_or_in_again_whether_now_or_before() -> TestResult 
     settle_with(restore, Step::LetIn, &cases).await
 }
 
-/// The start itself has undone these: the links are made anew and the configuration is read again.
+/// The start itself has undone these, because it makes all links anew.
 #[tokio::test]
 async fn what_the_start_has_undone_has_failed() -> TestResult {
     let coordinator = ServerId::from_bytes([5; 16]);
@@ -307,26 +325,34 @@ async fn a_file_with_another_name_is_not_the_backup() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_relay_that_cannot_settle_its_log_stops() -> TestResult {
+async fn a_relay_runs_also_if_it_cannot_settle_its_log_yet() -> TestResult {
     let mut relay = Relay::new()?;
     let kill = "KILL BgYGBgYGBgYGBgYGBgYGBg :spam";
     interrupt(&mut relay, kill, Step::Event(Intent)).await?;
-
     let running = relay.restart()?;
     let outcome = Step::Event(OutcomeSuccess);
-    running
-        .tap
-        .refuse(outcome, AdminCoreFailure::StorageUnavailable);
-    assert_eq!(running.ended().await?.0, UNAVAILABLE);
+    let failure = AdminCoreFailure::StorageUnavailable;
+    running.tap.refuse(outcome, failure);
+    let mut operator = running.operator().await?;
+    assert_eq!(operator.ask("PING").await?.len(), 1);
+    running.stop().await?;
+    assert_eq!(relay.log()?, [(Intent, kill.to_owned())]);
+
     // An event needs a time.
     relay.clock.set(0);
     let running = relay.restart()?;
-    assert_eq!(running.ended().await?.0, UNAVAILABLE);
-    assert_eq!(relay.log()?, [(Intent, kill.to_owned())]);
-
+    let mut operator = running.operator().await?;
+    let answer = operator.ask("VERSION").await?;
+    assert_eq!(answer, refused("VERSION", NO_CLOCK));
     relay.clock.set(NOW);
-    let running = relay.restart()?;
-    assert_eq!(last_phase(&relay, running).await?, Some(OutcomeSuccess));
+    operator.ask("VERSION").await?;
+    running.stop().await?;
+    let log = [
+        (Intent, kill.to_owned()),
+        (OutcomeSuccess, kill.to_owned()),
+        (Observed, "VERSION".to_owned()),
+    ];
+    assert_eq!(relay.log()?, log);
     Ok(())
 }
 

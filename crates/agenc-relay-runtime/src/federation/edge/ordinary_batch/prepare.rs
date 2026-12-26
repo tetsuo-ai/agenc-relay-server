@@ -51,7 +51,6 @@ pub(super) fn stage(
         }
     };
     edge.commit = Some(PendingCommit::OrdinaryBatch(Box::new(Pending {
-        staged_after: context.head().storage_commit_sequence,
         link,
         cursor: draft.cursor.ok_or(Violation::Consistency)?,
         events: draft.events,

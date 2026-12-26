@@ -359,10 +359,10 @@ The server does not ask from which roster this one was made, and so a login coul
 device has changed. A client therefore sends a roster that the server has accepted or handed out
 before. It sends a new one only as the first or the only device of the account (section 5).
 
-An unknown account or device gets a challenge like any other and fails at the end, and so does an
-account that is suspended. A refusal is a `904` without a reason. If the server cannot answer now, a
-client with the capability `standard-replies` gets `FAIL AUTHENTICATE UNAVAILABLE` before the `904`
-and may try again.
+An unknown account or device gets a challenge like any other and fails at the end. So does an
+account that is suspended, and the server does not install its roster. A refusal is a `904` without
+a reason. If the server cannot answer now, a client with the capability `standard-replies` gets
+`FAIL AUTHENTICATE UNAVAILABLE` before the `904` and may try again.
 
 The session is bound to the device for its whole life. A device has at most one session. When the
 registration of a new one is complete, the older one ends, and the new one may take over its
@@ -1463,7 +1463,7 @@ answer is `busy`. A long answer can take the budget below zero.
 
 **Commits and messages.** The limit for commits is for accounts that are not admins, in each
 channel. Only accepted commits count, those with which devices join included. The lines of `CONV` do
-not count as chat commands, but every `send` counts towards the limits of the plain chat for the
+not count as chat commands, but every message counts towards the limits of the plain chat for the
 messages of an account and, in a channel, for the messages to a channel.
 
 **Reading.** While the capability is on, everything that a session sends counts towards the bytes

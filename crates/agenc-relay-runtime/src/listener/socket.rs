@@ -11,6 +11,7 @@ use std::ops::Deref;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
+use rustix::io::Errno;
 use socket2::SockRef;
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 
@@ -76,18 +77,8 @@ pub enum ListenerError {
     SourceMismatch,
     /// The socket could not be bound.
     Bind,
-    /// The operating system refused to bind one configured TCP address. The
-    /// address is the operator's own listener configuration and the kind is
-    /// the closed `std::io::ErrorKind`, so the failure names which listener
-    /// collided and why without carrying any peer data.
-    TcpBind {
-        /// The configured listener address the bind was attempted on.
-        address: SocketAddr,
-        /// The portable class of the operating-system refusal.
-        kind: std::io::ErrorKind,
-        /// The raw `errno`, when the platform reported one.
-        os_error: Option<i32>,
-    },
+    /// The operating system does not let the relay listen at this address, and says why.
+    TcpBind(SocketAddr, Errno),
     /// The Unix socket directory is absent or not mode 0750.
     SocketDirectory,
     /// The socket mode could not be set to 0660.
@@ -103,20 +94,8 @@ pub enum ListenerError {
 impl fmt::Display for ListenerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::TcpBind {
-                address,
-                kind,
-                os_error,
-            } => {
-                write!(
-                    formatter,
-                    "listener socket could not be bound: address={address} error={}",
-                    bind_error_name(*kind)
-                )?;
-                return match os_error {
-                    Some(code) => write!(formatter, " os_error={code}"),
-                    None => Ok(()),
-                };
+            Self::TcpBind(address, error) => {
+                return write!(formatter, "cannot listen at {address}: {error}");
             }
             Self::MissingTls => "listener purpose requires a TLS configuration",
             Self::UnexpectedTls => "listener purpose does not use TLS",
@@ -133,17 +112,6 @@ impl fmt::Display for ListenerError {
 }
 
 impl Error for ListenerError {}
-
-/// Names a bind refusal by its POSIX symbol where the class has one, so an
-/// operator reads `EADDRINUSE` rather than a locale-dependent sentence.
-const fn bind_error_name(kind: std::io::ErrorKind) -> &'static str {
-    match kind {
-        std::io::ErrorKind::AddrInUse => "EADDRINUSE",
-        std::io::ErrorKind::AddrNotAvailable => "EADDRNOTAVAIL",
-        std::io::ErrorKind::PermissionDenied => "EACCES",
-        _ => "bind_refused",
-    }
-}
 
 impl From<ListenerError> for RuntimeError {
     fn from(_: ListenerError) -> Self {
@@ -239,12 +207,10 @@ impl Drop for OwnedUnixSocketPath {
 pub(crate) fn bind(source: ListenerSource) -> Result<(BoundListener, BoundAddress), ListenerError> {
     match source {
         ListenerSource::Tcp(address) => {
-            let listener =
-                std::net::TcpListener::bind(address).map_err(|error| ListenerError::TcpBind {
-                    address,
-                    kind: error.kind(),
-                    os_error: error.raw_os_error(),
-                })?;
+            let listener = std::net::TcpListener::bind(address).map_err(|error| {
+                let error = Errno::from_io_error(&error).unwrap_or(Errno::INVAL);
+                ListenerError::TcpBind(address, error)
+            })?;
             listener
                 .set_nonblocking(true)
                 .map_err(|_| ListenerError::Bind)?;
@@ -327,59 +293,9 @@ mod tests {
         };
         assert_ne!(expected.port(), 0);
         let refused = bind(ListenerSource::Tcp(expected)).err();
-        assert!(
-            matches!(
-                refused,
-                Some(ListenerError::TcpBind {
-                    address,
-                    kind: std::io::ErrorKind::AddrInUse,
-                    os_error: Some(_),
-                }) if address == expected
-            ),
-            "the port is held by the first listener: {refused:?}"
-        );
-        let text = refused.map(|error| error.to_string()).unwrap_or_default();
-        assert!(text.contains(&expected.to_string()), "{text}");
-        assert!(text.contains("EADDRINUSE"), "{text}");
+        let in_use = ListenerError::TcpBind(expected, Errno::ADDRINUSE);
+        assert_eq!(refused, Some(in_use), "the first listener has the port");
         Ok(())
-    }
-
-    #[test]
-    fn a_refused_tcp_bind_names_its_address_and_every_refusal_class() {
-        let address = SocketAddr::from(([127, 0, 0, 1], 6_697));
-        for (kind, os_error, expected) in [
-            (
-                std::io::ErrorKind::AddrInUse,
-                Some(98),
-                "address=127.0.0.1:6697 error=EADDRINUSE os_error=98",
-            ),
-            (
-                std::io::ErrorKind::AddrNotAvailable,
-                Some(99),
-                "address=127.0.0.1:6697 error=EADDRNOTAVAIL os_error=99",
-            ),
-            (
-                std::io::ErrorKind::PermissionDenied,
-                Some(13),
-                "address=127.0.0.1:6697 error=EACCES os_error=13",
-            ),
-            (
-                std::io::ErrorKind::Other,
-                None,
-                "address=127.0.0.1:6697 error=bind_refused",
-            ),
-        ] {
-            let text = ListenerError::TcpBind {
-                address,
-                kind,
-                os_error,
-            }
-            .to_string();
-            assert_eq!(
-                text,
-                format!("listener socket could not be bound: {expected}")
-            );
-        }
     }
 
     #[tokio::test]

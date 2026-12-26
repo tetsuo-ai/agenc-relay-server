@@ -141,8 +141,8 @@ impl StoredAccount {
             login.kind(),
             LoginIndexValueKind::Live { account_id: indexed, .. } if *indexed == account_id
         ));
-        account.session_generation = Generation::new(1)?;
-        account.revision = Revision::new(1)?;
+        account.session_generation = Generation::new(1);
+        account.revision = Revision::new(1);
         Ok((
             AccountRecordBody::encode(&account)?,
             credential.body().to_vec(),

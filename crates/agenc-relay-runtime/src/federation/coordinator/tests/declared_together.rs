@@ -89,11 +89,11 @@ async fn one_batch_stores_all_declarations_that_have_arrived() -> TestResult {
     relay.take_in()?;
     assert!(relay.core.context_mut()?.is_storing());
     assert_eq!(answers(&mut edge).await?.0, []);
-    assert!(relay.coordinator.origins.is_empty());
+    assert!(relay.coordinator.held_origins.is_empty());
     relay.store().await?;
     assert!(!relay.core.context_mut()?.is_storing());
     assert_eq!(answers(&mut edge).await?.0, identities(&origins));
-    assert_eq!(relay.coordinator.origins.len(), 200);
+    assert_eq!(relay.coordinator.held_origins.len(), 200);
     assert_eq!(relay.rows(TableId::FederationOrigin, 48)?, (200, 200));
     Ok(())
 }
@@ -186,7 +186,7 @@ async fn declarations_that_storage_refuses_are_not_answered_and_come_again() -> 
         .state_mut()?
         .reject_fixture_batch_before_submission(full)?;
     relay.coordinator.batch_rejected(relay.core.context_mut()?);
-    assert!(relay.coordinator.origins.is_empty());
+    assert!(relay.coordinator.held_origins.is_empty());
     edge.expect_closed().await?;
 
     linked(&mut relay, &mut edge).await?;

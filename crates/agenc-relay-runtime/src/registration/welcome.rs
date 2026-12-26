@@ -57,7 +57,8 @@ impl RegistrationRouter {
             target: self.target(state),
             lines: Vec::new(),
         };
-        welcome.say(1, &[], Some("Welcome to AgenC"))?;
+        let greeting = format!("Welcome to {}", self.config.display_name);
+        welcome.say(1, &[], Some(&greeting))?;
         welcome.say(2, &[], Some(&format!("Your host is {prefix}")))?;
         let started = "The start time is not published by this server";
         welcome.say(3, &[], Some(started))?;

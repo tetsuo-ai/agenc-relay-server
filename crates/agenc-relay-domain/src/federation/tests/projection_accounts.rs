@@ -61,7 +61,7 @@ fn open_device(
 ) -> Result<(UserId, MutationProjection), DomainError> {
     let mut seed = harness.seed(n, home)?;
     seed.account_id = Some(account);
-    seed.account_session_generation = Generation::new(1)?;
+    seed.account_session_generation = Generation::new(1);
     seed.device = Some(device.id());
     let user = seed.user_id;
     let plan = harness.state.plan_session_opened(seed)?;
@@ -70,7 +70,7 @@ fn open_device(
 }
 
 fn family() -> Result<Family, DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     harness.replicas.insert(EDGE_C, EdgeReplica::new(EDGE_C));
     let owner = harness.open(1, EDGE_C)?;
     let host = harness.open(2, EDGE_A)?;
@@ -117,7 +117,7 @@ fn hidden_per_edge(projection: &MutationProjection) -> [Vec<(UserId, SessionHide
 
 #[test]
 fn an_edge_learns_an_account_with_its_first_session_there() -> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let account = harness.account(41)?;
     let (_, first) = harness.open_account(1, EDGE_A, account)?;
     assert_eq!(
@@ -143,14 +143,14 @@ fn each_change_that_closes_an_account_reaches_all_its_sessions_once() -> Result<
     let changes: [(Plan, SessionHideKind); 3] = [
         (
             |f| {
-                let generation = Generation::new(1)?;
+                let generation = Generation::new(1);
                 f.harness.state.plan_account_deleted(f.account, generation)
             },
             SessionHideKind::AccountDeleted,
         ),
         (
             |f| {
-                let generation = Generation::new(1)?;
+                let generation = Generation::new(1);
                 let state = &f.harness.state;
                 Ok(state
                     .plan_account_credential_replaced(f.account, generation)?
@@ -160,7 +160,7 @@ fn each_change_that_closes_an_account_reaches_all_its_sessions_once() -> Result<
         ),
         (
             |f| {
-                let generation = Generation::new(1)?;
+                let generation = Generation::new(1);
                 let state = &f.harness.state;
                 state
                     .plan_root_replaced(f.account, generation, [9; 32])?
@@ -284,7 +284,7 @@ fn a_new_list_that_drops_no_connected_device_closes_nothing() -> Result<(), Doma
 /// edges hear that the others changed.
 #[test]
 fn a_registered_channel_has_one_role_for_all_sessions_of_an_account() -> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let (owner, account) = harness.open_registered(1, EDGE_A, 41)?;
     let (second, _) = harness.open_account(2, EDGE_B, account)?;
     let (other, _) = harness.open_registered(3, EDGE_B, 42)?;

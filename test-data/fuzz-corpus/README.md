@@ -15,8 +15,9 @@ Where a tool writes the seeds, run it again after a change of the format; its
 first lines say how.
 
 The comment at the top of a target says how it reads its input. Often the first
-byte selects what the rest is. In `federation_object` it is the schema's index
-in `SCHEMA_REGISTRY`, so a schema added or removed before it moves it.
+byte selects what the rest is. In `federation_object` it is the index of the
+structure in `SCHEMA_REGISTRY`, so a structure added or removed before it moves
+it.
 `config_document/public` is a copy of
 `crates/agenc-relay-config/tests/golden/public.toml`. The inputs of
 `parse_render`, `tcp_framing` and `websocket` steer a sequence of operations and

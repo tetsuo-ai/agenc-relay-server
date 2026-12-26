@@ -101,8 +101,9 @@ contain the keys.
 - **Some things against a quantum computer.** A password is proved with OPAQUE, which is classical
   cryptography, but its messages travel inside hybrid encryption (section 2.3). Certificates of
   public authorities and Tor are classical as well.
-- **A complete old copy.** The relay notices an older database, but not if the file
-  `rollback.guard` of the same moment has been put back too (section 6.5).
+- **Some old copies.** The relay notices an older database, but not if the file `rollback.guard` of
+  the same moment has been put back too, and after a crash perhaps not if the copy lacks only the
+  last 64 commits (section 6.5).
 
 There has been no independent security review of the protocol for encrypted conversations.
 
@@ -207,12 +208,12 @@ Apart from its tests, a crate uses only crates that stand above it in this table
 | Crate | What it does | Uses |
 | --- | --- | --- |
 | `types` | identifiers, names, masks, numbers of the protocols | none |
-| `transport` | TLS of all connections, the relay's own certificates | none |
+| `transport` | TLS of all connections, the relay's own certificates; the way through Tor | `types` |
 | `crypto` | signatures, sealing, stored rows, pool of worker threads | `types` |
 | `domain` | the rules of plain chat: state, rights, changes, who may see what | `types` |
 | `client-wire` | lines of clients, their grammar, the steps of registration | `types` |
 | `federation-wire` | lines and objects on the link of two relays | `types` |
-| `client-support` | what a client needs to find a relay; SOCKS for Tor | `crypto`, `types` |
+| `client-support` | what a client needs to find a relay | `crypto`, `types` |
 | `auth` | passwords (OPAQUE), account messages, invitations | `crypto`, `types` |
 | `admin` | signed commands of operators, events of the audit log | `crypto`, `types` |
 | `conversations` | objects, checks and limits of the encrypted conversations | `crypto`, `types` |
@@ -248,11 +249,10 @@ Some rules shape all crates:
 | `arcd-storage-bridge` | 1 | waits for answers of the storage, hands them to the state owner |
 | `arcd-log` | 1 | writes the log files |
 
-Two more threads, `arcd-storage-shutdown` and `arcd-log-shutdown`, only wait for the end of the
-storage thread and of the log thread. Tokio also has threads for blocking work. The relay uses them
-to wait for the storage or the log, to read files for a reload or a backup, and to check the audit
-log. A tokio worker never blocks: whatever takes long goes to one of the other threads, and the
-answer comes back as a message.
+One more thread, `arcd-storage-shutdown`, only waits for the end of the storage thread. Tokio also
+has threads for blocking work. The relay uses them to wait for the storage, to read files for a
+reload or a backup, and to check the audit log. A tokio worker never blocks: whatever takes long
+goes to one of the other threads, and the answer comes back as a message.
 
 The crypto threads take three kinds of jobs: keys of channels, account messages, and checks of
 encrypted conversations. Each kind has a limit of its own, and the checks never take all threads,
@@ -353,8 +353,8 @@ something that might not be stored.
 The state owner has at most one batch at the storage. From the moment when a change is planned
 until the storage has answered, it takes no new input: no lines, no requests, no messages of links
 or operators. The same holds for the few milliseconds in which the storage installs a checkpoint
-(section 6.5), and while a new configuration waits for its moment (section 12). The state owner
-still takes the end of connections, due timers, the answers of the storage and the order to stop.
+(section 6.5). The state owner still takes the end of connections, due timers, the answers of the
+storage, a new configuration and the order to stop.
 
 When it is free again, finished reads of the storage, finished jobs of the crypto threads, commands
 of operators and due timers come first, in this order. After them the messages of links take turns
@@ -369,8 +369,10 @@ of an edge that does not come back. It stores one batch of this work between two
   until one of them has started a batch.
 
 So nobody waits for more than a few batches of the others. A batch holds one change, normally that
-of one command. Only messages of encrypted conversations are gathered: up to 1,024 of them share a
-batch (section 8.2).
+of one command. Two things are gathered. Up to 1,024 messages of encrypted conversations share a
+batch (section 8.2). And because thousands of connections can break at the same moment, all sessions
+that have ended while a batch was at the storage end together with the next one, up to 128 at a time
+(`runtime/src/registration/ended.rs`). If the storage refuses so many, half as many come next.
 
 ### 5.5 When the storage refuses, or does not know
 
@@ -399,16 +401,22 @@ Times that matter outside, like the end of a suspension, need the clock of the c
 minute the relay compares it with the monotonic clock, which only counts seconds and cannot be set.
 If the two differ by more than five minutes, or by more than a second for five minutes, the relay
 does not trust the clock until both have agreed for ten minutes. Until then it deletes no messages,
-key packages, rows of accounts or events of the audit log because of their age. It also refuses new
-accounts for people with an invitation. Channels go on: a message has the time of the clock, but in
-a channel with a history never an earlier one than the message before it.
+key packages, rows of accounts or events of the audit log because of their age, except the expired
+key packages of a device that sends new ones. It also refuses new accounts for people with an
+invitation. Channels go on: a message has the time of the clock, but in a channel with a history
+never an earlier one than the message before it.
 
 ## 6. Storage
 
 ### 6.1 Engine and files
 
 The engine is [redb](https://docs.rs/redb), a key-value store in Rust. It never overwrites a page
-that is in use, so a transaction is on the disk completely or not at all. The copy in `vendor/` has
+that is in use. A transaction goes into free pages, and one flush of the disk publishes it: the
+pages, and the header that names them and those of the state before. If the power fails meanwhile,
+any part of this can be missing. The next opening finds that out by the checksums and takes the
+state before. So a transaction is on the disk completely or not at all. The checksums are not
+cryptographic, but no client can make a wrong one fit: every row is sealed with a random nonce
+(section 6.3), so a client neither knows nor chooses the bytes of a page. The copy in `vendor/` has
 two additions (`vendor/redb-4.2.0/AGENC-PATCH.md`):
 
 - A transaction can have an allowance, to which every growth of the file is charged before it
@@ -424,7 +432,7 @@ The state directory (`storage.state_dir`, on ext4 or XFS) has three files:
 | File | Content |
 | --- | --- |
 | `database.redb` | all tables |
-| `rollback.guard` | which step of the database was the last one (section 6.5) |
+| `rollback.guard` | a commit that the database has reached (section 6.5) |
 | `writer.lock` | is locked as long as a process works with the directory |
 
 One thread has the database open and does everything with it, one request after the other
@@ -500,7 +508,7 @@ to 28 have their keys in `runtime/src/conversations/rows.rs` and their content i
 A batch names the rows to store and to delete, the version of every tracked row that it replaces,
 and the state of the database on which it builds. The state owner keeps the versions of all tracked
 rows in memory for this (`runtime/src/state_core/durable.rs`). The storage then does the following
-(`commit_inner` in `storage/src/engine.rs`):
+(`commit_inner` in `storage/src/engine/commit.rs`):
 
 1. It compares the state with that of the database, and refuses the batch if they differ.
 2. It checks that the disk has room (section 6.9), and then the versions of the rows.
@@ -508,7 +516,14 @@ rows in memory for this (`runtime/src/state_core/durable.rs`). The storage then 
    commit of its own before the first is used. At most 2^40 rows are sealed in one database.
 4. It seals the rows and writes the manifest of the change (section 6.5).
 5. It stores the rows, the manifest and its own counters in one transaction.
-6. It replaces `rollback.guard`.
+6. With every 64th commit it replaces `rollback.guard` (section 6.5).
+7. After every 16th batch it collects the pages that have become free, so that they are used again.
+   If there are too many for one transaction, the next batches go on with it.
+
+One batch comes after the other, so the flushes of the disk decide how many there can be in a
+second. The transaction needs one flush. A new guard needs two and a collection one, which makes
+another six for 64 batches. A new block of nonces and a longer file need one each, but both are
+rare.
 
 An error before the transaction is committed makes the batch *rejected*, a later one or a failure of
 the disk *indeterminate* (section 5.5). A batch has at most one plan, 65,535 tracked rows, 4,096
@@ -559,22 +574,36 @@ One thing escapes: somebody can change the file of a running relay in such a way
 at an older version of the same length. A checkpoint that is made before the next start covers it.
 
 **The guard.** An older copy of the whole database would still have a perfect chain. Therefore
-every commit writes a control record into the database, and then the file `rollback.guard`, which
-names this record by its hash. Both are authenticated with keys that are derived from
-`rollback-guard.key`. After a crash the guard may be one step behind; the start accepts exactly
-this and repairs it. With any other difference the relay refuses to start
-(`storage/src/recovery.rs`). If somebody puts back an old database together with the guard of the
-same moment, nothing shows it.
+every commit writes a control record into the database. It says how many commits there were and how
+many nonces are reserved, and both numbers only grow. The file `rollback.guard` names one of these
+records, with its numbers and its hash. Both are authenticated with keys that are derived from
+`rollback-guard.key`.
+
+The guard is written anew with every 64th commit and at an ordinary stop
+(`storage/src/engine/steps.rs`). The commit that it names is always on the disk before. The new
+guard is a file that is written and flushed, then takes the place of the old one, and then the
+directory is flushed. So there is always a complete guard. The relay refuses to start
+(`storage/src/recovery.rs`)
+
+- if one of the two numbers of the database is smaller than in the guard,
+- if both are the same, but the control record is another one,
+- if the guard belongs to another database, is damaged or is missing.
+
+A database that is further than its guard is accepted, and the start writes a new guard. That is so
+after every crash. It has a price: after a crash the start also accepts an older copy of the
+database that has come as far as the guard. It can lack up to 64 commits, and nothing shows that.
+After an ordinary stop every older copy is noticed. If somebody puts back an old database together
+with the guard of the same moment, nothing shows it in either case.
 
 ### 6.6 The start
 
 A relay does not trust its disk. Before it opens a listener, it reads everything that it relies on
-(`startup_scan` in `storage/src/engine.rs`, then `runtime/src/daemon/recovery.rs`):
+(`startup_scan` in `storage/src/engine/scan.rs`, then `runtime/src/daemon/recovery.rs`):
 
 1. The keys that sign backups and the audit log have to be valid today according to the files in
    `trust/`.
 2. The directory is locked, what an interrupted run left behind is removed, and database and guard
-   are compared.
+   are compared (section 6.5).
 3. The chain of manifests is checked. The rows are followed back along it to the last checkpoint,
    where their number and digest have to agree.
 4. Every tracked row is opened. Its content, its references to other rows and the byte sums have to
@@ -585,14 +614,26 @@ A relay does not trust its disk. Before it opens a listener, it reads everything
 
 If one of these steps fails, the relay does not start, and the error says in which part the fault
 is. Nothing is skipped and nothing is repaired by guessing. A damaged tracked row therefore stops
-the next start, and the way back is a backup. A damaged bulk row costs only what is in it (section
-8.3), except after a crash: then the engine checks every page of the file, and one that is damaged
-stops the start.
+the next start, and so does a damaged page of the tables that the engine keeps for itself, because
+without them nothing could be stored. The way back is a backup. A damaged bulk row costs only what
+is in it (section 8.3).
 
-The first work of the state owner is to close the sessions that were open at the end of the last
-run, up to 128 with one batch. The lines of clients wait until that is done, so everybody can come
-back under the same nickname. A coordinator leaves out the sessions of its edges, because these
-clients may still be connected (section 9).
+After a crash the engine checks every page of the file, and one that is damaged stops the start.
+There is one exception: if the last commit has written the page, the engine takes it for a commit
+that the crash has interrupted, and goes back to the state before. If the guard names that commit,
+the state before is an older one, and the relay does not start.
+
+Before this check the relay lets the system forget what it has of the file in its memory
+(`open_with_faults` in `storage/src/redb_store.rs`), so that the engine reads what is on the disk. A
+disk can refuse a flush. Then the relay stops, but the system goes on to show every reader the pages
+that have not got to the disk, and never writes them again. A start that built on them would lose
+the whole database with the next power failure. This start finds the last commit incomplete and goes
+back to the state before.
+
+The first work of the state owner is to end the sessions that were open at the end of the last run.
+The lines of clients wait until that is done, so everybody can come back under the same nickname. A
+coordinator leaves out the sessions of its edges, because these clients may still be connected
+(section 9).
 
 If the disk has less space free than its reserve, steps 3 and 4 have no room for their scratch
 files, and no session can be closed. The relay starts all the same, refuses every change, and makes
@@ -633,8 +674,8 @@ Two amounts of space stay free. The *reserve* belongs to the operator: the large
 `storage.disk_reserve_bytes` and `storage.disk_reserve_percent` of the file system. The *growth* of
 256 MiB is the most that one commit can need. The storage starts a commit only if both are free.
 Deleting needs a commit too, so a relay with a full disk cannot free itself. The database file
-never gets smaller, but free pages inside it are used again. A backup needs the reserve and its own
-length on its file system.
+hardly ever gets smaller, but free pages inside it are used again. A backup needs the reserve and
+its own length on its file system.
 
 ## 7. Accounts, channels and history
 
@@ -672,8 +713,9 @@ account it was.
 
 ### 7.3 Channels and commands
 
-`domain/src/model.rs` holds the state of plain chat, `domain/src/decision.rs` the commands,
-`domain/src/projection.rs` what somebody may see, and `domain/src/persist.rs` the stored form.
+`domain/src/model.rs` holds the state of plain chat, `domain/src/decision.rs` and the modules below
+it the commands: who may give them (`authority.rs`), and what they change, by subject.
+`domain/src/projection.rs` has what somebody may see, and `domain/src/persist.rs` the stored form.
 `runtime/src/channels.rs` carries a command through: rates, plan, work for a crypto thread, lines
 for the recipients. The lines are made in `runtime/src/mutation_render.rs` for changes and in
 `runtime/src/query_render.rs` for questions.
@@ -791,6 +833,10 @@ cannot be told apart, the storage refuses every read and every batch that comes 
 table `conversation_state`, which a start reads, such a page stops the next start, and
 `arcd check-config` finds it before.
 
+If the storage refuses a batch of the upkeep, the next ones change only one conversation each. One
+whose batch is refused as well waits for the next minute. So the damaged page of one conversation
+does not stop the upkeep of the others.
+
 ## 9. Edges
 
 An edge has the connections of its clients and one link to the coordinator. It dials the
@@ -882,7 +928,7 @@ half of what is set aside for the relay itself. A change that needs more is refu
 ### 10.2 Buckets
 
 What somebody may do in a time is limited by token buckets (`runtime/src/admission/buckets.rs`).
-There are twelve kinds; [Configuration](configuration.md#limitsratename) lists them. The relay to
+There are eleven kinds; [Configuration](configuration.md#limitsratename) lists them. The relay to
 which a client is connected takes one token for every line, except those of `CONV`. The relay that
 carries the command out takes what the command costs besides, from all its buckets or from none. It
 does so before it checks the rights, so a refused command costs as much as another one
@@ -892,8 +938,11 @@ ones, as many as there are tokens for.
 Addresses count as networks: /24 for IPv4 and /56 for IPv6. All clients that come through an onion
 service share one bucket, because the relay cannot tell them apart. The state owner gets only the
 network. The listener also counts the connections of one address (/64 for IPv6), and forgets it
-with the last one. What is known about a network is erased ten minutes after its last connection
-(`runtime/src/admission/transport.rs`).
+with the last one (`runtime/src/admission/transport.rs`).
+
+A full bucket is like one that was never used. Once a minute the relay forgets all that are full
+again, and with them whom they counted for. So it knows a network without connections only as long
+as one of its rates needs to recover, and a login name that somebody has tried as well.
 
 ### 10.3 Queues and slow clients
 
@@ -913,7 +962,7 @@ the queue of the operating system. It then checks the number of all connections,
 source. Whoever is refused is cut off before TLS begins and has cost no task
 (`runtime/src/listener/mod.rs`). The TLS handshake has to be complete within 10 seconds. The
 operating system has to allow enough open files for all configured connections; if not, the relay
-does not start (`runtime/src/daemon/open_files.rs`).
+does not start and refuses a reload (`runtime/src/daemon/open_files.rs`).
 
 ## 11. Administration, log and metrics
 
@@ -927,9 +976,11 @@ The **audit log** is a chain of signed events in the table `audit`. Each event n
 the one before. Every command that is carried out leaves an event, except `PING`. The event of a
 command that changes the state is stored in the same batch as the change. A command that acts on
 something else, for example closes a connection, writes an event before it acts and another one
-with the outcome. If the relay stops in between, the next start completes the log. The start
-refuses a log that somebody has changed (section 6.6). Signed summaries take the place of events
-that are older than `moderation.audit_retention_days` (`runtime/src/admin/audit.rs`).
+with the outcome. If the relay stops in between, the next start completes the log. An outcome that
+cannot be stored, because the disk is full, waits until it can, and no other command runs before
+that. The start refuses a log that somebody has changed (section 6.6). Signed summaries take the
+place of events that are older than `moderation.audit_retention_days`
+(`runtime/src/admin/audit.rs`).
 
 The **log** is a list of events with fixed fields (`runtime/src/observe/events.rs`). There is no
 field for free text, so a message, a nickname, an address or a key cannot get into it. A thread of
@@ -952,19 +1003,20 @@ limit in the configuration (`runtime/src/supervisor/shutdown.rs`):
 1. **Quiesce**: the listeners accept nobody any more, and nothing new is begun. TLS handshakes that
    are not complete are given up.
 2. **Drain**: started work is finished. The clients read that the server is shutting down.
-3. **Flush**: all lines are written and all sessions closed, and the log is written out. Whoever has
-   not read the last lines after half of the time is cut off, so that no client can hold up the
-   stop.
+3. **Flush**: all lines are written, all sessions end, and the log is written out. Whoever has not
+   read the last lines after half of the time is cut off, so that no client can hold up the stop.
 4. **Stop**: the remaining tasks end, and the database is closed.
 
 A phase that takes too long is cut off, and the next one begins. The relay then ends with the exit
-code 1, or with 70 if it was the last phase. A second signal goes on to the last phase at once.
+code 1, or with 70 if it was the last phase. Sessions that are still open then are closed by the
+next start. A second signal goes on to the last phase at once.
 
 SIGHUP and the command `REHASH` do not stop the relay but read the configuration again
 (`runtime/src/daemon/reload.rs`). A blocking thread reads and checks all files while the chat goes
-on. Then the state owner takes no new input until all begun work is done, and puts the new settings
-into effect at one moment. If something is wrong, all old ones stay. [What a reload
-changes](configuration.md#what-a-reload-changes) says what needs a restart.
+on. Then the state owner puts all new settings into effect in one step between two others
+(`runtime/src/state_core/reload.rs`). If something is wrong, all old ones stay. [What a reload
+changes](configuration.md#what-a-reload-changes) says what needs a restart. A relay that is about to
+stop gives up a reload, as its next start reads the configuration anyway.
 
 A relay that is killed has stored every change of which a client was told (section 5.3), and the
 next start needs no repair by hand. A panic ends the process at once, because nobody knows what
@@ -994,7 +1046,7 @@ the semicolon, a test that notices a mistake.
 ### 13.1 Connections and input
 
 - **Only operators on the same machine speak to the relay without TLS 1.3.**
-  `transport/src/tls.rs`, `runtime/src/listener/mod.rs`; `runtime/tests/tls_stream.rs`
+  `transport/src/tls.rs`, `runtime/src/listener/mod.rs`; `transport/tests/stream.rs`
 - **Another relay is known by its TLS key and by its signature.**
   `runtime/src/federation/hello.rs`; `runtime/tests/federation_link/hello.rs`
 - **Input has a limit before memory is taken for it, and no input makes a parser panic.** The wire
@@ -1006,7 +1058,8 @@ the semicolon, a test that notices a mistake.
 
 ### 13.2 Identity and privacy
 
-- **Rights come from identifiers, never from names or addresses.** `domain/src/decision.rs`;
+- **Rights come from identifiers, never from names or addresses.**
+  `domain/src/decision/authority.rs`;
   `a_role_of_an_account_holds_for_every_session_in_a_registered_channel`
 - **The state owner never gets a complete address.** `runtime/src/listener/mod.rs`;
   `the_relay_learns_the_network_of_a_client_and_nothing_of_one_behind_tor`
@@ -1026,10 +1079,10 @@ the semicolon, a test that notices a mistake.
 ### 13.3 State and storage
 
 - **A plan is applied once, and only to the revision for which it was made.**
-  `domain/src/decision.rs`; `a_plan_made_before_another_change_is_refused`
-- **One nickname belongs to one session.** `domain/src/decision.rs`;
+  `domain/src/decision/mutation.rs`; `a_plan_made_before_another_change_is_refused`
+- **One nickname belongs to one session.** `domain/src/decision/people.rs`;
   `a_client_whose_nickname_is_taken_in_the_last_moment_chooses_another`
-- **A registered channel has an owner.** `domain/src/decision.rs`;
+- **A registered channel has an owner.** `domain/src/decision/channel_modes.rs`;
   `the_only_owner_of_a_channel_cannot_delete_the_account`
 - **A new password, a new root key and a deletion end the open sessions of an account.**
   `domain/src/decision/accounts.rs`; `server/tests/arcd/accounts/passwords.rs`
@@ -1037,19 +1090,22 @@ the semicolon, a test that notices a mistake.
   7.2 and 7.4. `runtime/src/state_core/durable.rs`;
   `a_deleted_account_and_an_ended_channel_lose_all_their_rows`
 - **Nobody hears of a change before it is stored**, except for how far a device has read (section
-  8.1). `runtime/src/state_core/mod.rs`; `what_a_relay_has_accepted_survives_its_end`
-- **An unknown outcome ends the process.** `runtime/src/state_core/mod.rs`;
+  8.1). `runtime/src/state_core/storing.rs`; `what_a_relay_has_accepted_survives_its_end`
+- **An unknown outcome ends the process.** `runtime/src/state_core/storing.rs`;
   `runtime/src/state_core/tests/completion_exits.rs`
 - **No row of an account or a conversation is deleted for its age while the clock is not trusted.**
   `runtime/src/state_core/timers.rs`; `a_clock_that_jumped_deletes_nothing`
-- **A commit is there completely or not at all.** `storage/src/engine.rs`;
+- **A commit is there completely or not at all.** `storage/src/engine/commit.rs`;
   `every_commit_fault_reopens_to_exact_prior_or_successor_state`
+- **What the storage has answered survives a power failure.** `storage/src/redb_store/writing.rs`;
+  `after_a_power_failure_everything_answered_is_there_and_the_storage_goes_on`
 - **A row is used only after it was opened with all that is bound to it.** `storage/src/sealed.rs`;
   `sealed_record_codec_rejects_every_binding_and_envelope_mismatch`
-- **No nonce is drawn before it is reserved on the disk.** `storage/src/engine.rs`;
+- **No nonce is drawn before it is reserved on the disk.** `storage/src/engine/steps.rs`;
   `storage/src/engine/tests/nonces.rs`
-- **The relay starts only with complete and current tracked rows.** `storage/src/engine.rs`,
-  `storage/src/recovery.rs`; `storage/tests/storage/guard_reopen.rs`
+- **The relay starts only with complete and current tracked rows**, except for the older copies that
+  section 6.5 names. `storage/src/engine/ledger.rs`, `storage/src/recovery.rs`;
+  `storage/tests/storage/guard_reopen.rs`
 - **A restored database begins a new life of the relay.** `storage/src/restore.rs`;
   `runtime/tests/offline/restore.rs`
 - **What ends or is deleted needs no room below the limits of the storage.**
@@ -1062,7 +1118,7 @@ the semicolon, a test that notices a mistake.
 - **A wrong configuration is refused before a listener opens.** `config/src/cross.rs`;
   `a_check_refuses_everything_that_would_stop_a_start`
 - **Nobody administers the relay from inside the chat.** `client-wire/src/registration_command.rs`;
-  `post_registration_registry_is_exhaustive_and_public_classification_is_closed`
+  `a_client_does_not_have_the_commands_of_operators`
 - **Only the listed operators get through the listeners for administration.**
   `runtime/src/listener/mod.rs`; `runtime/tests/listener/administration.rs`
 - **What an operator has done is in the audit log before the operator reads the answer.**
@@ -1085,6 +1141,12 @@ of tests:
 - **Tests with faults** stop the storage at each step of a commit, a checkpoint or a backup
   (`storage/tests/storage/faults.rs`) or of a restore (`storage/src/restore/tests.rs`), and look
   what the next start finds.
+- **Power failures.** `storage/src/engine/tests/power_failure.rs` notes everything that a long run
+  of the storage does to its files. From that it builds the files that a loss of power could leave
+  at any moment, with a random part of what was written since the last flush, and starts with them.
+  Up to four failures follow each other. All but the last can also be the end of the process alone,
+  or a flush that the disk refuses. Then the next start sees changes that the disk can still lose or
+  has lost already.
 - **Tests with real processes** start `arcd`, alone or as a coordinator with two edges, connect as
   clients and operators, cut links, kill nodes and start them again (`server/tests/arcd/`).
 - **Random lives** compare the relay with a small model of it.
@@ -1109,10 +1171,13 @@ of tests:
 
 A single fuzz target can run longer, and an input that breaks it stays in `fuzz/artifacts/`. A
 longer run of the random lives takes the number of the first life, how many, and how many steps
-each has. `runtime` and `interop` both have such a run:
+each has. `runtime` and `interop` both have such a run. That of `storage` takes the first two
+numbers, and in each of its lives the power fails more than a thousand times:
 
 ```sh
 RUNS=1000000 scripts/fuzz client_commands
 FROM=5000 LIVES=100 STEPS=2000 cargo nextest run -p agenc-relay-runtime \
+  --run-ignored only the_same_for_longer
+FROM=5000 LIVES=100 cargo nextest run -p agenc-relay-storage \
   --run-ignored only the_same_for_longer
 ```

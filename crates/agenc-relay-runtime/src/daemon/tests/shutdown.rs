@@ -6,7 +6,7 @@ use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agenc_relay_config::SecretSet;
+use agenc_relay_config::{RateTable, SecretSet};
 use agenc_relay_storage::StorageOwner;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::time::{Instant, timeout};
@@ -16,11 +16,10 @@ use super::relay::Start;
 use super::*;
 use crate::RuntimeError;
 use crate::admin::{AdminLifecycleControl, admin_lifecycle_channel};
-use crate::admission::{RateLimits, TransportAdmission};
+use crate::admission::TransportAdmission;
 use crate::clock::SystemMonotonicClock;
 use crate::daemon::owners::report_exit;
 use crate::daemon::prepare::runtime_parts;
-use crate::daemon::reload::PendingReloadWork;
 use crate::daemon::shutdown::{
     NestedOwnerJoins, RuntimeShutdownHooks, TrackedLogFlush, join_or_abort_supervised_remainder,
     validate_shutdown_report,
@@ -31,10 +30,8 @@ use crate::listener::{ListenerContext, ListenerControl, ListenerSet, ListenerSou
 use crate::observe::health::{ReadinessGate, ReadinessStage};
 use crate::observe::log::FileLogControl;
 use crate::purpose::ListenerPurpose;
-use crate::runtime_config::{ConfigRevision, ReloadOutcome, ReloadPrepareFailure};
 use crate::state_core::inbox::{
-    LifecycleControl, LifecycleFailure, LifecyclePhase, LifecycleRequest, connection_close_channel,
-    lifecycle_channel,
+    LifecycleControl, LifecyclePhase, LifecycleRequest, connection_close_channel, lifecycle_channel,
 };
 use crate::supervisor::{
     ChildFailure, ChildName, ShutdownFailure, ShutdownHooks, ShutdownPhase, ShutdownPlan,
@@ -99,14 +96,11 @@ fn a_run_ends_as_it_was_asked_to_if_nothing_failed() -> TestResult {
         ShutdownTrigger::CommittedDie,
         ShutdownTrigger::CommittedRestart,
     ] {
-        let ended = finish_daemon_run(Ok(trigger), Err(DaemonError::ShutdownTimeout));
-        assert!(matches!(ended, Err(DaemonError::ShutdownTimeout)));
+        let ended = finish_daemon_run(Ok(trigger), Err(DaemonError::RuntimeStart));
+        assert!(matches!(ended, Err(DaemonError::RuntimeStart)));
     }
     // The reason for the shutdown says more than what went wrong afterwards.
-    let ended = finish_daemon_run(
-        Err(DaemonError::TaskFailed),
-        Err(DaemonError::ShutdownTimeout),
-    );
+    let ended = finish_daemon_run(Err(DaemonError::TaskFailed), Err(DaemonError::RuntimeStart));
     assert!(matches!(ended, Err(DaemonError::TaskFailed)));
     Ok(())
 }
@@ -128,7 +122,6 @@ struct Daemon {
     admin: AdminLifecycleControl,
     readiness: Arc<ReadinessGate>,
     signals: mpsc::Receiver<SignalEvent>,
-    pending_reload: PendingReloadWork,
     /// The time for the first phase.
     quiesce: Duration,
 }
@@ -173,7 +166,7 @@ impl Daemon {
         let socket = socket.clone();
         let clock = Box::new(SystemMonotonicClock::start());
         let budget = Arc::clone(&storage.budget);
-        let admission = TransportAdmission::new(RateLimits::defaults(), 8, budget, clock)?;
+        let admission = TransportAdmission::new(RateTable::defaults(), 8, budget, clock);
         let mut supervisor = Supervisor::new();
         let listeners = ListenerSet::start(
             listeners,
@@ -211,6 +204,7 @@ impl Daemon {
         let (signal, signals) = mpsc::channel(1);
         let readiness = Arc::new(ReadinessGate::new());
         readiness.mark(ReadinessStage::StateCore);
+        readiness.mark(ReadinessStage::Federation);
         let daemon = Self {
             socket,
             storage: storage.owner,
@@ -223,11 +217,6 @@ impl Daemon {
             admin,
             readiness,
             signals,
-            pending_reload: PendingReloadWork {
-                preparation: None,
-                observe_discarded_signal_preparation: false,
-                activation: None,
-            },
             quiesce: PATIENCE,
         };
         let owners = Owners {
@@ -253,8 +242,7 @@ impl Daemon {
             readiness: self.readiness,
             observer: self.log.observer,
             log_control: self.log_control,
-            log_shutdown: self.log.owner.into_shutdown(),
-            pending_reload: self.pending_reload,
+            log_owner: self.log.owner,
             log_flush: TrackedLogFlush::default(),
             stop_failure: None,
         };
@@ -274,14 +262,11 @@ impl Owners {
                     let _ = done.send(());
                 }
                 Some(request) = self.state.recv() => {
-                    let (phase, reply) = request.into_parts();
+                    let LifecycleRequest { phase, reply } = request;
                     steps.push(Step::StateOwner(phase));
-                    let is_refused = self.refused == Some(phase);
-                    let _ = reply.send(if is_refused {
-                        Err(LifecycleFailure::Superseded)
-                    } else {
-                        Ok(())
-                    });
+                    if self.refused != Some(phase) {
+                        let _ = reply.send(());
+                    }
                     if phase == LifecyclePhase::Flush
                         && let Some(connection) = connection.take()
                     {
@@ -313,7 +298,7 @@ async fn a_shutdown_goes_through_its_phases_and_closes_everything() -> TestResul
     let (ended, steps) = tokio::join!(daemon.shut_down(), owners.obey());
     ended?;
     assert_eq!(steps, STEPS);
-    assert!(!readiness.snapshot().state_core);
+    assert!(!readiness.ready());
     assert!(UnixStream::connect(&socket).is_err());
     let mut events = logged_events(&config)?;
     events.retain(|event| event.starts_with("shutdown_"));
@@ -331,17 +316,16 @@ async fn the_last_lines_of_the_clients_are_written_before_the_state_owner_stops(
             let done = owners.admin.recv().await.ok_or("no administration")?;
             let _ = done.send(());
             let request = owners.state.recv().await.ok_or("no request")?;
-            let _ = request.into_parts().1.send(Ok(()));
+            let _ = request.reply.send(());
         }
         let flush = owners.state.recv().await.ok_or("no request")?;
-        let _ = flush.into_parts().1.send(Ok(()));
+        let _ = flush.reply.send(());
         let early = timeout(Duration::from_millis(100), owners.state.recv()).await;
         assert!(early.is_err(), "a client still reads its last line");
         assert!(owners.connection.send(()).is_ok());
         let stop = owners.state.recv().await.ok_or("no request")?;
-        let (phase, reply) = stop.into_parts();
-        assert_eq!(phase, LifecyclePhase::Stop);
-        let _ = reply.send(Ok(()));
+        assert_eq!(stop.phase, LifecyclePhase::Stop);
+        let _ = stop.reply.send(());
         TestResult::Ok(())
     };
     let (ended, served) = tokio::join!(daemon.shut_down(), served);
@@ -445,9 +429,8 @@ async fn a_second_signal_closes_everything_without_the_other_phases() -> TestRes
         let _done = owners.admin.recv().await;
         owners.signals.send(SignalEvent::Interrupt).await?;
         let request = owners.state.recv().await.ok_or("no request")?;
-        let (phase, reply) = request.into_parts();
-        assert_eq!(phase, LifecyclePhase::Stop);
-        let _ = reply.send(Ok(()));
+        assert_eq!(request.phase, LifecyclePhase::Stop);
+        let _ = request.reply.send(());
         TestResult::Ok(())
     };
     let (ended, impatient) = tokio::join!(daemon.shut_down(), impatient);
@@ -457,45 +440,22 @@ async fn a_second_signal_closes_everything_without_the_other_phases() -> TestRes
 }
 
 #[tokio::test]
-async fn a_reload_that_is_under_way_ends_before_the_state_owner_does() -> TestResult {
-    let relay = Relay::new()?;
-    let config = relay.config()?;
-    let (mut daemon, owners) = Daemon::start(&config)?;
-    let refused = Err(ReloadPrepareFailure::NoRoom);
-    daemon.pending_reload.preparation = Some(Box::pin(ready(refused)));
-    daemon.pending_reload.observe_discarded_signal_preparation = true;
-    let (ended, _steps) = tokio::join!(daemon.shut_down(), owners.obey());
-    ended?;
-    let events = logged_events(&config)?;
-    assert!(events.contains(&"reload_rejected".to_owned()), "{events:?}");
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_reload_that_outlasts_the_first_phase_still_ends_before_the_daemon() -> TestResult {
+async fn a_phase_that_takes_too_long_does_not_hold_up_the_others() -> TestResult {
     let relay = Relay::new()?;
     let config = relay.config()?;
     let (mut daemon, mut owners) = Daemon::start(&config)?;
-    let (answer, outcome) = oneshot::channel();
-    let activation = async { outcome.await.expect("an outcome") };
-    daemon.pending_reload.activation = Some(Box::pin(activation));
     daemon.quiesce = Duration::from_secs(1);
-    let later = async move {
-        // The first step belongs to the second phase, because the first one did not get that far.
-        let done = owners.admin.recv().await.ok_or("no administration")?;
-        let applied = ReloadOutcome::Applied(ConfigRevision::INITIAL);
-        answer.send(applied).map_err(|_| "nobody waits")?;
-        let _ = done.send(());
-        TestResult::Ok(owners.obey().await)
+    let slow = async {
+        // The administration does not answer before the second phase asks it again.
+        let _done = owners.admin.recv().await;
+        owners.obey().await
     };
-    let (ended, steps) = tokio::join!(daemon.shut_down(), later);
+    let (ended, steps) = tokio::join!(daemon.shut_down(), slow);
     assert!(matches!(
         ended,
         Err(DaemonError::ShutdownPhaseTimeout(ShutdownPhase::Quiesce))
     ));
-    assert_eq!(steps?, STEPS[3..]);
-    let events = logged_events(&config)?;
-    assert!(events.contains(&"reload_applied".to_owned()), "{events:?}");
+    assert_eq!(steps, STEPS[2..]);
     assert_storage_closed(&config)
 }
 

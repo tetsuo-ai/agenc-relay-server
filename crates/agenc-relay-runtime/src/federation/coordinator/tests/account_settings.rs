@@ -9,10 +9,8 @@ use super::admission::{Question, queries};
 use super::*;
 use crate::federation::codec::results::reply_line;
 use crate::query_pages::{MAX_PAGE_BYTES, MAX_PAGE_REPLIES};
-use crate::runtime_config::RuntimeConfigHandle;
 use crate::test_support::{
-    StateCoreFixture, TestResult, fill_account, golden_snapshot, seed_account, seed_session,
-    text_of,
+    StateCoreFixture, TestResult, fill_account, seed_account, seed_session, text_of,
 };
 
 /// Under the default limits, the answer for the largest account is admitted
@@ -20,9 +18,8 @@ use crate::test_support::{
 #[test]
 fn the_largest_account_is_answered_in_pages() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![7; 256])?;
-    let config = golden_snapshot("account-settings", None)?;
-    let _reload = fixture.install_reload_port(RuntimeConfigHandle::new(config))?;
     let context = fixture.context_mut()?;
+    context.use_default_limits_for_test();
     let account = seed_account(context, 9, 1)?;
     let user = seed_session(context, 9, "Keeper", Some(account))?;
     fill_account(context, user)?;

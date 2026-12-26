@@ -1,9 +1,6 @@
-//! RFC 6455 upgrade digest over a public nonce and the fixed handshake GUID.
-//!
-//! This adapter is limited to the HTTP handshake. Authentication and protocol
-//! identifiers continue to use their registered cryptographic profiles.
+//! The hash of the WebSocket handshake. RFC 6455 wants SHA-1 for it, and nothing secret is in it.
 
-/// Computes only the RFC 6455 accept digest for a validated 24-byte key.
+/// Computes `Sec-WebSocket-Accept` from the value of `Sec-WebSocket-Key`, before Base64.
 #[must_use]
 pub fn websocket_accept_digest(key: &[u8; 24]) -> [u8; 20] {
     const GUID: &[u8; 36] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -22,7 +19,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rfc6455_upgrade_digest_matches_the_published_example() {
+    fn the_example_of_the_rfc_gives_the_same_hash() {
         assert_eq!(
             websocket_accept_digest(b"dGhlIHNhbXBsZSBub25jZQ=="),
             [

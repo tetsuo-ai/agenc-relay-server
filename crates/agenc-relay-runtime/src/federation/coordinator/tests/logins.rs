@@ -6,6 +6,7 @@ use agenc_relay_auth::{AccountAnswer, LoginAction};
 use agenc_relay_domain::federation::SessionHideKind;
 use agenc_relay_types::{AccountId, LoginOutcome};
 
+use super::declared_together::send_declaration;
 use super::join_results::asked_again;
 use super::*;
 use crate::accounts::{AcceptedLogin, LoginReply};
@@ -112,6 +113,21 @@ impl Visitor {
         Ok((outcome, asked.open(&answer)?))
     }
 
+    async fn change_password(&mut self, name: &str) -> TestResult {
+        let client = &self.client;
+        let (asked, proof, registration) =
+            client.start_password_change(name, PASSWORD, "purple monkey dishwasher")?;
+        let message = asked.message.clone();
+        let (_, challenge) = self.say(LoginMechanism::Password, true, message).await?;
+        let challenge = asked.open(&challenge)?;
+        let client = &self.client;
+        let asked = client.finish_password_change(proof, registration, challenge)?;
+        let message = asked.message.clone();
+        let (outcome, _) = self.say(LoginMechanism::Password, false, message).await?;
+        assert_eq!(outcome, LoginOutcome::Accepted);
+        Ok(())
+    }
+
     /// Asks for a session, as the user of the account or as a guest.
     async fn enter(&mut self, nickname: &str, logged_in: bool) -> TestResult<ResultArm> {
         self.ask(&FederatedOperation::SessionOpen {
@@ -213,6 +229,84 @@ async fn the_last_login_of_a_connection_counts() -> TestResult {
         Ok(())
     })
     .await
+}
+
+#[tokio::test]
+async fn a_login_does_not_count_any_more_after_a_new_password() -> TestResult {
+    run_coordinator(&edge_named(44), |inbox| async move {
+        let mut visitor = Visitor::on(&inbox, 44).await?;
+        visitor.create_account("rosa").await?;
+        let logged_in_before = std::mem::replace(&mut visitor.origin, Origin::new(91));
+        declare(&mut visitor.edge, &mut visitor.origin, false).await?;
+        visitor.change_password("rosa").await?;
+        visitor.origin = logged_in_before;
+        let refused = visitor.enter("rosa", true).await?;
+        assert!(is_refused(&refused, PublicErrorCode::NOTALLOWED));
+        assert_eq!(account_of(visitor.enter("rosa", false).await?)?, None);
+        Ok(())
+    })
+    .await
+}
+
+/// What the edge says of the account of a session, instead of the truth.
+type Said = fn(Option<OriginAccount>) -> Option<OriginAccount>;
+
+#[tokio::test]
+async fn a_declaration_names_the_account_of_its_session() -> TestResult {
+    let nobody: Said = |_| None;
+    let somebody: Said = |_| {
+        Some(OriginAccount {
+            account_id: agenc_relay_testkit::account_id(9),
+            account_session_generation: 1,
+        })
+    };
+    let another_generation: Said = |account| {
+        account.map(|account| OriginAccount {
+            account_session_generation: account.account_session_generation + 1,
+            ..account
+        })
+    };
+    let cases = [
+        ("right", true, None),
+        ("nobody", true, Some(nobody)),
+        ("somebody else", true, Some(somebody)),
+        ("another generation", true, Some(another_generation)),
+        ("a guest", false, None),
+        ("a guest with an account", false, Some(somebody)),
+    ];
+    for (case, logged_in, said) in cases {
+        run_coordinator(&edge_named(44), |inbox| async move {
+            let mut visitor = Visitor::on(&inbox, 44).await?;
+            visitor.create_account("rosa").await?;
+            let entered = visitor.enter("rosa", logged_in).await?;
+            let ResultArm::SessionRegistered(session) = entered else {
+                return Err("no session".into());
+            };
+            assert_eq!(session.account.is_some(), logged_in);
+            let account = session
+                .account
+                .map(|(account_id, generation)| OriginAccount {
+                    account_id,
+                    account_session_generation: generation,
+                });
+            let Visitor { edge, origin, .. } = &mut visitor;
+            origin.session = Some((session.session_id, session.user_id));
+            origin.account = said.map_or(account, |said| said(account));
+            origin.advance_generation();
+            if said.is_none() {
+                declare(edge, origin, true).await?;
+                return Ok(());
+            }
+            send_declaration(edge, origin).await?;
+            edge.expect_closed().await?;
+            let reason = LinkCloseReason::Violation(Violation::Origin);
+            assert_eq!(edge.queue.ended().await, reason);
+            Ok(())
+        })
+        .await
+        .map_err(|error| format!("{case}: {error}"))?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -395,7 +489,7 @@ impl Asked {
         let login = AcceptedLogin {
             account_id: agenc_relay_testkit::account_id(account),
             device: None,
-            generation: agenc_relay_testkit::generation(1)?,
+            generation: agenc_relay_types::Generation::new(1),
         };
         self.reply(LoginReply::Accepted(login, vec![1, 2, 3]))?;
         Ok(login)
@@ -438,7 +532,7 @@ async fn an_account_service_that_cannot_answer_fails_the_request() -> TestResult
 }
 
 #[tokio::test]
-async fn a_waiting_login_holds_up_neither_another_edge_nor_a_reload() -> TestResult {
+async fn a_waiting_login_holds_up_neither_another_edge_nor_a_stop() -> TestResult {
     let mut asked = Asked::new()?;
     // What the same edge asks meanwhile has to wait.
     enqueue(
@@ -447,7 +541,7 @@ async fn a_waiting_login_holds_up_neither_another_edge_nor_a_reload() -> TestRes
         &Origin::new(75),
         74,
     )?;
-    assert!(asked.coordinator.reload_ready());
+    assert!(asked.coordinator.is_settled());
     let (inbox, _receiver) = mpsc::channel(1);
     let mut other = Edge::new(inbox, 60);
     let origin = Origin::new(76);

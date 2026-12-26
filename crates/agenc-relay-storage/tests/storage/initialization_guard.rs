@@ -50,7 +50,7 @@ fn initialize(directory: &TestDirectory) -> Result<StorageInitializationOutcome,
     })?)
 }
 
-fn require_refusal(directory: &TestDirectory) -> Result<(), Box<dyn Error>> {
+fn require_refusal(directory: &TestDirectory) {
     let outcome = initialize(directory);
     assert!(
         matches!(
@@ -63,7 +63,6 @@ fn require_refusal(directory: &TestDirectory) -> Result<(), Box<dyn Error>> {
         "unexpected initialization outcome: {outcome:?}"
     );
     assert!(!directory.path().join("database.redb").exists());
-    Ok(())
 }
 
 #[test]
@@ -76,7 +75,7 @@ fn initialization_preserves_the_guard_when_the_database_was_removed() -> Result<
     ));
     let guard = fs::read(directory.path().join("rollback.guard"))?;
     fs::remove_file(directory.path().join("database.redb"))?;
-    require_refusal(&directory)?;
+    require_refusal(&directory);
     assert_eq!(fs::read(directory.path().join("rollback.guard"))?, guard);
     Ok(())
 }
@@ -88,7 +87,7 @@ fn initialization_preserves_malformed_and_empty_guards() -> Result<(), Box<dyn E
         let guard = directory.path().join("rollback.guard");
         fs::write(&guard, bytes)?;
         fs::set_permissions(&guard, fs::Permissions::from_mode(0o600))?;
-        require_refusal(&directory)?;
+        require_refusal(&directory);
         assert_eq!(fs::read(&guard)?, bytes);
     }
     Ok(())
@@ -99,11 +98,11 @@ fn initialization_refuses_guard_symlinks_and_directories() -> Result<(), Box<dyn
     let directory = TestDirectory::create()?;
     let guard = directory.path().join("rollback.guard");
     symlink("absent-guard-target", &guard)?;
-    require_refusal(&directory)?;
+    require_refusal(&directory);
     assert_eq!(fs::read_link(&guard)?, PathBuf::from("absent-guard-target"));
     fs::remove_file(&guard)?;
     fs::create_dir(&guard)?;
-    require_refusal(&directory)?;
+    require_refusal(&directory);
     assert!(guard.is_dir());
     Ok(())
 }

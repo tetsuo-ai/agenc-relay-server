@@ -12,17 +12,14 @@ use agenc_relay_storage::{
 use agenc_relay_testkit::account_id;
 use agenc_relay_types::Generation;
 
-use super::reload_barrier_fences::begin_audited_reload;
-use super::run_loop_barriers::motd_reload;
 use super::support::{account_plan, observe, run_parts, submit_audit};
 use super::*;
-use crate::runtime_config::{ReloadCoreRequest, ReloadOutcome, RuntimeConfigHandle};
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::{
     CommandObservation, CommandRouter, DefaultRouter, RouteOutcome, StateCore, StateCoreContext,
 };
 use crate::test_support::audit::audit_event;
-use crate::test_support::{RunParts, golden_snapshot, login_rows, varied_entropy};
+use crate::test_support::{RunParts, login_rows, varied_entropy};
 
 /// Longer than storage needs on a busy machine, so that a wait without an end fails its test.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -47,7 +44,7 @@ fn fixture_over(
 /// Stages a new account with its login, without which a start refuses it.
 fn stage(context: &mut StateCoreContext, seed: u8) -> TestResult {
     let plan = account_plan(context, seed)?;
-    let (account, generation) = (account_id(seed), Generation::new(1)?);
+    let (account, generation) = (account_id(seed), Generation::new(1));
     let rows = login_rows(account, plan.resulting_revision(), generation, seed)?;
     let staged = context.stage_durable_with_records(plan, FanoutRequest::empty(), None, rows);
     staged.map_err(|refused| format!("{refused:?}"))?;
@@ -101,7 +98,7 @@ async fn until(mut is_so: impl FnMut() -> TestResult<bool>) -> TestResult {
 /// due at once.
 async fn finish_scan(storage: &StorageFaultInjector, state: &StateCore) -> TestResult {
     storage.release_checkpoint_scan();
-    until(|| Ok(state.storage_limit_writer.checkpoint_ready()?)).await?;
+    until(|| Ok(state.storage_control.checkpoint_ready())).await?;
     storage.hold_checkpoint_scan();
     Ok(())
 }
@@ -256,7 +253,7 @@ async fn a_core_without_work_installs_a_checkpoint_before_it_serves_an_operator(
     store_early(&mut fixture, 2).await?;
     let parts = fixture.take_run_parts()?;
     finish_scan(&storage, &parts.state).await?;
-    let port = parts.state.context.bridge.port().clone();
+    let port = fixture.storage_port()?;
     let before = stored_commits(&port)?;
 
     // The request is there before the core begins, and gets its answer after the installation.
@@ -305,7 +302,7 @@ async fn a_refused_checkpoint_is_logged_and_the_batches_go_on() -> TestResult {
         store(&mut parts, 3).await?;
         let stored = parts.state.context.head.storage_commit_sequence - before;
         assert_eq!(stored, 3);
-        assert!(!parts.state.storage_limit_writer.checkpoint_ready()?);
+        assert!(!parts.state.storage_control.checkpoint_ready());
         store(&mut parts, 4).await?;
         finish_scan(&storage, &parts.state).await?;
         assert_eq!(parts.state.install_ready_checkpoint(), None);
@@ -356,81 +353,5 @@ async fn a_stop_waits_for_no_scan_and_installs_nothing() -> TestResult {
     state.context.quiescing = true;
     assert_eq!(state.install_ready_checkpoint(), None);
     assert_eq!(state.checkpoint_pending, None);
-    Ok(())
-}
-
-#[tokio::test]
-async fn nothing_is_installed_while_the_outcome_of_a_reload_is_open() -> TestResult {
-    let storage = held_after(1);
-    let mut fixture = fixture_over(&storage, false)?;
-    store_early(&mut fixture, 1).await?;
-    let _activation = begin_audited_reload(&mut fixture)?;
-    let state = fixture.state_mut()?;
-    finish_scan(&storage, state).await?;
-    assert_eq!(state.install_ready_checkpoint(), None);
-    assert_eq!(state.checkpoint_pending, None);
-
-    state.reload_provisional = None;
-    assert_eq!(state.install_ready_checkpoint(), None);
-    assert!(state.checkpoint_pending.is_some());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_reload_does_not_wait_for_a_scan() -> TestResult {
-    let storage = held_after(1);
-    let mut fixture = fixture_over(&storage, true)?;
-    let handle = RuntimeConfigHandle::new(golden_snapshot("AgenC", None)?);
-    let (port, _admission) = fixture.install_reload_port(handle.clone())?;
-    store_early(&mut fixture, 1).await?;
-    let stored = fixture.context_mut()?.head;
-    let (exit, _inbox, state) = run_parts(fixture.take_run_parts()?, |controls| async move {
-        let reload = port.activate_signal(motd_reload(&handle, "Scan")?);
-        let outcome = tokio::time::timeout(PATIENCE, reload).await?;
-        assert!(matches!(outcome, ReloadOutcome::Applied(_)), "{outcome:?}");
-        let _stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
-        Ok(controls.inbox)
-    })
-    .await?;
-    assert_eq!(exit, StateCoreExit::Stopped);
-    assert_eq!(state.context.head, stored);
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_reload_waits_for_an_installation() -> TestResult {
-    let storage = held_after(1);
-    let mut fixture = fixture_over(&storage, true)?;
-    let handle = RuntimeConfigHandle::new(golden_snapshot("AgenC", None)?);
-    let _port = fixture.install_reload_port(handle.clone())?;
-    store_early(&mut fixture, 1).await?;
-    let mut parts = fixture.take_run_parts()?;
-    let before = parts.state.context.head.storage_commit_sequence;
-
-    // The rows are read and the reload is there before the core begins.
-    finish_scan(&storage, &parts.state).await?;
-    let (reply, mut reload) = oneshot::channel();
-    let request = ReloadCoreRequest::ActivateSignal {
-        prepared: Box::new(motd_reload(&handle, "Installation")?),
-        reply,
-    };
-    assert_eq!(parts.state.step_reload_request(request), None);
-
-    let (forward, checkpoints) = mpsc::channel(1);
-    let mut answers = std::mem::replace(&mut parts.checkpoints, checkpoints);
-    let (exit, _ends, state) = run_parts(parts, |controls| async move {
-        let answer = tokio::time::timeout(PATIENCE, answers.recv()).await?;
-        let early = tokio::time::timeout(Duration::from_millis(100), &mut reload).await;
-        assert!(early.is_err(), "{early:?}");
-        forward.send(answer.ok_or("no answer")?).await?;
-        let outcome = tokio::time::timeout(PATIENCE, reload).await??;
-        assert!(matches!(outcome, ReloadOutcome::Applied(_)), "{outcome:?}");
-        let _stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
-        Ok((controls.inbox, forward))
-    })
-    .await?;
-    assert_eq!(exit, StateCoreExit::Stopped);
-    let stored = state.context.head.storage_commit_sequence - before;
-    assert_eq!(stored, 1, "the checkpoint");
     Ok(())
 }

@@ -7,9 +7,7 @@ use crate::federation::edge::request::{EdgeAnswer, EdgeCompletion};
 use crate::federation::edge::tests::result_of;
 use crate::federation::edge::{arrivals, link_loss};
 use crate::test_support::{StateCoreFixture, bind_live_session, seed_session};
-use agenc_relay_client_wire::{
-    CapabilityProfile, CapabilitySpec, CapabilityState, FramedLine, parse_message,
-};
+use agenc_relay_client_wire::{CapabilityState, FramedLine, parse_message};
 use agenc_relay_domain::federation::{
     ChannelDetailRecord, MembershipRecord, ProjectionRecord, SessionRecord, SourceView,
 };
@@ -17,8 +15,7 @@ use agenc_relay_domain::{MessageKind, NicknameValue, Role};
 use agenc_relay_federation_wire::{CanonicalEncode, ReplayKey, RequestHeader};
 use agenc_relay_storage::history_records::{HistoryPageMetadata, HistoryRowReference};
 use agenc_relay_types::{
-    FederationOpcode, FederationRole, MessageId, NetworkId, Revision, ServerId, ServerIncarnation,
-    UtcSecond,
+    FederationOpcode, MessageId, NetworkId, Revision, ServerId, ServerIncarnation, UtcSecond,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -27,24 +24,8 @@ const CHANNEL: ChannelInstanceId = ChannelInstanceId::from_bytes([10; 16]);
 const GENERATION: ConnectionGeneration = ConnectionGeneration::new(1);
 
 fn capabilities() -> TestResult<CapabilityState> {
-    let names = [
-        "message-tags",
-        "server-time",
-        "message-ids",
-        "batch",
-        "draft/chathistory",
-        "labeled-response",
-    ];
-    let profile = CapabilityProfile::new(
-        names
-            .iter()
-            .map(|name| CapabilitySpec::new(name, None))
-            .collect::<Result<Vec<_>, _>>()?,
-    )?;
-    let mut state = CapabilityState::default();
-    state.ls(false, &profile)?;
-    state.request(&names.join(" "), &profile)?;
-    Ok(state)
+    let names = "message-tags server-time message-ids batch draft/chathistory labeled-response";
+    Ok(CapabilityState::with_enabled(names)?)
 }
 
 /// The line of the client.
@@ -76,7 +57,6 @@ fn fixture() -> TestResult<(StateCoreFixture, EdgeFederation, HistoryPage)> {
     let coordinator = crate::federation::PeerIdentity::new(
         ServerId::from_bytes([3; 16]),
         "hub.example",
-        FederationRole::Coordinator,
         [4; 32],
         [5; 32],
     );
@@ -96,7 +76,7 @@ fn fixture() -> TestResult<(StateCoreFixture, EdgeFederation, HistoryPage)> {
         session_id: identity.session_id,
         user_id: identity.user_id,
         home_server_id: server,
-        session_revision: Revision::new(1)?,
+        session_revision: Revision::new(1),
         account: None,
         nickname: NicknameValue::parse("reader")?,
         display_name: agenc_relay_domain::DisplayNameValue::prepare("reader")?,
@@ -112,7 +92,7 @@ fn fixture() -> TestResult<(StateCoreFixture, EdgeFederation, HistoryPage)> {
             ProjectionRecord::ChannelDetail(ChannelDetailRecord {
                 channel_id: CHANNEL,
                 name: channel.clone(),
-                channel_revision: Revision::new(20)?,
+                channel_revision: Revision::new(20),
                 visibility: Visibility::Listed,
                 persistence: PersistencePolicy::Registered,
                 simple_mode_bits: 4,
@@ -122,7 +102,7 @@ fn fixture() -> TestResult<(StateCoreFixture, EdgeFederation, HistoryPage)> {
                 channel_id: CHANNEL,
                 user_id: identity.user_id,
                 role: Role::Member,
-                membership_revision: Revision::new(1)?,
+                membership_revision: Revision::new(1),
                 joined_at: UtcSecond::from_unix_seconds(1),
             }),
         ],
@@ -169,7 +149,7 @@ fn fixture() -> TestResult<(StateCoreFixture, EdgeFederation, HistoryPage)> {
             header,
             bytes,
             sent: true,
-            echoes: Vec::new(),
+            held: Vec::new(),
         },
     );
     let message = HistoryMessageRecord {

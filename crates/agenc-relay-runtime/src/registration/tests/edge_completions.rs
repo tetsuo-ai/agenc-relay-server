@@ -10,6 +10,7 @@ use super::*;
 use crate::federation::edge::{EdgeAnswer, EdgeCompletion};
 use crate::federation::link::link_queue;
 use crate::federation::{LinkId, LinkSession};
+use crate::registration::session::NoSession;
 use crate::test_support::{FrameSink, negotiated_capabilities, received};
 
 const SESSION: SessionId = SessionId::from_bytes([41; 16]);
@@ -66,23 +67,33 @@ async fn a_client_is_welcomed_with_the_session_of_the_coordinator() -> TestResul
     Ok(())
 }
 
+/// It is told the reason if that has nothing to do with the client or its account.
 #[tokio::test]
 async fn a_client_without_a_session_is_turned_away() -> TestResult {
-    let mut harness = Harness::new(Role::Edge)?;
-    let sink = harness.open(1, true)?;
-    let event_generation = await_session(&mut harness, "refused")?;
-    let refused = EdgeCompletion::RegistrationRefused {
-        generation: CLIENT,
-        event_generation,
-        nickname_in_use: false,
-    };
-    complete(&mut harness, refused)?;
-    assert_eq!(
-        sink.lines(),
-        [":server.example ERROR :Registration rejected"]
-    );
-    assert!(harness.sink_gone(1)?);
-    assert!(harness.state(1)?.bound.is_none());
+    let unknown = "NOTICE refused :USER: The outcome of the command is not known";
+    for (why, reason) in [
+        (NoSession::NotAllowed, None),
+        (
+            NoSession::Unanswered(Unanswered::Busy),
+            Some("263 refused USER :Server is busy"),
+        ),
+        (NoSession::Unanswered(Unanswered::LinkLost), Some(unknown)),
+    ] {
+        let mut harness = Harness::new(Role::Edge)?;
+        let sink = harness.open(1, true)?;
+        let event_generation = await_session(&mut harness, "refused")?;
+        let refused = EdgeCompletion::RegistrationRefused {
+            generation: CLIENT,
+            event_generation,
+            why,
+        };
+        complete(&mut harness, refused)?;
+        let told = reason.into_iter().chain(["ERROR :Registration rejected"]);
+        let told: Vec<String> = told.map(|line| format!(":server.example {line}")).collect();
+        assert_eq!(sink.lines(), told);
+        assert!(harness.sink_gone(1)?);
+        assert!(harness.state(1)?.bound.is_none());
+    }
     Ok(())
 }
 
@@ -98,7 +109,7 @@ async fn a_client_whose_nickname_somebody_else_has_may_choose_another() -> TestR
     let refused = EdgeCompletion::RegistrationRefused {
         generation: CLIENT,
         event_generation,
-        nickname_in_use: true,
+        why: NoSession::NicknameInUse,
     };
     complete(&mut harness, refused)?;
     let answers = [
@@ -137,21 +148,38 @@ async fn a_session_for_a_connection_that_has_one_ends_the_connection() -> TestRe
 async fn a_client_whose_session_ends_reads_why() -> TestResult {
     let resync = "ERROR :Network state resynchronization required; reconnect";
     let endings = [
-        (EdgeCompletion::Resync { generation: CLIENT }, resync),
+        (
+            EdgeCompletion::Resync { generation: CLIENT },
+            resync,
+            CloseReason::NetworkReset,
+        ),
+        (
+            ended(SessionHideKind::OriginExpired),
+            "ERROR :connection closed",
+            CloseReason::NetworkReset,
+        ),
+        (
+            ended(SessionHideKind::OperatorRemoved),
+            "ERROR :removed by operator",
+            CloseReason::EndedByOperator,
+        ),
         (
             ended(SessionHideKind::AccountDeleted),
             "ERROR :account deleted",
+            CloseReason::SessionEnded,
         ),
         (
             ended(SessionHideKind::SessionReplaced),
             "ERROR :connection replaced",
+            CloseReason::SessionEnded,
         ),
     ];
-    for (completion, farewell) in endings {
+    for (completion, farewell, reason) in endings {
         let (mut harness, sink) = edge_with_client("leaver")?;
         complete(&mut harness, completion)?;
         let last = sink.lines().pop();
         assert_eq!(last, Some(format!(":server.example {farewell}")));
+        assert_eq!(sink.closed(), Some(reason));
         assert!(harness.sink_gone(1)?);
     }
     Ok(())
@@ -253,8 +281,8 @@ async fn an_answer_for_a_client_that_is_gone_is_dropped() -> TestResult {
 async fn an_answer_longer_than_one_response_batch_is_delivered_whole() -> TestResult {
     let (mut harness, sink) = edge_with_client("asker")?;
     let context = harness.fixture.context_mut()?;
-    context.use_default_limits_for_test()?;
-    let server_name = "s".repeat(127);
+    context.use_default_limits_for_test();
+    let server_name = format!("{0}.{0}", "s".repeat(63));
     let numbers: Vec<String> = (0..512).map(|number: u32| number.to_string()).collect();
     let lines = numbers.iter().map(|number| {
         let middle = ["ACCT", "CONTACT", number];

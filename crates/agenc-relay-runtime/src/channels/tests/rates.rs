@@ -1,5 +1,6 @@
 //! What a command costs, and where that is counted.
 
+use agenc_relay_config::{RateKey, RateTable};
 use agenc_relay_domain::{
     ExternalInputRequest, MessageCommand, MessageKind, MessageTarget, MessageText, NicknameValue,
     SessionState,
@@ -10,7 +11,7 @@ use super::super::plan::PlannedCommand;
 use super::super::rates::{charge_command, command_is_silent};
 use super::support::typed;
 use super::*;
-use crate::admission::{BucketKey, BucketKind, RateLimits};
+use crate::admission::BucketKey;
 use crate::test_support::{
     FrameSink, StateCoreFixture, TestResult, bind_live_session, bound, negotiated_capabilities,
     seed_account, seed_session,
@@ -23,7 +24,7 @@ fn client(
     context: &mut StateCoreContext,
     has_account: bool,
 ) -> TestResult<(BoundSession, Arc<FrameSink>)> {
-    context.buckets_mut().reload(RateLimits::defaults());
+    context.buckets_mut().reload(RateTable::defaults());
     let account = has_account
         .then(|| seed_account(context, 51, 1))
         .transpose()?;
@@ -36,7 +37,7 @@ fn capabilities() -> TestResult<CapabilityState> {
     negotiated_capabilities(&["standard-replies"])
 }
 
-fn left(context: &mut StateCoreContext, kind: BucketKind, key: BucketKey) -> u64 {
+fn left(context: &mut StateCoreContext, kind: RateKey, key: BucketKey) -> u64 {
     let now = context.now();
     context.buckets_mut().available(now, kind, key)
 }
@@ -44,7 +45,7 @@ fn left(context: &mut StateCoreContext, kind: BucketKind, key: BucketKey) -> u64
 fn commands_left(context: &mut StateCoreContext, user: UserId) -> u64 {
     left(
         context,
-        BucketKind::RegisteredCommand,
+        RateKey::RegisteredCommand,
         BucketKey::Session(user),
     )
 }
@@ -64,7 +65,7 @@ fn tried(
     };
     let canonical = command.convert(context)?;
     let metered = Metered::Yes { channel_keys };
-    let planned = plan_session_command(context, client, canonical, Some(command), metered);
+    let planned = plan_session_command(context, client, canonical, command, metered);
     let plan = match planned.map_err(|_| "the JOIN is refused as a whole")? {
         PlannedCommand::Ready(_) => return Ok(Vec::new()),
         PlannedCommand::Crypto(plan) => plan,
@@ -84,7 +85,7 @@ fn tried(
 }
 
 fn attempts_left(context: &mut StateCoreContext, key: BucketKey) -> u64 {
-    left(context, BucketKind::ChannelKeyAttempt, key)
+    left(context, RateKey::ChannelKeyAttempt, key)
 }
 
 #[tokio::test]
@@ -92,7 +93,10 @@ async fn a_join_tries_the_first_keys_that_the_client_wrote() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
     let context = fixture.context_mut()?;
     let (visitor, _sink) = client(context, false)?;
-    assert_eq!(BucketKind::ChannelKeyAttempt.default_rate().burst(), 4);
+    assert_eq!(
+        RateTable::defaults().get(RateKey::ChannelKeyAttempt).burst,
+        4
+    );
     let line = "JOIN #Delta,#charlie,#alpha,#bravo first-key,second-key,third-key";
     // The relay of the client lets fewer keys through than the client has attempts left.
     assert_eq!(tried(context, visitor, line, 1)?, ["#delta"]);
@@ -105,7 +109,7 @@ async fn a_join_tries_the_first_keys_that_the_client_wrote() -> TestResult {
 
 #[tokio::test]
 async fn a_channel_key_counts_for_the_account_or_for_the_session_and_the_address() -> TestResult {
-    let burst = BucketKind::ChannelKeyAttempt.default_rate().burst();
+    let burst = RateTable::defaults().get(RateKey::ChannelKeyAttempt).burst;
     let address = BucketKey::OnionListener;
     for has_account in [false, true] {
         let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
@@ -179,7 +183,7 @@ async fn carrying_out_a_command_does_not_count_it_again() -> TestResult {
         message: &message,
     };
     let command = command.convert(context)?;
-    let burst = BucketKind::GuestMessage.default_rate().burst();
+    let burst = RateTable::defaults().get(RateKey::GuestMessage).burst;
     for _ in 0..burst {
         assert!(charge_command(context, visitor, &command).is_ok());
     }
@@ -203,6 +207,6 @@ fn only_a_notice_is_refused_in_silence() -> TestResult {
     };
     assert!(command_is_silent(&message(MessageKind::Notice)?));
     assert!(!command_is_silent(&message(MessageKind::Privmsg)?));
-    assert!(!command_is_silent(&CanonicalCommand::quit(None)));
+    assert!(!command_is_silent(&CanonicalCommand::part_all()));
     Ok(())
 }

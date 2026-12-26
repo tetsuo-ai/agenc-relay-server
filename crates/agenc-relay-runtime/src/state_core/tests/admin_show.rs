@@ -249,7 +249,7 @@ fn an_edge_shows_its_own_users_and_nothing_else() -> TestResult {
         user_id: UserId::from_bytes([2; 16]),
         home_server_id: HOME,
         session_revision: Revision::INITIAL,
-        account: Some((account, Generation::new(1)?)),
+        account: Some((account, Generation::new(1))),
         nickname: NicknameValue::parse("Warden")?,
         display_name: DisplayNameValue::prepare("The Warden")?,
         public_cloak: deterministic_cloak(1)?,

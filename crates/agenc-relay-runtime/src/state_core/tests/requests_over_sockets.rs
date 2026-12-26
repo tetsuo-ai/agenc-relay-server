@@ -13,7 +13,7 @@ use agenc_relay_config::ListenerName;
 use agenc_relay_conversations::framing::{FramingError, Incoming, Kind, Line, Outgoing};
 use agenc_relay_conversations::limits::MAX_OBJECT_BYTES;
 use agenc_relay_transport::{
-    CLIENT_ALPN, ClientTlsStream, ServerTrust, TlsIdentity, client_config, server_config,
+    CLIENT_ALPN, ServerTrust, TlsIdentity, TlsStream, client_config, server_config,
 };
 use rustls::pki_types::ServerName;
 use tokio::io::{
@@ -31,8 +31,9 @@ use crate::listener::{
     BoundAddress, ConnectionObserver, ListenerContext, ListenerSet, ListenerSource, ListenerSpec,
     PermissiveAdmission,
 };
+use crate::state_core::inbox::CloseReason;
 use crate::state_core::{
-    CloseReason, CommandObservation, CommandRouter, DefaultRouter, RouteOutcome, StateCoreContext,
+    CommandObservation, CommandRouter, DefaultRouter, RouteOutcome, StateCoreContext,
 };
 use crate::test_support::varied_entropy;
 use crate::tls::HandshakeLimiter;
@@ -173,14 +174,13 @@ where
         };
         let relay = Relay {
             address: *address,
-            // The first connection leaves the line that says why connections close, and the table
-            // of the clients' addresses.
-            idle_bytes: budget.charged() + 2 * MEMORY_QUANTUM_BYTES,
+            // The first connection leaves the line that says why connections close.
+            idle_bytes: budget.charged() + MEMORY_QUANTUM_BYTES,
             budget,
         };
         let ended = tokio::time::timeout(PATIENCE, tokio::spawn(clients(relay))).await;
-        listeners.stop_accepting();
-        listeners.cancel_connections();
+        listeners.control().stop_accepting();
+        listeners.control().cancel_connections();
         listeners.join().await?;
         let stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
         stopped.map_err(|_| "stop")?;
@@ -198,7 +198,7 @@ impl Relay {
         let key = *TlsIdentity::self_signed(&IDENTITY)?.key_sha256();
         let tls = client_config(ServerTrust::Key(key), CLIENT_ALPN, None)?;
         let name = ServerName::try_from("relay.example")?;
-        let stream = ClientTlsStream::handshake(socket, tls, name, CLIENT_ALPN).await?;
+        let stream = TlsStream::connect(socket, tls, name, CLIENT_ALPN).await?;
         let (reading, writing) = tokio::io::split(stream);
         Ok((
             ClientReader(BufReader::with_capacity(65_536, reading)),
@@ -214,8 +214,8 @@ impl Relay {
     }
 }
 
-struct ClientReader(BufReader<ReadHalf<ClientTlsStream<TcpStream>>>);
-struct ClientWriter(WriteHalf<ClientTlsStream<TcpStream>>);
+struct ClientReader(BufReader<ReadHalf<TlsStream<TcpStream>>>);
+struct ClientWriter(WriteHalf<TlsStream<TcpStream>>);
 
 /// What a client reads.
 #[derive(Debug, Eq, PartialEq)]

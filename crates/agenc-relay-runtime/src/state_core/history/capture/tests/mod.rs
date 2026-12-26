@@ -11,7 +11,7 @@ use agenc_relay_types::{MessageId, MonotonicTick, UserId, UtcSecond};
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn channel() -> TestResult<(DomainState, DurableChannel)> {
-    let mut domain = DomainState::new()?;
+    let mut domain = DomainState::new();
     let (owner, _) = agenc_relay_testkit::create_account(&mut domain, 1, 1)?;
     let channel = DurableChannel {
         channel_id: ChannelInstanceId::from_bytes([1; 16]),

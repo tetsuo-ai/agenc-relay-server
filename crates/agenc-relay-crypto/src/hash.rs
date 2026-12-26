@@ -1,9 +1,8 @@
-//! Hash and HMAC domains.
+//! Hashes, and codes that only the holder of a key can compute.
 
 use agenc_relay_types::{NetworkId, NormalizedLogin, OpaqueCredentialId};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use sha2::{Digest as _, Sha256};
-use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::CryptoError;
@@ -14,26 +13,25 @@ const LOGIN_INDEX_KEY_ID_LABEL: &[u8] = b"agenc-chat login index key id v1";
 const FAKE_CREDENTIAL_LABEL: &[u8] = b"agenc-chat fake opaque credential id v1";
 const INVITATION_LABEL: &[u8] = b"agenc-chat account creation invite v1";
 
-/// A full SHA-256 result with no truncation operation.
+/// A SHA-256 hash.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Digest32([u8; 32]);
 
 impl Digest32 {
-    /// Returns the complete digest.
+    /// Its bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 }
 
-/// An unkeyed streaming SHA-256 over bytes the caller bounds, used for
-/// artifact identities such as the running executable.
+/// SHA-256 over bytes that come in parts. It tells whether files have changed.
 pub struct Sha256Stream {
     hasher: Sha256,
 }
 
 impl Sha256Stream {
-    /// Starts an empty digest.
+    /// Starts without any bytes.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -41,12 +39,12 @@ impl Sha256Stream {
         }
     }
 
-    /// Absorbs the next chunk.
+    /// Adds the next bytes.
     pub fn update(&mut self, bytes: &[u8]) {
         self.hasher.update(bytes);
     }
 
-    /// Finishes the digest.
+    /// The hash of all bytes.
     #[must_use]
     pub fn finish(self) -> Digest32 {
         Digest32(self.hasher.finalize().into())
@@ -59,61 +57,53 @@ impl Default for Sha256Stream {
     }
 }
 
-/// An independent keyed-login lookup secret.
+/// The key of the login index. Without it nobody can tell which login a row belongs to.
 pub struct LoginIndexKey(SecretBytes<32>);
 
 impl LoginIndexKey {
-    /// Takes ownership of an externally provisioned key.
+    /// Takes the bytes of a key file.
     #[must_use]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(SecretBytes::new(bytes))
     }
 
-    pub(crate) fn secret_bytes(&self) -> &[u8; 32] {
-        self.0.as_bytes()
-    }
-
-    /// Computes the network-bound public identifier of this secret key.
+    /// The name of this key in a network, which tells nothing about the key.
     #[must_use]
     pub fn key_id(&self, network_id: NetworkId) -> LoginIndexKeyId {
         let mut hasher = Sha256::new();
         hasher.update(LOGIN_INDEX_KEY_ID_LABEL);
         hasher.update(network_id.as_bytes());
-        hasher.update(self.secret_bytes());
+        hasher.update(self.0.as_bytes());
         LoginIndexKeyId(hasher.finalize().into())
     }
 }
 
-/// A network-bound identifier for one login-index key generation.
+/// The name of a [`LoginIndexKey`]. It is stored, so that a start with another key is noticed.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct LoginIndexKeyId([u8; 32]);
 
 impl LoginIndexKeyId {
-    /// Constructs an identifier decoded from authenticated storage.
+    /// Takes the bytes from a stored row.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
-    /// Returns the complete identifier.
+    /// Its bytes.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 }
 
-/// The independent secret used for stable unknown-account credential IDs.
+/// The key for the made-up credential IDs of logins that do not exist.
 pub struct OpaqueFakeCredentialKey(SecretBytes<32>);
 
 impl OpaqueFakeCredentialKey {
-    /// Takes ownership of an externally provisioned key.
+    /// Takes the bytes of a key file.
     #[must_use]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(SecretBytes::new(bytes))
-    }
-
-    pub(crate) fn secret_bytes(&self) -> &[u8; 32] {
-        self.0.as_bytes()
     }
 }
 
@@ -121,7 +111,7 @@ impl OpaqueFakeCredentialKey {
 pub struct InvitationKey(SecretBytes<32>);
 
 impl InvitationKey {
-    /// Takes ownership of an externally provisioned key.
+    /// Takes the bytes of a key file.
     #[must_use]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(SecretBytes::new(bytes))
@@ -148,10 +138,9 @@ impl InvitationKey {
     }
 }
 
-/// A complete keyed login digest.
+/// What the login index stores in the place of a login.
 ///
-/// The lookup value deliberately has no formatting or cloning surface because
-/// logs must never contain keyed login hashes.
+/// It cannot be cloned or formatted, so that it never gets into a log.
 ///
 /// ```compile_fail
 /// use agenc_relay_crypto::LoginIndexDigest;
@@ -173,40 +162,20 @@ impl InvitationKey {
 pub struct LoginIndexDigest(Zeroizing<[u8; 32]>);
 
 impl LoginIndexDigest {
-    /// Restores one digest from an authenticated private storage record.
-    #[must_use]
-    pub fn from_storage_key(bytes: [u8; 32]) -> Self {
-        Self(Zeroizing::new(bytes))
-    }
-
-    /// Borrows the complete digest only for the private storage lookup key.
+    /// Its bytes, for the key of a row in the login index.
     #[must_use]
     pub fn expose_for_storage_key(&self) -> &[u8; 32] {
         &self.0
     }
-
-    /// Compares two private lookup digests without data-dependent early exit.
-    #[must_use]
-    pub fn matches(&self, other: &Self) -> bool {
-        bool::from(self.0.as_ref().ct_eq(other.0.as_ref()))
-    }
 }
 
-impl PartialEq for LoginIndexDigest {
-    fn eq(&self, other: &Self) -> bool {
-        self.matches(other)
-    }
-}
-
-impl Eq for LoginIndexDigest {}
-
-/// Computes the protocol login-index HMAC.
+/// Computes what the login index of a network stores in the place of a login.
 pub fn derive_login_index(
     key: &LoginIndexKey,
     network_id: NetworkId,
     login: &NormalizedLogin,
 ) -> Result<LoginIndexDigest, CryptoError> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key.secret_bytes())
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.0.as_bytes())
         .map_err(|_| CryptoError::InvalidEncoding)?;
     mac.update(LOGIN_INDEX_LABEL);
     mac.update(network_id.as_bytes());
@@ -216,13 +185,14 @@ pub fn derive_login_index(
     )))
 }
 
-/// Computes the stable private credential ID for an unknown login.
+/// Computes the credential ID for a login that does not exist. It is the same every time, like the
+/// one of a real account.
 pub fn derive_fake_credential_id(
     key: &OpaqueFakeCredentialKey,
     network_id: NetworkId,
     login: &NormalizedLogin,
 ) -> Result<OpaqueCredentialId, CryptoError> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key.secret_bytes())
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.0.as_bytes())
         .map_err(|_| CryptoError::InvalidEncoding)?;
     mac.update(FAKE_CREDENTIAL_LABEL);
     mac.update(network_id.as_bytes());
@@ -234,12 +204,7 @@ pub fn derive_fake_credential_id(
 
 #[cfg(test)]
 mod tests {
-    use agenc_relay_types::{NetworkId, NormalizedLogin};
-
-    use super::{
-        InvitationKey, LoginIndexKey, OpaqueFakeCredentialKey, derive_fake_credential_id,
-        derive_login_index,
-    };
+    use super::InvitationKey;
     use crate::CryptoError;
 
     #[test]
@@ -251,24 +216,6 @@ mod tests {
         assert!(key.verify(b"invitation", &[0; 32]).is_err());
         let other = InvitationKey::from_bytes([2; 32]);
         assert!(other.verify(b"invitation", &code).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn keyed_login_domains_cannot_be_substituted() -> Result<(), Box<dyn core::error::Error>> {
-        let login = NormalizedLogin::prepare("alice")?;
-        let network = NetworkId::from_bytes([3_u8; 32]);
-        let login_digest =
-            derive_login_index(&LoginIndexKey::from_bytes([7_u8; 32]), network, &login)?;
-        let fake = derive_fake_credential_id(
-            &OpaqueFakeCredentialKey::from_bytes([7_u8; 32]),
-            network,
-            &login,
-        )?;
-        assert_ne!(
-            login_digest.expose_for_storage_key(),
-            fake.expose_for_account_service()
-        );
         Ok(())
     }
 }

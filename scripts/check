@@ -4,7 +4,7 @@
 #   scripts/check               run all of them
 #   scripts/check lint tests    run the named ones
 #
-# Names: format lint generated tests docs dependencies deploy fuzz
+# Names: format lint generated tests release docs dependencies deploy fuzz
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -37,6 +37,12 @@ check_tests() {
     cargo nextest run --workspace --locked --no-fail-fast
 }
 
+# Operators run an optimised build. It is faster and has fewer checks of its own, so it can fail
+# where the other one does not.
+check_release() {
+    cargo nextest run --workspace --locked --no-fail-fast --release
+}
+
 check_docs() {
     scripts/check-links.py
     cargo test --workspace --doc --locked
@@ -59,9 +65,9 @@ check_deploy() {
     for target in sysinit basic multi-user network-online; do
         printf '[Unit]\nDescription=placeholder\n' >"$unit/$target.target"
     done
-    # The unit alone, then with the drop-in.
-    for drop_in in /dev/null deploy/systemd/onion-only.conf; do
-        install -m 0644 "$drop_in" "$unit/arcd.service.d/onion-only.conf"
+    # The unit alone, then with each drop-in.
+    for drop_in in /dev/null deploy/systemd/tor.conf deploy/systemd/onion-only.conf; do
+        install -m 0644 "$drop_in" "$unit/arcd.service.d/drop-in.conf"
         # verify only warns about directives it cannot parse, so any output fails.
         systemd-analyze --root="$root" verify arcd.service 2>&1 | tee "$scratch/unit-problems"
         [[ ! -s "$scratch/unit-problems" ]]
@@ -81,7 +87,7 @@ check_fuzz() {
 
 checks=("$@")
 if [[ ${#checks[@]} -eq 0 ]]; then
-    checks=(format lint generated tests docs dependencies deploy fuzz)
+    checks=(format lint generated tests release docs dependencies deploy fuzz)
 fi
 for name in "${checks[@]}"; do
     if ! declare -F "check_$name" >/dev/null; then

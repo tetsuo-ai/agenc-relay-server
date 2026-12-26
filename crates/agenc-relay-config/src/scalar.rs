@@ -1,4 +1,4 @@
-//! Canonical scalar parsers shared by every table module.
+//! Reads single values: numbers, keys, names and addresses.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -8,19 +8,22 @@ use agenc_relay_types::{ServerName, ValidationError};
 
 use crate::error::ConfigError;
 
-/// An inclusive unsigned range with its default.
+/// The port of a web site whose address names none.
+const HTTPS_PORT: u16 = 443;
+
+/// The range of a number and its default.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Bound {
-    /// The value used when the key is omitted.
+    /// The value of a missing setting.
     pub default: u64,
-    /// The inclusive minimum.
+    /// The smallest value.
     pub minimum: u64,
-    /// The inclusive maximum.
+    /// The largest value.
     pub maximum: u64,
 }
 
 impl Bound {
-    /// Builds one closed range.
+    /// A range with its default.
     #[must_use]
     pub const fn new(minimum: u64, default: u64, maximum: u64) -> Self {
         Self {
@@ -30,7 +33,7 @@ impl Bound {
         }
     }
 
-    /// Returns the default when the value is absent, or the range-checked value.
+    /// Checks a value. A missing one is the default.
     pub fn resolve(self, value: Option<u64>) -> Result<u64, ConfigError> {
         let value = value.unwrap_or(self.default);
         if !(self.minimum..=self.maximum).contains(&value) {
@@ -55,7 +58,7 @@ impl From<ClientSupportError> for ConfigError {
     }
 }
 
-/// Validates an ASCII identifier of `[A-Za-z0-9._-]` within a byte range.
+/// Checks a name of ASCII letters, digits, `.`, `_` and `-`, and its length.
 pub(crate) fn ascii_identifier(
     text: &str,
     minimum: usize,
@@ -92,7 +95,7 @@ pub(crate) fn onion_address(text: &str) -> Result<OnionAddress, ConfigError> {
     OnionAddress::parse(text).map_err(ConfigError::from)
 }
 
-/// Parses an exact literal unicast IP and port.
+/// Reads the address of a machine and a port.
 pub(crate) fn socket_bind(text: &str) -> Result<SocketAddr, ConfigError> {
     let address: SocketAddr = text.parse().map_err(|_| ConfigError::InvalidValue)?;
     if address.port() == 0 || !is_unicast_literal(address.ip()) {
@@ -109,7 +112,7 @@ fn is_unicast_literal(ip: IpAddr) -> bool {
     }
 }
 
-/// Parses a port in `1..=65_535`.
+/// Accepts a port in `1..=65_535`.
 pub(crate) fn port(value: u64) -> Result<u16, ConfigError> {
     match u16::try_from(value) {
         Ok(port) if port != 0 => Ok(port),
@@ -117,36 +120,46 @@ pub(crate) fn port(value: u64) -> Result<u16, ConfigError> {
     }
 }
 
-/// A validated exact HTTPS origin such as `https://chat.example`.
+/// Reads a port in the only way in which programs write it: without a sign or leading zeros.
+fn written_port(text: &str) -> Result<u16, ConfigError> {
+    let number = port(text.parse().map_err(|_| ConfigError::InvalidValue)?)?;
+    if number.to_string() != text {
+        return Err(ConfigError::InvalidValue);
+    }
+    Ok(number)
+}
+
+/// The origin of a web page as a browser sends it, such as `https://chat.example`.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct HttpsOrigin(String);
 
 impl HttpsOrigin {
-    /// Parses `https://<lowercase host>[:port]` with no path, query, or userinfo.
+    /// Accepts `https://<host>` and `https://<host>:<port>` in lowercase.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         let authority = text
             .strip_prefix("https://")
             .ok_or(ConfigError::InvalidValue)?;
-        let (host, port_text) = split_authority(authority);
+        let (host, port) = split_authority(authority);
         if host.bytes().any(|byte| byte.is_ascii_uppercase()) {
             return Err(ConfigError::InvalidValue);
         }
         origin_host(host)?;
-        if let Some(port_text) = port_text {
-            let parsed: u64 = port_text.parse().map_err(|_| ConfigError::InvalidValue)?;
-            port(parsed)?;
+        if port.map(written_port).transpose()? == Some(HTTPS_PORT) {
+            return Err(ConfigError::Conflict(
+                "leave out the port 443, because browsers do not send it",
+            ));
         }
         Ok(Self(text.to_owned()))
     }
 
-    /// Borrows the exact origin text.
+    /// Borrows the text that the header `Origin` has.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// A federation peer dial endpoint.
+/// Where another relay listens.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum PeerEndpoint {
     /// `tcp:<literal-ip>:<port>` with IPv6 in brackets.
@@ -161,7 +174,7 @@ pub enum PeerEndpoint {
 }
 
 impl PeerEndpoint {
-    /// Parses the exact endpoint grammar.
+    /// Reads `tcp:<address>:<port>` or `onion:<name>:<port>`.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         if let Some(rest) = text.strip_prefix("tcp:") {
             return socket_bind(rest).map(Self::Tcp);
@@ -169,16 +182,15 @@ impl PeerEndpoint {
         let rest = text
             .strip_prefix("onion:")
             .ok_or(ConfigError::InvalidValue)?;
-        let (name, port_text) = rest.rsplit_once(':').ok_or(ConfigError::InvalidValue)?;
-        let parsed: u64 = port_text.parse().map_err(|_| ConfigError::InvalidValue)?;
+        let (name, port) = rest.rsplit_once(':').ok_or(ConfigError::InvalidValue)?;
         Ok(Self::Onion {
             address: onion_address(name)?,
-            port: port(parsed)?,
+            port: written_port(port)?,
         })
     }
 }
 
-/// The local Tor SOCKS proxy endpoint.
+/// Where Tor waits for connections that it is to forward.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum SocksEndpoint {
     /// A loopback IP and port.
@@ -224,7 +236,7 @@ impl SocksEndpoint {
     }
 }
 
-/// Parses a closed lowercase enumeration by exact name.
+/// Finds the value with this name.
 pub(crate) fn closed_enum<T: Copy>(text: &str, choices: &[(&str, T)]) -> Result<T, ConfigError> {
     choices
         .iter()
@@ -233,12 +245,12 @@ pub(crate) fn closed_enum<T: Copy>(text: &str, choices: &[(&str, T)]) -> Result<
         .ok_or(ConfigError::InvalidValue)
 }
 
-/// Converts a bounded unsigned value into `u32`.
+/// Refuses a number that does not fit into `u32`.
 pub(crate) fn as_u32(value: u64) -> Result<u32, ConfigError> {
     u32::try_from(value).map_err(|_| ConfigError::InvalidValue)
 }
 
-/// Rejects duplicate elements in a small unsigned array.
+/// Refuses a list that names something twice.
 pub(crate) fn unique_unsigned(values: &[u64]) -> Result<(), ConfigError> {
     for (position, value) in values.iter().enumerate() {
         if values

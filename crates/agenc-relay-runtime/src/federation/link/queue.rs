@@ -37,9 +37,9 @@ const DRAINED_LINES: usize = 256;
 /// Why one line was not queued.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SendRefusal {
-    /// The item or byte ceiling would be exceeded.
+    /// Too many lines or bytes wait already.
     QueueFull,
-    /// The link task already ended; the owner's `Closed` event follows.
+    /// The link has ended. The state owner hears of that next.
     Closed,
 }
 
@@ -85,8 +85,7 @@ pub struct LinkHandle {
 }
 
 impl LinkHandle {
-    /// Queues one line unless the item or byte ceiling would be exceeded
-    /// or the link task already ended.
+    /// Queues a line, unless too much waits already or the link has ended.
     pub fn try_send(&self, line: FederationLineText) -> Result<(), SendRefusal> {
         let bytes = bytes_of(&line);
         self.load
@@ -209,7 +208,7 @@ impl LinkQueue {
         *self.is_up.borrow()
     }
 
-    /// Waits until the state owner ends the link.
+    /// Waits until the state owner ends the link. The state owner goes only if the relay stops.
     pub(crate) fn ended(&self) -> impl Future<Output = LinkCloseReason> + use<> {
         let mut end = self.end.clone();
         async move {
@@ -217,13 +216,8 @@ impl LinkQueue {
             reason
                 .ok()
                 .and_then(|reason| *reason)
-                .unwrap_or(LinkCloseReason::QueueClosed)
+                .unwrap_or(LinkCloseReason::Cancelled)
         }
-    }
-
-    /// Takes the next frame, or `None` if the state owner has gone.
-    pub async fn recv(&mut self) -> Option<FederationLineText> {
-        self.frames.recv().await
     }
 
     /// Takes the next line, or `None` if the state owner has gone. Frames and the lines of objects
@@ -248,6 +242,11 @@ impl LinkQueue {
 
 #[cfg(test)]
 impl LinkQueue {
+    /// Takes the next frame, or `None` if the state owner has gone.
+    pub(crate) async fn recv(&mut self) -> Option<FederationLineText> {
+        self.frames.recv().await
+    }
+
     /// Puts the objects that wait together again from their lines.
     pub(crate) fn take_objects(&mut self) -> Result<Vec<(Kind, u32, Vec<u8>)>, FramingError> {
         let mut incoming = Incoming::new(&[Kind::Call, Kind::Return, Kind::Notify]);
@@ -263,7 +262,7 @@ impl LinkQueue {
     }
 }
 
-/// Creates one bounded writer queue with the configured byte ceiling.
+/// Creates the queue of a link. It holds at most this many bytes.
 #[must_use]
 pub fn link_queue(capacity_bytes: u64) -> (LinkHandle, LinkQueue) {
     let (sender, lines) = mpsc::channel(OUTBOUND_QUEUE_ITEMS);

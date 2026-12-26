@@ -14,30 +14,48 @@ fn display_name_changed(session: SessionRecord) -> ProjectedEvent {
     }
 }
 
+/// The recipient has another name from now on.
+fn receive_name(fixture: &mut PrefixFixture, sequence: u64) -> TestResult {
+    let mut record = recipient(fixture)?.clone();
+    record.session_revision = Revision::new(sequence + 10);
+    record.display_name = DisplayNameValue::prepare(&format!("Name {sequence}"))?;
+    fixture.receive_event(sequence, sequence + 10, &display_name_changed(record))
+}
+
+fn recipient(fixture: &PrefixFixture) -> TestResult<&SessionRecord> {
+    let session = fixture.edge.replica.session(fixture.recipient);
+    session.ok_or_else(|| "session".into())
+}
+
 #[tokio::test]
 async fn an_ordinary_prefix_coalesces_repeated_projection_keys_at_one_revision() -> TestResult {
     let mut fixture = PrefixFixture::new()?;
-    for sequence in 0_u64..=1 {
-        let mut record = fixture
-            .edge
-            .replica
-            .session(fixture.recipient)
-            .ok_or("session")?
-            .clone();
-        record.session_revision = Revision::new(sequence.checked_add(10).ok_or("revision")?)?;
-        record.display_name = DisplayNameValue::prepare(&format!("Name {sequence}"))?;
-        let event = display_name_changed(record);
-        fixture.receive_event(sequence, sequence + 10, &event)?;
-    }
+    receive_name(&mut fixture, 0)?;
+    receive_name(&mut fixture, 1)?;
     fixture.store().await?;
     assert_next_ack(&mut fixture.queue, 1).await?;
-    let record = fixture
-        .edge
-        .replica
-        .session(fixture.recipient)
-        .ok_or("session")?;
-    assert_eq!(record.session_revision, Revision::new(11)?);
+    let record = recipient(&fixture)?;
+    assert_eq!(record.session_revision, Revision::new(11));
     assert_eq!(record.display_name.as_str(), "Name 1");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_batch_takes_nothing_back_that_is_stored() -> TestResult {
+    let mut fixture = PrefixFixture::new()?;
+    receive_name(&mut fixture, 0)?;
+    receive_name(&mut fixture, 1)?;
+    fixture.store().await?;
+    receive_name(&mut fixture, 2)?;
+    receive_name(&mut fixture, 3)?;
+    fixture.take_up()?;
+    assert_eq!(recipient(&fixture)?.display_name.as_str(), "Name 3");
+
+    let full = agenc_relay_storage::StorageError::LimitExceeded;
+    let state = fixture.core.state_mut()?;
+    state.reject_fixture_batch_before_submission(full)?;
+    fixture.edge.batch_rejected();
+    assert_eq!(recipient(&fixture)?.display_name.as_str(), "Name 1");
     Ok(())
 }
 
@@ -51,7 +69,7 @@ async fn a_created_then_removed_projection_never_deletes_an_absent_durable_row()
         &ProjectedEvent::ChannelVisible(ChannelDetailRecord {
             channel_id,
             name: ChannelNameValue::parse("#temporary")?,
-            channel_revision: Revision::new(10)?,
+            channel_revision: Revision::new(10),
             visibility: Visibility::Listed,
             persistence: PersistencePolicy::Ephemeral,
             simple_mode_bits: 4,
@@ -63,7 +81,7 @@ async fn a_created_then_removed_projection_never_deletes_an_absent_durable_row()
         11,
         &ProjectedEvent::ChannelHidden {
             channel_id,
-            last_revision: Revision::new(10)?,
+            last_revision: Revision::new(10),
         },
     )?;
     fixture.store().await?;
@@ -97,7 +115,7 @@ async fn a_malformed_later_ordinary_event_rolls_back_the_whole_tentative_prefix(
         .session(fixture.recipient)
         .ok_or("session")?
         .clone();
-    record.session_revision = Revision::new(11)?;
+    record.session_revision = Revision::new(11);
     record.display_name = DisplayNameValue::prepare("Another name")?;
     fixture.receive_event(1, 11, &display_name_changed(record))?;
     fixture.receive_event(
@@ -105,7 +123,7 @@ async fn a_malformed_later_ordinary_event_rolls_back_the_whole_tentative_prefix(
         12,
         &ProjectedEvent::ChannelHidden {
             channel_id: ChannelInstanceId::from_bytes([74; 16]),
-            last_revision: Revision::new(11)?,
+            last_revision: Revision::new(11),
         },
     )?;
     fixture.take_up()?;

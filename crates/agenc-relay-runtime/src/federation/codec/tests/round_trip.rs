@@ -90,7 +90,7 @@ fn mode_changes() -> TestResult<Vec<ProjectedModeChange>> {
                     channel_id: ChannelInstanceId::from_bytes([1; 16]),
                     user_id,
                     role,
-                    membership_revision: Revision::new(4)?,
+                    membership_revision: Revision::new(4),
                     joined_at: UtcSecond::from_unix_seconds(5),
                 },
                 source: SourceView {

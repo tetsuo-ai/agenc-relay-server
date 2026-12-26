@@ -12,6 +12,7 @@ mod results;
 
 use agenc_relay_client_wire::CapabilityState;
 use agenc_relay_domain::federation::{DeliveredMessageRecord, DeliveryTarget, ProjectionRecord};
+use agenc_relay_storage::StorageFaultInjector;
 use agenc_relay_types::MessageId;
 
 use super::*;
@@ -30,7 +31,10 @@ struct PrefixFixture {
 
 impl PrefixFixture {
     fn new() -> TestResult<Self> {
-        let mut core = StateCoreFixture::new(varied_entropy())?;
+        Self::over(StateCoreFixture::new(varied_entropy())?)
+    }
+
+    fn over(mut core: StateCoreFixture) -> TestResult<Self> {
         let context = core.context_mut()?;
         let identity = seed_session(context, 1, "recipient", None)?;
         let sink = bind_live_session(context, 1, identity, CapabilityState::default(), true)?;
@@ -145,6 +149,21 @@ impl PrefixFixture {
         self.settle_edge()
     }
 
+    /// Stores the first event, and opens a batch with the next two.
+    async fn queue_prefix(&mut self) -> TestResult {
+        self.receive(0)?;
+        self.store().await?;
+        assert_next_ack(&mut self.queue, 0).await?;
+        self.receive(1)?;
+        self.receive(2)?;
+        self.take_up()?;
+        assert!(matches!(
+            self.edge.commit,
+            Some(PendingCommit::OrdinaryBatch(_))
+        ));
+        Ok(())
+    }
+
     /// The link has ended because of what the coordinator sent, and nothing waits to be stored.
     fn assert_link_failed(&mut self) -> TestResult {
         assert_eq!(self.edge.counters.violations, 1);
@@ -183,7 +202,7 @@ fn ordinary_message(
         kind: agenc_relay_domain::MessageKind::Privmsg,
         target: DeliveryTarget::User(recipient, NicknameValue::parse("recipient")?),
         sender: source(UserId::from_bytes([19; 16]), "sender", 2)?,
-        target_revision: Revision::new(1)?,
+        target_revision: Revision::new(1),
         received_unix_milliseconds: 1_000,
         tags: Vec::new(),
         body: format!("ordinary prefix event {sequence}"),
@@ -328,16 +347,7 @@ async fn assert_no_ack(queue: &mut LinkQueue) -> TestResult {
 /// The first event is stored, and a batch with the next two is open.
 async fn queued_prefix() -> TestResult<PrefixFixture> {
     let mut fixture = PrefixFixture::new()?;
-    fixture.receive(0)?;
-    fixture.store().await?;
-    assert_next_ack(&mut fixture.queue, 0).await?;
-    fixture.receive(1)?;
-    fixture.receive(2)?;
-    fixture.take_up()?;
-    assert!(matches!(
-        fixture.edge.commit,
-        Some(PendingCommit::OrdinaryBatch(_))
-    ));
+    fixture.queue_prefix().await?;
     Ok(fixture)
 }
 
@@ -355,7 +365,7 @@ async fn rejected_ordinary_prefix_publishes_nothing_and_replays_exactly() -> Tes
                 agenc_relay_storage::FilesystemCause::IoFailure,
             ),
         )?;
-    fixture.edge.batch_rejected(fixture.core.context_mut()?);
+    fixture.edge.batch_rejected();
     assert_outputs(&fixture.sink, 1);
     assert_eq!(fixture.head()?, head);
     assert_eq!(fixture.handle.queued_bytes(), 0);
@@ -379,20 +389,25 @@ async fn rejected_ordinary_prefix_publishes_nothing_and_replays_exactly() -> Tes
     Ok(())
 }
 
+/// It is installed as soon as it is ready, and storage counts it like a batch.
 #[tokio::test]
-async fn an_older_callback_cannot_settle_the_new_ordinary_prefix() -> TestResult {
-    let mut fixture = queued_prefix().await?;
-    fixture.settle_edge()?;
-    assert_no_ack(&mut fixture.queue).await?;
-    assert_outputs(&fixture.sink, 1);
-    assert_eq!(fixture.edge.cursor, Some((0, event_identity(0)?)));
-    assert!(matches!(
-        fixture.edge.commit,
-        Some(PendingCommit::OrdinaryBatch(_))
-    ));
+async fn a_checkpoint_between_staging_and_storing_does_not_end_the_link() -> TestResult {
+    let mut core = StateCoreFixture::new(Vec::new())?;
+    let storage = StorageFaultInjector::disabled().with_checkpoint_after(1);
+    core.restart_with_faults(varied_entropy(), false, storage)?;
+    let mut fixture = PrefixFixture::over(core)?;
+    fixture.queue_prefix().await?;
+    let head = fixture.head()?;
+    fixture.core.install_checkpoint().await?;
+    assert_eq!(fixture.head()?, head + 1);
+
     fixture.core.commit_staged_batch().await?;
     fixture.settle_edge()?;
+    assert_eq!(fixture.head()?, head + 2);
+    assert_eq!(fixture.edge.counters.violations, 0);
+    assert_eq!(fixture.edge.cursor, Some((2, event_identity(2)?)));
     assert_next_ack(&mut fixture.queue, 2).await?;
+    assert_outputs(&fixture.sink, 3);
     Ok(())
 }
 

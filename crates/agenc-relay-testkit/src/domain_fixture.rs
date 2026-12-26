@@ -6,8 +6,8 @@ use agenc_relay_domain::{
     PlanDecision, SessionSeed,
 };
 use agenc_relay_types::{
-    AccountId, AccountRandomId, ChannelInstanceId, Generation, PublicCloak, Revision, ServerId,
-    SessionId, UserId, UtcSecond,
+    AccountId, AccountRandomId, ChannelInstanceId, Generation, PublicCloak, ServerId, SessionId,
+    UserId, UtcSecond,
 };
 
 /// Who acts in a test.
@@ -39,16 +39,6 @@ pub const fn channel_id(seed: u8) -> ChannelInstanceId {
     ChannelInstanceId::from_bytes(bytes(seed))
 }
 
-/// Makes a revision.
-pub fn revision(value: u64) -> Result<Revision, DomainError> {
-    Revision::new(value).map_err(Into::into)
-}
-
-/// Makes a generation.
-pub fn generation(value: u64) -> Result<Generation, DomainError> {
-    Generation::new(value).map_err(Into::into)
-}
-
 /// Applies a plan and checks the whole state after it.
 pub fn apply_plan(
     state: &mut DomainState,
@@ -66,7 +56,7 @@ pub fn create_account(
     session_generation: u64,
 ) -> Result<(AccountId, Generation), DomainError> {
     let account_id = account_id(seed);
-    let session_generation = generation(session_generation)?;
+    let session_generation = Generation::new(session_generation);
     let root = [seed; 32];
     let account = AccountState::new(account_id, root, session_generation, state.revision());
     let plan = state.plan_account_created(account)?;
@@ -83,7 +73,7 @@ pub fn open_session(
 ) -> Result<DomainTestIdentity, DomainError> {
     let account_session_generation = match account {
         Some((_, generation)) => generation,
-        None => generation(0)?,
+        None => Generation::new(0),
     };
     let identity = DomainTestIdentity {
         session_id: SessionId::from_bytes(bytes(seed)),

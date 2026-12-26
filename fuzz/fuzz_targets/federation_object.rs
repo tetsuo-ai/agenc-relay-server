@@ -1,6 +1,10 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
+//! The objects between relays. The first byte is the index of the structure in `SCHEMA_REGISTRY`,
+//! and the rest is the object. It has one encoding, so what is accepted is written again byte for
+//! byte.
+
 use agenc_relay_federation_wire::{
     CanonicalEncode as _, DecodeBudget, EventHeader, FederationHello, OriginRecord,
     ProjectionEntryHeader, RequestHeader, ResultHeader, SCHEMA_REGISTRY, SchemaObject,
@@ -12,8 +16,7 @@ use libfuzzer_sys::fuzz_target;
 const BUDGET_BYTES: usize = 4 * 1024 * 1024;
 const BUDGET_VALUES: usize = 1_000_000;
 
-/// Every accepted object re-encodes to exactly the accepted bytes and has one
-/// stable identity; typed readers never panic on a schema-valid object.
+/// Checks an object of this structure. The readers for single structures accept it as well.
 fn check_schema(name: &str, encoded: &[u8]) {
     let mut budget = DecodeBudget::new(BUDGET_BYTES, BUDGET_VALUES);
     let Ok(object) = SchemaObject::decode_exact(name, encoded, &mut budget) else {

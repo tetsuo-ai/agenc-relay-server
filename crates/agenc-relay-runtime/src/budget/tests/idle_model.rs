@@ -37,7 +37,7 @@ const EAGER_INPUT_BACKING_BYTES: u64 = 16_384;
 
 fn default_pool() -> Result<u64, RuntimeError> {
     memory_pool(MEMORY_BUDGET_BYTES.default, CRYPTO_WORKER_THREADS.default)
-        .map_err(|_| RuntimeError::InvalidValue)
+        .ok_or(RuntimeError::InvalidValue)
 }
 
 /// Composes one admitted TLS client the way the listener, supervisor, and
@@ -59,7 +59,7 @@ fn composed_idle_charge(
         .ok_or(RuntimeError::InvalidValue)?;
     drop(setup);
     let generation = ConnectionGeneration::new(1);
-    let queue = WriterQueue::new(generation, ConnectionLimits::DEFAULT.queue)?;
+    let queue = WriterQueue::new(generation, ConnectionLimits::DEFAULT.queue);
     let owner = inputs.open(generation)?;
     let charged = budget.charged();
     drop((owner, queue, state_permit, permits));

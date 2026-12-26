@@ -1,25 +1,27 @@
-//! What a database and its guard say about the last durable step when they are opened.
+//! Whether an opened database is as far as its guard says.
 
 use agenc_relay_crypto::StorageDigest;
 
-use crate::control::{verify_guard_pair, verify_header_binding};
-use crate::{DatabaseHeader, NonceReservationState, RollbackGuard, StateMeta, StorageError};
+use crate::control::verify_header_binding;
+use crate::{
+    DatabaseHeader, NonceReservationState, RollbackGuard, RollbackGuardTbs, StateMeta, StorageError,
+};
 
 /// What has to be done before an opened database may be used.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RecoveryDisposition {
-    /// The guard names the control record of the database: nothing.
+    /// The guard names the step at which the database is: nothing.
     Exact,
-    /// The last step reached the database but not the guard: write the guard of that step.
+    /// The database is further than its guard: write the guard of its step.
     InstallGuard,
 }
 
-/// Accepts a guard that names the control record or that is exactly one step behind it.
+/// Accepts a database that is at the step which its guard names, or further.
 ///
-/// Every step writes the control record of the database durably before it replaces the guard, so
-/// a crash leaves one of these two states. The control record names the guard of the step before
-/// it by its hash. An older copy of the database, a guard of another database and a guard that is
-/// further behind all fail that comparison and are refused.
+/// A step is on the disk before a guard names it, and most steps get no guard. So after a crash
+/// the database can be further than its guard, but never behind it: then it is an older copy. At
+/// the same step there is only one control record, and a copy that went on by itself has another
+/// one. Both are refused, and so is the guard of another database.
 pub(crate) fn classify_recovery_state(
     header: &DatabaseHeader,
     state_meta: &StateMeta,
@@ -34,13 +36,26 @@ pub(crate) fn classify_recovery_state(
     {
         return Err(StorageError::StaleState);
     }
-    if verify_guard_pair(header, reservation, guard).is_ok() {
+    let named = *guard.tbs();
+    let reached = RollbackGuardTbs::new(header, reservation)?;
+    if named == reached {
         return Ok(RecoveryDisposition::Exact);
     }
-    if step.previous_guard_hash == guard.complete_hash()? {
-        return Ok(RecoveryDisposition::InstallGuard);
+    let is_same_database = named
+        == RollbackGuardTbs {
+            storage_commit_sequence: named.storage_commit_sequence,
+            nonces_reserved: named.nonces_reserved,
+            nonce_reservation_state_hash: named.nonce_reservation_state_hash,
+            ..reached
+        };
+    let is_same_step = named.storage_commit_sequence == reached.storage_commit_sequence
+        && named.nonces_reserved == reached.nonces_reserved;
+    let is_behind = named.storage_commit_sequence > reached.storage_commit_sequence
+        || named.nonces_reserved > reached.nonces_reserved;
+    if !is_same_database || is_same_step || is_behind {
+        return Err(StorageError::StaleState);
     }
-    Err(StorageError::StaleState)
+    Ok(RecoveryDisposition::InstallGuard)
 }
 
 #[cfg(test)]
@@ -52,9 +67,8 @@ mod tests {
     use agenc_relay_types::{DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation};
 
     use super::*;
-    use crate::{DatabaseHeaderTbs, NonceReservationTbs, RollbackGuardTbs, StateMetaTbs};
+    use crate::{DatabaseHeaderTbs, NonceReservationTbs, StateMetaTbs};
 
-    const ZERO: StorageDigest = StorageDigest::from_bytes([0; 32]);
     const STATE_RECORD_ID: StorageDigest = StorageDigest::from_bytes([7; 32]);
 
     struct Fixture {
@@ -63,12 +77,12 @@ mod tests {
     }
 
     impl Fixture {
-        fn new(database_instance: u8) -> Result<Self, StorageError> {
+        fn new() -> Result<Self, StorageError> {
             let tbs = DatabaseHeaderTbs::new(
                 NetworkId::from_bytes([1; 32]),
                 ServerId::from_bytes([2; 16]),
                 ServerIncarnation::from_bytes([3; 16]),
-                DatabaseId::from_bytes([database_instance; 16]),
+                DatabaseId::from_bytes([4; 16]),
                 1,
                 crate::SCHEMA_GENERATION,
                 RecoveryEpoch::from_bytes([5; 16]),
@@ -87,60 +101,40 @@ mod tests {
             })
         }
 
-        fn fields(
+        /// What the control record says after this many commits and reserved nonces.
+        fn step(
             &self,
+            commits: u64,
             nonces_reserved: u64,
-            storage_commit_sequence: u64,
-            previous_guard_hash: StorageDigest,
         ) -> Result<NonceReservationTbs, StorageError> {
             Ok(NonceReservationTbs {
                 database_instance_id: self.header.tbs().database_instance_id,
                 nonces_reserved,
-                storage_commit_sequence,
+                storage_commit_sequence: commits,
                 database_header_hash: self.header.complete_hash()?,
                 state_meta_record_id: STATE_RECORD_ID,
-                previous_guard_hash,
             })
         }
 
-        /// Takes one durable step after `previous`: its control record and its guard.
-        fn step(
-            &self,
-            nonces_reserved: u64,
-            storage_commit_sequence: u64,
-            previous: Option<&RollbackGuard>,
-        ) -> Result<(NonceReservationState, RollbackGuard), StorageError> {
-            let previous_guard_hash = previous.map_or(Ok(ZERO), RollbackGuard::complete_hash)?;
-            self.authenticate(self.fields(
-                nonces_reserved,
-                storage_commit_sequence,
-                previous_guard_hash,
-            )?)
+        /// The guard that names this step.
+        fn guard(&self, step: NonceReservationTbs) -> Result<RollbackGuardTbs, StorageError> {
+            RollbackGuardTbs::new(
+                &self.header,
+                &NonceReservationState::authenticate(step, &self.keys)?,
+            )
         }
 
-        fn authenticate(
-            &self,
-            fields: NonceReservationTbs,
-        ) -> Result<(NonceReservationState, RollbackGuard), StorageError> {
-            let reservation = NonceReservationState::authenticate(fields, &self.keys)?;
-            let guard = RollbackGuard::authenticate(
-                RollbackGuardTbs::new(&self.header, &reservation)?,
-                &self.keys,
-            )?;
-            Ok((reservation, guard))
-        }
-
-        fn state(&self, storage_commit_sequence: u64) -> Result<StateMeta, StorageError> {
+        fn state(&self, commits: u64) -> Result<StateMeta, StorageError> {
             StateMeta::authenticate(
                 StateMetaTbs {
-                    storage_commit_sequence,
+                    storage_commit_sequence: commits,
                     manifest_sequence: 0,
                     state_generation: 0,
                     logical_database_bytes: 1,
                     bulk_database_bytes: 0,
                     backup_stream_bytes: 1,
                     checkpoint_manifest_sequence: 0,
-                    latest_manifest_hash: ZERO,
+                    latest_manifest_hash: StorageDigest::from_bytes([0; 32]),
                     checkpoint_hash: StorageDigest::from_bytes([9; 32]),
                 },
                 self.header.complete_hash()?,
@@ -148,117 +142,115 @@ mod tests {
             )
         }
 
+        /// Opens a database that is at `step`, next to `guard`.
         fn classify(
             &self,
-            commit: u64,
-            reservation: &NonceReservationState,
-            guard: &RollbackGuard,
+            step: NonceReservationTbs,
+            guard: RollbackGuardTbs,
         ) -> Result<RecoveryDisposition, StorageError> {
             classify_recovery_state(
                 &self.header,
-                &self.state(commit)?,
+                &self.state(step.storage_commit_sequence)?,
                 STATE_RECORD_ID,
-                reservation,
-                guard,
+                &NonceReservationState::authenticate(step, &self.keys)?,
+                &RollbackGuard::authenticate(guard, &self.keys)?,
             )
         }
     }
 
     #[test]
-    fn the_guard_of_the_last_step_or_of_the_one_before_is_accepted() -> Result<(), StorageError> {
-        let fixture = Fixture::new(4)?;
-        let (created, created_guard) = fixture.step(4, 0, None)?;
-        let (block, block_guard) = fixture.step(100, 0, Some(&created_guard))?;
-        let (commit, commit_guard) = fixture.step(100, 1, Some(&block_guard))?;
-
-        for (sequence, reservation, guard) in [
-            (0, &created, &created_guard),
-            (0, &block, &block_guard),
-            (1, &commit, &commit_guard),
-        ] {
-            assert_eq!(
-                fixture.classify(sequence, reservation, guard),
-                Ok(RecoveryDisposition::Exact)
-            );
+    fn a_database_may_be_at_the_step_of_its_guard_or_further_but_not_behind()
+    -> Result<(), StorageError> {
+        let fixture = Fixture::new()?;
+        let guard = fixture.guard(fixture.step(10, 100)?)?;
+        let at = |commits, nonces| fixture.classify(fixture.step(commits, nonces)?, guard);
+        assert_eq!(at(10, 100), Ok(RecoveryDisposition::Exact));
+        for (commits, nonces) in [(11, 100), (10, 101), (74, 100), (900, 9_000)] {
+            assert_eq!(at(commits, nonces), Ok(RecoveryDisposition::InstallGuard));
         }
-        for (sequence, reservation, guard) in
-            [(0, &block, &created_guard), (1, &commit, &block_guard)]
-        {
-            assert_eq!(
-                fixture.classify(sequence, reservation, guard),
-                Ok(RecoveryDisposition::InstallGuard)
-            );
+        for (commits, nonces) in [(9, 100), (10, 99), (0, 4), (11, 99), (9, 101)] {
+            assert_eq!(at(commits, nonces), Err(StorageError::StaleState));
         }
         Ok(())
     }
 
     #[test]
-    fn every_other_pair_of_guard_and_control_record_is_refused() -> Result<(), StorageError> {
-        let fixture = Fixture::new(4)?;
-        let (created, created_guard) = fixture.step(4, 0, None)?;
-        let (block, block_guard) = fixture.step(100, 0, Some(&created_guard))?;
-        let (commit, commit_guard) = fixture.step(100, 1, Some(&block_guard))?;
-        // Another step after the same guard, as on a copy of the database.
-        let (_other, other_guard) = fixture.step(200, 0, Some(&created_guard))?;
-        let foreign = Fixture::new(5)?;
-        let (_foreign, foreign_guard) = foreign.step(100, 0, Some(&created_guard))?;
+    fn one_step_has_one_control_record() -> Result<(), StorageError> {
+        let fixture = Fixture::new()?;
+        let step = fixture.step(10, 100)?;
+        let guard = fixture.guard(NonceReservationTbs {
+            state_meta_record_id: StorageDigest::from_bytes([42; 32]),
+            ..step
+        })?;
+        assert_eq!(fixture.classify(step, guard), Err(StorageError::StaleState));
+        Ok(())
+    }
 
-        for (sequence, reservation, guard) in [
-            // An older copy of the database next to the current guard.
-            (0, &created, &block_guard),
-            (0, &created, &commit_guard),
-            (0, &block, &commit_guard),
-            // A guard that is two steps behind.
-            (1, &commit, &created_guard),
-            // Guards that belong to another history or to another database.
-            (0, &block, &other_guard),
-            (1, &commit, &other_guard),
-            (0, &block, &foreign_guard),
-        ] {
-            assert_eq!(
-                fixture.classify(sequence, reservation, guard),
-                Err(StorageError::StaleState)
-            );
+    #[test]
+    fn a_guard_of_another_database_is_refused_at_any_step() -> Result<(), StorageError> {
+        let fixture = Fixture::new()?;
+        let changes: [fn(&mut RollbackGuardTbs); 5] = [
+            |guard| guard.network_id = NetworkId::from_bytes([90; 32]),
+            |guard| guard.server_id = ServerId::from_bytes([91; 16]),
+            |guard| guard.database_instance_id = DatabaseId::from_bytes([92; 16]),
+            |guard| guard.storage_key_generation = 2,
+            |guard| guard.recovery_epoch = RecoveryEpoch::from_bytes([93; 16]),
+        ];
+        for change in changes {
+            let mut other = fixture.guard(fixture.step(10, 100)?)?;
+            change(&mut other);
+            for commits in [10, 11] {
+                assert_eq!(
+                    fixture.classify(fixture.step(commits, 100)?, other),
+                    Err(StorageError::StaleState)
+                );
+            }
         }
         Ok(())
     }
 
     #[test]
     fn a_control_record_must_belong_to_its_header_and_state() -> Result<(), StorageError> {
-        let fixture = Fixture::new(4)?;
-        let (_created, created_guard) = fixture.step(4, 0, None)?;
-        let successor = fixture.fields(100, 0, created_guard.complete_hash()?)?;
-        let (reservation, _guard) = fixture.authenticate(successor)?;
-        assert_eq!(
-            fixture.classify(0, &reservation, &created_guard),
-            Ok(RecoveryDisposition::InstallGuard)
-        );
-
-        // A StateMeta of another commit, or another envelope of it.
-        assert_eq!(
-            fixture.classify(1, &reservation, &created_guard),
-            Err(StorageError::StaleState)
-        );
-        assert_eq!(
+        let fixture = Fixture::new()?;
+        let step = fixture.step(10, 100)?;
+        let reservation = NonceReservationState::authenticate(step, &fixture.keys)?;
+        let guard = RollbackGuard::authenticate(fixture.guard(step)?, &fixture.keys)?;
+        let classify = |commits, state_record_id| {
             classify_recovery_state(
                 &fixture.header,
-                &fixture.state(0)?,
-                StorageDigest::from_bytes([42; 32]),
+                &fixture.state(commits)?,
+                state_record_id,
                 &reservation,
-                &created_guard,
-            ),
-            Err(StorageError::StaleState)
+                &guard,
+            )
+        };
+        assert_eq!(
+            classify(10, STATE_RECORD_ID),
+            Ok(RecoveryDisposition::Exact)
         );
-
-        let mut wrong_instance = successor;
-        wrong_instance.database_instance_id = DatabaseId::from_bytes([99; 16]);
-        let mut wrong_header = successor;
-        wrong_header.database_header_hash = StorageDigest::from_bytes([98; 32]);
-        for fields in [wrong_instance, wrong_header] {
-            let (reservation, own_guard) = fixture.authenticate(fields)?;
-            for guard in [&created_guard, &own_guard] {
+        // A StateMeta of another commit, or another envelope of it.
+        for (commits, state_record_id) in [
+            (9, STATE_RECORD_ID),
+            (10, StorageDigest::from_bytes([42; 32])),
+        ] {
+            assert_eq!(
+                classify(commits, state_record_id),
+                Err(StorageError::StaleState)
+            );
+        }
+        for foreign in [
+            NonceReservationTbs {
+                database_instance_id: DatabaseId::from_bytes([99; 16]),
+                ..step
+            },
+            NonceReservationTbs {
+                database_header_hash: StorageDigest::from_bytes([98; 32]),
+                ..step
+            },
+        ] {
+            for guard in [fixture.guard(step)?, fixture.guard(foreign)?] {
                 assert_eq!(
-                    fixture.classify(0, &reservation, guard),
+                    fixture.classify(foreign, guard),
                     Err(StorageError::StaleState)
                 );
             }

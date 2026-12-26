@@ -71,7 +71,7 @@ impl End {
 }
 
 /// Runs the end of a relay with this role, which has so much memory for objects.
-fn run_on(reader: FrameReader<DuplexStream>, role: FederationRole, memory: u64) -> TestResult<End> {
+fn run_on(reader: FrameReader<DuplexStream>, role: FederationRole, memory: u64) -> End {
     let (reader, writer) = reader.split();
     let (handle, queue) = link_queue(1 << 20);
     let (sender, inbound) = mpsc::channel(16);
@@ -91,16 +91,20 @@ fn run_on(reader: FrameReader<DuplexStream>, role: FederationRole, memory: u64) 
         tokio::spawn(
             async move { run_link(reader, writer, queue, context, &mut Counter(0)).await },
         );
-    Ok(End {
+    End {
         handle,
         inbound,
         budget,
         task,
-    })
+    }
 }
 
 fn run(stream: DuplexStream, role: FederationRole, memory: u64) -> TestResult<End> {
-    run_on(FrameReader::new(stream, name(other(role)))?, role, memory)
+    Ok(run_on(
+        FrameReader::new(stream, name(other(role)))?,
+        role,
+        memory,
+    ))
 }
 
 /// The two ends of a link: at the coordinator and at the edge.
@@ -374,7 +378,7 @@ async fn an_object_may_come_together_with_the_end_of_the_hello() -> TestResult {
     let mut reader = FrameReader::new(relay, "hub.example")?;
     let heard = reader.next_frame().await;
     assert!(matches!(heard, Ok(FederationFrame::Ack { .. })));
-    let mut edge = run_on(reader, FederationRole::Edge, PLENTY)?;
+    let mut edge = run_on(reader, FederationRole::Edge, PLENTY);
     let joined = edge.object().await?;
     assert_eq!((joined.kind, joined.id), (Kind::Notify, 0));
     Ok(())

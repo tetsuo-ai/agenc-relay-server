@@ -782,8 +782,8 @@ mod tests {
         let mut account = AccountState::new(
             AccountRandomId::from_bytes([1; 16]).to_account_id(),
             [2; 32],
-            Generation::new(1)?,
-            Revision::new(1)?,
+            Generation::new(1),
+            Revision::new(1),
         );
         account.roster_number = 3;
         account.devices = DeviceList::new(vec![AccountDevice {
@@ -804,24 +804,24 @@ mod tests {
                 home_server_id: ServerId::from_bytes([3; 16]),
                 account_id: Some(AccountRandomId::from_bytes([1; 16]).to_account_id()),
                 device: Some(DeviceId::from_bytes([4; 16])),
-                account_session_generation: Generation::new(1)?,
+                account_session_generation: Generation::new(1),
                 nickname: NicknameValue::parse("Alice")?,
                 display_name: DisplayNameValue::prepare("Alice")?,
                 public_cloak: crate::model::test_public_cloak(1)?,
                 created_at_utc: UtcSecond::from_unix_seconds(10),
-                revision: Revision::new(1)?,
+                revision: Revision::new(1),
             },
         )))
     }
 
-    fn durable_invite(expires_at: u64) -> Result<DurableInvite, crate::DomainError> {
-        Ok(DurableInvite {
+    fn durable_invite(expires_at: u64) -> DurableInvite {
+        DurableInvite {
             invite_id: InviteId::from_bytes([8; 16]),
             target: Principal::Guest(UserId::from_bytes([9; 16])),
             inviter: UserId::from_bytes([10; 16]),
-            creation_revision: Revision::new(1)?,
+            creation_revision: Revision::new(1),
             expires_at_utc: UtcSecond::from_unix_seconds(expires_at),
-        })
+        }
     }
 
     #[test]
@@ -848,7 +848,7 @@ mod tests {
     #[test]
     fn durable_invite_rebases_remaining_utc_onto_monotonic_time() -> Result<(), crate::DomainError>
     {
-        let invite = durable_invite(110)?.into_state(
+        let invite = durable_invite(110).into_state(
             MonotonicTick::from_ticks(5_000),
             UtcSecond::from_unix_seconds(100),
         )?;
@@ -860,7 +860,7 @@ mod tests {
     #[test]
     fn expired_durable_invite_is_non_live_at_restart_time() -> Result<(), crate::DomainError> {
         let now = MonotonicTick::from_ticks(5_000);
-        let invite = durable_invite(99)?.into_state(now, UtcSecond::from_unix_seconds(100))?;
+        let invite = durable_invite(99).into_state(now, UtcSecond::from_unix_seconds(100))?;
         assert_eq!(invite.expires_at, now);
         Ok(())
     }
@@ -868,7 +868,7 @@ mod tests {
     #[test]
     fn an_invitation_never_lasts_longer_after_a_restart() -> Result<(), crate::DomainError> {
         let now = MonotonicTick::from_ticks(5_000);
-        let invite = durable_invite(86_400)?.into_state(now, UtcSecond::from_unix_seconds(100))?;
+        let invite = durable_invite(86_400).into_state(now, UtcSecond::from_unix_seconds(100))?;
         assert_eq!(invite.expires_at, MonotonicTick::from_ticks(605_000));
         Ok(())
     }
@@ -877,7 +877,7 @@ mod tests {
     fn same_content_ignores_only_the_revision() -> Result<(), crate::DomainError> {
         let account = durable_account()?;
         let mut later = account.clone();
-        later.revision = Revision::new(9)?;
+        later.revision = Revision::new(9);
         assert!(account.same_content(&later));
         assert!(account != later);
         let changes: [fn(&mut DurableAccount); 4] = [
@@ -897,7 +897,7 @@ mod tests {
 
         let session = durable_session()?;
         let mut later = session.clone();
-        later.revision = Revision::new(9)?;
+        later.revision = Revision::new(9);
         assert!(session.same_content(&later));
         let mut other_device = session.clone();
         other_device.device = None;
@@ -923,15 +923,15 @@ mod tests {
     fn a_stored_guest_has_neither_a_generation_nor_a_device() -> Result<(), DomainError> {
         let mut guest = durable_session()?;
         guest.account_id = None;
-        guest.account_session_generation = Generation::new(0)?;
+        guest.account_session_generation = Generation::new(0);
         guest.device = None;
         assert!(guest.clone().into_state().is_ok());
         let mut with_device = guest.clone();
         with_device.device = Some(DeviceId::from_bytes([4; 16]));
         let mut with_generation = guest;
-        with_generation.account_session_generation = Generation::new(1)?;
+        with_generation.account_session_generation = Generation::new(1);
         let mut without_generation = durable_session()?;
-        without_generation.account_session_generation = Generation::new(0)?;
+        without_generation.account_session_generation = Generation::new(0);
         for corrupt in [with_device, with_generation, without_generation] {
             assert_eq!(
                 corrupt.into_state().map(|_| ()),

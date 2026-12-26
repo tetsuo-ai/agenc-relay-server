@@ -50,6 +50,6 @@ async fn a_relay_is_refused_when_too_many_others_wait() -> TestResult {
     );
     // The one that waits holds its place among the handshakes until it is let go.
     drop(waiting);
-    assert_eq!(harness.finish().await?, (1, 1));
+    assert_eq!(harness.finish().await?, (0, 1));
     Ok(())
 }

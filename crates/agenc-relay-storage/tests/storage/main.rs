@@ -23,5 +23,6 @@ mod owner_lifecycle;
 mod platform;
 mod record_schema;
 mod restore;
+mod speed;
 mod startup;
 mod support;
