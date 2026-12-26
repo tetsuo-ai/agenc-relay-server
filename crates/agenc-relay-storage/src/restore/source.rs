@@ -100,10 +100,10 @@ impl<R: Read + Seek> RestoreSource<R> {
         Ok(DatabaseBoundary {
             header: *self.verified.header.source_header(),
             state_generation: self.verified.state_meta.tbs().state_generation,
-            rollback_guard_hash: self
+            control_record_hash: self
                 .verified
                 .header
-                .source_rollback_guard()
+                .source_nonce_reservation()
                 .complete_hash()?,
         })
     }

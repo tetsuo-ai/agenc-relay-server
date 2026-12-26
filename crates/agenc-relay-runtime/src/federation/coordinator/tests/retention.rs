@@ -19,7 +19,6 @@ pub(super) struct Held {
     origins: usize,
     declarations: usize,
     pub(super) results: usize,
-    pub(super) request_ids: usize,
     has_logins: bool,
     ended: usize,
     pub(super) pages: usize,
@@ -38,6 +37,10 @@ pub(super) fn held(relay: &mut SteppedRelay, connections: &[Origin]) -> TestResu
         keys.any(|key| key.origin_id == origin.id && coordinator.logins.of(key).is_some())
     };
     let has_logins = connections.iter().any(logged_in);
+    let origins = coordinator.peers.iter().filter_map(|(peer, state)| {
+        let origins = &coordinator.origins;
+        Some(origins.origins_of(*peer, state.incarnation?).count())
+    });
     let hosted = relay.core.context_mut()?.domain();
     let hosted = hosted.retained_peer_sessions(ServerId::from_bytes([56; 16]));
     Ok(Held {
@@ -45,10 +48,9 @@ pub(super) fn held(relay: &mut SteppedRelay, connections: &[Origin]) -> TestResu
         result_rows,
         session_rows,
         all_rows,
-        origins: coordinator.origins.len(),
+        origins: origins.sum(),
         declarations: coordinator.held_origins.len(),
         results: coordinator.retained.len(),
-        request_ids: coordinator.origins.known_requests(),
         has_logins,
         ended: coordinator.retention.len(),
         pages: coordinator.history.available.len(),
@@ -71,7 +73,7 @@ pub(super) async fn visit(
     let login = AcceptedLogin {
         account_id: agenc_relay_testkit::account_id(seed),
         device: None,
-        generation: agenc_relay_testkit::generation(1)?,
+        generation: agenc_relay_types::Generation::new(1),
     };
     let context = relay.core.context_mut()?;
     let reply = LoginReply::Accepted(login, vec![1, 2, 3]);
@@ -209,7 +211,7 @@ async fn an_open_connection_keeps_its_rows() -> TestResult {
     let held = held(&mut relay, &[])?;
     assert_eq!((held.origins, held.declarations, held.ended), (1, 1, 0));
     assert_eq!((held.origin_rows, held.result_rows), ((1, 1), (2, 2)));
-    assert_eq!((held.results, held.request_ids), (2, 2));
+    assert_eq!(held.results, 2);
     // Its last request is still answered from its row.
     let mut open = Origin {
         sequence: open.sequence - 1,
@@ -266,9 +268,13 @@ pub(super) async fn come_and_go(
 async fn a_sweep_deletes_many_rows_with_each_batch_but_not_all_at_once() -> TestResult {
     let (mut relay, mut edge) = Box::pin(started()).await?;
     let start = held(&mut relay, &[])?;
-    come_and_go(&mut relay, &mut edge, 400).await?;
+    let visitor = Box::pin(visit(&mut relay, &mut edge, 60)).await?;
+    come_and_go(&mut relay, &mut edge, 255).await?;
+    // The visitor goes last. One of its two results has room in the first batch.
+    relay.step(60).await?;
+    leave(&mut relay, &mut edge, &[visitor]).await?;
     let ended = held(&mut relay, &[])?;
-    assert_eq!((ended.ended, ended.origin_rows), (400, (400, 400)));
+    assert_eq!((ended.ended, ended.result_rows), (256, (2, 2)));
     relay.step(DAY).await?;
     let before = relay.batches;
     sweep(&mut relay).await?;

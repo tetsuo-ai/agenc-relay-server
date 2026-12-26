@@ -9,7 +9,7 @@ mod support;
 use std::path::PathBuf;
 
 use agenc_relay_config::{
-    Config, ConfigDiff, LimitKey, ListenerBind, ListenerPurpose, RateKey, RateSpec, WssPolicy,
+    Config, ConfigDiff, ListenerBind, ListenerPurpose, RateKey, RateSpec, WssPolicy,
 };
 use agenc_relay_crypto::SealingKey;
 use agenc_relay_types::{AdminPermissionSet, OperatorId, ServerId};
@@ -33,7 +33,7 @@ fn a_configuration_does_not_differ_from_itself() -> TestResult {
     for text in [PUBLIC, DUAL] {
         let active = parse(text)?;
         let diff = ConfigDiff::compute(&active, &active);
-        assert!(diff.is_empty() && diff.raised_limit.is_none());
+        assert!(diff.is_empty());
     }
     Ok(())
 }
@@ -143,30 +143,6 @@ fn a_certificate_can_change_as_long_as_the_key_stays() -> TestResult {
         assert_eq!(names(&diff.restart_only), certificate);
         assert_eq!(names(&diff.reloadable), [""; 0]);
     }
-    Ok(())
-}
-
-#[test]
-fn the_first_limit_that_is_higher_is_named() -> TestResult {
-    let active = parse(DUAL)?;
-    let with = |key: LimitKey, value: u64| {
-        changed(&active, |config| {
-            config.limits.values = config.limits.values.with(key, value);
-        })
-    };
-    let connections = active.limits.values.get(LimitKey::ClientConnections);
-    let raised = with(LimitKey::ClientConnections, connections + 1).raised_limit;
-    assert_eq!(names(raised.as_slice()), ["limits.client_connections"]);
-    let lowered = with(LimitKey::ClientConnections, connections - 1);
-    assert!(lowered.raised_limit.is_none());
-    // A running relay does not take these over at all.
-    let bytes = active.limits.values.get(LimitKey::FederationOutputBytes);
-    let link = with(LimitKey::FederationOutputBytes, bytes + 1);
-    assert_eq!(
-        names(&link.restart_only),
-        ["limits.federation_output_bytes"]
-    );
-    assert!(link.raised_limit.is_none());
     Ok(())
 }
 

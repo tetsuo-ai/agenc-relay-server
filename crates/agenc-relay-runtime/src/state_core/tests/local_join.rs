@@ -1,53 +1,9 @@
-//! The live local router with a deterministic output-occupancy boundary.
+//! The names after a JOIN wait until the client has read enough.
 
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::connection::sink::{
-    BoundedSharedClientFrames, ClientQueueDemand, ClientQueueReservation, QueueAllocationError,
-    SinkReserveError, TentativeClientQueueReservation,
-};
-use crate::state_core::inbox::CloseReason;
 use crate::test_support::labelled_answer;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-struct PressureSink {
-    inner: Arc<FrameSink>,
-    queued: AtomicU64,
-    closed: AtomicBool,
-}
-
-impl ClientSink for PressureSink {
-    fn generation(&self) -> ConnectionGeneration {
-        self.inner.generation()
-    }
-    fn try_reserve(
-        &self,
-        demand: ClientQueueDemand,
-    ) -> Result<TentativeClientQueueReservation, SinkReserveError> {
-        self.inner.try_reserve(demand)
-    }
-    fn prepare(
-        &self,
-        tentative: TentativeClientQueueReservation,
-        backing: Option<crate::budget::MemoryPermit>,
-    ) -> Result<ClientQueueReservation, QueueAllocationError> {
-        self.inner.prepare(tentative, backing)
-    }
-    fn commit(&self, reservation: ClientQueueReservation, frames: BoundedSharedClientFrames) {
-        self.inner.commit(reservation, frames);
-    }
-    fn close_at_once(&self, reason: CloseReason) {
-        self.inner.close_at_once(reason);
-    }
-    fn close_after_flush(&self, reason: CloseReason) -> crate::connection::FlushAcknowledgement {
-        self.closed.store(true, Ordering::SeqCst);
-        self.inner.close_after_flush(reason)
-    }
-    fn queue_snapshot(&self) -> crate::connection::ClientQueueSnapshot {
-        crate::connection::ClientQueueSnapshot::new(self.queued.load(Ordering::SeqCst), 1_048_576)
-    }
-}
 
 async fn local_line(
     inbox: &mpsc::Sender<StateCoreMessage>,
@@ -70,7 +26,7 @@ async fn local_line(
 
 async fn begin_paused_join(
     inbox: &mpsc::Sender<StateCoreMessage>,
-    sink: &Arc<PressureSink>,
+    sink: &Arc<FrameSink>,
 ) -> TestResult<u64> {
     let mut sequence = 0;
     for line in [
@@ -82,9 +38,9 @@ async fn begin_paused_join(
     ] {
         local_line(inbox, &mut sequence, line).await?;
     }
-    let recorded = [Arc::clone(&sink.inner)];
+    let recorded = [Arc::clone(sink)];
     drive_script(inbox, &recorded, &[(1, "WAIT  001 ")]).await?;
-    sink.queued.store(524_288, Ordering::SeqCst);
+    sink.set_congested(true);
     local_line(inbox, &mut sequence, "@label=local-join JOIN #local-join").await?;
     drive_script(inbox, &recorded, &[(1, "WAIT  331 ")]).await?;
     Ok(sequence)
@@ -92,22 +48,22 @@ async fn begin_paused_join(
 
 async fn drive_paused_join(
     inbox: &mpsc::Sender<StateCoreMessage>,
-    sink: &Arc<PressureSink>,
+    sink: &Arc<FrameSink>,
 ) -> TestResult {
     let mut sequence = begin_paused_join(inbox, sink).await?;
-    let recorded = [Arc::clone(&sink.inner)];
+    let recorded = [Arc::clone(sink)];
     local_line(inbox, &mut sequence, "AWAY :queued-behind-join").await?;
     local_line(inbox, &mut sequence, "PING :after-queued-command").await?;
     // The relay looks at the queue of the client several times.
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    let paused = sink.inner.lines();
+    let paused = sink.lines();
     for later in [" 353 ", " 306 ", " PONG "] {
         assert!(
             !paused.iter().any(|line| line.contains(later)),
             "{later:?} waits until the queue is less than half full: {paused:?}"
         );
     }
-    sink.queued.store(0, Ordering::SeqCst);
+    sink.set_congested(false);
     drive_script(inbox, &recorded, &[(1, "WAIT PONG ")]).await?;
     local_line(inbox, &mut sequence, "QUIT :done").await?;
     Ok(())
@@ -116,11 +72,7 @@ async fn drive_paused_join(
 #[tokio::test]
 async fn a_local_join_uses_one_label_batch_and_blocks_commands_until_names_can_resume() -> TestResult
 {
-    let sink = Arc::new(PressureSink {
-        inner: FrameSink::new(ConnectionGeneration::new(1), true),
-        queued: AtomicU64::new(0),
-        closed: AtomicBool::new(false),
-    });
+    let sink = FrameSink::new(ConnectionGeneration::new(1), true);
     let (exit, (_inbox, sink, stopped)) = run_core(true, |inbox, lifecycle, _token| async move {
         let (acknowledgement, accepted) = oneshot::channel();
         send(
@@ -142,7 +94,7 @@ async fn a_local_join_uses_one_label_batch_and_blocks_commands_until_names_can_r
     .await?;
     assert!(stopped.is_ok());
     assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
-    let lines = sink.inner.lines();
+    let lines = sink.lines();
     assert_eq!(
         lines
             .iter()
@@ -170,11 +122,7 @@ async fn a_local_join_uses_one_label_batch_and_blocks_commands_until_names_can_r
 #[tokio::test]
 async fn local_deferred_input_refuses_exhausted_backing_and_releases_every_permit() -> TestResult {
     use crate::budget::{BoundedMemoryCharges, MemoryBudgetPort, MemoryCharge};
-    let sink = Arc::new(PressureSink {
-        inner: FrameSink::new(ConnectionGeneration::new(1), true),
-        queued: AtomicU64::new(0),
-        closed: AtomicBool::new(false),
-    });
+    let sink = FrameSink::new(ConnectionGeneration::new(1), true);
     let (exit, (_inbox, sink, budget, closed, stopped)) = run_core_with(
         true,
         |fixture| Ok(Arc::clone(&fixture.context_mut()?.budget)),
@@ -200,7 +148,7 @@ async fn local_deferred_input_refuses_exhausted_backing_and_releases_every_permi
             assert_eq!(budget.available(), 0);
             local_line(&inbox, &mut sequence, "AWAY :cannot-retain-without-backing").await?;
             let closed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                while !sink.closed.load(Ordering::SeqCst) {
+                while sink.closed().is_none() {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             })
@@ -221,7 +169,6 @@ async fn local_deferred_input_refuses_exhausted_backing_and_releases_every_permi
     assert_eq!(budget.available(), budget.capacity());
     assert!(
         !sink
-            .inner
             .lines()
             .iter()
             .any(|line| line.contains(" 353 ") || line.contains(" 306 "))

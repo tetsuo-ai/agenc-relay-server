@@ -45,23 +45,7 @@ impl Turns {
     }
 }
 
-/// Waits for the next request.
-pub(super) async fn next_request(
-    requests: Option<&mut mpsc::Receiver<ServiceRequest>>,
-) -> ServiceRequest {
-    if let Some(requests) = requests
-        && let Some(request) = requests.recv().await
-    {
-        return request;
-    }
-    std::future::pending().await
-}
-
 impl StateCore {
-    pub(super) fn waiting_requests(&self) -> usize {
-        self.requests.as_ref().map_or(0, mpsc::Receiver::len)
-    }
-
     /// Hands the requests that wait to the router and lets it work on them, until something stages
     /// a batch. So requests that came while storage was busy can be stored together.
     pub(super) fn step_requests(&mut self, first: ServiceRequest) {

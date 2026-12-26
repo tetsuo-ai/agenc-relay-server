@@ -15,7 +15,7 @@ pub(crate) const CONVERSATIONS_KEYS: &[&str] = &[
     "total_max_bytes",
 ];
 
-/// The validated `[conversations]` table.
+/// The table `[conversations]`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConversationsConfig {
     /// Days after which a message is deleted even if a device has not fetched it.

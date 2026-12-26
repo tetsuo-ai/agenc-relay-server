@@ -83,7 +83,7 @@ pub(super) fn committed(
         if let Some(link) = live.map(|live| live.link) {
             coordinator.end_link(context, link, peer, LinkCloseReason::Refused);
         }
-        grace::end(coordinator, context, peer);
+        grace::end(coordinator, peer);
     }
     let _sent = reply.send(Ok(()));
 }

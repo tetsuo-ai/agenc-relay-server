@@ -4,7 +4,7 @@
 use std::iter::repeat_n;
 use std::time::Duration;
 
-use agenc_relay_admin::AdminAuditPhase::{Intent, Observed, OutcomeSuccess};
+use agenc_relay_admin::AdminAuditPhase::{Intent, Observed, OutcomeFailure, OutcomeSuccess};
 use agenc_relay_admin::{AdminAuditCheckpoint, AdminAuditCheckpointTbs};
 use agenc_relay_storage::StorageError;
 
@@ -25,7 +25,8 @@ const KEPT: u64 = 30 * DAY;
 /// Lets this time pass. The result is what the owner has asked for meanwhile.
 async fn after(seconds: u64, running: &Running) -> TestResult<Vec<Step>> {
     tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(seconds)).await;
+    // A timer goes off with the next full millisecond.
+    tokio::time::advance(Duration::from_secs(seconds) + Duration::from_millis(1)).await;
     tokio::time::resume();
     asked(running).await
 }
@@ -185,6 +186,29 @@ async fn the_log_is_settled_before_anything_goes() -> TestResult {
     let phases: Vec<_> = relay.log()?.into_iter().map(|(phase, _)| phase).collect();
     assert_eq!(phases, [Intent, OutcomeSuccess]);
     running.stop().await?;
+    Ok(())
+}
+
+/// Nobody may give a command for a long time.
+#[tokio::test]
+async fn an_outcome_that_could_not_be_stored_is_added_within_the_hour() -> TestResult {
+    let mut relay = Relay::new()?;
+    let running = relay.start()?;
+    let mut operator = running.operator().await?;
+    let outcome = Step::Event(OutcomeFailure);
+    let failure = AdminCoreFailure::StorageUnavailable;
+    running.tap.refuse(outcome, failure);
+    operator.ask("KILL BgYGBgYGBgYGBgYGBgYGBg :spam").await?;
+    running.tap.steps();
+    assert_eq!(after(50 * MINUTE, &running).await?, []);
+    running.tap.refuse(outcome, failure);
+    assert_eq!(after(10 * MINUTE, &running).await?, [outcome]);
+    assert_eq!(relay.log()?.len(), 1);
+    assert_eq!(after(HOUR, &running).await?, [outcome]);
+    assert_eq!(after(HOUR, &running).await?, []);
+    running.stop().await?;
+    let phases: Vec<_> = relay.log()?.into_iter().map(|(phase, _)| phase).collect();
+    assert_eq!(phases, [Intent, OutcomeFailure]);
     Ok(())
 }
 

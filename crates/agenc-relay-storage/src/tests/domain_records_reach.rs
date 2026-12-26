@@ -18,10 +18,6 @@ use agenc_relay_types::{
     Generation, InviteId, MAX_DEVICES_PER_ACCOUNT, Revision, UserId, UtcSecond,
 };
 
-fn revision(value: u64) -> Result<Revision, StorageError> {
-    Revision::new(value).map_err(|_| StorageError::InvalidEncoding)
-}
-
 fn nickname(text: &str) -> Result<NicknameValue, StorageError> {
     NicknameValue::parse(text).map_err(|_| StorageError::InvalidEncoding)
 }
@@ -36,25 +32,25 @@ fn indexed(index: usize) -> [u8; 16] {
     raw
 }
 
-fn membership(seed: u8, channel_revision: u64) -> Result<DurableMembership, StorageError> {
-    Ok(DurableMembership {
+fn membership(seed: u8, channel_revision: u64) -> DurableMembership {
+    DurableMembership {
         user_id: UserId::from_bytes([seed; 16]),
         account_id: None,
         session_role: Role::Member,
         effective_role: Role::Member,
-        membership_revision: revision(channel_revision)?,
+        membership_revision: Revision::new(channel_revision),
         joined_at: UtcSecond::from_unix_seconds(2),
-    })
+    }
 }
 
-fn invite(seed: u8, creation_revision: u64) -> Result<DurableInvite, StorageError> {
-    Ok(DurableInvite {
+fn invite(seed: u8, creation_revision: u64) -> DurableInvite {
+    DurableInvite {
         invite_id: InviteId::from_bytes([seed; 16]),
         target: Principal::Guest(UserId::from_bytes([seed; 16])),
         inviter: UserId::from_bytes([1; 16]),
-        creation_revision: revision(creation_revision)?,
+        creation_revision: Revision::new(creation_revision),
         expires_at_utc: UtcSecond::from_unix_seconds(600),
-    })
+    }
 }
 
 fn entry(seed: u8) -> DurableListEntry {
@@ -86,14 +82,14 @@ fn swapped(body: &[u8], first: &[u8], second: &[u8]) -> Result<Vec<u8>, StorageE
 
 #[test]
 fn account_bodies_keep_reserved_nicknames_and_contacts_ascending() -> Result<(), StorageError> {
-    let mut descending = account(1)?;
+    let mut descending = account(1);
     descending.reserved_nicknames = vec![nickname("zed")?, nickname("amy")?];
     assert_eq!(
         AccountRecordBody::encode(&descending).err(),
         Some(StorageError::LimitExceeded)
     );
 
-    let mut sorted = account(1)?;
+    let mut sorted = account(1);
     sorted.reserved_nicknames = vec![nickname("amy")?, nickname("zed")?];
     let body = AccountRecordBody::encode(&sorted)?;
     assert_eq!(
@@ -101,7 +97,7 @@ fn account_bodies_keep_reserved_nicknames_and_contacts_ascending() -> Result<(),
         Some(StorageError::InvalidEncoding)
     );
 
-    let mut contacts = account(1)?;
+    let mut contacts = account(1);
     contacts.contacts = vec![account_id(3), account_id(4)];
     contacts.contacts.sort();
     let body = AccountRecordBody::encode(&contacts)?;
@@ -136,7 +132,7 @@ const DEVICE_COUNT_AT: usize = 2 + 16 + 32 + 8;
 fn account_bodies_carry_devices_only_as_a_list_that_was_installed() -> Result<(), StorageError> {
     let devices =
         DeviceList::new(vec![device(11), device(12)]).map_err(|_| StorageError::InvalidEncoding)?;
-    let mut never_installed = account(1)?;
+    let mut never_installed = account(1);
     never_installed.devices = devices.clone();
     assert_eq!(
         AccountRecordBody::encode(&never_installed).err(),
@@ -170,7 +166,7 @@ fn account_bodies_carry_devices_only_as_a_list_that_was_installed() -> Result<()
 fn account_bodies_announce_at_most_sixteen_devices() -> Result<(), StorageError> {
     let devices: Vec<_> = (1..=16).map(device).collect();
     assert_eq!(devices.len(), MAX_DEVICES_PER_ACCOUNT);
-    let mut full = account(1)?;
+    let mut full = account(1);
     full.roster_number = u64::MAX;
     full.devices = DeviceList::new(devices).map_err(|_| StorageError::InvalidEncoding)?;
     let body = AccountRecordBody::encode(&full)?;
@@ -188,8 +184,7 @@ fn account_bodies_announce_at_most_sixteen_devices() -> Result<(), StorageError>
 fn session_bodies_reject_a_device_of_a_guest_and_too_many_channels() -> Result<(), StorageError> {
     let mut guest = session(1)?;
     guest.account_id = None;
-    guest.account_session_generation =
-        Generation::new(0).map_err(|_| StorageError::InvalidEncoding)?;
+    guest.account_session_generation = Generation::new(0);
     assert!(SessionRecordBody::encode(&guest).is_ok());
     guest.device = Some(DeviceId::from_bytes([1; 16]));
     assert_eq!(
@@ -243,7 +238,7 @@ fn ephemeral_channels_need_members_and_carry_no_grants() -> Result<(), StorageEr
     let mut granted = channel(1)?;
     granted.persistence = PersistencePolicy::Ephemeral;
     granted.creator = Principal::Guest(UserId::from_bytes([1; 16]));
-    granted.memberships = vec![membership(1, 1)?];
+    granted.memberships = vec![membership(1, 1)];
     assert!(refused(&granted));
     Ok(())
 }
@@ -253,7 +248,7 @@ fn channel_collections_are_bounded_and_ordered() -> Result<(), StorageError> {
     let mut members = channel(1)?;
     members.memberships = (0..=MAX_MEMBERS_PER_CHANNEL)
         .map(|index| {
-            let mut member = membership(1, 1)?;
+            let mut member = membership(1, 1);
             member.user_id = UserId::from_bytes(indexed(index));
             Ok(member)
         })
@@ -275,7 +270,7 @@ fn channel_collections_are_bounded_and_ordered() -> Result<(), StorageError> {
     let mut invites = channel(1)?;
     invites.invites = (0..=MAX_INVITES_PER_CHANNEL)
         .map(|index| {
-            let mut invite = invite(1, 1)?;
+            let mut invite = invite(1, 1);
             invite.invite_id = InviteId::from_bytes(indexed(index));
             Ok(invite)
         })
@@ -283,7 +278,7 @@ fn channel_collections_are_bounded_and_ordered() -> Result<(), StorageError> {
     assert!(refused(&invites));
 
     let mut unordered_members = channel(1)?;
-    unordered_members.memberships = vec![membership(2, 1)?, membership(1, 1)?];
+    unordered_members.memberships = vec![membership(2, 1), membership(1, 1)];
     assert!(refused(&unordered_members));
 
     let mut unordered_grants = channel(1)?;
@@ -294,7 +289,7 @@ fn channel_collections_are_bounded_and_ordered() -> Result<(), StorageError> {
     assert!(refused(&unordered_grants));
 
     let mut unordered_invites = channel(1)?;
-    unordered_invites.invites = vec![invite(2, 1)?, invite(1, 1)?];
+    unordered_invites.invites = vec![invite(2, 1), invite(1, 1)];
     assert!(refused(&unordered_invites));
 
     let mut masks = channel(1)?;
@@ -312,22 +307,22 @@ fn channel_collections_are_bounded_and_ordered() -> Result<(), StorageError> {
 #[test]
 fn channel_memberships_and_invites_bind_to_the_channel() -> Result<(), StorageError> {
     let mut ahead = channel(1)?;
-    ahead.memberships = vec![membership(1, 5)?];
+    ahead.memberships = vec![membership(1, 5)];
     assert!(refused(&ahead));
 
     let mut demoted = channel(1)?;
-    let mut demoted_member = membership(1, 1)?;
+    let mut demoted_member = membership(1, 1);
     demoted_member.session_role = Role::Operator;
     demoted_member.effective_role = Role::Member;
     demoted.memberships = vec![demoted_member];
     assert!(refused(&demoted));
 
     let mut invite_ahead = channel(1)?;
-    invite_ahead.invites = vec![invite(1, 5)?];
+    invite_ahead.invites = vec![invite(1, 5)];
     assert!(refused(&invite_ahead));
 
     let mut ungranted = channel(1)?;
-    let mut member = membership(1, 1)?;
+    let mut member = membership(1, 1);
     member.effective_role = Role::Voice;
     ungranted.memberships = vec![member];
     assert!(refused(&ungranted));
@@ -339,7 +334,7 @@ fn channel_memberships_and_invites_bind_to_the_channel() -> Result<(), StorageEr
 fn an_invitation_can_end_before_its_channel_began() -> Result<(), StorageError> {
     let mut later = channel(1)?;
     later.created_at = UtcSecond::from_unix_seconds(5_000);
-    later.invites = vec![invite(1, 1)?];
+    later.invites = vec![invite(1, 1)];
     let body = ChannelRecordBody::encode(&later)?;
     assert!(ChannelRecordBody::decode(&body)? == later);
     Ok(())

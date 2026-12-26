@@ -46,6 +46,10 @@ impl Batch {
 }
 
 impl Gathered {
+    pub(super) const fn is_empty(&self) -> bool {
+        self.changes.is_empty()
+    }
+
     /// Whether a message can join the changes that are gathered. A second one about the same
     /// connection has to see the first one stored.
     pub(super) fn takes(&self, peer: ServerId, event: &LinkEvent) -> bool {
@@ -60,7 +64,7 @@ impl Gathered {
                 carrier: ObjectCarrier::OriginAdd(origin) | ObjectCarrier::OriginUpdate(origin),
                 ..
             } => (origin.server_incarnation, origin.origin_id),
-            _ => return self.changes.is_empty(),
+            _ => return self.is_empty(),
         };
         let (server_incarnation, origin_id) = origin;
         self.changes.len() < MAX_CHANGES
@@ -94,7 +98,7 @@ pub(super) fn add_origin(
 /// batch of their own only when they are many.
 pub(super) fn store(coordinator: &mut FederationCoordinator, context: &mut StateCoreContext) {
     let mut outboxes = coordinator.peers.values().map(|state| &state.outbox);
-    if !coordinator.gathered.changes.is_empty() || outboxes.any(OutboxState::has_many_deletable) {
+    if !coordinator.gathered.is_empty() || outboxes.any(OutboxState::has_many_deletable) {
         store_all(coordinator, context);
     }
 }

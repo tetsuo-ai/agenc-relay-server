@@ -1,10 +1,11 @@
 //! Plays a script of commands on one network and records what its clients hear.
 #![forbid(unsafe_code)]
 
+use agenc_relay_config::RateTable;
+
 use super::super::logins::Visitor;
 use super::super::*;
-use crate::admission::RateLimits;
-use crate::test_support::AccountClient;
+use crate::test_support::{AccountClient, generous_rates};
 
 /// Who connects where. The others are compared with a single node.
 #[derive(Clone, Copy, Debug)]
@@ -54,12 +55,12 @@ pub(super) async fn play(
     cast: &'static Cast,
     script: &'static [&'static str],
 ) -> TestResult<Vec<Exchange>> {
-    play_with(RateLimits::generous(), seats, cast, script).await
+    play_with(generous_rates(), seats, cast, script).await
 }
 
 /// Plays `script` where every relay has these rates.
 pub(super) async fn play_with(
-    limits: RateLimits,
+    rates: RateTable,
     seats: Seats,
     cast: &'static Cast,
     script: &'static [&'static str],
@@ -67,7 +68,7 @@ pub(super) async fn play_with(
     let prepare = move |fixture: &mut StateCoreFixture| {
         fixture.keep_history()?;
         let buckets = fixture.context_mut()?.buckets_mut();
-        buckets.reload(limits);
+        buckets.reload(rates);
         Ok(())
     };
     match seats {

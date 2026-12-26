@@ -27,7 +27,8 @@ impl AccountService {
     }
 
     /// Deletes the rows whose time is over, if a sweep is due and storage is free. This has to be
-    /// called after every batch: more rows than one batch takes need the next ones.
+    /// called after every batch. The sweep ends when no such row is left: one batch may not take
+    /// all of them, and storage may refuse it.
     pub(crate) fn sweep(&mut self, context: &mut StateCoreContext) {
         if !self.is_sweep_due {
             return;
@@ -35,7 +36,7 @@ impl AccountService {
         let Some(deleted) = context.tidy_up(|context| self.delete_expired(context)) else {
             return;
         };
-        self.is_sweep_due = matches!(deleted, Ok(SWEPT_ROWS));
+        self.is_sweep_due = matches!(deleted, Ok(true));
         if !self.is_sweep_due
             && let Ok(next) = context.now().checked_add(SWEEP_MILLIS)
         {
@@ -47,11 +48,11 @@ impl AccountService {
         }
     }
 
-    /// Hands one batch to storage and returns its size.
-    fn delete_expired(&mut self, context: &mut StateCoreContext) -> Result<usize, StageRefused> {
+    /// Hands the deletion of the next rows to storage. `false`: there are none.
+    fn delete_expired(&mut self, context: &mut StateCoreContext) -> Result<bool, StageRefused> {
         let expired = self.expired_rows(context);
         if expired.is_empty() {
-            return Ok(0);
+            return Ok(false);
         }
         let plan = context
             .domain()
@@ -60,12 +61,11 @@ impl AccountService {
         let mut rows = Rows::default();
         self.put_expiry(&expired, &mut rows)
             .map_err(|error| StageRefused::Fanout(error.into()))?;
-        let count = expired.len();
         rows.effects
             .extend(expired.into_iter().map(Effect::Expired));
         let accepted = stage(context, plan, rows.writes)?;
         self.staged(accepted, rows.effects, None);
-        Ok(count)
+        Ok(true)
     }
 
     /// The rows whose time is over. A clock that has just jumped says nothing about that.

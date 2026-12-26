@@ -1,4 +1,5 @@
-//! Production coordinator paging and immutable replay through the owner and storage.
+//! What the clients of edges read of the history of a channel, page by page. A repeated request
+//! gets the same page again.
 #![forbid(unsafe_code)]
 use super::*;
 use crate::test_support::{apply_live_plan, seed_account, seed_session};
@@ -83,7 +84,7 @@ where
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel(8);
     let (federation, receiver) = mpsc::channel(64);
-    parts.state.install_federation_inbox(receiver)?;
+    parts.state.install_federation_inbox(receiver);
     let (_close, close_inbox) = connection_close_channel();
     let (lifecycle, lifecycle_receiver) = lifecycle_channel();
     let driven = async move {
@@ -159,8 +160,7 @@ async fn speak(edge: &mut Edge, origin: &mut Origin, session: SessionId, text: &
 }
 
 #[tokio::test]
-async fn history_pages_replay_the_original_selection_and_persist_terminal_authority_loss()
--> TestResult {
+async fn a_history_stays_as_it_was_selected_and_ends_with_the_rights_of_its_reader() -> TestResult {
     run_history(|inbox| async move {
         let mut edge = Edge::new(inbox, 41);
         let mut origin = Origin::new(61);

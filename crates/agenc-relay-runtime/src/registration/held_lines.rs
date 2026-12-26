@@ -10,9 +10,10 @@
 use std::collections::VecDeque;
 
 use agenc_relay_client_wire::{ParsedMessage, is_last_line};
+use agenc_relay_config::RateKey;
 
 use super::{ConnectionState, RegistrationRouter};
-use crate::admission::{BucketKey, BucketKind};
+use crate::admission::BucketKey;
 use crate::budget::MemoryPermit;
 use crate::connection::ConnectionGeneration;
 use crate::observe::metrics::ResultClass;
@@ -78,13 +79,10 @@ impl RegistrationRouter {
             return true;
         }
         let Some(bound) = state.bound else {
-            return context.charge(
-                BucketKind::PreAuthCommand,
-                BucketKey::Connection(generation),
-            );
+            return context.charge(RateKey::PreauthCommand, BucketKey::Connection(generation));
         };
         context.charge(
-            BucketKind::RegisteredCommand,
+            RateKey::RegisteredCommand,
             BucketKey::Session(bound.user_id),
         )
     }

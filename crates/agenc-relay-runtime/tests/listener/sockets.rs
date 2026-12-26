@@ -26,7 +26,7 @@ async fn a_relay_stops_listening_before_it_ends_its_connections() -> TestResult 
     client.write_all(b"PING :x\r\n").await?;
     assert_eq!(harness.line(generation).await?, "PING x");
 
-    sink.shutdown_after_flush().wait().await;
+    sink.close_after_flush(CloseReason::Shutdown);
     assert_eq!(
         harness.event().await?,
         Event::Closed(generation, CloseReason::Shutdown)

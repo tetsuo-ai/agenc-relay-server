@@ -21,7 +21,7 @@ fn name() -> Result<ChannelNameValue, DomainError> {
 }
 
 fn roles() -> Result<Roles, DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let (owner, owner_account) = harness.open_registered(1, EDGE_A, 41)?;
     let (first, account) = harness.open_registered(2, EDGE_B, 42)?;
     let (second, _) = harness.open_account(3, EDGE_A, account)?;

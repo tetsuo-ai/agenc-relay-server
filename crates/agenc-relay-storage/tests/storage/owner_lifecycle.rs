@@ -26,7 +26,7 @@ const BACKUP_HEADER_LENGTH_BYTES: usize = 4;
 
 const BACKUP_FORMAT_BYTES: usize = 2;
 
-const BACKUP_HEADER_BYTES: usize = 564;
+const BACKUP_HEADER_BYTES: usize = 346;
 
 /// Length (4), record count (8), digest (32), public key (1,984) and signature (3,373).
 const BACKUP_TRAILER_FRAME_BYTES: usize = 5_401;
@@ -46,7 +46,7 @@ const _: () = assert!(
 /// `initialized_owner_commits_and_reads_one_manifested_mutation`. Fixed keys, a fixed
 /// creation time, and a fixed backup id make the stream reproducible; a fixture or
 /// framing change must update both values deliberately.
-const EXPECTED_BACKUP_STREAM_BYTES: u64 = 7_690;
+const EXPECTED_BACKUP_STREAM_BYTES: u64 = 7_472;
 
 const EXPECTED_BACKUP_RECORD_COUNT: u64 = 7;
 
@@ -62,8 +62,8 @@ fn expected_backup_flip_rejections(offset: usize) -> &'static [StorageError] {
     } else if offset < embedded_start {
         &[StorageError::UnsupportedVersion]
     } else if offset < tail_start {
-        // The embedded database header, nonce reservation, and rollback guard validate
-        // their own fields before their integrity MAC is checked.
+        // The embedded database header and nonce reservation validate their own fields before
+        // their integrity MAC is checked.
         &[
             StorageError::UnsupportedVersion,
             StorageError::AuthenticationFailed,

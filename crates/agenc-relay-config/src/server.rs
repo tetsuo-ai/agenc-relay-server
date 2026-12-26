@@ -29,50 +29,48 @@ pub(crate) const SERVER_KEYS: &[&str] = &[
     "tokio_worker_threads",
 ];
 
-/// The four bounded shutdown phases.
+/// How long each phase of a stop may take.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ShutdownPhases {
-    /// Close listeners and reject new mutations.
+    /// Nothing new is accepted.
     pub quiesce_seconds: u64,
-    /// Finish accepted durable batches.
+    /// What has begun is finished.
     pub drain_seconds: u64,
-    /// Persist cursors and flush writer queues.
+    /// Clients can read the last lines.
     pub flush_seconds: u64,
-    /// Cancel tasks and join threads.
+    /// Everything ends.
     pub stop_seconds: u64,
 }
 
 impl ShutdownPhases {
-    /// Returns the checked sum of the four phases.
-    pub fn total_seconds(self) -> Result<u64, ConfigError> {
+    const fn total_seconds(self) -> u64 {
         self.quiesce_seconds
-            .checked_add(self.drain_seconds)
-            .and_then(|sum| sum.checked_add(self.flush_seconds))
-            .and_then(|sum| sum.checked_add(self.stop_seconds))
-            .ok_or(ConfigError::Overflow)
+            .saturating_add(self.drain_seconds)
+            .saturating_add(self.flush_seconds)
+            .saturating_add(self.stop_seconds)
     }
 }
 
-/// The validated `[server]` table.
+/// The table `[server]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServerConfig {
-    /// Permanent local server identity.
+    /// The identity of this relay.
     pub server_id: ServerId,
-    /// Server name.
+    /// Its name in the chat.
     pub name: ServerName,
-    /// Dedicated data directory.
+    /// The directory that holds the database and the log.
     pub data_dir: PathBuf,
-    /// Dedicated runtime directory.
+    /// The directory for sockets.
     pub runtime_dir: PathBuf,
-    /// Process memory budget `B`.
+    /// How much memory the relay may use.
     pub memory_budget_bytes: u64,
-    /// Tokio worker threads.
+    /// Threads for connections.
     pub tokio_worker_threads: u64,
-    /// Crypto worker threads.
+    /// Threads for logins and channel keys.
     pub crypto_worker_threads: u64,
-    /// Shutdown phase budgets.
+    /// How long a stop may take.
     pub shutdown: ShutdownPhases,
-    /// Whether a failed secret memory lock is fatal.
+    /// Whether the relay only starts if it can lock its memory.
     pub require_locked_secrets: bool,
 }
 
@@ -159,12 +157,7 @@ fn parse_shutdown(table: &Table, sink: &mut IssueSink) -> Option<ShutdownPhases>
         flush_seconds: flush_seconds?,
         stop_seconds: stop_seconds?,
     };
-    // The four values sum to no more than 120 seconds.
-    let total = sink.field(
-        SchemaKey::new(TABLE, "stop_seconds"),
-        phases.total_seconds(),
-    )?;
-    if total > MAX_SHUTDOWN_SECONDS {
+    if phases.total_seconds() > MAX_SHUTDOWN_SECONDS {
         return sink.field(
             SchemaKey::new(TABLE, "stop_seconds"),
             Err(ConfigError::Conflict(

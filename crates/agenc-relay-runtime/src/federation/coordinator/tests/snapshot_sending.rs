@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! A snapshot is written and sent as far as the link and the standing projection let it.
+//! A snapshot is sent piece by piece as the link has room. An entry that has changed since the
+//! snapshot was taken is not stored from it any more.
 
 use agenc_relay_federation_wire::DeliveryCursor;
 use agenc_relay_storage::StorageError;
@@ -147,7 +148,7 @@ async fn a_finished_or_foreign_snapshot_send_step_queues_nothing() -> TestResult
 }
 
 #[test]
-fn cut_rows_a_later_mutation_replaced_are_skipped_not_written() -> TestResult {
+fn entries_that_are_gone_since_the_snapshot_was_taken_are_not_stored() -> TestResult {
     let mut cutting = cutting()?;
     assert_eq!(cutting.open()?, Ok(()));
     let entries = cutting.progress()?.1;

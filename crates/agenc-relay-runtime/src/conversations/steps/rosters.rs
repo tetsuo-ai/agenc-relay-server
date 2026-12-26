@@ -21,7 +21,8 @@ use crate::{RuntimeError, rosters};
 
 impl ConversationService {
     /// Installs a roster if it is newer than the one that the relay has. For that it needs the
-    /// other one, which it had at the number in `installed`.
+    /// other one, which it had at the number in `installed`. If the roster comes with the approval
+    /// of a link, the link has to be there.
     pub(super) fn compare_roster(
         &mut self,
         context: &StateCoreContext,
@@ -29,6 +30,11 @@ impl ConversationService {
         roster: Box<Roster>,
         installed: Option<(u64, Rows)>,
     ) -> Next {
+        if let Some(approved) = &request.approved
+            && !self.links.has(approved.link, context.now())
+        {
+            return Err(Failure::NotFound.into());
+        }
         let view = View::of(context);
         let id = roster.principal().account;
         let account = view.domain.account(id).ok_or(Failure::NotFound)?;
@@ -51,13 +57,9 @@ impl ConversationService {
         };
         let delivery = roster.compare_at_relay(&known, request.replaces, view.now.get());
         let delivery = delivery.map_err(Failure::from)?;
-        let mut change = Change {
-            approved: request
-                .approved
-                .clone()
-                .map(|approved| (roster.clone(), approved)),
-            ..Change::default()
-        };
+        let mut change = Change::default();
+        let approved = request.approved.clone();
+        change.then.approved = approved.map(|approved| (roster.clone(), approved));
         if delivery == Delivery::Newer {
             let (plan, row) = rosters::install(view.domain, &roster)?;
             change.plan = Some(plan);

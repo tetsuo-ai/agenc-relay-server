@@ -8,8 +8,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     BulkWrite, BulkWriteKind, MAX_BULK_ROWS, MAX_SEALED_RECORD_BYTES, MAX_STORED_KEY_BYTES,
-    MAX_TRACKED_MUTATIONS, MIN_SEALED_RECORD_BYTES, StateMetaTbs, StorageError, StorageFaultSite,
-    StoredKey, TableId, logical_record_charge,
+    MAX_TRACKED_MUTATIONS, MIN_SEALED_RECORD_BYTES, StorageError, StorageFaultSite, StoredKey,
+    TableId, logical_record_charge,
 };
 
 /// Greatest number of key and sealed bytes in one batch: of its tracked rows before and after,
@@ -198,16 +198,6 @@ pub(crate) struct StoredBytes {
 }
 
 impl StoredBytes {
-    /// What a database in this state holds.
-    pub(crate) const fn of(state: &StateMetaTbs) -> Self {
-        Self {
-            database: state
-                .logical_database_bytes
-                .saturating_add(state.bulk_database_bytes),
-            backup: state.backup_stream_bytes,
-        }
-    }
-
     /// Bulk rows. A backup does not hold them.
     pub(crate) const fn of_bulk_rows(bytes: u64) -> Self {
         Self {
@@ -838,7 +828,7 @@ pub struct CommittedRecord {
     pub record: Option<ExistingRecord>,
 }
 
-/// Successful durable receipt returned only after guard installation.
+/// What a batch that is on the disk has led to.
 #[derive(Clone, Eq, PartialEq)]
 pub struct CommitReceipt {
     /// Matching submitted transaction.
@@ -853,8 +843,6 @@ pub struct CommitReceipt {
     pub bulk_database_bytes: u64,
     /// Length of a backup of the state after the commit, as the next batch has to expect it.
     pub backup_stream_bytes: u64,
-    /// Complete committed rollback-guard hash.
-    pub rollback_guard_hash: StorageDigest,
     /// Every tracked row of the batch in the order of the batch, which is the order of table and
     /// key. Nobody has to read a written row back to change it again.
     pub records: Vec<CommittedRecord>,
@@ -865,7 +853,7 @@ pub struct CommitReceipt {
 
 /// Closed storage outcome; uncertainty is never represented as rejection.
 pub enum CommitOutcome {
-    /// Database commit and committed-guard replacement are durable.
+    /// The batch is on the disk.
     Committed(CommitReceipt),
     /// The irreversible commit was proven not to have begun.
     Rejected(StorageError),

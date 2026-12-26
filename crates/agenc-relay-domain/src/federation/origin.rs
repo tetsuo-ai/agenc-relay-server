@@ -1,18 +1,15 @@
-//! Origin lifecycle, fencing, and request replay classification.
+//! The connections that the edges have declared, and which of their requests are next.
 //!
-//! The table is the coordinator's in-memory view of every declared origin.
-//! It decides; it never persists. The runtime writes the durable rows and
-//! rebuilds the table at startup through [`OriginTable::restore_origin`].
+//! An origin is the connection of a client to an edge. The table finds out what a declaration
+//! changes and whether a request is new. The runtime stores the changes, and at the start it fills
+//! the table again with [`OriginTable::restore_origin`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
 use std::ops::RangeInclusive;
 
-use agenc_relay_types::{
-    AccountId, Generation, MonotonicTick, ORIGIN_DISCONNECT_GRACE_SECONDS, OriginId, RequestId,
-    ServerId, ServerIncarnation, SessionId, UserId,
-};
+use agenc_relay_types::{OriginId, RequestId, ServerId, ServerIncarnation, UserId};
 
 /// The identity of one origin across its generations.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -36,23 +33,6 @@ pub struct OperationKey {
     pub sequence: u64,
 }
 
-/// The security principal an origin generation executes as.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct OriginPrincipal {
-    /// The registered session, if any.
-    pub session: Option<(SessionId, UserId)>,
-    /// The authenticated account and its session generation, if any.
-    pub account: Option<(AccountId, Generation)>,
-}
-
-impl OriginPrincipal {
-    /// The pre-registration principal.
-    pub const UNREGISTERED: Self = Self {
-        session: None,
-        account: None,
-    };
-}
-
 /// A complete origin declaration as carried by FORIGIN ADD or UPDATE.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OriginDeclaration {
@@ -60,8 +40,8 @@ pub struct OriginDeclaration {
     pub origin: OriginKey,
     /// The declared generation.
     pub generation: u64,
-    /// The principal for this generation.
-    pub principal: OriginPrincipal,
+    /// The user whose session it names.
+    pub session: Option<UserId>,
     /// The content identity of the declared object.
     pub object_id: [u8; 32],
 }
@@ -71,13 +51,13 @@ pub struct OriginDeclaration {
 pub enum OriginStatus {
     /// Requests execute while the edge is ready.
     Live,
-    /// FORIGIN DEL was accepted; later requests are rejected permanently.
+    /// Its edge has deleted it. Only the requests from before that are still carried out.
     Deleted,
-    /// The incarnation, epoch, or grace fence permanently ended the origin.
+    /// The coordinator has ended it. No request of it is carried out any more.
     Fenced,
 }
 
-/// One origin's current generation, sequence, status, and principal.
+/// One origin's current generation, sequence, status, and session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OriginEntry {
     /// The current generation.
@@ -86,28 +66,24 @@ pub struct OriginEntry {
     pub next_sequence: u64,
     /// The object identity of the current declaration.
     pub object_id: [u8; 32],
-    /// The principal of the current generation.
-    pub principal: OriginPrincipal,
+    /// The user whose session the current declaration names.
+    pub session: Option<UserId>,
     /// The lifecycle status.
     pub status: OriginStatus,
-    /// The edge's next sequence when it deleted the origin. Operations
-    /// below it were issued before the deletion and still execute in order;
-    /// the deletion fences only what would follow.
+    /// The number that the next request of the edge would have had when it deleted the origin.
+    /// Requests with lower numbers are from before that and are still carried out.
     pub deleted_after: Option<u64>,
 }
 
-/// The synchronization phase of one edge link.
+/// Where an edge stands.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EdgePhase {
-    /// A RESET was accepted; the edge is replaying its origins.
+    /// It has said RESET and declares its origins.
     Resetting,
-    /// READY was sent; declarations and requests execute.
+    /// It has got READY. Its requests are carried out.
     Ready,
-    /// The link was lost; the origins wait until the grace deadline.
-    Suspended {
-        /// The exclusive monotonic deadline of the grace interval.
-        grace_deadline: MonotonicTick,
-    },
+    /// Its link is lost. Its origins wait for it.
+    Suspended,
     /// The edge stayed away too long, or another incarnation took its place.
     /// Its origins are fenced and are being ended.
     Expired,
@@ -125,33 +101,34 @@ pub struct EdgeLink {
     pub phase: EdgePhase,
 }
 
-/// How a request relates to its origin's durable history.
+/// What a request is, seen from what is known of its origin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReplayDecision {
-    /// The next expected operation; execute it.
+    /// The next request of the origin. It is carried out.
     Fresh,
-    /// The exact retained request; replay its stored result.
+    /// The same request as before. It gets its stored result again.
     ExactDuplicate,
-    /// A different request or object at a retained key; fatal peer violation.
+    /// Another request with the number of one that is known. The link ends.
     Conflict,
-    /// A reused request identity at another key; fatal peer violation.
+    /// A request with the ID of another one whose result is stored. The link ends.
     RequestIdReuse,
-    /// A sequence beyond the next expected; fatal peer violation.
+    /// A later request than the next one. The link ends.
     Gap,
-    /// A lower sequence without a retained result; answer ORIGIN_EXPIRED and fence.
+    /// An earlier request whose result is gone. The answer is `ORIGIN_EXPIRED`, and the origin
+    /// ends.
     Expired,
 }
 
-/// The retained record the coordinator holds for one replay key.
+/// By what the coordinator knows a request again whose result it has stored.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RetainedRequest {
-    /// The request identity accepted at that key.
+    /// The ID of the request.
     pub request_id: RequestId,
-    /// The request object identity accepted at that key.
+    /// The hash of the request.
     pub request_object_id: [u8; 32],
 }
 
-/// Closed reasons an origin operation is refused.
+/// Why a declaration or a request is refused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OriginError {
     /// The edge has no accepted incarnation or a different one.
@@ -162,13 +139,13 @@ pub enum OriginError {
     UnknownOrigin,
     /// The origin has ended and does not come back.
     Conflict,
-    /// The declared generation is not the exact successor.
+    /// Not the generation or the number that is next.
     WrongGeneration,
-    /// The principal is invalid for the generation.
+    /// The declaration names a session too early, or none when it has to.
     InvalidDeclaration,
     /// The origin is deleted or fenced.
     Fenced,
-    /// A monotonic calculation overflowed.
+    /// A number is too large.
     Overflow,
 }
 
@@ -190,11 +167,10 @@ impl fmt::Display for OriginError {
 
 impl Error for OriginError {}
 
-/// The coordinator's origin registry across every edge.
+/// The origins of all edges.
 #[derive(Default)]
 pub struct OriginTable {
     edges: BTreeMap<ServerId, EdgeLink>,
-    grace_deadlines: BTreeMap<ServerId, MonotonicTick>,
     origins: BTreeMap<OriginKey, OriginEntry>,
     /// The live origins that an edge has not declared again since its RESET, until its END.
     awaited: BTreeMap<ServerId, BTreeSet<OriginKey>>,
@@ -202,16 +178,10 @@ pub struct OriginTable {
 }
 
 impl OriginTable {
-    /// Creates an empty registry.
+    /// Creates an empty table.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Returns one edge's accepted link state.
-    #[must_use]
-    pub fn edge(&self, edge: ServerId) -> Option<EdgeLink> {
-        self.edges.get(&edge).copied()
     }
 
     /// Returns one origin entry.
@@ -231,26 +201,8 @@ impl OriginTable {
             .map(|(key, entry)| (*key, *entry))
     }
 
-    /// The number of origins, ended ones included.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.origins.len()
-    }
-
-    /// Whether the table holds no origin.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.origins.is_empty()
-    }
-
-    /// The number of request identities that cannot be used again.
-    #[must_use]
-    pub fn known_requests(&self) -> usize {
-        self.request_ids.len()
-    }
-
-    /// Takes over the stored state of an origin without protocol checks:
-    /// its row at startup, or a change that was checked before its batch.
+    /// Takes over what is stored of an origin: its row at the start, or a change that was checked
+    /// before its batch.
     pub fn restore_origin(&mut self, key: OriginKey, entry: OriginEntry) {
         self.origins.insert(key, entry);
         self.declared_again(&key);
@@ -269,21 +221,17 @@ impl OriginTable {
         self.declared_again(key);
     }
 
-    /// Rebuilds one durable edge link state.
+    /// Takes over what is stored of an edge.
     pub fn restore_edge(&mut self, edge: ServerId, link: EdgeLink) {
-        if let EdgePhase::Suspended { grace_deadline } = link.phase {
-            self.grace_deadlines.insert(edge, grace_deadline);
-        }
         self.edges.insert(edge, link);
     }
 
-    /// Records one accepted request identity at its replay key.
+    /// Takes over the ID of a request whose result is stored.
     pub fn restore_request_id(&mut self, request_id: RequestId, key: OperationKey) {
         self.request_ids.insert(request_id, key);
     }
 
-    /// Releases the identity of an exact replay row after its durable retention deletion.
-    /// Origin generations and sequence floors remain unchanged.
+    /// The stored result of a request is deleted. Another request can have its ID now.
     pub fn retire_request_id(&mut self, request_id: RequestId, key: OperationKey) -> bool {
         if self.request_ids.get(&request_id) != Some(&key) {
             return false;
@@ -292,18 +240,21 @@ impl OriginTable {
         true
     }
 
-    /// Accepts FORIGIN RESET: nothing executes until the edge has declared
-    /// all of its origins again. An incarnation whose origins are being
-    /// ended has to wait, and so has another one that takes its place.
+    /// Accepts FORIGIN RESET, once over each link: nothing executes until the
+    /// edge has declared all of its origins again. An incarnation whose origins
+    /// are being ended has to wait, and so has another one that takes its place.
     pub fn reset(
         &mut self,
         edge: ServerId,
         incarnation: ServerIncarnation,
     ) -> Result<(), OriginError> {
-        if self.edges.get(&edge).is_some_and(|link| {
-            let is_another = link.server_incarnation != incarnation;
-            link.phase == EdgePhase::Expired || (is_another && link.phase != EdgePhase::Ended)
-        }) {
+        let link = self.edges.get(&edge);
+        let may_begin = link.is_none_or(|link| match link.phase {
+            EdgePhase::Suspended => link.server_incarnation == incarnation,
+            EdgePhase::Ended => true,
+            EdgePhase::Resetting | EdgePhase::Ready | EdgePhase::Expired => false,
+        });
+        if !may_begin {
             return Err(OriginError::WrongPhase);
         }
         let live = self
@@ -322,9 +273,8 @@ impl OriginTable {
         Ok(())
     }
 
-    /// Accepts FORIGIN END: the edge has declared every origin that it still
-    /// has. The other live ones are gone and are fenced. Returns them, for
-    /// their rows and sessions have to end as well.
+    /// Accepts FORIGIN END: the edge has declared every origin that it still has. The other live
+    /// ones are gone and end. Returns them, for their rows and sessions have to end as well.
     pub fn declarations_ended(
         &mut self,
         edge: ServerId,
@@ -363,7 +313,6 @@ impl OriginTable {
             return Err(OriginError::WrongPhase);
         }
         self.link_mut(edge, incarnation)?.phase = EdgePhase::Ready;
-        self.grace_deadlines.remove(&edge);
         Ok(())
     }
 
@@ -375,7 +324,7 @@ impl OriginTable {
         declaration: &OriginDeclaration,
     ) -> Result<Option<OriginEntry>, OriginError> {
         self.require_synchronizing(declaration.origin)?;
-        if declaration.generation != 0 || declaration.principal != OriginPrincipal::UNREGISTERED {
+        if declaration.generation != 0 || declaration.session.is_some() {
             return Err(OriginError::InvalidDeclaration);
         }
         let Some(existing) = self.origins.get(&declaration.origin) else {
@@ -383,7 +332,7 @@ impl OriginTable {
                 generation: 0,
                 next_sequence: 0,
                 object_id: declaration.object_id,
-                principal: OriginPrincipal::UNREGISTERED,
+                session: None,
                 status: OriginStatus::Live,
                 deleted_after: None,
             }));
@@ -414,14 +363,14 @@ impl OriginTable {
         if (entry.generation, declaration.generation) != (0, 1) {
             return Err(OriginError::WrongGeneration);
         }
-        if declaration.principal.session.is_none() {
+        if declaration.session.is_none() {
             return Err(OriginError::InvalidDeclaration);
         }
         Ok(Some(OriginEntry {
             generation: 1,
             next_sequence: 0,
             object_id: declaration.object_id,
-            principal: declaration.principal,
+            session: declaration.session,
             ..entry
         }))
     }
@@ -451,8 +400,7 @@ impl OriginTable {
         }))
     }
 
-    /// Classifies one request against the origin and the retained record at
-    /// its replay key.
+    /// Finds out what a request is. `retained` is what is known of the request with its number.
     pub fn classify_request(
         &self,
         key: OperationKey,
@@ -502,7 +450,7 @@ impl OriginTable {
         })
     }
 
-    /// Records one committed fresh request, advancing the next sequence.
+    /// Takes note of a new request whose result is stored. The one after it is next.
     pub fn commit_request(
         &mut self,
         key: OperationKey,
@@ -520,67 +468,28 @@ impl OriginTable {
         Ok(())
     }
 
-    /// Records link loss: no request executes until the next READY, and the
-    /// fixed grace interval starts.
+    /// The link of an edge is lost. No request is carried out until the next READY.
     pub fn link_lost(
         &mut self,
         edge: ServerId,
         incarnation: ServerIncarnation,
-        now: MonotonicTick,
-    ) -> Result<MonotonicTick, OriginError> {
-        let new_deadline = now
-            .checked_add(
-                ORIGIN_DISCONNECT_GRACE_SECONDS
-                    .checked_mul(1_000)
-                    .ok_or(OriginError::Overflow)?,
-            )
-            .map_err(|_| OriginError::Overflow)?;
-        let grace_deadline = self
-            .grace_deadlines
-            .get(&edge)
-            .copied()
-            .unwrap_or(new_deadline);
+    ) -> Result<(), OriginError> {
         let link = self.link_mut(edge, incarnation)?;
         if matches!(link.phase, EdgePhase::Expired | EdgePhase::Ended) {
             return Err(OriginError::Fenced);
         }
-        link.phase = EdgePhase::Suspended { grace_deadline };
-        self.grace_deadlines.insert(edge, grace_deadline);
-        Ok(grace_deadline)
+        link.phase = EdgePhase::Suspended;
+        Ok(())
     }
 
-    /// A lost link came back before its grace interval passed. The incarnation
-    /// is present again, so its disconnect grace is cancelled; requests still
-    /// wait for the next READY, and a later loss starts a fresh interval.
-    /// Returns whether a pending grace was cleared.
-    pub fn link_reestablished(&mut self, edge: ServerId, incarnation: ServerIncarnation) -> bool {
-        let Some(link) = self.edges.get(&edge) else {
-            return false;
-        };
-        if link.server_incarnation != incarnation || matches!(link.phase, EdgePhase::Expired) {
-            return false;
-        }
-        self.grace_deadlines.remove(&edge).is_some()
-    }
-
-    /// Whether the edge has stayed away for the whole grace interval.
-    #[must_use]
-    pub fn grace_is_over(&self, edge: ServerId, now: MonotonicTick) -> bool {
-        self.grace_deadlines
-            .get(&edge)
-            .is_some_and(|deadline| now.get() >= deadline.get())
-    }
-
-    /// Fences every live origin of an edge that stayed away or was replaced.
-    /// Returns them, for their rows and sessions have to end as well;
-    /// [`Self::edge_ended`] tells when that is done.
+    /// Ends every live origin of an edge that stayed away or was replaced. Returns them, for their
+    /// rows and sessions have to end as well; [`Self::edge_ended`] tells when that is done.
     pub fn fence_edge(&mut self, edge: ServerId) -> Vec<OriginKey> {
         let Some(link) = self.edges.get_mut(&edge) else {
             return Vec::new();
         };
         link.phase = EdgePhase::Expired;
         let range = incarnation_range(edge, link.server_incarnation);
-        self.grace_deadlines.remove(&edge);
         self.awaited.remove(&edge);
         let mut fenced = Vec::new();
         for (key, entry) in self.origins.range_mut(range) {
@@ -592,7 +501,7 @@ impl OriginTable {
         fenced
     }
 
-    /// Everything about a fenced edge has ended. It can come back.
+    /// Nothing is left of an edge that was ended. It can come back.
     pub fn edge_ended(&mut self, edge: ServerId) {
         if let Some(link) = self.edges.get_mut(&edge)
             && link.phase == EdgePhase::Expired
@@ -626,7 +535,7 @@ impl OriginTable {
         }
         match link.phase {
             EdgePhase::Resetting | EdgePhase::Ready => Ok(()),
-            EdgePhase::Suspended { .. } | EdgePhase::Expired | EdgePhase::Ended => {
+            EdgePhase::Suspended | EdgePhase::Expired | EdgePhase::Ended => {
                 Err(OriginError::WrongPhase)
             }
         }

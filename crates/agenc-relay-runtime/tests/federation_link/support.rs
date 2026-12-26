@@ -84,7 +84,6 @@ pub(crate) fn configured_coordinator() -> TestResult<PeerIdentity> {
     Ok(PeerIdentity::new(
         COORDINATOR,
         COORDINATOR_NAME,
-        FederationRole::Coordinator,
         signing_key(COORDINATOR_SEED).public_key().fingerprint(),
         *tls_identity(COORDINATOR_SEED)?.key_sha256(),
     ))
@@ -95,7 +94,6 @@ pub(crate) fn configured_edge() -> TestResult<PeerIdentity> {
     Ok(PeerIdentity::new(
         EDGE,
         EDGE_NAME,
-        FederationRole::Edge,
         signing_key(EDGE_SEED).public_key().fingerprint(),
         *tls_identity(EDGE_SEED)?.key_sha256(),
     ))

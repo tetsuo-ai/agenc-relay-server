@@ -3,8 +3,7 @@
 
 use agenc_relay_domain::DomainState;
 use agenc_relay_domain::federation::{
-    EdgeLink, EdgePhase, OperationKey, OriginEntry, OriginKey, OriginPrincipal, OriginStatus,
-    RetainedRequest,
+    EdgeLink, EdgePhase, OperationKey, OriginEntry, OriginKey, OriginStatus, RetainedRequest,
 };
 use agenc_relay_federation_wire::{
     DecodeBudget, FederationHash32, OriginRecord, ReplayKey, ResultHeader, SchemaObject,
@@ -21,8 +20,8 @@ use agenc_relay_storage::history_records::{
 };
 use agenc_relay_storage::{PersistentRecordValue, StoragePort, StoredKey, TableId};
 use agenc_relay_types::{
-    ChannelInstanceId, EventId, FederationProjectionKind, FederationResultKind, Generation,
-    OriginId, RecoveryEpoch, RequestId, ServerId, ServerIncarnation, UserId,
+    ChannelInstanceId, EventId, FederationProjectionKind, FederationResultKind, OriginId,
+    RecoveryEpoch, RequestId, ServerId, ServerIncarnation, UserId,
 };
 
 use super::origin::{self, HeldOrigin, ORIGIN_DECODE_BYTES, ORIGIN_DECODE_VALUES};
@@ -137,10 +136,9 @@ fn admit_peer(
     let state = state.or_insert_with(|| PeerState::new(None));
     restore_position(state, &record);
     if let Some(incarnation) = state.incarnation {
-        // The origin table must know the incarnation before grace, expiry,
-        // or a RESET under a new incarnation can fence it.
+        // The table can only end the connections of an edge that it knows.
         let phase = match record.phase {
-            PeerPhase::Ready | PeerPhase::Suspended => EdgePhase::Ready,
+            PeerPhase::Ready | PeerPhase::Suspended => EdgePhase::Suspended,
             PeerPhase::Expired => EdgePhase::Expired,
             PeerPhase::Clean => EdgePhase::Ended,
         };
@@ -207,7 +205,7 @@ fn admit_origin(
         server_incarnation: parts.incarnation,
         origin_id: OriginId::from_bytes(parts.origin_id),
     };
-    let entry = restored_origin(&object, &record)?;
+    let entry = restored_origin(&object, &record);
     coordinator.origins.restore_origin(origin, entry);
     let expires_at = value.expires_at();
     if entry.status != OriginStatus::Live {
@@ -222,36 +220,20 @@ fn admit_origin(
     Ok(())
 }
 
-fn restored_origin(
-    object: &OriginRecord,
-    record: &FederationOriginRecord,
-) -> Result<OriginEntry, RuntimeError> {
-    let account = object
-        .account
-        .map(|account| {
-            Generation::new(account.account_session_generation)
-                .map(|generation| (account.account_id, generation))
-        })
-        .transpose()
-        .map_err(|_| invalid_encoding())?;
-    Ok(OriginEntry {
+fn restored_origin(object: &OriginRecord, record: &FederationOriginRecord) -> OriginEntry {
+    OriginEntry {
         generation: object.generation,
         next_sequence: record.next_sequence,
         deleted_after: matches!(record.status, OriginRowStatus::Deleted)
             .then_some(record.next_sequence),
         object_id: record.origin_object_id,
-        principal: OriginPrincipal {
-            session: object
-                .session
-                .map(|session| (session.session_id, session.user_id)),
-            account,
-        },
+        session: object.session.map(|session| session.user_id),
         status: match record.status {
             OriginRowStatus::Live => OriginStatus::Live,
             OriginRowStatus::Deleted => OriginStatus::Deleted,
             OriginRowStatus::Fenced => OriginStatus::Fenced,
         },
-    })
+    }
 }
 
 /// The account service keeps its results in the same table, under shorter keys. They are not

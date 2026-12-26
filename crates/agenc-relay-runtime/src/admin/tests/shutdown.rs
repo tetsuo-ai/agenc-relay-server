@@ -3,14 +3,13 @@
 
 use std::sync::atomic::Ordering;
 
-use agenc_relay_admin::AdminAuditPhase::{Observed, OutcomeFailure};
+use agenc_relay_admin::AdminAuditPhase::Observed;
 
 use super::super::lifecycle::AdminOwnerGone;
 use super::super::*;
 use super::operator::{Played, Wire};
 use super::support::{OPERATOR, Relay, TestResult, soon};
 use super::tap::Step;
-use crate::state_core::admin::AdminCoreFailure;
 use crate::state_core::inbox::CloseReason;
 
 fn goodbye() -> (String, CloseReason) {
@@ -111,9 +110,9 @@ async fn the_daemon_hears_that_the_owner_has_given_up() -> TestResult {
     let mut relay = Relay::new()?;
     let running = relay.start()?;
     let mut operator = running.operator().await?;
-    let outcome = Step::Event(OutcomeFailure);
-    running.tap.refuse(outcome, AdminCoreFailure::Busy);
-    operator.give("KILL BgYGBgYGBgYGBgYGBgYGBg :spam").await?;
+    // The storage ends with it, and the owner cannot read the log any more.
+    drop(relay);
+    operator.give("AUDIT EXPORT 0 100").await?;
     assert_eq!(operator.wire.end().await?, silence());
     assert_eq!(soon(running.control.quiesce()).await?, Err(AdminOwnerGone));
     assert_eq!(soon(running.control.drain()).await?, Err(AdminOwnerGone));

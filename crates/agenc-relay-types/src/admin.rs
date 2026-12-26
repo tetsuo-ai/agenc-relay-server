@@ -1,38 +1,34 @@
-//! Closed administrative permission registry.
-//!
-//! There are exactly nine permission names and no wildcard, so the registry is a
-//! closed enum and a set is a bounded bit set that can never hold an unnamed
-//! member.
+//! What operators may do.
 
 use std::fmt;
 
 use crate::ValidationError;
 
-/// One administrative permission from the closed registry.
+/// A permission of an operator, for all commands of one kind. There is none for everything.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum AdminPermission {
-    /// Read-only statistics, health, and session listing.
+    /// See the figures, and look at users, accounts and channels.
     Observe,
-    /// Configuration reload and inspection.
+    /// Let the relay read its configuration again.
     Configure,
-    /// Client session management.
+    /// End sessions.
     Sessions,
-    /// Account suspension and related account controls.
+    /// Suspend accounts and restore them.
     Accounts,
-    /// Channel moderation controls.
+    /// Close channels, set them aside and delete their history.
     Channels,
-    /// Federation peer management.
+    /// Connect the relay with others and separate it from them.
     Federation,
-    /// Backup creation.
+    /// Write backups.
     Backup,
-    /// Audit export.
+    /// Read the audit log.
     Audit,
-    /// Process control such as DIE and RESTART.
+    /// Stop the relay and restart it.
     Process,
 }
 
 impl AdminPermission {
-    /// Every permission in registry order.
+    /// All permissions.
     pub const ALL: [Self; 9] = [
         Self::Observe,
         Self::Configure,
@@ -45,7 +41,7 @@ impl AdminPermission {
         Self::Process,
     ];
 
-    /// Parses exactly one lowercase registry name.
+    /// Reads the name of a permission.
     pub fn parse(text: &str) -> Result<Self, ValidationError> {
         match text {
             "observe" => Ok(Self::Observe),
@@ -61,7 +57,7 @@ impl AdminPermission {
         }
     }
 
-    /// Returns the exact registry name.
+    /// The name in a configuration.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -98,18 +94,15 @@ impl fmt::Display for AdminPermission {
     }
 }
 
-/// A bounded set of registry permissions.
-///
-/// The private bit field can only be populated through registry members, so
-/// the set never represents a wildcard or an unnamed permission.
+/// The permissions of an operator.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct AdminPermissionSet(u16);
 
 impl AdminPermissionSet {
-    /// The empty set.
+    /// No permission.
     pub const EMPTY: Self = Self(0);
 
-    /// Adds one permission and reports whether it was newly inserted.
+    /// Adds a permission, and tells whether it was missing.
     pub fn insert(&mut self, permission: AdminPermission) -> bool {
         let bit = permission.bit();
         let inserted = self.0 & bit == 0;
@@ -117,32 +110,19 @@ impl AdminPermissionSet {
         inserted
     }
 
-    /// Reports whether the permission is a member.
+    /// Whether it has this permission.
     #[must_use]
     pub const fn contains(self, permission: AdminPermission) -> bool {
         self.0 & permission.bit() != 0
     }
 
-    /// Reports whether no permission is a member.
+    /// Whether it has no permission at all.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
 
-    /// Returns the member count.
-    #[must_use]
-    pub const fn len(self) -> usize {
-        self.0.count_ones() as usize
-    }
-
-    /// Iterates the members in registry order.
-    pub fn iter(self) -> impl Iterator<Item = AdminPermission> {
-        AdminPermission::ALL
-            .into_iter()
-            .filter(move |permission| self.contains(*permission))
-    }
-
-    /// Builds a nonempty set from registry names, refusing unknown or repeated names.
+    /// Reads a list of names. It has at least one, and none of them twice.
     pub fn from_names<'a>(
         names: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, ValidationError> {
@@ -166,68 +146,38 @@ mod tests {
     use crate::ValidationError;
 
     #[test]
-    fn registry_names_round_trip_in_order() -> Result<(), ValidationError> {
-        let expected = [
-            "observe",
-            "configure",
-            "sessions",
-            "accounts",
-            "channels",
-            "federation",
-            "backup",
-            "audit",
-            "process",
-        ];
-        for (permission, name) in AdminPermission::ALL.into_iter().zip(expected) {
-            assert_eq!(permission.as_str(), name);
-            assert_eq!(permission.to_string(), name);
-            assert_eq!(AdminPermission::parse(name)?, permission);
+    fn each_permission_has_one_name() {
+        for permission in AdminPermission::ALL {
+            assert_eq!(AdminPermission::parse(permission.as_str()), Ok(permission));
+            assert_eq!(permission.to_string(), permission.as_str());
         }
-        for rejected in ["*", "", "Observe", "observe ", "admin"] {
-            assert_eq!(
-                AdminPermission::parse(rejected),
-                Err(ValidationError::InvalidCharacter)
-            );
+        for name in ["*", "", "Observe", "observe ", "admin"] {
+            let refused = Err(ValidationError::InvalidCharacter);
+            assert_eq!(AdminPermission::parse(name), refused);
         }
-        Ok(())
     }
 
     #[test]
-    fn sets_are_bounded_deduplicated_and_ordered() -> Result<(), ValidationError> {
-        let mut set = AdminPermissionSet::EMPTY;
-        assert!(set.is_empty());
-        assert_eq!(set.len(), 0);
-        assert!(set.insert(AdminPermission::Process));
-        assert!(!set.insert(AdminPermission::Process));
-        assert!(set.insert(AdminPermission::Observe));
-        assert!(set.contains(AdminPermission::Observe));
-        assert!(!set.contains(AdminPermission::Audit));
-        assert_eq!(set.len(), 2);
-        assert_eq!(
-            set.iter().collect::<Vec<_>>(),
-            vec![AdminPermission::Observe, AdminPermission::Process]
-        );
-
-        let full =
-            AdminPermissionSet::from_names(AdminPermission::ALL.map(AdminPermission::as_str))?;
-        assert_eq!(full.len(), 9);
-        assert_eq!(
-            full.iter().collect::<Vec<_>>(),
-            AdminPermission::ALL.to_vec()
-        );
-        assert_eq!(
-            AdminPermissionSet::from_names(["observe", "observe"]),
-            Err(ValidationError::NonCanonical)
-        );
-        assert_eq!(
-            AdminPermissionSet::from_names(["observe", "*"]),
-            Err(ValidationError::InvalidCharacter)
-        );
-        assert_eq!(
-            AdminPermissionSet::from_names([]),
-            Err(ValidationError::Empty)
-        );
-        assert_eq!(AdminPermissionSet::default(), AdminPermissionSet::EMPTY);
-        Ok(())
+    fn an_operator_has_the_permissions_that_are_listed() {
+        let names = AdminPermission::ALL.map(AdminPermission::as_str);
+        let all = AdminPermissionSet::from_names(names).unwrap();
+        let none = AdminPermissionSet::EMPTY;
+        assert!(none.is_empty() && !all.is_empty());
+        for permission in AdminPermission::ALL {
+            let one = AdminPermissionSet::from_names([permission.as_str()]).unwrap();
+            let has_only_this = |other| one.contains(other) == (other == permission);
+            assert!(AdminPermission::ALL.into_iter().all(has_only_this));
+            assert!(all.contains(permission) && !none.contains(permission));
+        }
+        for (names, error) in [
+            (&["observe", "observe"][..], ValidationError::NonCanonical),
+            (&["observe", "*"], ValidationError::InvalidCharacter),
+            (&[], ValidationError::Empty),
+        ] {
+            assert_eq!(
+                AdminPermissionSet::from_names(names.iter().copied()),
+                Err(error)
+            );
+        }
     }
 }

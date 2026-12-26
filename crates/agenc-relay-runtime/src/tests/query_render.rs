@@ -102,7 +102,7 @@ fn join_existing(
 }
 
 fn fixture() -> Result<QueryFixture, Box<dyn Error>> {
-    let mut state = DomainState::new()?;
+    let mut state = DomainState::new();
     let (owner_account, owner_generation) = create_account(&mut state, 1, 1)?;
     let owner = open_session(
         &mut state,
@@ -270,7 +270,7 @@ fn role_prefixes_follow_the_frozen_prefix_order() {
 
 #[test]
 fn empty_list_uses_the_registered_start_and_end_shapes() -> Result<(), Box<dyn Error>> {
-    let domain = DomainState::new()?;
+    let domain = DomainState::new();
     let frames = render_list(&domain, "server.test", "reader", &[])?;
 
     assert_eq!(frames.len(), 2);

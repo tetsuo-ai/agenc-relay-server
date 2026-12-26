@@ -21,9 +21,9 @@ pub use reader::{
 };
 pub use sink::{
     BoundedSharedClientFrames, ClientQueueDemand, ClientQueueReservation, ClientQueueSnapshot,
-    ClientSink, ConnectionGeneration, FlushAcknowledgement, MAX_DEMAND_BYTES, MAX_DEMAND_FRAMES,
-    QueueAllocationError, QueueReservationLedger, QueueTransfer, ReservationToken,
-    SinkReserveError, TentativeClientQueueReservation,
+    ClientSink, ConnectionGeneration, MAX_DEMAND_BYTES, MAX_DEMAND_FRAMES, QueueAllocationError,
+    QueueReservationLedger, QueueTransfer, ReservationToken, SinkReserveError,
+    TentativeClientQueueReservation,
 };
 pub use supervisor::{AdmittedConnection, ConnectionExit, ConnectionLimits, ConnectionResources};
 pub(crate) use supervisor::{ConnectionPolicy, run_connection};

@@ -4,10 +4,10 @@ use std::io;
 
 use agenc_relay_config::SchemaKey;
 use agenc_relay_storage::StorageError;
+use agenc_relay_transport::TlsHandshakeError;
 use agenc_relay_types::{MonotonicClock as _, ServerId, WallClock as _};
 use rustix::io::Errno;
 
-use crate::RuntimeError;
 use crate::admission::OverloadClass;
 use crate::clock::{SystemMonotonicClock, SystemWallClock};
 use crate::connection::{AdmittedConnection, ConnectionExit};
@@ -18,15 +18,14 @@ use crate::observe::events::{
     AccountRefusalReason, CorrelationSource, CountBucket, LogEvent, LogEventCode, PublicErrorCode,
     ReloadRefusalReason, Severity,
 };
-use crate::observe::log::{LogHandle, LogRetention};
+use crate::observe::log::LogHandle;
 use crate::observe::metrics::{Metrics, ResultClass, STATS_RATE_FIELDS, StatsRateField};
 use crate::purpose::ListenerPurpose;
 use crate::state_core::inbox::CloseReason;
 use crate::supervisor::ShutdownPhase;
 use crate::sync::Arc;
-use crate::tls::TlsHandshakeError;
 
-/// One process-wide, input-free observer shared by runtime owners.
+/// Writes to the log and counts for `STATS`: no messages, no names and no addresses.
 pub struct RuntimeObserver {
     server_id: ServerId,
     wall: SystemWallClock,
@@ -37,7 +36,7 @@ pub struct RuntimeObserver {
 }
 
 impl RuntimeObserver {
-    /// Binds the single process correlation source to logs and metrics.
+    /// Creates the observer of a relay. A crash takes its number from the same `correlation`.
     #[must_use]
     pub fn new(
         server_id: ServerId,
@@ -56,7 +55,7 @@ impl RuntimeObserver {
         }
     }
 
-    /// Records process startup without including a configuration path.
+    /// Records that the relay starts.
     pub fn process_started(&self) {
         self.emit(
             LogEventCode::ProcessStarted,
@@ -67,7 +66,7 @@ impl RuntimeObserver {
         );
     }
 
-    /// Records successful storage recovery without exposing its path.
+    /// Records that the database is open and in order.
     pub fn storage_recovered(&self) {
         self.emit(
             LogEventCode::StorageRecovered,
@@ -78,7 +77,7 @@ impl RuntimeObserver {
         );
     }
 
-    /// Records an indeterminate durable outcome before shutdown.
+    /// Records that nobody knows whether the last batch is stored. The relay stops.
     pub fn storage_indeterminate(&self) {
         self.emit(
             LogEventCode::StorageIndeterminate,
@@ -89,7 +88,7 @@ impl RuntimeObserver {
         );
     }
 
-    /// Records the StateCore startup acknowledgement.
+    /// Records that the relay is ready to work.
     pub fn state_core_ready(&self) {
         self.emit(
             LogEventCode::StateCoreReady,
@@ -100,7 +99,7 @@ impl RuntimeObserver {
         );
     }
 
-    /// Records one listener lifecycle edge under its closed purpose.
+    /// Records that a listener has opened or closed.
     pub fn listener_lifecycle(&self, purpose: ListenerPurpose, opened: bool) {
         self.emit(
             if opened {
@@ -147,7 +146,7 @@ impl RuntimeObserver {
         });
     }
 
-    /// Records one transition of the closed wall-clock trust state.
+    /// Records that the clock is right again, or else that it no longer is.
     pub fn clock_trust_changed(&self, trusted: bool) {
         self.emit(
             if trusted {
@@ -166,7 +165,7 @@ impl RuntimeObserver {
         );
     }
 
-    /// Records the fixed warning emitted when ordinary memory locking is unavailable.
+    /// Records that the system does not let the relay lock its memory.
     pub fn hardening_warning(&self) {
         self.emit(
             LogEventCode::HardeningWarning,
@@ -206,15 +205,9 @@ impl RuntimeObserver {
         self.record(StatsRateField::AuthenticationRejected);
     }
 
-    /// Records that a batch is stored, and by how many bytes the database has grown.
-    pub fn storage_batch(&self, bytes: u64) {
-        self.emit(
-            LogEventCode::StorageBatch,
-            Severity::Info,
-            None,
-            None,
-            Some(CountBucket::from_count(bytes)),
-        );
+    /// Counts a batch that the storage has stored.
+    pub fn batch_stored(&self) {
+        self.record(StatsRateField::BatchesStored);
     }
 
     /// Records that the storage has refused so many changes since the last line about it.
@@ -291,11 +284,17 @@ impl RuntimeObserver {
         });
     }
 
-    /// Publishes the validated live log-retention policy.
-    pub fn set_log_retention(&self, hours: u64) -> Result<(), RuntimeError> {
-        let retention = LogRetention::hours(hours)?;
-        self.log.set_retention(retention);
-        Ok(())
+    /// Changes for how many hours a log file is kept.
+    pub fn set_log_retention(&self, hours: u64) {
+        self.log.set_retention(hours);
+    }
+
+    /// Lets the log do what it otherwise does with the next line, because nothing may happen for
+    /// days.
+    pub fn minute_is_over(&self) {
+        if let Ok(now) = self.wall.utc_now() {
+            self.log.tell_time(now);
+        }
     }
 
     /// Records the check that refused one account or authentication request. The client
@@ -317,8 +316,7 @@ impl RuntimeObserver {
         );
     }
 
-    /// Records that the check of a request for encrypted conversations
-    /// panicked.
+    /// Records that the check of a request for encrypted conversations has panicked.
     pub fn conversation_check_failed(&self) {
         self.emit(
             LogEventCode::ConversationCheckFailed,
@@ -341,7 +339,7 @@ impl RuntimeObserver {
         self.emit(LogEventCode::AdminAction, severity, None, None, None);
     }
 
-    /// Records an administrative authentication result.
+    /// Records whether the login of an operator was right.
     pub fn admin_authentication(&self, purpose: ListenerPurpose, admitted: bool) {
         let code = if admitted {
             LogEventCode::AdminAuthenticated
@@ -357,13 +355,13 @@ impl RuntimeObserver {
         self.emit(code, severity, Some(purpose), error, None);
     }
 
-    /// Records a memory overload class transition.
+    /// Records that the memory is fuller or emptier than before.
     pub fn overload_transition(&self, class: OverloadClass) {
         let code = LogEventCode::OverloadClassChanged;
         self.emit_event(code, Severity::Warning, |event| event.with_class(class));
     }
 
-    /// Records the beginning of one shutdown phase.
+    /// Records that a phase of the shutdown begins.
     pub fn shutdown_phase(&self, phase: ShutdownPhase) {
         let code = match phase {
             ShutdownPhase::Quiesce => LogEventCode::ShutdownQuiesce,
@@ -487,9 +485,7 @@ impl ConnectionObserver for RuntimeObserver {
         if exit.purpose.is_client() {
             self.metrics.client_closed();
         }
-        // The closed label makes a close after admission attributable from
-        // the log alone; an orderly quit
-        // carries none, and a close the daemon itself chose is a warning.
+        // If the relay has chosen the end, it is a warning.
         let error = PublicErrorCode::from_close(exit.reason);
         let severity = match exit.reason {
             CloseReason::SessionEnded
@@ -503,7 +499,8 @@ impl ConnectionObserver for RuntimeObserver {
             | CloseReason::ReadStall
             | CloseReason::WriteStall
             | CloseReason::Deadline
-            | CloseReason::Overload => Severity::Warning,
+            | CloseReason::Overload
+            | CloseReason::NetworkReset => Severity::Warning,
         };
         self.emit(
             LogEventCode::ConnectionClosed,
@@ -531,7 +528,7 @@ const fn refusal_event(reason: RefusalReason) -> (LogEventCode, PublicErrorCode)
         RefusalReason::TlsHandshake(
             TlsHandshakeError::AlpnMissing | TlsHandshakeError::AlpnMismatch,
         ) => (LogEventCode::AlpnRejected, PublicErrorCode::AlpnMismatch),
-        RefusalReason::TlsHandshake(_) => (
+        RefusalReason::TlsHandshake(_) | RefusalReason::TlsTimeout => (
             LogEventCode::TlsHandshakeFailed,
             PublicErrorCode::TlsFailure,
         ),
@@ -559,130 +556,80 @@ const fn refusal_event(reason: RefusalReason) -> (LogEventCode, PublicErrorCode)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::observe::events::CorrelationSource;
-    use crate::observe::log::{LogFilter, LogRetention, LogTarget, LogWriter};
-    use agenc_relay_admin::StatsSelector;
-    use std::io;
+    use crate::connection::ConnectionGeneration;
+    use crate::state_core::inbox::SourceAddressKey;
+    use crate::test_support::{TestResult, observer};
 
-    struct MemoryTarget(Vec<String>);
-
-    impl LogTarget for MemoryTarget {
-        fn open_segment(&mut self, _hour: u64) -> io::Result<()> {
-            Ok(())
+    fn connection(purpose: ListenerPurpose) -> AdmittedConnection {
+        AdmittedConnection {
+            generation: ConnectionGeneration::new(1),
+            purpose,
+            source: SourceAddressKey::ipv4([127, 0, 0, 1]),
         }
-
-        fn write_line(&mut self, line: &str) -> io::Result<()> {
-            self.0.push(line.to_owned());
-            Ok(())
-        }
-
-        fn retire_before(&mut self, _hour: u64, _limit: usize) -> io::Result<bool> {
-            Ok(true)
-        }
-    }
-
-    fn observer() -> (Arc<RuntimeObserver>, LogWriter<MemoryTarget>) {
-        let correlation = Arc::new(CorrelationSource::new(10));
-        let (writer, log) = LogWriter::start(
-            MemoryTarget(Vec::new()),
-            LogRetention::DEFAULT,
-            LogFilter::new(Severity::Debug),
-            ServerId::from_bytes([3; 16]),
-            Arc::clone(&correlation),
-        );
-        let observer = Arc::new(RuntimeObserver::new(
-            ServerId::from_bytes([3; 16]),
-            SystemMonotonicClock::start(),
-            correlation,
-            log,
-            Arc::new(Metrics::new()),
-        ));
-        (observer, writer)
     }
 
     #[tokio::test]
-    async fn listener_observation_never_formats_the_source() {
-        let (observer, writer) = observer();
-        let connection = AdmittedConnection {
-            generation: crate::connection::ConnectionGeneration::new(1),
-            purpose: ListenerPurpose::ClientTls,
-            source: crate::state_core::inbox::SourceAddressKey::ipv4([127, 0, 0, 1]),
-        };
-        observer.admitted(&connection);
+    async fn a_connection_is_logged_without_its_address() {
+        let (observer, observed) = observer();
+        observer.admitted(&connection(ListenerPurpose::ClientTls));
         observer.admin_admitted(ListenerPurpose::AdminLocal);
         drop(observer);
-        let (target, failures) = writer.run().await;
-        assert_eq!(failures, 0);
-        assert_eq!(target.0.len(), 2);
-        for line in target.0 {
+        let log = observed.log().await;
+        assert_eq!(log.len(), 2);
+        for line in log {
             assert!(line.starts_with("event=connection_admitted "), "{line}");
             assert!(!line.contains("127.0.0.1"), "{line}");
         }
     }
 
     #[tokio::test]
-    async fn every_close_after_admission_logs_its_closed_label_and_a_quit_logs_none() {
-        let (observer, writer) = observer();
-        let reasons = [
-            CloseReason::SessionEnded,
-            CloseReason::EndedByOperator,
-            CloseReason::Refused,
-            CloseReason::TransportLoss,
-            CloseReason::ProtocolError,
-            CloseReason::SlowConsumer,
-            CloseReason::ReadStall,
-            CloseReason::WriteStall,
-            CloseReason::Deadline,
-            CloseReason::Overload,
-            CloseReason::Internal,
-            CloseReason::Shutdown,
+    async fn the_log_says_why_a_connection_has_ended_unless_the_client_has_quit() {
+        let ends = [
+            (CloseReason::SessionEnded, "info", ""),
+            (
+                CloseReason::EndedByOperator,
+                "info",
+                " error=ended_by_operator",
+            ),
+            (CloseReason::Refused, "warning", " error=admission_refused"),
+            (CloseReason::TransportLoss, "info", " error=transport_loss"),
+            (
+                CloseReason::ProtocolError,
+                "warning",
+                " error=protocol_error",
+            ),
+            (CloseReason::SlowConsumer, "warning", " error=slow_consumer"),
+            (CloseReason::ReadStall, "warning", " error=read_stall"),
+            (CloseReason::WriteStall, "warning", " error=write_stall"),
+            (CloseReason::Deadline, "warning", " error=deadline"),
+            (CloseReason::Overload, "warning", " error=memory_exhausted"),
+            (CloseReason::NetworkReset, "warning", " error=network_reset"),
+            (CloseReason::Internal, "error", " error=internal"),
+            (CloseReason::Shutdown, "info", " error=cancelled"),
         ];
-        for (index, reason) in reasons.into_iter().enumerate() {
+        let (observer, observed) = observer();
+        for (reason, ..) in ends {
             observer.closed(&ConnectionExit {
-                generation: crate::connection::ConnectionGeneration::new(
-                    u64::try_from(index).unwrap_or(0),
-                ),
+                generation: ConnectionGeneration::new(1),
                 purpose: ListenerPurpose::ClientTls,
                 reason,
             });
         }
         drop(observer);
-        let (target, failures) = writer.run().await;
-        assert_eq!(failures, 0);
-        let closed = target
-            .0
-            .iter()
-            .filter(|line| line.contains("event=connection_closed"))
-            .collect::<Vec<_>>();
-        assert_eq!(closed.len(), reasons.len());
-        let expected = [
-            ("severity=info", None),
-            ("severity=info", Some("error=ended_by_operator")),
-            ("severity=warning", Some("error=admission_refused")),
-            ("severity=info", Some("error=transport_loss")),
-            ("severity=warning", Some("error=protocol_error")),
-            ("severity=warning", Some("error=slow_consumer")),
-            ("severity=warning", Some("error=read_stall")),
-            ("severity=warning", Some("error=write_stall")),
-            ("severity=warning", Some("error=deadline")),
-            ("severity=warning", Some("error=memory_exhausted")),
-            ("severity=error", Some("error=internal")),
-            ("severity=info", Some("error=cancelled")),
-        ];
-        for (line, (severity, error)) in closed.iter().zip(expected) {
-            assert!(line.contains(severity), "{line}");
-            assert!(line.contains("purpose=client_tls"), "{line}");
-            match error {
-                Some(error) => assert!(line.contains(error), "{line}"),
-                None => assert!(!line.contains("error="), "{line}"),
-            }
+        let log = observed.log().await;
+        assert_eq!(log.len(), ends.len());
+        for (line, (_, severity, error)) in log.iter().zip(ends) {
+            let start = format!("event=connection_closed severity={severity} ");
+            let fields = format!(" purpose=client_tls{error} correlation=");
+            assert!(line.starts_with(&start), "{line}");
+            assert!(line.contains(&fields), "{line}");
         }
     }
 
     #[tokio::test]
     async fn a_listener_that_cannot_accept_is_counted_each_time_and_logged_with_its_cause()
-    -> Result<(), RuntimeError> {
-        let (observer, writer) = observer();
+    -> TestResult {
+        let (observer, observed) = observer();
         let causes = [
             (Errno::MFILE, "error=limit_exceeded"),
             (Errno::NFILE, "error=limit_exceeded"),
@@ -695,11 +642,11 @@ mod tests {
             observer.accept_failed();
             observer.report_accept_failures(ListenerPurpose::ClientTls, 1_200, &cause.into());
         }
-        assert_eq!(shown_rate(&observer, "accepts_failed_60s")?, 6);
+        assert_eq!(observed.rate("accepts_failed_60s")?, 6);
         drop(observer);
-        let (target, _) = writer.run().await;
-        assert_eq!(target.0.len(), causes.len());
-        for (line, (_, cause)) in target.0.iter().zip(causes) {
+        let log = observed.log().await;
+        assert_eq!(log.len(), causes.len());
+        for (line, (_, cause)) in log.iter().zip(causes) {
             let expected = format!(" purpose=client_tls {cause} count=le_10k ");
             assert!(line.starts_with("event=accept_failed severity=error "));
             assert!(line.contains(&expected), "{line}");
@@ -708,19 +655,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_command_of_an_operator_counts_and_is_a_warning() -> Result<(), RuntimeError>
-    {
-        let (observer, writer) = observer();
+    async fn a_refused_command_of_an_operator_counts_and_is_a_warning() -> TestResult {
+        let (observer, observed) = observer();
         observer.admin_action(true);
         observer.command_handled(ResultClass::Rejected);
         let name = "operator_commands_rejected_60s";
-        assert_eq!(shown_rate(&observer, name)?, 0);
+        assert_eq!(observed.rate(name)?, 0);
         observer.admin_action(false);
-        assert_eq!(shown_rate(&observer, name)?, 1);
+        assert_eq!(observed.rate(name)?, 1);
         drop(observer);
-        let (target, _) = writer.run().await;
-        assert_eq!(target.0.len(), 2);
-        for (line, severity) in target.0.iter().zip(["info", "warning"]) {
+        let log = observed.log().await;
+        assert_eq!(log.len(), 2);
+        for (line, severity) in log.iter().zip(["info", "warning"]) {
             let start = format!("event=admin_action severity={severity} ");
             assert!(line.starts_with(&start), "{line}");
         }
@@ -728,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn the_commands_of_the_clients_are_counted_by_their_result() -> Result<(), RuntimeError> {
+    fn the_commands_of_the_clients_are_counted_by_their_result() -> TestResult {
         let results = [
             (ResultClass::Ok, 1),
             (ResultClass::Closed, 2),
@@ -736,7 +682,7 @@ mod tests {
             (ResultClass::Busy, 8),
             (ResultClass::Error, 16),
         ];
-        let (observer, _writer) = observer();
+        let (observer, observed) = observer();
         for (result, times) in results {
             for _ in 0..times {
                 observer.command_handled(result);
@@ -748,23 +694,19 @@ mod tests {
             ("client_commands_busy_60s", 8),
             ("client_commands_failed_60s", 16),
         ] {
-            assert_eq!(shown_rate(&observer, name)?, expected, "{name}");
+            assert_eq!(observed.rate(name)?, expected, "{name}");
         }
         Ok(())
     }
 
     /// What everything that is counted is called in `STATS RATES`.
     #[test]
-    fn everything_that_happens_counts_under_its_name() -> Result<(), RuntimeError> {
+    fn everything_that_happens_counts_under_its_name() -> TestResult {
         type Happens = fn(&RuntimeObserver);
-        let connection = |purpose| AdmittedConnection {
-            generation: crate::connection::ConnectionGeneration::new(1),
-            purpose,
-            source: crate::state_core::inbox::SourceAddressKey::ipv4([127, 0, 0, 1]),
-        };
-        let (observer, _writer) = observer();
-        let cases: [(&str, Happens); 5] = [
+        let (observer, observed) = observer();
+        let cases: [(&str, Happens); 6] = [
             ("accepts_failed_60s", |observer| observer.accept_failed()),
+            ("batches_stored_60s", RuntimeObserver::batch_stored),
             ("authentication_started_60s", RuntimeObserver::login_started),
             (
                 "authentication_rejected_60s",
@@ -783,31 +725,19 @@ mod tests {
             happens(&observer);
             for (other, (shown, _)) in cases.iter().enumerate() {
                 let expected = u64::from(other <= index);
-                assert_eq!(
-                    shown_rate(&observer, shown)?,
-                    expected,
-                    "{shown} after {name}"
-                );
+                assert_eq!(observed.rate(shown)?, expected, "{shown} after {name}");
             }
         }
         observer.admitted(&connection(ListenerPurpose::ClientWss));
         observer.admitted(&connection(ListenerPurpose::Federation));
         observer.admin_admitted(ListenerPurpose::AdminLocal);
-        assert_eq!(shown_rate(&observer, "connections_admitted_60s")?, 1);
+        assert_eq!(observed.rate("connections_admitted_60s")?, 1);
         Ok(())
     }
 
-    /// What `STATS RATES` shows under this name.
-    fn shown_rate(observer: &RuntimeObserver, name: &str) -> Result<u64, RuntimeError> {
-        let names = StatsSelector::Rates.fields().iter();
-        let mut shown = names.zip(observer.figures().1);
-        let found = shown.find(|(shown, _)| **shown == name);
-        Ok(found.ok_or(RuntimeError::InvalidValue)?.1)
-    }
-
     #[tokio::test]
-    async fn lifecycle_events_use_only_closed_codes_and_purpose() {
-        let (observer, writer) = observer();
+    async fn what_happens_to_the_relay_is_logged_under_its_name() {
+        let (observer, observed) = observer();
         observer.storage_recovered();
         observer.storage_indeterminate();
         observer.state_core_ready();
@@ -815,23 +745,59 @@ mod tests {
         observer.clock_trust_changed(true);
         observer.listener_opened(ListenerPurpose::ClientTls);
         observer.listener_closed(ListenerPurpose::ClientTls);
+        observer.admin_authentication(ListenerPurpose::AdminLocal, true);
+        observer.admin_authentication(ListenerPurpose::AdminTls, false);
         drop(observer);
-        let (target, failures) = writer.run().await;
-        assert_eq!(failures, 0);
-        let rendered = target.0.join("\n");
-        assert!(rendered.contains("event=storage_recovered"));
-        assert!(rendered.contains("event=storage_indeterminate"));
-        assert!(rendered.contains("event=state_core_ready"));
-        assert!(rendered.contains("event=clock_distrusted"));
-        assert!(rendered.contains("event=clock_trusted"));
-        assert!(rendered.contains("event=listener_opened"));
-        assert!(rendered.contains("event=listener_closed"));
-        assert!(rendered.contains("purpose=client_tls"));
+        let log = observed.log().await;
+        let expected = [
+            ("storage_recovered", "info", ""),
+            ("storage_indeterminate", "critical", ""),
+            ("state_core_ready", "info", ""),
+            ("clock_distrusted", "warning", ""),
+            ("clock_trusted", "info", ""),
+            ("listener_opened", "info", " purpose=client_tls"),
+            ("listener_closed", "info", " purpose=client_tls"),
+            ("admin_authenticated", "info", " purpose=admin_local"),
+            (
+                "admin_rejected",
+                "warning",
+                " purpose=admin_tls error=authentication_failed",
+            ),
+        ];
+        assert_eq!(log.len(), expected.len());
+        for (line, (event, severity, fields)) in log.iter().zip(expected) {
+            let start = format!("event={event} severity={severity} ");
+            assert!(line.starts_with(&start), "{line}");
+            assert!(line.contains(&format!("{fields} correlation=")), "{line}");
+        }
+    }
+
+    /// `STATS RUNTIME` counts them. Operators and edges have connections too.
+    #[test]
+    fn only_a_client_counts_as_one_until_it_leaves() {
+        let (observer, _observed) = observer();
+        let clients = || observer.figures().0[1];
+        let leaves = |purpose| {
+            observer.closed(&ConnectionExit {
+                generation: ConnectionGeneration::new(1),
+                purpose,
+                reason: CloseReason::SessionEnded,
+            });
+        };
+        observer.admitted(&connection(ListenerPurpose::ClientTls));
+        observer.admitted(&connection(ListenerPurpose::Federation));
+        observer.admin_admitted(ListenerPurpose::AdminLocal);
+        assert_eq!(clients(), 1);
+        leaves(ListenerPurpose::Federation);
+        leaves(ListenerPurpose::AdminLocal);
+        assert_eq!(clients(), 1);
+        leaves(ListenerPurpose::ClientTls);
+        assert_eq!(clients(), 0);
     }
 
     #[test]
     fn a_handshake_counts_until_it_has_finished() {
-        let (observer, _writer) = observer();
+        let (observer, _observed) = observer();
         let handshakes = || observer.figures().0[2];
         observer.tls_started();
         observer.tls_started();

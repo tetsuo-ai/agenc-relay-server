@@ -12,8 +12,8 @@ use zeroize::Zeroizing;
 use super::RegistrationRouter;
 use crate::RuntimeError;
 use crate::client_render::{Unanswered, page_frames};
+use crate::connection::ConnectionGeneration;
 use crate::connection::sink::QuerySnapshotPermit;
-use crate::connection::{ClientQueueSnapshot, ConnectionGeneration};
 use crate::federation::edge::Question;
 use crate::state_core::StateCoreContext;
 use crate::state_core::inbox::CloseReason;
@@ -146,7 +146,7 @@ impl RegistrationRouter {
         };
         let now = context.now();
         let answer = self.long_answer_of(generation)?;
-        let has_room = below_half(sink.queue_snapshot());
+        let has_room = sink.is_below_half();
         let is_expired = answer.is_expired(now);
         let Some(request) = answer.request.take_if(|_| has_room || is_expired) else {
             return check_queue_later(context, generation);
@@ -309,11 +309,6 @@ impl RegistrationRouter {
     }
 }
 
-/// Whether a client has read enough of what waits for it to get the next part of an answer.
-pub(crate) fn below_half(queue: ClientQueueSnapshot) -> bool {
-    queue.queued_bytes() < queue.capacity_bytes().div_ceil(2)
-}
-
 /// Looks again a little later whether the client has read enough.
 pub(crate) fn check_queue_later(
     context: &mut StateCoreContext,
@@ -343,16 +338,6 @@ pub(super) fn send_page(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_next_part_waits_until_the_client_has_read_half_of_its_queue() {
-        assert!(below_half(ClientQueueSnapshot::new(499, 1_000)));
-        assert!(!below_half(ClientQueueSnapshot::new(500, 1_000)));
-        assert!(!below_half(ClientQueueSnapshot::new(501, 1_000)));
-        assert!(!below_half(ClientQueueSnapshot::new(0, 0)));
-        assert!(below_half(ClientQueueSnapshot::new(2, 5)));
-        assert!(!below_half(ClientQueueSnapshot::new(3, 5)));
-    }
 
     #[test]
     fn a_long_answer_ends_at_its_idle_or_its_absolute_deadline() {

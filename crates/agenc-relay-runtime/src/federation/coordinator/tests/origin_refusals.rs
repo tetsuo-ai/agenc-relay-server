@@ -1,9 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! An origin reset must name the live incarnation of a peer that is neither fenced nor expired,
-//! and an origin declaration must agree with the record it carries.
+//! An edge resets its origins once over each link and names its own incarnation. A declaration has
+//! to agree with the record that it carries.
 
-use agenc_relay_storage::federation_records::PeerPhase;
 use agenc_relay_types::OriginId;
 
 use super::*;
@@ -42,36 +41,36 @@ fn linked() -> TestResult<(StateCoreFixture, FederationCoordinator, LinkQueue)> 
     Ok((fixture, coordinator, queue))
 }
 
-type PeerEdit = fn(&mut FederationCoordinator) -> TestResult;
-
 #[tokio::test]
-async fn an_origin_reset_needs_the_live_incarnation_of_an_unfenced_unexpired_peer() -> TestResult {
-    let cases: [(ServerIncarnation, PeerEdit); 3] = [
-        (ServerIncarnation::from_bytes([99; 16]), |_| Ok(())),
-        (INCARNATION, |coordinator| {
-            coordinator
-                .peers
-                .get_mut(&PEER)
-                .ok_or("peer")?
-                .fence_pending = true;
-            Ok(())
-        }),
-        (INCARNATION, |coordinator| {
-            coordinator.peers.get_mut(&PEER).ok_or("peer")?.phase = PeerPhase::Expired;
-            Ok(())
-        }),
-    ];
-    for (incarnation, edit) in cases {
+async fn an_origin_reset_names_the_incarnation_of_the_link() -> TestResult {
+    for (incarnation, violations) in [
+        (ServerIncarnation::from_bytes([99; 16]), 1),
+        (INCARNATION, 0),
+    ] {
         let (mut fixture, mut coordinator, _queue) = linked()?;
-        edit(&mut coordinator)?;
-        coordinator.take_in(fixture.context_mut()?, frame(1, reset(incarnation)));
-        assert_eq!(coordinator.counters().violations, 1);
-        assert!(!live(&coordinator)?);
+        coordinator.inbound(fixture.context_mut()?, frame(1, reset(incarnation)));
+        assert_eq!(coordinator.counters().violations, violations);
+        assert_eq!(live(&coordinator)?, violations == 0);
         assert!(!fixture.context_mut()?.is_storing());
     }
-    let (mut fixture, mut coordinator, _queue) = linked()?;
-    coordinator.inbound(fixture.context_mut()?, frame(1, reset(INCARNATION)));
-    assert_eq!(coordinator.counters().violations, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_edge_resets_its_origins_once_over_each_link() -> TestResult {
+    let (mut fixture, mut coordinator, queue) = linked()?;
+    let context = fixture.context_mut()?;
+    coordinator.inbound(context, frame(1, reset(INCARNATION)));
+    assert!(live(&coordinator)?);
+    coordinator.inbound(context, frame(1, reset(INCARNATION)));
+    assert!(!live(&coordinator)?);
+    let out_of_turn = LinkCloseReason::Violation(Violation::Phase);
+    assert_eq!(queue.ended().await, out_of_turn);
+
+    let (handle, _queue) = link_queue(1 << 20);
+    coordinator.inbound(context, established(2, PEER, INCARNATION, handle));
+    coordinator.inbound(context, frame(2, reset(INCARNATION)));
+    assert_eq!(coordinator.counters().violations, 1);
     assert!(live(&coordinator)?);
     Ok(())
 }

@@ -56,6 +56,8 @@ pub(super) struct Desk {
     notices: BTreeMap<UserId, Vec<Notice>>,
     /// Results that the service does not have yet.
     held: Vec<FinishedWork>,
+    /// Storage refuses every batch that changes this conversation.
+    pub(super) stuck: Option<ConversationId>,
     observer: Arc<RuntimeObserver>,
     observed: Observed,
 }
@@ -85,6 +87,7 @@ impl Desk {
             answers: Vec::new(),
             notices: BTreeMap::new(),
             held: Vec::new(),
+            stuck: None,
             observer,
             observed,
         };
@@ -159,7 +162,9 @@ impl Desk {
     pub(super) fn wait(&mut self, seconds: u64) -> TestResult {
         self.second += seconds;
         self.ticks += seconds * 1_000;
-        self.set_clocks()
+        self.set_clocks()?;
+        self.fixture.state_mut()?.step_wake();
+        Ok(())
     }
 
     fn set_clocks(&mut self) -> TestResult {
@@ -176,7 +181,7 @@ impl Desk {
     pub(super) async fn add_person(&mut self, seed: u8) -> TestResult<Person> {
         let person = Person::new(FIXTURE_NETWORK, account_id(seed), seed.into());
         let domain = self.context()?.domain();
-        let (id, first) = (account_id(seed), Generation::new(1)?);
+        let (id, first) = (account_id(seed), Generation::new(1));
         let account = AccountState::with_policies(
             id,
             person.root(),
@@ -276,7 +281,7 @@ impl Desk {
         let context = self.context()?;
         let generation = match account {
             Some((account, _)) => generation(context, account)?,
-            None => Generation::new(0)?,
+            None => Generation::new(0),
         };
         let device = account.and_then(|(_, device)| device);
         let plan = context.domain().plan_session_opened(SessionSeed {
@@ -383,7 +388,11 @@ impl Desk {
     /// Lets the next thing happen, if there is one.
     pub(super) async fn step(&mut self) -> TestResult<bool> {
         if self.is_storing()? {
-            self.commit().await?;
+            if self.is_stuck()? {
+                self.reject(StorageError::DatabaseRejected)?;
+            } else {
+                self.commit().await?;
+            }
         } else if self.has_work()? {
             self.work()?;
         } else if self.is_waiting() {
@@ -392,6 +401,12 @@ impl Desk {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    fn is_stuck(&mut self) -> TestResult<bool> {
+        let update = self.fixture.state_mut()?.fixture_update();
+        let mut changed = update.into_iter().flat_map(Update::conversations);
+        Ok(changed.any(|id| self.stuck == Some(id)))
     }
 
     /// Whether a batch is pending. Then nothing else happens.

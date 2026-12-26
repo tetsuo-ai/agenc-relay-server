@@ -12,7 +12,7 @@ use agenc_relay_federation_wire::{
 };
 use agenc_relay_types::{FederationOpcode, RequestId, SessionId, UserId};
 
-use super::echo::Echo;
+use super::echo::HeldLine;
 use super::indexed::Entry;
 use super::{EdgeFederation, Phase, Violation, outgoing};
 use crate::accounts::Question;
@@ -21,6 +21,7 @@ use crate::client_render::Unanswered;
 use crate::connection::{ClientRequest, ConnectionGeneration, ServiceObject};
 use crate::federation::codec::operations::FederatedOperation;
 use crate::federation::codec::results::{ResultArm, ResultObject};
+use crate::registration::session::NoSession;
 use crate::state_core::StateCoreContext;
 use crate::sync::Arc;
 
@@ -55,21 +56,14 @@ pub enum EdgeCompletion {
         /// The registered nickname.
         nickname: String,
     },
-    /// Registration was refused.
+    /// The client gets no session.
     RegistrationRefused {
         /// The client connection.
         generation: ConnectionGeneration,
         /// The registration event generation the state machine expects.
         event_generation: u64,
-        /// Whether the client may try again with another nickname.
-        nickname_in_use: bool,
-    },
-    /// The link broke while the client waited for its session.
-    RegistrationLost {
-        /// The client connection.
-        generation: ConnectionGeneration,
-        /// The registration event generation the state machine expects.
-        event_generation: u64,
+        /// Why not.
+        why: NoSession,
     },
     /// The answer to a command, or the last part of a longer one.
     Answered(EdgeAnswer),
@@ -160,7 +154,8 @@ pub(super) struct PendingRequest {
     pub(super) header: RequestHeader,
     pub(super) bytes: Vec<u8>,
     pub(super) sent: bool,
-    pub(super) echoes: Vec<Echo>,
+    /// What events have told about it so far.
+    pub(super) held: Vec<HeldLine>,
 }
 
 impl Entry for PendingRequest {
@@ -174,10 +169,10 @@ impl Entry for PendingRequest {
 impl PendingRequest {
     /// The answer to `message` as far as events have it.
     pub(super) fn begin_answer(&mut self, message: Box<ParsedMessage>) -> EdgeAnswer {
-        let echoes = std::mem::take(&mut self.echoes);
-        let (lines, backing) = echoes
+        let held = std::mem::take(&mut self.held);
+        let (lines, backing) = held
             .into_iter()
-            .map(|echo| (echo.line, echo.backing))
+            .map(|held| (held.line, held.backing))
             .unzip();
         EdgeAnswer {
             generation: self.generation,
@@ -271,7 +266,7 @@ pub(super) fn register_request(
         header,
         bytes,
         sent: false,
-        echoes: Vec::new(),
+        held: Vec::new(),
     };
     edge.pending.insert(request_id, request);
     edge.counters.requests_sent = edge.counters.requests_sent.saturating_add(1);
@@ -342,7 +337,7 @@ pub(super) fn abandon(edge: &mut EdgeFederation, generation: ConnectionGeneratio
     for request_id in requests {
         if let Some(pending) = edge.pending.get_mut(&request_id) {
             pending.kind = PendingKind::Unattended;
-            pending.echoes.clear();
+            pending.held.clear();
         }
     }
 }

@@ -2,13 +2,11 @@
 
 use std::fmt;
 
+use crate::render::{BATCH_TAG, LABEL_TAG};
 use crate::{RenderError, WireMessage};
 
 /// Maximum messages in one part of an answer, without the lines of its batch.
 pub const MAX_SEMANTIC_REPLIES: usize = 512;
-
-const LABEL_TAG: &str = "label";
-const BATCH_TAG: &str = "batch";
 
 /// Marks the messages that answer one line of a client.
 ///
@@ -63,6 +61,11 @@ impl Answer {
     #[must_use]
     pub const fn is_labelled(&self) -> bool {
         self.label.is_some()
+    }
+
+    /// The memory that the label takes.
+    pub(crate) fn backing_bytes(&self) -> usize {
+        self.label.as_ref().map_or(0, String::capacity)
     }
 
     /// Marks the rest of the answer: all of it, unless parts went before.
@@ -121,7 +124,7 @@ impl Answer {
             Some(channel) => vec![&name, "chathistory", channel],
             None => vec![name.as_str(), "labeled-response"],
         };
-        let mut message = WireMessage::new_registered(prefix, "BATCH", &middle, None)?;
+        let mut message = WireMessage::with_any_command(prefix, "BATCH", &middle, None)?;
         if let Some(label) = &self.label {
             message.add_correlation_tag(LABEL_TAG, label)?;
         }
@@ -142,12 +145,8 @@ impl Answer {
     ) -> Result<Vec<WireMessage>, RenderError> {
         self.attach(&mut messages)?;
         let name = format!("-{}", self.name());
-        messages.push(WireMessage::new_registered(
-            prefix,
-            "BATCH",
-            &[&name],
-            None,
-        )?);
+        let closing = WireMessage::with_any_command(prefix, "BATCH", &[&name], None)?;
+        messages.push(closing);
         Ok(messages)
     }
 }

@@ -90,10 +90,15 @@ fn with_full_databases(
             for number in 1..=4 {
                 commit(engine, &[Put(ROWS, number, 100)])?;
             }
-            let stored = StoredBytes::of(engine.state_meta.tbs());
+            let stored = engine.state_meta.tbs();
             match limit {
-                Limit::Database => engine.limits.database_max_bytes = stored.database - excess,
-                Limit::Backup => engine.limits.backup_max_bytes = stored.backup - excess,
+                Limit::Database => {
+                    engine.limits.database_max_bytes =
+                        stored.logical_database_bytes + stored.bulk_database_bytes - excess;
+                }
+                Limit::Backup => {
+                    engine.limits.backup_max_bytes = stored.backup_stream_bytes - excess;
+                }
             }
             test(engine).inspect_err(|_| eprintln!("{limit:?}, {excess} bytes too much"))?;
             engine.verify_completely()?;

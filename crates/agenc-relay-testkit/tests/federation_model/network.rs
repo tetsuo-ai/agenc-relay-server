@@ -130,17 +130,17 @@ struct Network {
 }
 
 impl Network {
-    fn new() -> Result<Self, DomainError> {
+    fn new() -> Self {
         let mut replicas = BTreeMap::new();
         for edge in EDGES {
             replicas.insert(edge, EdgeReplica::new(edge));
         }
-        Ok(Self {
-            state: DomainState::new()?,
+        Self {
+            state: DomainState::new(),
             index: CoordinatorProjection::new(COORDINATOR),
             replicas,
             next_id: 100,
-        })
+        }
     }
 
     fn fresh_id(&mut self) -> [u8; 16] {
@@ -171,7 +171,7 @@ impl Network {
             home_server_id: client.home,
             account_id: None,
             device: None,
-            account_session_generation: Generation::new(0)?,
+            account_session_generation: Generation::new(0),
             nickname: NicknameValue::parse(&format!("user{n}"))?,
             display_name: DisplayNameValue::prepare(&format!("User {n}"))?,
             public_cloak: PublicCloak::from_components(user, host)?,
@@ -396,11 +396,7 @@ impl Network {
         let plan = self
             .state
             .plan_session_disconnected(Self::user_of(client))?;
-        let context = MutationContext {
-            reason: Some("closed".to_owned()),
-            ..MutationContext::default()
-        };
-        self.commit(plan, &context, path)?;
+        self.commit(plan, &MutationContext::default(), path)?;
         Ok(true)
     }
 
@@ -538,7 +534,7 @@ pub(crate) fn explore(bounds: ModelBounds) -> Result<ModelReport, ModelError> {
     let actions = alphabet();
     let mut states = StateSet::default();
     let mut report = ModelReport::default();
-    states.insert(Network::new()?.fingerprint());
+    states.insert(Network::new().fingerprint());
     let mut path: Vec<Action> = Vec::new();
     explore_from(&actions, bounds.depth, &mut path, &mut states, &mut report)?;
     report.states = states.len();
@@ -581,7 +577,7 @@ fn explore_from(
 /// was refused (an earlier refusal never reaches here because refused
 /// prefixes are not extended).
 fn replay(path: &[Action]) -> Result<Option<Network>, ModelError> {
-    let mut network = Network::new()?;
+    let mut network = Network::new();
     for (index, action) in path.iter().enumerate() {
         let prefix = path.get(..=index).unwrap_or(path);
         if !network.step(*action, prefix)? {

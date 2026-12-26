@@ -10,12 +10,11 @@ use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agenc_relay_client_wire::{MAX_PHYSICAL_LINE_BYTES, MAX_SEMANTIC_REPLIES, RenderedMessage};
 use agenc_relay_conversations::login::ChannelBinding;
-use tokio::sync::Notify;
 
 use super::objects::ServiceObject;
 use super::queue::{OVERFLOW_CELL_CHARGE, OverflowCell};
@@ -52,18 +51,6 @@ pub const fn frame_storage_charge(frame_count: usize) -> u64 {
     MemoryCharge::allocation_bytes(bytes)
 }
 
-struct FlushState {
-    acknowledged: AtomicBool,
-    notify: Notify,
-}
-
-/// Awaitable acknowledgement that a connection writer attempted its final
-/// transport flush and shutdown.
-#[derive(Clone)]
-pub struct FlushAcknowledgement {
-    state: Arc<FlushState>,
-}
-
 /// One input-free point-in-time view of a client writer queue.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ClientQueueSnapshot {
@@ -72,8 +59,6 @@ pub struct ClientQueueSnapshot {
     query_snapshots: u64,
     query_rows: u64,
     query_bytes: u64,
-    largest_query_rows: u64,
-    max_query_snapshots_per_session: u64,
 }
 
 impl ClientQueueSnapshot {
@@ -86,28 +71,25 @@ impl ClientQueueSnapshot {
             query_snapshots: 0,
             query_rows: 0,
             query_bytes: 0,
-            largest_query_rows: 0,
-            max_query_snapshots_per_session: 0,
         }
     }
 
-    pub(crate) const fn with_query_usage(
-        queued_bytes: u64,
-        capacity_bytes: u64,
-        query_snapshots: u64,
-        query_rows: u64,
-        query_bytes: u64,
-        largest_query_rows: u64,
-        max_query_snapshots_per_session: u64,
-    ) -> Self {
+    /// Adds so many long answers with so many rows and bytes in all.
+    pub(crate) const fn with_queries(self, snapshots: u64, rows: u64, bytes: u64) -> Self {
         Self {
-            queued_bytes,
-            capacity_bytes,
-            query_snapshots,
-            query_rows,
-            query_bytes,
-            largest_query_rows,
-            max_query_snapshots_per_session,
+            query_snapshots: self.query_snapshots.saturating_add(snapshots),
+            query_rows: self.query_rows.saturating_add(rows),
+            query_bytes: self.query_bytes.saturating_add(bytes),
+            ..self
+        }
+    }
+
+    /// Adds what another queue holds.
+    pub(crate) const fn plus(self, other: Self) -> Self {
+        Self {
+            queued_bytes: self.queued_bytes.saturating_add(other.queued_bytes),
+            capacity_bytes: self.capacity_bytes.saturating_add(other.capacity_bytes),
+            ..self.with_queries(other.query_snapshots, other.query_rows, other.query_bytes)
         }
     }
 
@@ -139,18 +121,6 @@ impl ClientQueueSnapshot {
     #[must_use]
     pub const fn query_bytes(self) -> u64 {
         self.query_bytes
-    }
-
-    /// Returns the largest row count of one live query snapshot.
-    #[must_use]
-    pub const fn largest_query_rows(self) -> u64 {
-        self.largest_query_rows
-    }
-
-    /// Returns the largest live snapshot count held by one session.
-    #[must_use]
-    pub const fn max_query_snapshots_per_session(self) -> u64 {
-        self.max_query_snapshots_per_session
     }
 }
 
@@ -205,49 +175,6 @@ impl QuerySnapshotPermit {
 
     pub(crate) const fn bytes(&self) -> u64 {
         self.backing.bytes()
-    }
-}
-
-impl FlushAcknowledgement {
-    pub(crate) fn pending() -> Self {
-        Self {
-            state: Arc::new(FlushState {
-                acknowledged: AtomicBool::new(false),
-                notify: Notify::new(),
-            }),
-        }
-    }
-
-    /// Creates an already-acknowledged value for closed test and embedding sinks.
-    #[must_use]
-    pub fn complete() -> Self {
-        let acknowledgement = Self::pending();
-        acknowledgement.acknowledge();
-        acknowledgement
-    }
-
-    pub(crate) fn acknowledge(&self) {
-        if !self.state.acknowledged.swap(true, Ordering::AcqRel) {
-            self.state.notify.notify_waiters();
-        }
-    }
-
-    /// Returns whether the writer has acknowledged the final flush attempt.
-    #[must_use]
-    pub fn is_acknowledged(&self) -> bool {
-        self.state.acknowledged.load(Ordering::Acquire)
-    }
-
-    /// Waits until the writer acknowledges the final flush attempt.
-    pub async fn wait(&self) {
-        while !self.is_acknowledged() {
-            let notified = self.state.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if !self.is_acknowledged() {
-                notified.await;
-            }
-        }
     }
 }
 
@@ -759,17 +686,17 @@ pub trait ClientSink: Send + Sync {
     /// without a transport ignore it.
     fn arm_slow_consumer_notice(&self, _notice: SharedClientFrame) {}
 
+    /// Whether less than half of the queue is taken, so that the next part of a long answer can
+    /// follow.
+    fn is_below_half(&self) -> bool {
+        true
+    }
+
     /// Destroys the queue and closes the connection.
     fn close_at_once(&self, reason: CloseReason);
 
-    /// Queues an orderly close after all already accepted frames and returns
-    /// an acknowledgement completed by the transport writer.
-    fn close_after_flush(&self, reason: CloseReason) -> FlushAcknowledgement;
-
-    /// Queues an orderly daemon shutdown after all accepted frames.
-    fn shutdown_after_flush(&self) -> FlushAcknowledgement {
-        self.close_after_flush(CloseReason::Shutdown)
-    }
+    /// Closes the connection once all accepted frames are written.
+    fn close_after_flush(&self, reason: CloseReason);
 
     /// Copies input-free writer queue occupancy without exposing queued
     /// frames or connection identity.

@@ -1,314 +1,242 @@
-//! State-independent grammar for commands accepted around registration.
+//! The commands that a client can send, and the form of their parameters.
+//!
+//! Nothing here depends on what the relay knows: whether a channel is there and what the client may
+//! do is seen later.
 
 use std::error::Error;
 use std::fmt;
 use std::ops::RangeInclusive;
 
 use agenc_relay_types::{
-    AccountRandomId, CLIENT_COMMANDS, DisplayName, SERVER_COMMANDS, ServerName, ValidationError,
+    AccountLabel, AccountRandomId, ChannelName, DisplayName, MessageId, Nickname, ServerName,
+    ValidationError,
 };
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use zeroize::Zeroizing;
 
 use crate::{
-    AccessTokenPolicy, MAX_CHANNEL_BYTES, MAX_CHANNEL_KEY_BYTES, MAX_CHANNEL_TARGETS,
-    MAX_COMPATIBILITY_PASS_BYTES, MAX_HISTORY_LIMIT, MAX_ISON_NICKNAMES, MAX_KICK_TARGETS,
-    MAX_MESSAGE_BODY_BYTES, MAX_MESSAGE_TARGETS, MAX_MODE_CHANGES, MAX_MONITOR_NICKNAMES,
-    MAX_NICKNAME_BYTES, MAX_PART_KICK_AWAY_BYTES, MAX_PING_PONG_BYTES, MAX_QUIT_REASON_BYTES,
-    MAX_REALNAME_BYTES, MAX_TOPIC_BYTES, MAX_USERHOST_NICKNAMES, MAX_WHOWAS_COUNT,
-    MIN_CHANNEL_KEY_BYTES, MessageParseError, ParsedMessage, parse_u64_decimal,
+    AccessTokenPolicy, MAX_CHANNEL_KEY_BYTES, MAX_CHANNEL_TARGETS, MAX_COMPATIBILITY_PASS_BYTES,
+    MAX_HISTORY_LIMIT, MAX_ISON_NICKNAMES, MAX_KICK_TARGETS, MAX_MESSAGE_BODY_BYTES,
+    MAX_MESSAGE_TARGETS, MAX_MODE_CHANGES, MAX_MONITOR_NICKNAMES, MAX_PART_KICK_AWAY_BYTES,
+    MAX_PING_PONG_BYTES, MAX_QUIT_REASON_BYTES, MAX_TOPIC_BYTES, MAX_USERHOST_NICKNAMES,
+    MAX_WHOWAS_COUNT, MIN_CHANNEL_KEY_BYTES, MessageParseError, ParsedMessage, parse_time,
 };
 
-/// Commands admitted only after registration-state gating.
-pub const POST_REGISTRATION_COMMANDS: &[&str] = &[
-    "JOIN",
-    "PART",
-    "MODE",
-    "TOPIC",
-    "NAMES",
-    "LIST",
-    "INVITE",
-    "KICK",
-    "PRIVMSG",
-    "NOTICE",
-    "TAGMSG",
-    "MOTD",
-    "LUSERS",
-    "VERSION",
-    "TIME",
-    "ADMIN",
-    "INFO",
-    "LINKS",
-    "WHO",
-    "WHOIS",
-    "WHOWAS",
-    "AWAY",
-    "ISON",
-    "USERHOST",
-    "MONITOR",
-    "SETNAME",
-    "ACCT",
-    "CHANCTL",
-    "CHATHISTORY",
-];
-
-const RESTRICTED_PUBLIC_COMMANDS: &[&str] = &[
+/// Commands with which operators run other servers. Here they use `arcd admin`.
+const OPERATOR_COMMANDS: &[&str] = &[
     "AUDIT", "BACKUP", "CHANNEL", "CONNECT", "DIE", "KILL", "OPER", "PEER", "REHASH", "RESTART",
-    "SQUIT", "STATS",
+    "SQUIT", "STATS", "TRACE",
 ];
 
-const DISABLED_UNKNOWN_COMMANDS: &[&str] = &["SERVLIST", "SQUERY", "SUMMON", "USERS"];
-
-/// One context-independent CAP command production.
+/// What a `CAP` asks for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegistrationCapCommand {
-    /// `CAP LS` or `CAP LS 302`.
+    /// `CAP LS`, with or without a version.
     ListSupported,
     /// `CAP LIST`.
     ListEnabled,
-    /// `CAP REQ :<capability-list>`.
+    /// `CAP REQ`.
     Request,
     /// `CAP END`.
     End,
 }
 
-/// One local-information command with its state-independent shape proved.
+/// A question about the relay itself.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalInformationCommand {
-    /// MOTD for this server.
+    /// The message of the day.
     Motd,
-    /// Local aggregate user counts.
+    /// How many people are there.
     Lusers,
-    /// The local daemon version.
+    /// The version of the program.
     Version,
-    /// The local rounded UTC time.
+    /// What time it is.
     Time,
-    /// Local administrator information.
+    /// Who runs the relay.
     Admin,
-    /// Local privacy-safe implementation information.
+    /// What the program is.
     Info,
-    /// Public server names and availability.
+    /// The relays of the network.
     Links,
 }
 
-/// One exact MONITOR production.
+/// What a `MONITOR` does with the list of the client.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MonitorCommand {
-    /// Add one bounded nickname CSV.
+    /// Puts nicknames on it.
     Add,
-    /// Remove one bounded nickname CSV.
+    /// Takes nicknames off it.
     Remove,
-    /// Clear the complete monitor list.
+    /// Empties it.
     Clear,
-    /// List the monitored nicknames.
+    /// Shows it.
     List,
-    /// Query monitor status.
+    /// Says who of it is there.
     Status,
 }
 
-/// One exact ACCT production.
+/// What an `ACCT` changes or shows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccountControlCommand {
-    /// Set or clear the public account label.
+    /// The public label.
     Label,
-    /// Select public or private presence.
+    /// Who can see that the account is there.
     Presence,
-    /// Select the guest direct-message policy.
+    /// Whether guests can write to it.
     GuestDirectMessages,
-    /// Select the authenticated direct-message policy.
+    /// Which accounts can write to it.
     DirectMessages,
-    /// Add one immutable account contact.
+    /// One contact more.
     ContactAdd,
-    /// Remove one immutable account contact.
+    /// One contact less.
     ContactRemove,
-    /// Reserve one nickname.
+    /// One reserved nickname more.
     NickReserve,
-    /// Release one nickname reservation.
+    /// One reserved nickname less.
     NickRelease,
-    /// Read the settings of the account.
+    /// Shows all settings.
     Settings,
 }
 
-/// One exact CHANCTL production.
+/// What a `CHANCTL` does with a channel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChannelControlCommand {
-    /// Convert one channel to registered state.
+    /// The channel stays when everybody has left.
     Register,
-    /// Convert one channel to ephemeral state.
+    /// The channel ends with its last member.
     Unregister,
-    /// Set the closed plaintext-history retention policy.
+    /// How long the relay keeps its messages.
     History,
 }
 
-/// One CHATHISTORY production.
+/// Which messages of a channel a `CHATHISTORY` asks for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChatHistoryCommand {
-    /// Return the latest messages, optionally after one reference.
+    /// The newest.
     Latest,
-    /// Return messages before one reference.
+    /// Those before a message or time.
     Before,
-    /// Return messages after one reference.
+    /// Those after a message or time.
     After,
-    /// Return messages around one reference.
+    /// Those around a message or time.
     Around,
-    /// Return messages strictly between two references.
+    /// Those between two messages or times.
     Between,
 }
 
-/// The exact post-registration grammar alternative proved for one message.
+/// The commands that need a registration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PostRegistrationCommandKind {
-    /// `JOIN 0`.
+    /// `JOIN 0`, which leaves all channels.
     JoinAll,
-    /// A bounded channel CSV with an optional aligned key CSV.
+    /// `JOIN` with channels, and perhaps keys.
     JoinChannels,
-    /// A bounded PART channel CSV and an optional reason.
+    /// `PART`.
     Part,
-    /// A MODE query containing only a target.
+    /// `MODE` with only a target.
     ModeQuery,
-    /// A bounded MODE vector and zero through six arguments.
+    /// `MODE` with changes.
     ModeChange,
-    /// A TOPIC query.
+    /// `TOPIC` with only a channel.
     TopicQuery,
-    /// A TOPIC set or clear operation.
+    /// `TOPIC` with a text, which can be empty.
     TopicSet,
-    /// NAMES without an explicit channel list.
+    /// `NAMES` alone.
     NamesAll,
-    /// NAMES with one bounded channel CSV.
+    /// `NAMES` with channels.
     NamesChannels,
-    /// LIST without an explicit channel list.
+    /// `LIST` alone.
     ListAll,
-    /// LIST with one bounded channel CSV.
+    /// `LIST` with channels.
     ListChannels,
-    /// One nickname and one channel.
+    /// `INVITE`.
     Invite,
-    /// One channel, one bounded nickname CSV, and an optional reason.
+    /// `KICK`.
     Kick,
-    /// One bounded target CSV and a non-empty body.
+    /// `PRIVMSG`.
     Privmsg,
-    /// One bounded target CSV and a possibly empty body.
+    /// `NOTICE`.
     Notice,
-    /// One target accompanied by at least one client-only tag.
+    /// `TAGMSG`.
     Tagmsg,
-    /// One local-information production.
+    /// `MOTD`, `LUSERS`, `VERSION`, `TIME`, `ADMIN`, `INFO` or `LINKS`.
     LocalInformation(LocalInformationCommand),
-    /// WHO without an explicit target.
+    /// `WHO` alone.
     WhoSelf,
-    /// WHO for one syntactically valid nickname or channel.
+    /// `WHO` with a nickname or a channel.
     WhoTarget,
-    /// WHOIS for one nickname.
+    /// `WHOIS`.
     Whois,
-    /// WHOWAS for one nickname and an optional bounded decimal count.
+    /// `WHOWAS`.
     Whowas,
-    /// AWAY clear or set.
+    /// `AWAY`, with or without a text.
     Away,
-    /// One through fifteen nickname parameters.
+    /// `ISON`.
     Ison,
-    /// One through five nickname parameters.
+    /// `USERHOST`.
     Userhost,
-    /// One exact MONITOR production.
+    /// `MONITOR`.
     Monitor(MonitorCommand),
-    /// One prepared display name.
+    /// `SETNAME`.
     Setname,
-    /// One exact account-control production.
+    /// `ACCT`.
     Account(AccountControlCommand),
-    /// One exact channel-control production.
+    /// `CHANCTL`.
     ChannelControl(ChannelControlCommand),
-    /// One exact enabled history-query production.
+    /// `CHATHISTORY`.
     ChatHistory(ChatHistoryCommand),
 }
 
-/// Borrowed proof that one parsed message satisfies a post-registration row.
-///
-/// The proof owns no peer input and is `Copy`. Its private fields ensure only
-/// [`validate_post_registration_command`] can construct it.
-#[derive(Clone, Copy)]
-pub struct PostRegistrationCommand<'a> {
-    kind: PostRegistrationCommandKind,
-    message: &'a ParsedMessage,
-}
-
-impl<'a> PostRegistrationCommand<'a> {
-    /// Returns the exact validated grammar alternative.
-    #[must_use]
-    pub const fn kind(self) -> PostRegistrationCommandKind {
-        self.kind
-    }
-
-    /// Borrows the same parsed message whose shape was validated.
-    #[must_use]
-    pub const fn message(self) -> &'a ParsedMessage {
-        self.message
-    }
-}
-
-impl fmt::Debug for PostRegistrationCommand<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("PostRegistrationCommand")
-            .field("kind", &self.kind)
-            .field("parameter_count", &self.message.parameters().len())
-            .field("tag_count", &self.message.tags().len())
-            .finish()
-    }
-}
-
-/// Classification of one command after generic IRC syntax parsing.
+/// A command whose parameters have the right form.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegistrationCommand {
-    /// One CAP negotiation production.
+    /// `CAP`.
     Cap(RegistrationCapCommand),
-    /// One AUTHENTICATE parameter.
+    /// `AUTHENTICATE`.
     Authenticate,
-    /// One PASS token under the selected listener policy.
+    /// `PASS`.
     Pass,
-    /// One syntactically valid nickname.
+    /// `NICK`.
     Nick,
-    /// The exact four-parameter USER production.
+    /// `USER`.
     User,
-    /// One bounded PING parameter.
+    /// `PING`.
     Ping,
-    /// One bounded PONG parameter.
+    /// `PONG`.
     Pong,
-    /// An optional bounded QUIT reason.
+    /// `QUIT`.
     Quit,
-    /// A known public command with its state-independent grammar proved.
+    /// A command that needs a registration.
     PostRegistration(PostRegistrationCommandKind),
 }
 
-/// Closed public-wire failures from registration command grammar.
+/// Why the relay does not take a command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RegistrationGrammarError {
     /// The line is no message.
     Unreadable(MessageParseError),
-    /// The command maps to `ERR_UNKNOWNCOMMAND` on a public listener.
+    /// The relay has no such command.
     UnknownCommand,
-    /// The command maps to `ERR_NOPRIVILEGES` on a public listener.
+    /// The command is for operators, who do not use it here.
     NoPrivileges,
     /// The connection did not enable a capability that the command needs.
     MissingCapability,
-    /// A required parameter was absent.
+    /// A parameter is missing.
     NeedMoreParameters,
-    /// A parameter exceeded its explicit byte bound.
+    /// A parameter is too long.
     InputTooLong,
-    /// A token, parameter shape, or exact production was invalid.
+    /// A parameter has a wrong form, or there are too many.
     InvalidArgument,
-    /// A bounded validation allocation failed.
-    AllocationFailed,
 }
 
 impl fmt::Display for RegistrationGrammarError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
             Self::Unreadable(_) => "client line is no message",
-            Self::UnknownCommand => "command is unavailable on the public client listener",
-            Self::NoPrivileges => "command requires the separate administrative listener",
+            Self::UnknownCommand => "command is unknown",
+            Self::NoPrivileges => "command is for operators",
             Self::MissingCapability => "command needs a capability that is not enabled",
-            Self::NeedMoreParameters => "registration command is missing a required parameter",
-            Self::InputTooLong => "registration command parameter exceeds its byte bound",
-            Self::InvalidArgument => "registration command arguments are invalid",
-            Self::AllocationFailed => "registration command validation allocation failed",
+            Self::NeedMoreParameters => "command lacks a parameter",
+            Self::InputTooLong => "command has a parameter that is too long",
+            Self::InvalidArgument => "command has invalid parameters",
         };
         formatter.write_str(message)
     }
@@ -323,16 +251,7 @@ impl Error for RegistrationGrammarError {
     }
 }
 
-/// Classifies and validates the registration-wire command surface.
-///
-/// Known post-registration commands are classified without applying their
-/// semantic grammar. The domain owns construction of `CanonicalCommand`, target
-/// resolution, mode vectors, and all-or-none command validation.
-///
-/// # Errors
-///
-/// Returns a closed public-listener error when the command is unavailable or
-/// its registration shape or byte bound is invalid.
+/// Finds out which command a client has sent, and checks the form of its parameters.
 pub fn parse_registration_command(
     message: &ParsedMessage,
     access_policy: AccessTokenPolicy,
@@ -344,84 +263,58 @@ pub fn parse_registration_command(
         "CAP" => parse_cap(message).map(RegistrationCommand::Cap),
         "AUTHENTICATE" => one_parameter(message).map(|_| RegistrationCommand::Authenticate),
         "PASS" => validate_pass(message, access_policy),
-        "NICK" => validate_nick(message),
-        "USER" => validate_user(message),
+        "NICK" => validate_nickname(one_parameter(message)?).map(|()| RegistrationCommand::Nick),
+        "USER" => real_name(message).map(|_| RegistrationCommand::User),
         "PING" => validate_ping_pong(message).map(|()| RegistrationCommand::Ping),
         "PONG" => validate_ping_pong(message).map(|()| RegistrationCommand::Pong),
         "QUIT" => validate_quit(message),
-        command if CLIENT_COMMANDS.contains(&command) => {
-            validate_post_registration_command(message)
-                .map(|proof| RegistrationCommand::PostRegistration(proof.kind()))
-        }
-        command if SERVER_COMMANDS.contains(&command) => {
-            Err(RegistrationGrammarError::UnknownCommand)
-        }
-        "TRACE" => Err(RegistrationGrammarError::NoPrivileges),
-        command if RESTRICTED_PUBLIC_COMMANDS.contains(&command) => {
+        command if OPERATOR_COMMANDS.contains(&command) => {
             Err(RegistrationGrammarError::NoPrivileges)
         }
-        command if DISABLED_UNKNOWN_COMMANDS.contains(&command) => {
-            Err(RegistrationGrammarError::UnknownCommand)
-        }
-        _ => Err(RegistrationGrammarError::UnknownCommand),
+        _ => validate_post_registration_command(message).map(RegistrationCommand::PostRegistration),
     }
 }
 
-/// Validates every state-independent post-registration production.
-///
-/// The returned proof borrows `message`; validation does not copy command
-/// parameters. Target lookup, capability state, configured-server equality,
-/// mode semantics, authorization, and canonical domain construction belong to
-/// the domain.
-///
-/// # Errors
-///
-/// Returns a closed grammar error for an unknown command, missing or extra
-/// parameter, malformed token, noncanonical decimal, or exceeded bound.
+/// Checks a command that needs a registration.
 pub fn validate_post_registration_command(
     message: &ParsedMessage,
-) -> Result<PostRegistrationCommand<'_>, RegistrationGrammarError> {
-    let kind = match message.command() {
-        "JOIN" => validate_join(message)?,
-        "PART" => validate_part(message)?,
-        "MODE" => validate_mode(message)?,
-        "TOPIC" => validate_topic(message)?,
-        "NAMES" => validate_optional_channel_csv(message, true)?,
-        "LIST" => validate_optional_channel_csv(message, false)?,
-        "INVITE" => validate_invite(message)?,
-        "KICK" => validate_kick(message)?,
-        "PRIVMSG" => validate_message_command(message, true)?,
-        "NOTICE" => validate_message_command(message, false)?,
-        "TAGMSG" => validate_tagmsg(message)?,
-        "MOTD" => validate_local_information(message, LocalInformationCommand::Motd, true)?,
-        "LUSERS" => validate_local_information(message, LocalInformationCommand::Lusers, false)?,
-        "VERSION" => validate_local_information(message, LocalInformationCommand::Version, true)?,
-        "TIME" => validate_local_information(message, LocalInformationCommand::Time, true)?,
-        "ADMIN" => validate_local_information(message, LocalInformationCommand::Admin, true)?,
-        "INFO" => validate_local_information(message, LocalInformationCommand::Info, true)?,
-        "LINKS" => validate_local_information(message, LocalInformationCommand::Links, false)?,
-        "WHO" => validate_who(message)?,
-        "WHOIS" => validate_whois(message)?,
-        "WHOWAS" => validate_whowas(message)?,
-        "AWAY" => validate_away(message)?,
-        "ISON" => {
-            validate_listed_nicknames(message, MAX_ISON_NICKNAMES)?;
-            PostRegistrationCommandKind::Ison
-        }
-        "USERHOST" => {
-            validate_listed_nicknames(message, MAX_USERHOST_NICKNAMES)?;
-            PostRegistrationCommandKind::Userhost
-        }
-        "MONITOR" => validate_monitor(message)?,
-        "SETNAME" => validate_setname(message)?,
-        "ACCT" => validate_account_control(message)?,
-        "CHANCTL" => validate_channel_control(message)?,
-        "CHATHISTORY" => validate_chat_history(message)?,
+) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
+    match message.command() {
+        "JOIN" => validate_join(message),
+        "PART" => validate_part(message),
+        "MODE" => validate_mode(message),
+        "TOPIC" => validate_topic(message),
+        "NAMES" => validate_optional_channel_csv(message, true),
+        "LIST" => validate_optional_channel_csv(message, false),
+        "INVITE" => validate_invite(message),
+        "KICK" => validate_kick(message),
+        "PRIVMSG" => validate_message_command(message, true),
+        "NOTICE" => validate_message_command(message, false),
+        "TAGMSG" => validate_tagmsg(message),
+        "MOTD" => validate_local_information(message, LocalInformationCommand::Motd, true),
+        "LUSERS" => validate_local_information(message, LocalInformationCommand::Lusers, false),
+        "VERSION" => validate_local_information(message, LocalInformationCommand::Version, true),
+        "TIME" => validate_local_information(message, LocalInformationCommand::Time, true),
+        "ADMIN" => validate_local_information(message, LocalInformationCommand::Admin, true),
+        "INFO" => validate_local_information(message, LocalInformationCommand::Info, true),
+        "LINKS" => validate_local_information(message, LocalInformationCommand::Links, false),
+        "WHO" => validate_who(message),
+        "WHOIS" => validate_whois(message),
+        "WHOWAS" => validate_whowas(message),
+        "AWAY" => validate_away(message),
+        "ISON" => validate_listed_nicknames(message, MAX_ISON_NICKNAMES)
+            .map(|()| PostRegistrationCommandKind::Ison),
+        "USERHOST" => validate_listed_nicknames(message, MAX_USERHOST_NICKNAMES)
+            .map(|()| PostRegistrationCommandKind::Userhost),
+        "MONITOR" => validate_monitor(message),
+        "SETNAME" => validate_setname(message),
+        "ACCT" => validate_account_control(message),
+        "CHANCTL" => validate_channel_control(message),
+        "CHATHISTORY" => validate_chat_history(message),
         // The connection takes the lines of a client that has the capability.
-        "CONV" => return Err(RegistrationGrammarError::MissingCapability),
-        _ => return Err(RegistrationGrammarError::UnknownCommand),
-    };
-    Ok(PostRegistrationCommand { kind, message })
+        "CONV" => Err(RegistrationGrammarError::MissingCapability),
+        _ => Err(RegistrationGrammarError::UnknownCommand),
+    }
 }
 
 fn validate_join(
@@ -594,7 +487,7 @@ fn validate_whowas(
     };
     validate_nickname(nickname)?;
     if let Some(count) = count.first() {
-        validate_decimal_range(count, 1, MAX_WHOWAS_COUNT)?;
+        validate_count(count, MAX_WHOWAS_COUNT)?;
     }
     Ok(PostRegistrationCommandKind::Whowas)
 }
@@ -662,7 +555,7 @@ fn validate_monitor(
 fn validate_setname(
     message: &ParsedMessage,
 ) -> Result<PostRegistrationCommandKind, RegistrationGrammarError> {
-    DisplayName::prepare(one_parameter(message)?).map_err(map_prepared_text_error)?;
+    DisplayName::prepare(one_parameter(message)?).map_err(name_error)?;
     Ok(PostRegistrationCommandKind::Setname)
 }
 
@@ -704,7 +597,7 @@ fn validate_account_label_control(
         return Err(RegistrationGrammarError::InvalidArgument);
     };
     if value != "*" {
-        validate_account_label(value)?;
+        AccountLabel::validate(value).map_err(name_error)?;
     }
     Ok(AccountControlCommand::Label)
 }
@@ -808,29 +701,29 @@ fn validate_single_history_reference(
     operation: ChatHistoryCommand,
     permits_wildcard: bool,
 ) -> Result<ChatHistoryCommand, RegistrationGrammarError> {
-    let [_, target, reference, limit] = parameters(message, 4..=4)? else {
+    let [_, channel, reference, limit] = parameters(message, 4..=4)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
-    validate_target(target)?;
+    validate_channel(channel)?;
     if reference != "*" {
         validate_history_reference(reference)?;
     } else if !permits_wildcard {
         return Err(RegistrationGrammarError::InvalidArgument);
     }
-    validate_decimal_range(limit, 1, MAX_HISTORY_LIMIT)?;
+    validate_count(limit, MAX_HISTORY_LIMIT)?;
     Ok(operation)
 }
 
 fn validate_between_history_references(
     message: &ParsedMessage,
 ) -> Result<ChatHistoryCommand, RegistrationGrammarError> {
-    let [_, target, first, second, limit] = parameters(message, 5..=5)? else {
+    let [_, channel, first, second, limit] = parameters(message, 5..=5)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
-    validate_target(target)?;
+    validate_channel(channel)?;
     validate_history_reference(first)?;
     validate_history_reference(second)?;
-    validate_decimal_range(limit, 1, MAX_HISTORY_LIMIT)?;
+    validate_count(limit, MAX_HISTORY_LIMIT)?;
     Ok(ChatHistoryCommand::Between)
 }
 
@@ -864,6 +757,7 @@ fn operation(message: &ParsedMessage) -> Result<&str, RegistrationGrammarError> 
         .ok_or(RegistrationGrammarError::NeedMoreParameters)
 }
 
+/// Checks a list with commas, and returns how many values it has.
 fn validate_csv(
     raw: &str,
     maximum: usize,
@@ -873,64 +767,26 @@ fn validate_csv(
     if raw.is_empty() {
         return Err(RegistrationGrammarError::NeedMoreParameters);
     }
-    let mut count = 0usize;
+    let mut count = 0;
     for value in raw.split(',') {
-        if value.is_empty() {
-            return Err(RegistrationGrammarError::InvalidArgument);
-        }
-        count = count
-            .checked_add(1)
-            .ok_or(RegistrationGrammarError::InvalidArgument)?;
-        if count > maximum {
+        if count == maximum {
             return Err(RegistrationGrammarError::InvalidArgument);
         }
         validate(value)?;
-        if raw
-            .split(',')
-            .take(count.saturating_sub(1))
-            .any(|prior| equal(prior, value))
-        {
+        if raw.split(',').take(count).any(|prior| equal(prior, value)) {
             return Err(RegistrationGrammarError::InvalidArgument);
         }
+        count += 1;
     }
     Ok(count)
 }
 
 fn validate_channel(value: &str) -> Result<(), RegistrationGrammarError> {
-    if value.len() > MAX_CHANNEL_BYTES {
-        return Err(RegistrationGrammarError::InputTooLong);
-    }
-    let Some((&prefix, remaining)) = value.as_bytes().split_first() else {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    };
-    if remaining.is_empty()
-        || prefix != b'#'
-        || !remaining
-            .iter()
-            .copied()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+'))
-    {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
-    Ok(())
+    ChannelName::validate(value).map_err(name_error)
 }
 
 pub(crate) fn validate_nickname(value: &str) -> Result<(), RegistrationGrammarError> {
-    if value.len() > MAX_NICKNAME_BYTES {
-        return Err(RegistrationGrammarError::InputTooLong);
-    }
-    let Some((&first, remaining)) = value.as_bytes().split_first() else {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    };
-    if !(first.is_ascii_alphabetic() || first == b'_')
-        || !remaining
-            .iter()
-            .copied()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
-    Ok(())
+    Nickname::validate(value).map_err(name_error)
 }
 
 fn validate_target(value: &str) -> Result<(), RegistrationGrammarError> {
@@ -952,184 +808,47 @@ fn validate_channel_key(value: &str) -> Result<(), RegistrationGrammarError> {
 }
 
 fn validate_mode_string(value: &str) -> Result<(), RegistrationGrammarError> {
-    let mut changes = 0usize;
+    let mut changes = 0;
     let mut previous_was_sign = false;
     for byte in value.bytes() {
-        if matches!(byte, b'+' | b'-') {
-            if previous_was_sign {
-                return Err(RegistrationGrammarError::InvalidArgument);
-            }
-            previous_was_sign = true;
-            continue;
-        }
-        if !byte.is_ascii_alphabetic() {
+        let is_sign = matches!(byte, b'+' | b'-');
+        if (is_sign && previous_was_sign) || !(is_sign || byte.is_ascii_alphabetic()) {
             return Err(RegistrationGrammarError::InvalidArgument);
         }
-        changes = changes
-            .checked_add(1)
-            .ok_or(RegistrationGrammarError::InvalidArgument)?;
-        if changes > MAX_MODE_CHANGES {
-            return Err(RegistrationGrammarError::InvalidArgument);
-        }
-        previous_was_sign = false;
+        changes += usize::from(!is_sign);
+        previous_was_sign = is_sign;
     }
-    if changes == 0 || previous_was_sign {
+    if previous_was_sign || !(1..=MAX_MODE_CHANGES).contains(&changes) {
         return Err(RegistrationGrammarError::InvalidArgument);
     }
     Ok(())
 }
 
 pub(crate) fn validate_server_name(value: &str) -> Result<(), RegistrationGrammarError> {
-    ServerName::validate(value).map_err(|error| match error {
-        ValidationError::TooLong => RegistrationGrammarError::InputTooLong,
-        _ => RegistrationGrammarError::InvalidArgument,
-    })
+    ServerName::validate(value).map_err(name_error)
 }
 
-fn validate_account_label(value: &str) -> Result<(), RegistrationGrammarError> {
-    if value.len() > MAX_NICKNAME_BYTES {
-        return Err(RegistrationGrammarError::InputTooLong);
-    }
-    let Some((&first, remaining)) = value.as_bytes().split_first() else {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    };
-    if !first.is_ascii_alphanumeric()
-        || !remaining
-            .iter()
-            .copied()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-    {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
-    Ok(())
-}
-
+/// Checks a `msgid=` or a `timestamp=`.
 fn validate_history_reference(value: &str) -> Result<(), RegistrationGrammarError> {
-    if let Some(timestamp) = value.strip_prefix("timestamp=") {
-        return validate_millisecond_timestamp(timestamp);
-    }
-    if let Some(message_id) = value.strip_prefix("msgid=") {
-        return validate_fixed_base64url_16(message_id);
-    }
-    Err(RegistrationGrammarError::InvalidArgument)
-}
-
-fn validate_millisecond_timestamp(value: &str) -> Result<(), RegistrationGrammarError> {
-    let bytes = value.as_bytes();
-    validate_timestamp_layout(bytes)?;
-    let year = decimal_digits(bytes.get(0..4))?;
-    let month = decimal_digits(bytes.get(5..7))?;
-    let day = decimal_digits(bytes.get(8..10))?;
-    let hour = decimal_digits(bytes.get(11..13))?;
-    let minute = decimal_digits(bytes.get(14..16))?;
-    let second = decimal_digits(bytes.get(17..19))?;
-    validate_calendar_date(year, month, day)?;
-    let month_end = days_in_month(year, month).is_some_and(|maximum_day| day == maximum_day);
-    validate_clock_time(hour, minute, second, month_end)
-}
-
-fn validate_timestamp_layout(bytes: &[u8]) -> Result<(), RegistrationGrammarError> {
-    const PUNCTUATION: &[(usize, u8)] = &[
-        (4, b'-'),
-        (7, b'-'),
-        (10, b'T'),
-        (13, b':'),
-        (16, b':'),
-        (19, b'.'),
-        (23, b'Z'),
-    ];
-    if bytes.len() != 24 {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
-    for (index, byte) in bytes.iter().copied().enumerate() {
-        if let Some((_, expected)) = PUNCTUATION.iter().find(|(position, _)| *position == index) {
-            if byte != *expected {
-                return Err(RegistrationGrammarError::InvalidArgument);
-            }
-        } else if !byte.is_ascii_digit() {
-            return Err(RegistrationGrammarError::InvalidArgument);
-        }
-    }
-    Ok(())
-}
-
-fn validate_calendar_date(year: u32, month: u32, day: u32) -> Result<(), RegistrationGrammarError> {
-    let maximum_day =
-        days_in_month(year, month).ok_or(RegistrationGrammarError::InvalidArgument)?;
-    if !(1..=maximum_day).contains(&day) {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
-    Ok(())
-}
-
-fn validate_clock_time(
-    hour: u32,
-    minute: u32,
-    second: u32,
-    month_end: bool,
-) -> Result<(), RegistrationGrammarError> {
-    if hour > 23 || minute > 59 || second > 60 {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
-    if second == 60 && (hour != 23 || minute != 59 || !month_end) {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
-    Ok(())
-}
-
-fn decimal_digits(bytes: Option<&[u8]>) -> Result<u32, RegistrationGrammarError> {
-    let Some(bytes) = bytes else {
-        return Err(RegistrationGrammarError::InvalidArgument);
+    let is_valid = match value.split_once('=') {
+        Some(("msgid", id)) => MessageId::parse(id).is_ok(),
+        Some(("timestamp", time)) => parse_time(time).is_some(),
+        _ => false,
     };
-    bytes.iter().try_fold(0u32, |value, byte| {
-        value
-            .checked_mul(10)
-            .and_then(|value| value.checked_add(u32::from(byte.saturating_sub(b'0'))))
-            .ok_or(RegistrationGrammarError::InvalidArgument)
-    })
-}
-
-fn days_in_month(year: u32, month: u32) -> Option<u32> {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
-        4 | 6 | 9 | 11 => Some(30),
-        2 if year.is_multiple_of(400) || (year.is_multiple_of(4) && !year.is_multiple_of(100)) => {
-            Some(29)
-        }
-        2 => Some(28),
-        _ => None,
+    if is_valid {
+        Ok(())
+    } else {
+        Err(RegistrationGrammarError::InvalidArgument)
     }
 }
 
-fn validate_fixed_base64url_16(value: &str) -> Result<(), RegistrationGrammarError> {
-    const ENCODED_BYTES: usize = 22;
-    let mut decoded = Zeroizing::new([0_u8; 16]);
-    let decoded_length = URL_SAFE_NO_PAD
-        .decode_slice(value.as_bytes(), decoded.as_mut_slice())
-        .map_err(|_| RegistrationGrammarError::InvalidArgument)?;
-    if decoded_length != decoded.len() {
-        return Err(RegistrationGrammarError::InvalidArgument);
+/// Checks a number from 1 to this maximum, without a sign and without zeros before it.
+fn validate_count(value: &str, maximum: u64) -> Result<(), RegistrationGrammarError> {
+    let starts_well = value.starts_with(|first| matches!(first, '1'..='9'));
+    match value.parse::<u64>() {
+        Ok(count) if starts_well && count <= maximum => Ok(()),
+        _ => Err(RegistrationGrammarError::InvalidArgument),
     }
-    let mut canonical = Zeroizing::new([0_u8; ENCODED_BYTES]);
-    let canonical_length = URL_SAFE_NO_PAD
-        .encode_slice(decoded.as_slice(), canonical.as_mut_slice())
-        .map_err(|_| RegistrationGrammarError::InvalidArgument)?;
-    if canonical_length != value.len() || canonical.as_slice() != value.as_bytes() {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
-    Ok(())
-}
-
-fn validate_decimal_range(
-    value: &str,
-    minimum: u64,
-    maximum: u64,
-) -> Result<(), RegistrationGrammarError> {
-    let parsed = parse_u64_decimal(value).map_err(|_| RegistrationGrammarError::InvalidArgument)?;
-    if !(minimum..=maximum).contains(&parsed) {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
-    Ok(())
 }
 
 fn validate_bound(value: &str, maximum: usize) -> Result<(), RegistrationGrammarError> {
@@ -1145,10 +864,9 @@ fn validate_optional_text(rest: &[String], maximum: usize) -> Result<(), Registr
         .try_for_each(|text| validate_bound(text, maximum))
 }
 
-fn map_prepared_text_error(error: ValidationError) -> RegistrationGrammarError {
+fn name_error(error: ValidationError) -> RegistrationGrammarError {
     match error {
         ValidationError::TooLong => RegistrationGrammarError::InputTooLong,
-        ValidationError::AllocationFailed => RegistrationGrammarError::AllocationFailed,
         _ => RegistrationGrammarError::InvalidArgument,
     }
 }
@@ -1217,50 +935,17 @@ fn validate_pass(
     Ok(RegistrationCommand::Pass)
 }
 
-fn validate_nick(message: &ParsedMessage) -> Result<RegistrationCommand, RegistrationGrammarError> {
-    let nickname = one_parameter(message)?;
-    if nickname.len() > 32 {
-        return Err(RegistrationGrammarError::InputTooLong);
-    }
-    let Some((&first, remaining)) = nickname.as_bytes().split_first() else {
+/// The real name in a `USER` line, without control characters.
+pub(crate) fn real_name(message: &ParsedMessage) -> Result<String, RegistrationGrammarError> {
+    let [_, _, _, real_name] = parameters(message, 4..=4)? else {
         return Err(RegistrationGrammarError::InvalidArgument);
     };
-    if !(first.is_ascii_alphabetic() || first == b'_')
-        || !remaining
-            .iter()
-            .copied()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
-    {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
-    Ok(RegistrationCommand::Nick)
-}
-
-fn validate_user(message: &ParsedMessage) -> Result<RegistrationCommand, RegistrationGrammarError> {
-    let [user, _, _, realname] = parameters(message, 4..=4)? else {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    };
-    if !is_valid_user_field(user) {
-        return Err(RegistrationGrammarError::InvalidArgument);
-    }
-    let prepared_length = realname
+    let real_name = real_name
         .chars()
-        .filter(|character| !character.is_control())
-        .try_fold(0usize, |used, character| {
-            used.checked_add(character.len_utf8())
-        })
-        .ok_or(RegistrationGrammarError::InputTooLong)?;
-    if prepared_length > MAX_REALNAME_BYTES {
-        return Err(RegistrationGrammarError::InputTooLong);
-    }
-    Ok(RegistrationCommand::User)
-}
-
-fn is_valid_user_field(user: &str) -> bool {
-    !user.is_empty()
-        && user.chars().all(|character| {
-            character != '@' && !character.is_whitespace() && !character.is_control()
-        })
+        .filter(|character| !character.is_control());
+    let real_name: String = real_name.collect();
+    DisplayName::prepare(&real_name).map_err(name_error)?;
+    Ok(real_name)
 }
 
 fn validate_ping_pong(message: &ParsedMessage) -> Result<(), RegistrationGrammarError> {
@@ -1271,381 +956,3 @@ fn validate_quit(message: &ParsedMessage) -> Result<RegistrationCommand, Registr
     validate_optional_text(parameters(message, 0..=1)?, MAX_QUIT_REASON_BYTES)?;
     Ok(RegistrationCommand::Quit)
 }
-
-#[cfg(test)]
-mod tests {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-
-    use agenc_relay_types::ValidationError;
-
-    use super::{
-        MAX_CHANNEL_KEY_BYTES, MAX_MESSAGE_BODY_BYTES, MAX_PART_KICK_AWAY_BYTES, MAX_TOPIC_BYTES,
-        RegistrationCommand, RegistrationGrammarError, days_in_month, decimal_digits,
-        is_valid_user_field, map_prepared_text_error, parse_registration_command, validate_bound,
-        validate_calendar_date, validate_capability_list, validate_channel, validate_channel_key,
-        validate_clock_time, validate_decimal_range, validate_fixed_base64url_16,
-        validate_history_reference, validate_millisecond_timestamp, validate_mode_string,
-        validate_nickname, validate_post_registration_command, validate_server_name,
-        validate_target,
-    };
-    use crate::{AccessTokenPolicy, FramedLine, ParsedMessage, parse_message};
-
-    #[test]
-    fn semantic_text_ceilings_accept_exact_and_reject_maximum_plus_one() {
-        for maximum in [
-            MAX_PART_KICK_AWAY_BYTES,
-            MAX_MESSAGE_BODY_BYTES,
-            MAX_TOPIC_BYTES,
-        ] {
-            let exact = "x".repeat(maximum);
-            let over = "x".repeat(maximum + 1);
-            assert_eq!(validate_bound(&exact, maximum), Ok(()));
-            assert_eq!(
-                validate_bound(&over, maximum),
-                Err(RegistrationGrammarError::InputTooLong)
-            );
-        }
-    }
-
-    #[test]
-    fn millisecond_timestamp_checks_layout_calendar_and_leap_seconds() {
-        for timestamp in [
-            "0000-01-01T00:00:00.000Z",
-            "2016-12-31T23:59:60.999Z",
-            "2100-02-28T23:59:59.999Z",
-        ] {
-            assert_eq!(validate_millisecond_timestamp(timestamp), Ok(()));
-        }
-        for timestamp in [
-            "2024-01-01t00:00:00.000Z",
-            "2024-01-01T00:00:00.000+00:00",
-            "2023-02-29T00:00:00.000Z",
-            "2024-04-31T00:00:00.000Z",
-            "2024-01-01T24:00:00.000Z",
-            "2024-01-01T00:60:00.000Z",
-            "2024-01-01T00:00:61.000Z",
-            "2024-01-01T00:00:60.000Z",
-            "2024-01-01T23:59:60.000Z",
-            "2024-06-30T22:59:60.000Z",
-        ] {
-            assert_eq!(
-                validate_millisecond_timestamp(timestamp),
-                Err(RegistrationGrammarError::InvalidArgument),
-                "{timestamp}"
-            );
-        }
-    }
-
-    #[test]
-    fn primitive_validators_cover_each_short_circuit_boundary() {
-        for (value, expected) in [
-            ("#a", Ok(())),
-            ("#a-b_1.+", Ok(())),
-            ("&a", Err(RegistrationGrammarError::InvalidArgument)),
-            ("#", Err(RegistrationGrammarError::InvalidArgument)),
-            ("nickname", Err(RegistrationGrammarError::InvalidArgument)),
-            ("#bad!", Err(RegistrationGrammarError::InvalidArgument)),
-        ] {
-            assert_eq!(validate_channel(value), expected, "{value:?}");
-        }
-        for (value, expected) in [
-            ("Nick", Ok(())),
-            ("_nick-1", Ok(())),
-            ("", Err(RegistrationGrammarError::InvalidArgument)),
-            ("9nick", Err(RegistrationGrammarError::InvalidArgument)),
-            ("bad.nick", Err(RegistrationGrammarError::InvalidArgument)),
-        ] {
-            assert_eq!(validate_nickname(value), expected, "{value:?}");
-        }
-        for (value, expected) in [
-            ("#room", Ok(())),
-            ("Nick", Ok(())),
-            ("@#room", Err(RegistrationGrammarError::InvalidArgument)),
-            ("+#room", Err(RegistrationGrammarError::InvalidArgument)),
-        ] {
-            assert_eq!(validate_target(value), expected, "{value:?}");
-        }
-
-        assert_eq!(validate_channel_key("12345678"), Ok(()));
-        assert_eq!(
-            validate_channel_key("short"),
-            Err(RegistrationGrammarError::InvalidArgument)
-        );
-        assert_eq!(
-            validate_channel_key("abcd\0efg"),
-            Err(RegistrationGrammarError::InvalidArgument)
-        );
-        assert_eq!(
-            validate_channel_key(&"k".repeat(MAX_CHANNEL_KEY_BYTES + 1)),
-            Err(RegistrationGrammarError::InputTooLong)
-        );
-
-        for (value, expected) in [
-            ("i", Ok(())),
-            ("+i-o", Ok(())),
-            ("", Err(RegistrationGrammarError::InvalidArgument)),
-            ("+", Err(RegistrationGrammarError::InvalidArgument)),
-            ("++i", Err(RegistrationGrammarError::InvalidArgument)),
-            ("+1", Err(RegistrationGrammarError::InvalidArgument)),
-            ("+abcdefg", Err(RegistrationGrammarError::InvalidArgument)),
-        ] {
-            assert_eq!(validate_mode_string(value), expected, "{value:?}");
-        }
-    }
-
-    #[test]
-    fn server_account_and_history_tokens_reject_every_malformed_component() {
-        for (value, expected) in [
-            ("irc.example", Ok(())),
-            ("irc-1.example", Ok(())),
-            ("", Err(RegistrationGrammarError::InvalidArgument)),
-            ("localhost", Err(RegistrationGrammarError::InvalidArgument)),
-            (".example", Err(RegistrationGrammarError::InvalidArgument)),
-            (
-                "-irc.example",
-                Err(RegistrationGrammarError::InvalidArgument),
-            ),
-            (
-                "irc-.example",
-                Err(RegistrationGrammarError::InvalidArgument),
-            ),
-            (
-                "IRC.example",
-                Err(RegistrationGrammarError::InvalidArgument),
-            ),
-        ] {
-            assert_eq!(validate_server_name(value), expected, "{value:?}");
-        }
-        assert_eq!(
-            validate_server_name(&format!("{}.example", "a".repeat(120))),
-            Err(RegistrationGrammarError::InputTooLong)
-        );
-
-        for reference in [
-            "reference=unknown",
-            "msgid=short",
-            "timestamp=2024-13-01T00:00:00.000Z",
-            "timestamp=2024-01-00T00:00:00.000Z",
-            "timestamp=2024-01-01T00:00:00.00AZ",
-        ] {
-            assert_eq!(
-                validate_history_reference(reference),
-                Err(RegistrationGrammarError::InvalidArgument),
-                "{reference}"
-            );
-        }
-        let message_id = URL_SAFE_NO_PAD.encode([7_u8; 16]);
-        assert_eq!(
-            validate_history_reference(&format!("msgid={message_id}")),
-            Ok(())
-        );
-        assert_eq!(
-            validate_fixed_base64url_16(&"A".repeat(20)),
-            Err(RegistrationGrammarError::InvalidArgument)
-        );
-
-        assert_eq!(validate_calendar_date(2000, 2, 29), Ok(()));
-        assert_eq!(
-            validate_calendar_date(1900, 2, 29),
-            Err(RegistrationGrammarError::InvalidArgument)
-        );
-        assert_eq!(days_in_month(2024, 4), Some(30));
-        assert_eq!(days_in_month(2024, 13), None);
-        assert_eq!(validate_clock_time(23, 59, 60, true), Ok(()));
-        assert_eq!(
-            validate_clock_time(23, 59, 60, false),
-            Err(RegistrationGrammarError::InvalidArgument)
-        );
-        assert_eq!(
-            decimal_digits(None),
-            Err(RegistrationGrammarError::InvalidArgument)
-        );
-        assert_eq!(
-            decimal_digits(Some(b"99999999999999999999")),
-            Err(RegistrationGrammarError::InvalidArgument)
-        );
-        assert_eq!(validate_decimal_range("1", 1, 10), Ok(()));
-        assert_eq!(
-            validate_decimal_range("11", 1, 10),
-            Err(RegistrationGrammarError::InvalidArgument)
-        );
-    }
-
-    #[test]
-    fn registration_tokens_cover_canonical_and_invalid_encodings() {
-        for request in ["batch", "-batch", "batch sasl"] {
-            assert_eq!(validate_capability_list(request), Ok(()), "{request:?}");
-        }
-        for request in ["", "-", "name=value", "batch  sasl", "bad\u{7f}"] {
-            assert!(validate_capability_list(request).is_err(), "{request:?}");
-        }
-
-        assert!(is_valid_user_field("user:name"));
-        for user in ["", "bad@user", "bad user", "bad\u{7}user"] {
-            assert!(!is_valid_user_field(user), "{user:?}");
-        }
-
-        assert_eq!(
-            map_prepared_text_error(ValidationError::TooLong),
-            RegistrationGrammarError::InputTooLong
-        );
-        assert_eq!(
-            map_prepared_text_error(ValidationError::AllocationFailed),
-            RegistrationGrammarError::AllocationFailed
-        );
-        assert_eq!(
-            map_prepared_text_error(ValidationError::InvalidCharacter),
-            RegistrationGrammarError::InvalidArgument
-        );
-    }
-
-    #[test]
-    fn command_dispatch_and_post_registration_guards_are_closed()
-    -> Result<(), RegistrationGrammarError> {
-        for line in [
-            "CAP LS",
-            "AUTHENTICATE +",
-            "PASS token",
-            "NICK Nick",
-            "USER user 0 * :Real Name",
-            "PING token",
-            "PONG :token",
-            "QUIT :done",
-            "JOIN 0",
-        ] {
-            assert!(classify(line).is_ok(), "{line}");
-        }
-        for (line, error) in [
-            ("ACCOUNT", RegistrationGrammarError::UnknownCommand),
-            ("TRACE", RegistrationGrammarError::NoPrivileges),
-            ("OPER", RegistrationGrammarError::NoPrivileges),
-            ("SERVLIST", RegistrationGrammarError::UnknownCommand),
-            ("WHATEVER", RegistrationGrammarError::UnknownCommand),
-        ] {
-            assert_eq!(classify(line).err(), Some(error), "{line}");
-        }
-
-        for line in [
-            "JOIN #room",
-            "PART #room :reason",
-            "PART #room reason",
-            "MODE :#room",
-            "MODE #room +i",
-            "TOPIC #room :topic",
-            "NAMES",
-            "NAMES #room",
-            "LIST",
-            "LIST #room",
-            "INVITE Nick #room",
-            "KICK #room Nick :reason",
-            "PRIVMSG #room,Nick :body",
-            "PRIVMSG #room body",
-            "NOTICE #room :",
-            "@+draft/test TAGMSG #room",
-            "MOTD irc.example",
-            "WHO Nick",
-            "WHOWAS Nick 10",
-            "AWAY :gone",
-            "AWAY gone",
-            "ISON :Nick",
-            "ISON :Nick Other",
-            "ISON Nick :Other  Third ",
-            "USERHOST Nick",
-            "USERHOST a :b c d e",
-            "MONITOR + Nick",
-            "MONITOR - Nick",
-            "MONITOR C",
-            "SETNAME :",
-            "SETNAME :   ",
-            "SETNAME :Display Name",
-            "SETNAME display",
-            "ACCT LABEL *",
-            "CHANCTL HISTORY #room 24H",
-            "CHATHISTORY LATEST #room * 1",
-        ] {
-            assert!(validate(line).is_ok(), "{line}");
-        }
-        for line in [
-            "JOIN",
-            "PART",
-            "PART #room a reason",
-            "MODE",
-            "MODE #room :missing-mode",
-            "MODE #room +oooooo a b c d e f g",
-            "TOPIC",
-            "INVITE Nick",
-            "INVITE Nick #room extra",
-            "KICK #room",
-            "PRIVMSG",
-            "PRIVMSG #room two words",
-            "PRIVMSG #room :",
-            "TAGMSG #room",
-            "LUSERS irc.example",
-            "WHOWAS",
-            "ISON",
-            "ISON :",
-            "ISON : ",
-            "ISON :Nick,Other",
-            "ISON Nick :a b c d e f g h i j k l m n o",
-            "USERHOST a b c d e f",
-            "USERHOST a :b c d e f",
-            "MONITOR",
-            "MONITOR +",
-            "SETNAME",
-            "SETNAME display name",
-            "ACCT",
-            "ACCT :LABEL",
-            "ACCT UNKNOWN value",
-            "CHANCTL UNKNOWN #room",
-            "CHATHISTORY UNKNOWN #room * 1",
-        ] {
-            assert!(validate(line).is_err(), "{line}");
-        }
-        Ok(())
-    }
-
-    fn parsed(line: &str) -> Result<ParsedMessage, RegistrationGrammarError> {
-        let framed =
-            FramedLine::new(line).map_err(|_| RegistrationGrammarError::InvalidArgument)?;
-        parse_message(framed)
-            .map_err(|_| RegistrationGrammarError::InvalidArgument)?
-            .ok_or(RegistrationGrammarError::InvalidArgument)
-    }
-
-    fn classify(line: &str) -> Result<RegistrationCommand, RegistrationGrammarError> {
-        parse_registration_command(&parsed(line)?, AccessTokenPolicy::IgnoreCompatibilityPass)
-    }
-
-    fn validate(line: &str) -> Result<(), RegistrationGrammarError> {
-        validate_post_registration_command(&parsed(line)?).map(|_| ())
-    }
-}
-
-#[cfg(test)]
-mod display_tests {
-    use super::RegistrationGrammarError;
-
-    #[test]
-    fn every_discriminant_renders_a_distinct_message() {
-        let variants = [
-            RegistrationGrammarError::UnknownCommand,
-            RegistrationGrammarError::NoPrivileges,
-            RegistrationGrammarError::MissingCapability,
-            RegistrationGrammarError::NeedMoreParameters,
-            RegistrationGrammarError::InputTooLong,
-            RegistrationGrammarError::InvalidArgument,
-            RegistrationGrammarError::AllocationFailed,
-        ];
-        let rendered: Vec<String> = variants.iter().map(ToString::to_string).collect();
-        assert!(rendered.iter().all(|text| !text.is_empty()));
-        let mut unique = rendered.clone();
-        unique.sort();
-        unique.dedup();
-        assert_eq!(unique.len(), rendered.len(), "{rendered:?}");
-    }
-}
-
-#[cfg(test)]
-#[path = "tests/registration_command_reach.rs"]
-mod reach;

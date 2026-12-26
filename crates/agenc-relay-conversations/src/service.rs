@@ -424,7 +424,7 @@ pub struct ConversationState {
     /// none. It is 0 for a device that is not in the group, and if a frozen conversation has no
     /// entries left.
     pub first: u64,
-    /// Whether the conversation has to be replaced.
+    /// Whether the conversation is frozen: it was replaced or has to be.
     #[tls_codec(with = "flag")]
     pub frozen: bool,
     /// Whether a Welcome waits for the device.
@@ -764,7 +764,7 @@ pub enum Failure {
     /// A size or count limit is reached.
     #[tls_codec(discriminant = 7)]
     Limit,
-    /// The conversation has to be replaced.
+    /// The conversation is frozen: it was replaced or has to be.
     #[tls_codec(discriminant = 8)]
     Frozen,
     /// The requested entries no longer exist, or the device may not read them.
@@ -773,8 +773,8 @@ pub enum Failure {
         /// The oldest entry that the device can read.
         first: u64,
     },
-    /// The relay cannot do this now, for example because the coordinator cannot be reached. The
-    /// outcome is unknown, and the client repeats the request later.
+    /// The relay cannot do this now: the coordinator cannot be reached, or the relay stops or does
+    /// not know the time. The outcome is unknown, and the client repeats the request later.
     #[tls_codec(discriminant = 10)]
     Unavailable,
 }
@@ -816,11 +816,11 @@ impl fmt::Display for Failure {
             Self::NotFound => "not found",
             Self::Stale { .. } => "the conversation has changed",
             Self::Conflict => "taken, or another roster is installed",
-            Self::Busy { .. } => "too many requests",
+            Self::Busy { .. } => "a budget is used up, or the relay has no room for this now",
             Self::Limit => "a size or count limit is reached",
-            Self::Frozen => "the conversation has to be replaced",
-            Self::Trimmed { .. } => "the entries no longer exist",
-            Self::Unavailable => "the coordinator cannot be reached",
+            Self::Frozen => "the conversation was replaced or has to be",
+            Self::Trimmed { .. } => "the entries no longer exist, or the device may not read them",
+            Self::Unavailable => "the relay cannot do this now",
         })
     }
 }

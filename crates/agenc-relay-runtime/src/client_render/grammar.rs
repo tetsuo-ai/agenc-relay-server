@@ -56,7 +56,6 @@ pub(crate) fn grammar_failure(
         RegistrationGrammarError::MissingCapability => {
             refused.numeric(421, &[command], MISSING_CAPABILITY)
         }
-        RegistrationGrammarError::AllocationFailed => refused.later(),
     }
 }
 
@@ -88,9 +87,6 @@ impl RefusedLine<'_> {
                 | TagError::ClientOnlyTotalTooLong
                 | TagError::TooManyClientOnlyTags,
             ) => self.invalid("The message tags are too long"),
-            MessageParseError::Tags(TagError::AllocationFailed | TagError::Overflow)
-            | MessageParseError::AllocationFailed
-            | MessageParseError::Overflow => self.later(),
             MessageParseError::Tags(_) | MessageParseError::UnterminatedTags => {
                 self.invalid("Invalid message tags")
             }
@@ -112,15 +108,6 @@ impl RefusedLine<'_> {
 
     fn too_long(&self) -> Result<WireMessage, RuntimeError> {
         self.numeric(417, &[], "Input line was too long")
-    }
-
-    /// The same line may be accepted later.
-    fn later(&self) -> Result<WireMessage, RuntimeError> {
-        if self.capabilities.enabled() {
-            return self.standard(PublicErrorCode::SERVERBUSY, "Server is busy");
-        }
-        let text = "Please wait a while and try again.";
-        self.numeric(263, &[self.command], text)
     }
 
     fn standard(
@@ -168,8 +155,8 @@ mod tests {
     #[test]
     fn a_command_outside_the_grammar_is_refused_with_its_reason() -> Result<(), Box<dyn Error>> {
         use RegistrationGrammarError::{
-            AllocationFailed, InputTooLong, InvalidArgument, MissingCapability, NeedMoreParameters,
-            NoPrivileges, UnknownCommand,
+            InputTooLong, InvalidArgument, MissingCapability, NeedMoreParameters, NoPrivileges,
+            UnknownCommand,
         };
         for (command, error, line) in [
             (
@@ -191,11 +178,6 @@ mod tests {
                 MissingCapability,
                 "421 sam ACCT :A capability that this command needs is not enabled",
             ),
-            (
-                "KICK",
-                AllocationFailed,
-                "263 sam KICK :Please wait a while and try again.",
-            ),
         ] {
             assert_eq!(refusal("", command, error)?, line);
         }
@@ -203,18 +185,13 @@ mod tests {
             refusal("standard-replies", "KICK", InvalidArgument)?,
             "FAIL KICK INVALID_ARGUMENT :Invalid command arguments"
         );
-        assert_eq!(
-            refusal("standard-replies", "KICK", AllocationFailed)?,
-            "FAIL KICK SERVER_BUSY :Server is busy"
-        );
         Ok(())
     }
 
     #[test]
     fn a_line_that_is_no_message_is_refused_with_its_fault() -> Result<(), Box<dyn Error>> {
         use MessageParseError::{
-            ClientPrefix, Framing, InvalidCommand, Overflow, Tags, TooManyParameters,
-            UnterminatedTags,
+            ClientPrefix, Framing, InvalidCommand, Tags, TooManyParameters, UnterminatedTags,
         };
         for (fault, line) in [
             (
@@ -243,7 +220,6 @@ mod tests {
                 Framing(FramingError::InvalidUtf8),
                 "INVALID_ARGUMENT :The line is not UTF-8",
             ),
-            (Overflow, "SERVER_BUSY :Server is busy"),
         ] {
             let error = RegistrationGrammarError::Unreadable(fault);
             for command in ["KICK", "*"] {
@@ -274,7 +250,7 @@ mod tests {
 
     #[test]
     fn a_refusal_does_not_repeat_a_command_without_end() -> Result<(), Box<dyn Error>> {
-        use RegistrationGrammarError::{AllocationFailed, UnknownCommand};
+        use RegistrationGrammarError::{InvalidArgument, UnknownCommand};
         let command = "A".repeat(8_701);
         let shown = "A".repeat(32);
         assert_eq!(
@@ -282,8 +258,8 @@ mod tests {
             format!("421 sam {shown} :Unknown command")
         );
         assert_eq!(
-            refusal("standard-replies", &command, AllocationFailed)?,
-            "FAIL * SERVER_BUSY :Server is busy"
+            refusal("standard-replies", &command, InvalidArgument)?,
+            "FAIL * INVALID_ARGUMENT :Invalid command arguments"
         );
         Ok(())
     }

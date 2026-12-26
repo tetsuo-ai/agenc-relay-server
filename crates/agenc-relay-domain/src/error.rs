@@ -72,7 +72,7 @@ impl From<ValidationError> for DomainError {
     fn from(error: ValidationError) -> Self {
         match error {
             ValidationError::AllocationFailed => Self::AllocationFailed,
-            ValidationError::Overflow | ValidationError::Underflow => Self::Overflow,
+            ValidationError::Overflow => Self::Overflow,
             _ => Self::InvalidArgument,
         }
     }

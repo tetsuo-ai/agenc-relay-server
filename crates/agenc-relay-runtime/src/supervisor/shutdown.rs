@@ -149,7 +149,7 @@ pub enum PhaseOutcome {
 /// Closed failures a shutdown hook may return without exposing internal errors.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ShutdownFailure {
-    /// StateCore could not reach the requested safe point.
+    /// The state owner has ended before the phase was over.
     StateCore,
     /// A connection writer did not honor its close contract.
     Writer,

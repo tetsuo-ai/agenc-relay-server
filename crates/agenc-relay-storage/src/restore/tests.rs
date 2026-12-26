@@ -15,14 +15,16 @@ use super::*;
 use crate::backup::BACKUP_TRAILER_FRAME_BYTES;
 use crate::construction::StorageOperation;
 use crate::domain_records::fixtures;
+use crate::fault::stop_everywhere;
 use crate::records::hashed_row_key;
 use crate::{
     BackupDestination, BackupRecord, BackupStreamWriter, BulkWrite, ChannelRecordBody,
     CommitOutcome, FilesystemCause, InitialStorageRecord, LIVE_RECORD_KIND, LoginIndexKeyState,
-    PersistentRecordValue, ReadPlan, RecordMutation, RecordReference, SCHEMA_GENERATION,
-    StorageAccountingLimits, StorageFaultBoundary, StorageFaultCase, StorageFaultSite,
-    StorageInitializationConfig, StorageInitializationOutcome, StorageMutationBatch,
-    StorageMutationHead, StorageOwner, StorageSealContext, StoredKey, initialize_storage,
+    PersistentRecordValue, ReadPlan, RecordMutation, RecordReference, RollbackGuard,
+    SCHEMA_GENERATION, StorageAccountingLimits, StorageFaultBoundary, StorageFaultCase,
+    StorageFaultSite, StorageInitializationConfig, StorageInitializationOutcome,
+    StorageMutationBatch, StorageMutationHead, StorageOwner, StorageSealContext, StoredKey,
+    initialize_storage,
 };
 
 const NETWORK: [u8; 32] = [1; 32];
@@ -527,29 +529,10 @@ fn a_restore_stopped_anywhere_continues_to_the_same_rows() -> Result<(), Storage
     let fixture = Fixture::create()?;
     fixture.run("whole", false, &StorageFaultInjector::disabled())?;
     let expected = fixture.restored_rows("whole")?;
-    let campaigns = StorageFaultCase::all()?
-        .into_iter()
-        .map(|case| (case, AtomicU64::new(0)))
-        .collect::<Vec<_>>();
-    std::thread::scope(|scope| {
-        let mut workers = Vec::new();
-        for (case, stops) in &campaigns {
-            // Several threads share the occurrences of one case, or this takes half a minute.
-            for _worker in 0..4 {
-                let (fixture, expected) = (&fixture, &expected);
-                workers.push(scope.spawn(move || {
-                    while stop_and_continue(fixture, *case, stops, expected)? {}
-                    Ok::<_, StorageError>(())
-                }));
-            }
-        }
-        workers
-            .into_iter()
-            .try_for_each(|worker| worker.join().map_err(|_panic| StorageError::StaleState)?)
+    let stops = stop_everywhere(|case, occurrence| {
+        stop_and_continue(&fixture, case, occurrence, &expected)
     })?;
-    for (case, runs) in campaigns {
-        // The last run of each worker finds no more occurrence to stop at.
-        let stops = runs.into_inner() - 4;
+    for (case, stops) in stops {
         let reached = !matches!(
             case.site,
             StorageFaultSite::BackupRecord
@@ -567,15 +550,14 @@ fn a_restore_stopped_anywhere_continues_to_the_same_rows() -> Result<(), Storage
     Ok(())
 }
 
-/// Stops one restore at the next occurrence of `case` and continues it. Returns `false` when
-/// the restore ended before that occurrence.
+/// Stops one restore at one occurrence of `case` and continues it. Returns `false` when the restore
+/// ended before that occurrence.
 fn stop_and_continue(
     fixture: &Fixture,
     case: StorageFaultCase,
-    occurrences: &AtomicU64,
+    occurrence: u64,
     expected: &[Row],
 ) -> Result<bool, StorageError> {
-    let occurrence = occurrences.fetch_add(1, Ordering::Relaxed) + 1;
     let output = format!("{}-{:?}-{occurrence}", case.site as u16, case.boundary);
     let faults = StorageFaultInjector::new(case, occurrence)?;
     let outcome = fixture.run(&output, false, &faults);
@@ -720,6 +702,53 @@ fn the_current_database_is_skipped_only_when_its_directory_is_absent() -> Result
         read_current_boundary(&below_file, &secrets, limits()),
         Err(StorageError::FilesystemRejected(_))
     ));
+    Ok(())
+}
+
+/// Two copies of a database can go on by themselves and come to the same generation.
+#[test]
+fn a_restore_does_not_replace_other_rows_of_the_same_generation() -> Result<(), StorageError> {
+    let fixture = Fixture::create()?;
+    let row = RecordMutation::put(
+        TableId::Audit,
+        StoredKey::new(4_u64.to_be_bytes().to_vec())?,
+        1,
+        None,
+        live(TableId::Audit, Vec::new(), vec![1; 100])?.encode()?,
+    )?;
+    let source = open_config(&fixture.path("source"), SOURCE_MASTER, SOURCE_GUARD)?;
+    with_engine(source, |engine| {
+        engine.commit_restored(vec![row], StorageFaultSite::ConstructionBatch)
+    })?;
+    let mut request = fixture.request("output", false)?;
+    request.current_state_directory = fixture.path("source");
+    let secrets = RestoreSecrets::load(&request)?;
+    let current = read_current_boundary(&request, &secrets, limits())?;
+    let backup = fixture.open_backup()?.boundary()?;
+    let same = current.map(|current| (current.header, current.state_generation));
+    assert_eq!(same, Some((backup.header, backup.state_generation)));
+    assert_eq!(
+        execute_restore_command(request),
+        Err(StorageError::StaleState)
+    );
+    assert!(!fixture.staging("output").exists());
+    Ok(())
+}
+
+#[test]
+fn a_restore_that_fails_leaves_the_guard_to_the_next_run() -> Result<(), StorageError> {
+    let fixture = Fixture::create()?;
+    let case = StorageFaultCase {
+        site: StorageFaultSite::ConstructionBatch,
+        boundary: StorageFaultBoundary::After,
+    };
+    let faults = StorageFaultInjector::new(case, 2)?;
+    assert!(fixture.run("output", false, &faults).is_err());
+    let guard = std::fs::read(fixture.staging("output").join("rollback.guard"))
+        .map_err(crate::filesystem_rejected)?;
+    let root_key = RollbackGuardRootKey::from_bytes(TARGET_GUARD);
+    let guard = RollbackGuard::decode_with_root(&guard, &root_key)?;
+    assert_eq!(guard.tbs().storage_commit_sequence, 0);
     Ok(())
 }
 

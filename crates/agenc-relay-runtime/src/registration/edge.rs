@@ -11,9 +11,8 @@ use agenc_relay_domain::federation::SessionHideKind;
 use zeroize::Zeroizing;
 
 use super::conversations::answer_client;
-use super::line::ClientLine;
 use super::long_answers::{Rest, send_page};
-use super::session::RegistrationCommit;
+use super::session::{NoSession, RegistrationCommit};
 use super::{ConnectionState, RegistrationRouter};
 use crate::RuntimeError;
 use crate::channels::{channel_keys_of, charge_channel_keys_by_address};
@@ -38,8 +37,7 @@ impl RegistrationRouter {
         connection: ConnectionGeneration,
         state: &ConnectionState,
         commit: &RegistrationCommit<'_>,
-        line: &mut ClientLine,
-    ) -> Result<Option<RegistrationOutcome>, RuntimeError> {
+    ) -> Option<NoSession> {
         let is_sent = self.edge.as_mut().is_some_and(|edge| {
             edge.open_session(
                 context,
@@ -50,12 +48,7 @@ impl RegistrationRouter {
                 state.login.is_some(),
             )
         });
-        if is_sent {
-            return Ok(None);
-        }
-        line.record(ResultClass::Busy);
-        line.say_all(self.unanswered(state, "USER", Unanswered::NetworkDown)?);
-        Ok(Some(RegistrationOutcome::Refused))
+        (!is_sent).then_some(NoSession::Unanswered(Unanswered::NetworkDown))
     }
 
     /// Answers a command or sends it to the coordinator. Without a link to the coordinator the
@@ -211,26 +204,8 @@ impl RegistrationRouter {
             EdgeCompletion::RegistrationRefused {
                 generation,
                 event_generation,
-                nickname_in_use,
-            } => {
-                let outcome = if nickname_in_use {
-                    RegistrationOutcome::NicknameInUse
-                } else {
-                    RegistrationOutcome::Refused
-                };
-                self.end_registration(context, generation, event_generation, outcome);
-            }
-            EdgeCompletion::RegistrationLost {
-                generation,
-                event_generation,
-            } => {
-                if let Some(state) = self.connections.get(&generation) {
-                    let reason = self.unanswered(state, "USER", Unanswered::LinkLost);
-                    let _sent = context.send_to(generation, reason.unwrap_or_default());
-                }
-                let outcome = RegistrationOutcome::Refused;
-                self.end_registration(context, generation, event_generation, outcome);
-            }
+                why,
+            } => self.refuse_registration(context, generation, event_generation, why),
             EdgeCompletion::SessionEnded { generation, kind } => {
                 self.session_ended(context, generation, kind);
             }
@@ -249,8 +224,8 @@ impl RegistrationRouter {
             EdgeCompletion::Ready { generation } => self.ready.push_back(generation),
             EdgeCompletion::Resync { generation } => {
                 let text = "Network state resynchronization required; reconnect";
-                let farewell = self.server_line("ERROR", text).map(Some);
-                context.part_with(generation, farewell, CloseReason::Internal);
+                let farewell = self.server_line("ERROR", text).ok();
+                context.part_with(generation, farewell, CloseReason::NetworkReset);
             }
             EdgeCompletion::ServiceAnswered { request, answer } => {
                 answer_client(context, request, answer);
@@ -277,14 +252,12 @@ impl RegistrationRouter {
         let Some(state) = self.connections.get_mut(&generation) else {
             return;
         };
-        let capabilities = state.registration.capability_state().try_clone();
-        let is_bound = capabilities.is_ok_and(|capabilities| {
-            let sessions = context.sessions_mut();
-            sessions
-                .bind_session(generation, bound, capabilities)
-                .is_ok()
-        });
-        if !is_bound {
+        let capabilities = state.registration.capability_state().clone();
+        let sessions = context.sessions_mut();
+        if sessions
+            .bind_session(generation, bound, capabilities)
+            .is_err()
+        {
             return context.close_connection(generation, CloseReason::Internal);
         }
         state.bound = Some(bound);
@@ -304,10 +277,8 @@ impl RegistrationRouter {
         kind: SessionHideKind,
     ) {
         let state = self.connections.get(&generation);
-        let farewell = match state.and_then(|state| state.bound) {
-            Some(bound) => session_end_notice(context, bound.user_id, kind),
-            None => Ok(None),
-        };
+        let user = state.and_then(|state| state.bound).map(|it| it.user_id);
+        let farewell = user.and_then(|user| session_end_notice(context, user, kind).ok()?);
         context.part_with(generation, farewell, close_reason(kind));
     }
 
@@ -438,7 +409,7 @@ const fn close_reason(kind: SessionHideKind) -> CloseReason {
     match kind {
         SessionHideKind::OperatorRemoved => CloseReason::EndedByOperator,
         // The coordinator has not heard of this edge for too long.
-        SessionHideKind::OriginExpired => CloseReason::Internal,
+        SessionHideKind::OriginExpired => CloseReason::NetworkReset,
         SessionHideKind::ClientQuit
         | SessionHideKind::TransportLost
         | SessionHideKind::AccountDeleted

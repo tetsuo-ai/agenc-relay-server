@@ -1,25 +1,25 @@
 #![forbid(unsafe_code)]
 
-//! Schema behavior: golden documents, unknown keys, duplicate keys, value types, structural
-//! stop, and the issue cap.
+//! What is refused while the tables are read, and what a report holds.
 
 mod support;
 
 use agenc_relay_config::{
-    Config, ConfigError, ListenerPurpose, MAX_REPORTED_ISSUES, NodeRole, PathResolver,
-    RegistrationPolicy, SchemaKey, ValidationDepth, ValidationStage,
+    Config, ConfigError, ConfigReport, ListenerPurpose, MAX_REPORTED_ISSUES, NodeRole,
+    PathResolver, RegistrationPolicy, SchemaKey, ValidationDepth, ValidationStage,
 };
 use support::{DUAL, ONION, PUBLIC, append_to_table, mutate, parse};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
+/// The first thing that is wrong with a document.
+fn refusal(text: &str) -> Option<ConfigError> {
+    let report = parse(text).err()?;
+    report.issues().first().map(|issue| issue.error)
+}
+
 #[test]
-fn golden_documents_parse_and_round_trip_through_typed_equality() -> TestResult {
-    for text in [PUBLIC, ONION, DUAL] {
-        let first = parse(text)?;
-        let second = parse(text)?;
-        assert_eq!(first, second);
-    }
+fn each_golden_document_describes_another_kind_of_relay() -> TestResult {
     let public = parse(PUBLIC)?;
     assert_eq!(public.network.role, NodeRole::Coordinator);
     assert_eq!(public.accounts.registration, RegistrationPolicy::Invite);
@@ -42,7 +42,7 @@ fn golden_documents_parse_and_round_trip_through_typed_equality() -> TestResult 
 }
 
 #[test]
-fn every_table_and_array_element_rejects_an_unknown_key() {
+fn no_table_has_a_key_that_the_relay_does_not_know() {
     let tables = [
         "network",
         "server",
@@ -80,32 +80,20 @@ fn every_table_and_array_element_rejects_an_unknown_key() {
         ("burst = 8\n", "burst = 8\nunknown_key = 1\n"),
     ] {
         let text = mutate(PUBLIC, old, new);
-        let report = parse(&text).err();
-        assert!(
-            report
-                .as_ref()
-                .is_some_and(|report| report.first_error() == ConfigError::UnknownKey),
-            "element edit {old:?}"
-        );
+        assert_eq!(refusal(&text), Some(ConfigError::UnknownKey), "{old:?}");
     }
     let peer = mutate(
         DUAL,
         "enabled = true\n\n[storage]",
         "enabled = true\nunknown_key = 1\n\n[storage]",
     );
-    assert_eq!(
-        parse(&peer).err().map(|report| report.first_error()),
-        Some(ConfigError::UnknownKey)
-    );
+    assert_eq!(refusal(&peer), Some(ConfigError::UnknownKey));
 }
 
 #[test]
-fn root_rejects_unknown_tables_missing_tables_and_a_wrong_version() {
+fn the_document_has_its_ten_tables_and_its_version() {
     let extra = format!("{PUBLIC}\n[extra]\nvalue = 1\n");
-    assert_eq!(
-        parse(&extra).err().map(|r| r.first_error()),
-        Some(ConfigError::UnknownKey)
-    );
+    assert_eq!(refusal(&extra), Some(ConfigError::UnknownKey));
     let missing = mutate(
         PUBLIC,
         "[conversations]\nretention_days = 30\nconversation_max_bytes = 268435456\ntotal_max_bytes = 42949672960\n",
@@ -119,29 +107,20 @@ fn root_rejects_unknown_tables_missing_tables_and_a_wrong_version() {
         })
     }));
     let version = mutate(PUBLIC, "config_version = 1", "config_version = 2");
-    assert_eq!(
-        parse(&version).err().map(|r| r.first_error()),
-        Some(ConfigError::InvalidValue)
-    );
+    assert_eq!(refusal(&version), Some(ConfigError::InvalidValue));
     let absent = mutate(PUBLIC, "config_version = 1\n", "");
-    assert_eq!(
-        parse(&absent).err().map(|r| r.first_error()),
-        Some(ConfigError::MissingValue)
-    );
+    assert_eq!(refusal(&absent), Some(ConfigError::MissingValue));
     let wrong_type = mutate(
         &missing,
         "config_version = 1\n",
         "config_version = 1\nconversations = 5\n",
     );
-    assert_eq!(
-        parse(&wrong_type).err().map(|r| r.first_error()),
-        Some(ConfigError::InvalidDocument)
-    );
+    assert_eq!(refusal(&wrong_type), Some(ConfigError::InvalidDocument));
 }
 
 /// Each document is refused at the line where the second key or table stands.
 #[test]
-fn toml_duplicate_keys_are_rejected_in_all_four_shapes() {
+fn no_key_and_no_table_stands_there_twice() {
     let shapes = [
         (
             mutate(
@@ -180,7 +159,7 @@ fn toml_duplicate_keys_are_rejected_in_all_four_shapes() {
                 .position(|line| line.starts_with(repeated))
                 .unwrap_or_default();
         assert_eq!(
-            parse(&text).err().map(|report| report.first_error()),
+            refusal(&text),
             Some(ConfigError::Syntax(line)),
             "{repeated}"
         );
@@ -190,90 +169,79 @@ fn toml_duplicate_keys_are_rejected_in_all_four_shapes() {
 #[test]
 fn no_value_is_converted_to_another_type() {
     let stringly = mutate(PUBLIC, "dns_port = 6697", "dns_port = \"6697\"");
-    assert_eq!(
-        parse(&stringly).err().map(|r| r.first_error()),
-        Some(ConfigError::MissingValue)
-    );
+    assert_eq!(refusal(&stringly), Some(ConfigError::MissingValue));
     let negative = mutate(PUBLIC, "dns_port = 6697", "dns_port = -1");
-    assert_eq!(
-        parse(&negative).err().map(|r| r.first_error()),
-        Some(ConfigError::InvalidValue)
-    );
+    assert_eq!(refusal(&negative), Some(ConfigError::InvalidValue));
     let empty = mutate(PUBLIC, "display_name = \"example\"", "display_name = \"\"");
-    assert_eq!(
-        parse(&empty).err().map(|r| r.first_error()),
-        Some(ConfigError::InvalidValue)
-    );
+    assert_eq!(refusal(&empty), Some(ConfigError::InvalidValue));
     let boolean = mutate(PUBLIC, "allow_guests = true", "allow_guests = 1");
-    assert_eq!(
-        parse(&boolean).err().map(|r| r.first_error()),
-        Some(ConfigError::MissingValue)
-    );
+    assert_eq!(refusal(&boolean), Some(ConfigError::MissingValue));
 }
 
 #[test]
-fn structural_failure_stops_before_cross_field_stages() {
-    // A scalar failure plus a cross-field failure: only the structural issue is reported.
-    let text = mutate(
-        &mutate(PUBLIC, "dns_port = 6697", "dns_port = 70000"),
-        "coordinator_server_id = \"AgICAgICAgICAgICAgICAg\"\ndns_name",
-        "coordinator_server_id = \"AwMDAwMDAwMDAwMDAwMDAw\"\ndns_name",
+fn the_rules_between_settings_come_after_the_single_values() {
+    let too_many = mutate(
+        PUBLIC,
+        "crypto_worker_threads = 4",
+        "crypto_worker_threads = 13",
     );
-    let report = parse(&text).err();
-    assert!(
-        report
-            .as_ref()
-            .is_some_and(|report| report.has_structural_issue())
-    );
-    assert!(report.as_ref().is_some_and(|report| {
-        report
-            .issues()
-            .iter()
-            .all(|issue| issue.stage.is_structural())
-    }));
-}
-
-#[test]
-fn issues_accumulate_across_tables_up_to_the_cap() {
-    let mut text = PUBLIC.to_owned();
-    for name in [
-        "client_connections",
-        "tls_handshakes",
-        "direct_connections_per_address",
-        "sessions_per_account",
+    for (old, new, line) in [
+        (
+            "[privacy]\n",
+            "[privacy]\nbogus = 1\n",
+            "privacy: there is a key here that arcd does not know; look for a spelling mistake",
+        ),
+        (
+            "dns_port = 6697",
+            "dns_port = 70000",
+            "network.dns_port: the value is malformed or out of range",
+        ),
     ] {
+        let report = parse(&mutate(&too_many, old, new)).err();
+        let text = report.map(|report| report.to_string());
+        assert_eq!(text.as_deref(), Some(line));
+    }
+}
+
+#[test]
+fn every_wrong_value_is_reported() {
+    let mut text = mutate(PUBLIC, "dns_port = 6697", "dns_port = 70000");
+    for name in ["client_connections", "sessions_per_account"] {
         text = mutate(&text, &format!("{name} = "), &format!("{name} = 0 #"));
     }
     let report = parse(&text).err();
-    assert_eq!(report.as_ref().map(|report| report.issues().len()), Some(4));
-    let mut flood = String::from("config_version = 1\n[network]\n");
-    for index in 0..(MAX_REPORTED_ISSUES + 10) {
-        flood.push_str(&format!("unknown_{index} = 1\n"));
-    }
-    // One unknown-key issue per table at most; the cap is exercised by the sink itself.
-    let report = parse(&flood).err();
-    assert!(
-        report
-            .as_ref()
-            .is_some_and(|report| !report.issues().is_empty())
-    );
-    assert!(
-        report
-            .as_ref()
-            .is_some_and(|report| report.issues().len() <= MAX_REPORTED_ISSUES)
+    let issues = report.iter().flat_map(ConfigReport::issues);
+    assert_eq!(
+        issues.map(ToString::to_string).collect::<Vec<_>>(),
+        [
+            "network.dns_port: the value is malformed or out of range",
+            "limits.client_connections: the value is malformed or out of range",
+            "limits.sessions_per_account: the value is malformed or out of range",
+        ]
     );
 }
 
 #[test]
-fn relative_paths_resolve_only_against_a_base() -> TestResult {
+fn a_report_names_at_most_a_hundred_mistakes() {
+    let mistakes = (0..64)
+        .map(|_| "[[moderation.operator]]\npermissions = []\nenabled = true\n")
+        .collect::<String>();
+    let start = PUBLIC.find("[[moderation.operator]]\n");
+    let head = start.and_then(|start| PUBLIC.get(..start));
+    let report = parse(&format!("{}{mistakes}", head.unwrap_or_default())).err();
+    assert!(report.as_ref().is_some_and(ConfigReport::is_truncated));
+    let issues = report.as_ref().map(|report| report.issues().len());
+    assert_eq!(issues, Some(MAX_REPORTED_ISSUES));
+    assert!(report.is_some_and(|report| report.to_string().ends_with("; and more")));
+}
+
+#[test]
+fn a_relative_path_begins_at_the_directory_of_the_file() -> TestResult {
     let relative = mutate(PUBLIC, "data_dir = \"/srv/agenc\"", "data_dir = \"data\"").replace(
         "state_dir = \"/srv/agenc/state\"",
         "state_dir = \"data/state\"",
     );
-    assert_eq!(
-        parse(&relative).err().map(|r| r.first_error()),
-        Some(ConfigError::InvalidValue)
-    );
+    assert_eq!(refusal(&relative), Some(ConfigError::InvalidValue));
     let resolver = PathResolver::with_base("/srv/agenc-root".into())?;
     let config = Config::parse_text(&relative, &resolver, ValidationDepth::Document)?;
     assert_eq!(
@@ -289,16 +257,13 @@ fn relative_paths_resolve_only_against_a_base() -> TestResult {
         "data_dir = \"/srv/agenc\"",
         "data_dir = \"/srv/../agenc\"",
     );
-    assert_eq!(
-        parse(&dotted).err().map(|r| r.first_error()),
-        Some(ConfigError::InvalidValue)
-    );
+    assert_eq!(refusal(&dotted), Some(ConfigError::InvalidValue));
     assert!(PathResolver::with_base("relative".into()).is_err());
     Ok(())
 }
 
 #[test]
-fn a_client_wss_listener_parses_enabled_and_disabled() -> TestResult {
+fn a_listener_for_browsers_can_be_on_or_off() -> TestResult {
     let disabled = mutate(
         PUBLIC,
         "purpose = \"client_tls\"\nbind = \"203.0.113.1:6697\"",
@@ -326,7 +291,7 @@ fn a_client_wss_listener_parses_enabled_and_disabled() -> TestResult {
 }
 
 #[test]
-fn history_is_off_by_default_and_enabled_by_configuration() -> TestResult {
+fn history_is_off_unless_the_configuration_enables_it() -> TestResult {
     let configured = mutate(PUBLIC, "history_enabled = false", "history_enabled = true");
     assert!(parse(&configured)?.privacy.history_enabled);
     let absent = mutate(PUBLIC, "history_enabled = false\n", "");

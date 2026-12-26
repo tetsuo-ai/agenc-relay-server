@@ -425,9 +425,14 @@ impl Conversations {
         self.closing.contains_key(&id)
     }
 
-    /// A conversation that is over but still has rows, and whether only the last one is left.
-    pub(super) fn closing(&self) -> Option<(ConversationId, bool)> {
-        let (id, is_empty) = self.closing.first_key_value()?;
+    /// A conversation that is over but still has rows, and whether only the last one is left. It is
+    /// none of `except`.
+    pub(super) fn closing(
+        &self,
+        except: &BTreeSet<ConversationId>,
+    ) -> Option<(ConversationId, bool)> {
+        let mut closing = self.closing.iter();
+        let (id, is_empty) = closing.find(|(id, _)| !except.contains(id))?;
         Some((*id, *is_empty))
     }
 

@@ -8,10 +8,9 @@ use agenc_relay_storage::CommitOutcome;
 use super::support::{account_plan, first_receipt, observe};
 use super::*;
 use crate::bridge::StorageCompletionMessage;
-use crate::runtime_config::RuntimeConfigHandle;
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::{CommandObservation, CorruptionCause, StagedOrigin};
-use crate::test_support::{bind_live_session, golden_snapshot, seed_session};
+use crate::test_support::{bind_live_session, seed_session};
 
 #[test]
 fn a_committed_plan_that_went_stale_ends_the_core_and_errors_its_command() -> TestResult {
@@ -75,9 +74,8 @@ fn a_query_snapshot_larger_than_its_reservation_is_refused() -> TestResult {
 #[test]
 fn the_queries_of_all_connections_share_their_limits() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let config = golden_snapshot("queries", None)?;
-    let _reload = fixture.install_reload_port(RuntimeConfigHandle::new(config))?;
     let context = fixture.context_mut()?;
+    context.use_default_limits_for_test();
     let mut users = Vec::new();
     for number in 1..=11 {
         let identity = seed_session(context, number, &format!("asker{number}"), None)?;

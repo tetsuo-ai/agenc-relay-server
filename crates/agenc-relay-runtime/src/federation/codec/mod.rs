@@ -64,11 +64,11 @@ fn unsigned_value(value: u64) -> WireValue {
 }
 
 fn revision_of(object: &SchemaObject, name: &str) -> Result<Revision, CodecError> {
-    Revision::new(unsigned(object, name)?).map_err(|_| CodecError::IntegerOutOfRange)
+    Ok(Revision::new(unsigned(object, name)?))
 }
 
 fn generation_of(object: &SchemaObject, name: &str) -> Result<Generation, CodecError> {
-    Generation::new(unsigned(object, name)?).map_err(|_| CodecError::IntegerOutOfRange)
+    Ok(Generation::new(unsigned(object, name)?))
 }
 
 fn utc_of(object: &SchemaObject, name: &str) -> Result<UtcSecond, CodecError> {

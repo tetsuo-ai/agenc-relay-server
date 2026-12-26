@@ -173,8 +173,8 @@ async fn an_invitation_does_not_help_to_try_many_logins() -> TestResult {
     let mut desk = Desk::new(RegistrationPolicy::Invite)?;
     let quinn = desk.create("quinn", Some(invitation(1)?), ROOT).await?;
     assert!(quinn.is_ok(), "{quinn:?}");
-    let creations = BucketKind::AccountCreation;
-    for _ in 0..RateLimits::defaults().rate(creations).burst() {
+    let creations = RateKey::AccountCreation;
+    for _ in 0..RateTable::defaults().get(creations).burst {
         let created = desk.create("quinn", Some(invitation(2)?), ROOT).await?;
         assert_eq!(created, Err(CreationRefusal::LoginTaken));
     }

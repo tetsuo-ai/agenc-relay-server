@@ -16,7 +16,7 @@ use agenc_relay_config::{
 };
 use agenc_relay_crypto::SigningKey;
 use agenc_relay_runtime::offline::describe_report;
-use agenc_relay_transport::{ADMIN_ALPN, ClientTlsStream, ServerTrust, TlsIdentity, client_config};
+use agenc_relay_transport::{ADMIN_ALPN, ServerTrust, TlsIdentity, TlsStream, client_config};
 use agenc_relay_types::{NetworkId, ServerId};
 use rustls::pki_types::ServerName;
 use tokio::net::{TcpStream, UnixStream};
@@ -273,7 +273,7 @@ async fn connect_tls(
     address: &str,
     pin: [u8; 32],
     key: &[u8; 32],
-) -> Result<ClientTlsStream<TcpStream>, Failure> {
+) -> Result<TlsStream<TcpStream>, Failure> {
     let refused = |error: &dyn std::fmt::Display| {
         Failure::new(format!("cannot connect to {address}: {error}"))
     };
@@ -286,7 +286,7 @@ async fn connect_tls(
     // The relay is known by its key. The address stands in for the name, which would be sent
     // without encryption.
     let peer = stream.peer_addr().map_err(|error| refused(&error))?;
-    ClientTlsStream::handshake(stream, tls, ServerName::from(peer.ip()), ADMIN_ALPN)
+    TlsStream::connect(stream, tls, ServerName::from(peer.ip()), ADMIN_ALPN)
         .await
         .map_err(|error| {
             refused(&format!(

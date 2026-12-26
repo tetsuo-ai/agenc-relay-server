@@ -2,7 +2,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use agenc_relay_auth::AccountAnswer;
+use agenc_relay_auth::{AccountAnswer, AccountCreationInvite};
 use agenc_relay_conversations::Encoded as _;
 use agenc_relay_conversations::identity::Roster;
 use agenc_relay_conversations::login::{DeviceLogin, DeviceLoginChallenge, DeviceLoginStart};
@@ -20,8 +20,17 @@ pub(crate) fn now() -> TestResult<u64> {
     Ok(u64::try_from(now.as_millis())?)
 }
 
-/// Creates an account with a new root key.
+/// Creates an account with a new root key, where everybody can have one.
 pub(crate) fn new_person(fixture: &NodeFixture, login: &str) -> TestResult<Person> {
+    invited_person(fixture, login, None)
+}
+
+/// Creates an account with a new root key.
+pub(crate) fn invited_person(
+    fixture: &NodeFixture,
+    login: &str,
+    invitation: Option<AccountCreationInvite>,
+) -> TestResult<Person> {
     let mut seed = [0; 8];
     OsEntropy::fill(&mut seed)?;
     let seed = u64::from_be_bytes(seed);
@@ -32,7 +41,7 @@ pub(crate) fn new_person(fixture: &NodeFixture, login: &str) -> TestResult<Perso
         login,
         // The key does not depend on the account.
         root: person(account_id(0)).root(),
-        invitation: None,
+        invitation,
     };
     let AccountAnswer::Created(account) = client.request_account(fixture, account)? else {
         return Err(failure("the account of the person was not created"));

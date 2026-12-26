@@ -6,6 +6,7 @@
 use super::*;
 use crate::MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH;
 use crate::scratch::SCRATCH_SLICE_BYTES;
+use crate::scratch::ScratchAdmission as _;
 
 const SCRATCH_PREFIX: &str = ".agenc-recovery-scratch-v1-";
 

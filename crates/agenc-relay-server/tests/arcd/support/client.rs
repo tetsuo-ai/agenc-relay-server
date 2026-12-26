@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use agenc_relay_client_wire::{PayloadJoiner, split_payload};
+use agenc_relay_client_wire::{
+    PayloadJoiner, ServerFramedLine, parse_server_message, split_payload,
+};
 use agenc_relay_conversations::login::{CHANNEL_BINDING_LABEL, ChannelBinding};
 use agenc_relay_types::LoginMechanism;
 use rustls::pki_types::ServerName;
@@ -43,6 +45,7 @@ pub(crate) fn connect_tcp(address: SocketAddr) -> TestResult<TcpStream> {
     };
     socket.set_read_timeout(Some(IO_TIMEOUT))?;
     socket.set_write_timeout(Some(IO_TIMEOUT))?;
+    socket.set_nodelay(true)?;
     Ok(socket)
 }
 
@@ -118,15 +121,33 @@ impl ArcClient {
     }
 
     pub(crate) fn send(&mut self, command: &str) -> TestResult {
-        self.reader.get_mut().write_all(command.as_bytes())?;
-        self.reader.get_mut().write_all(b"\r\n")?;
+        let line = format!("{command}\r\n");
+        self.reader.get_mut().write_all(line.as_bytes())?;
         self.reader.get_mut().flush()?;
         Ok(())
     }
 
     /// Reads one line; `expected` names it in the error.
     pub(crate) fn read_reply(&mut self, expected: &str) -> TestResult<String> {
-        read_line(&mut self.reader).map_err(|error| failure(format!("{expected}: {error}")))
+        let line = self.next_line();
+        let line = line.map_err(|error| failure(format!("{expected}: {error}")))?;
+        line.ok_or_else(|| failure(format!("{expected}: the connection is closed")))
+    }
+
+    /// The next line, or `None` if the connection is closed. The relay sends nothing that a client
+    /// cannot read.
+    fn next_line(&mut self) -> io::Result<Option<String>> {
+        let mut line = String::new();
+        if self.reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        // A relay that was killed may have sent only a part of its last line.
+        if let Some(line) = line.strip_suffix("\r\n") {
+            let read = ServerFramedLine::new(line).map(parse_server_message);
+            assert!(matches!(read, Ok(Ok(_))), "{read:?}: {line}");
+            return Ok(Some(line.to_owned()));
+        }
+        Ok(Some(line))
     }
 
     /// Reads until `complete` accepts a line. The transcript bound and the
@@ -144,11 +165,9 @@ impl ArcClient {
                     "reply did not arrive within {REPLY_DEADLINE:?}; received {lines:?}"
                 )));
             }
-            let line = read_line(&mut self.reader).map_err(|error| {
-                failure(format!(
-                    "reply ended before its terminator ({error}); received {lines:?}"
-                ))
-            })?;
+            let line = self
+                .read_reply("the last line that was expected")
+                .map_err(|error| failure(format!("{error}; received {lines:?}")))?;
             let command = line
                 .strip_prefix(':')
                 .and_then(|prefixed| prefixed.split_once(' '))
@@ -289,14 +308,12 @@ impl ArcClient {
         self.send(&format!("USER {nickname} 0 * :{nickname} Person"))?;
         let mut lines = Vec::new();
         for _ in 0..TRANSCRIPT_LINES {
-            let mut line = String::new();
-            match self.reader.read_line(&mut line) {
-                Ok(0) => return Ok(Registration::Unavailable(lines)),
-                Ok(_) => {}
+            let line = match self.next_line() {
+                Ok(Some(line)) => line,
+                Ok(None) => return Ok(Registration::Unavailable(lines)),
                 Err(error) if closed(&error) => return Ok(Registration::Unavailable(lines)),
                 Err(error) => return Err(error.into()),
-            }
-            let line = line.trim_end_matches(['\r', '\n']).to_owned();
+            };
             let welcome = line.contains(" 376 ") || line.contains(" 422 ");
             let unavailable = line.contains("The network is unavailable");
             lines.push(line);
@@ -325,11 +342,10 @@ impl ArcClient {
     pub(crate) fn shutdown_lines(&mut self) -> TestResult<Vec<String>> {
         let mut lines = Vec::new();
         loop {
-            let mut line = String::new();
-            match self.reader.read_line(&mut line) {
-                Ok(0) => return Ok(lines),
-                Ok(_) => {
-                    lines.push(line.trim_end_matches(['\r', '\n']).to_owned());
+            match self.next_line() {
+                Ok(None) => return Ok(lines),
+                Ok(Some(line)) => {
+                    lines.push(line);
                     if lines.len() > 128 {
                         return Err(failure("shutdown transcript exceeded 128 lines"));
                     }
@@ -359,7 +375,7 @@ impl ArcClient {
             if Instant::now() > deadline {
                 return Err(failure("a quitting connection did not close in time"));
             }
-            if read_line(&mut self.reader).is_err() {
+            if !matches!(self.next_line(), Ok(Some(_))) {
                 return Ok(());
             }
         }
@@ -374,12 +390,4 @@ fn closed(error: &io::Error) -> bool {
         error.kind(),
         io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
     )
-}
-
-pub(crate) fn read_line<R: BufRead>(reader: &mut R) -> TestResult<String> {
-    let mut line = String::new();
-    if reader.read_line(&mut line)? == 0 {
-        return Err(failure("transport closed before the expected reply"));
-    }
-    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }

@@ -117,11 +117,6 @@ refill_tokens = 8
 refill_seconds = 1
 burst = 32
 
-[limits.rate.tls_handshake]
-refill_tokens = 4
-refill_seconds = 1
-burst = 16
-
 [limits.rate.preauth_command]
 refill_tokens = 1
 refill_seconds = 1

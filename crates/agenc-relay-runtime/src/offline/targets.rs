@@ -212,7 +212,7 @@ fn require_empty(path: &Path) -> Result<(), OfflineError> {
     }
     Err(OfflineError::refused(format!(
         "{DATA}: {} is not an empty directory; if there is a relay already, choose another place \
-         for the new one",
+         for the new one; if it is the rest of an arcd init that was interrupted, remove it",
         path.display()
     )))
 }

@@ -1,17 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! The server-to-client decoder: line bounds by direction, the tag section,
-//! and the message grammar and registries. The boundaries are 8,191 and 8,192
-//! bytes of tag section, 4,094 and 4,095 bytes of one side, and 510 and 511
-//! command bytes after a full tag section.
+//! How a client reads the tags and the parts of a line of the relay.
 
 use std::error::Error;
 
 use agenc_relay_client_wire::{
-    FORBIDDEN_NUMERICS, FramingError, MAX_CLIENT_TAG_DATA_BYTES, MAX_COMBINED_TAG_SECTION_BYTES,
-    MAX_PHYSICAL_LINE_BYTES, MAX_SERVER_NAME_BYTES, MAX_SERVER_TAG_DATA_BYTES, MessageTag,
-    ServerCommand, ServerFramedLine, ServerFramingError, ServerMessage, ServerMessageError,
-    ServerPrefix, ServerStreamFramer, ServerTagError, StreamFramer, TagError, parse_client_tags,
+    FORBIDDEN_NUMERICS, MAX_CLIENT_TAG_DATA_BYTES, MAX_COMBINED_TAG_SECTION_BYTES,
+    MAX_SERVER_NAME_BYTES, MAX_SERVER_TAG_DATA_BYTES, MessageTag, ServerCommand, ServerFramedLine,
+    ServerMessage, ServerMessageError, ServerPrefix, ServerTagError, TagError, parse_client_tags,
     parse_server_message, parse_server_tags, unescape_server_tag_value, validate_batch_reference,
 };
 use agenc_relay_types::{Nickname, SERVER_NUMERICS, STANDARD_REPLY_CODES, ServerName};
@@ -20,15 +16,6 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 const SERVER: &str = "server.example";
 const MASK: &str = "alice!u-abcdefgh23@h-ijklmnopqrstuv67.invalid";
-
-/// Frames `stream` in one feed and returns the lines or the failure.
-fn frame_all(stream: &[u8]) -> Result<Vec<String>, ServerFramingError> {
-    let mut framer = ServerStreamFramer::new()?;
-    let mut lines = Vec::new();
-    framer.feed(stream, |line| lines.push(line.as_str().to_owned()))?;
-    framer.finish()?;
-    Ok(lines)
-}
 
 fn decode(line: &str) -> Result<ServerMessage<'_>, Box<dyn Error>> {
     Ok(parse_server_message(ServerFramedLine::new(line)?)?)
@@ -70,32 +57,6 @@ fn largest_legal_client_side() -> String {
 }
 
 #[test]
-fn a_server_may_send_more_tags_than_a_client_and_no_empty_line() -> TestResult {
-    let mut framer = StreamFramer::new()?;
-    let at = format!("@{} PING\r\n", "a".repeat(MAX_CLIENT_TAG_DATA_BYTES));
-    assert_eq!(framer.feed(at.as_bytes(), |_| {})?.messages, 1);
-    let over = format!("@{} PING\r\n", "a".repeat(MAX_CLIENT_TAG_DATA_BYTES + 1));
-    let mut refusal = None;
-    framer.feed(over.as_bytes(), |line| {
-        refusal = line.err().map(|line| line.error());
-    })?;
-    assert_eq!(refusal, Some(FramingError::ClientTagsTooLong));
-    assert_eq!(StreamFramer::new()?.feed(b"\r\n", |_| {})?.empty_lines, 1);
-
-    // A tag section that a client may not send is allowed here.
-    let section = format!(
-        "{};{}",
-        server_side(MAX_SERVER_TAG_DATA_BYTES),
-        client_side(MAX_CLIENT_TAG_DATA_BYTES)
-    );
-    assert_eq!(section.len(), MAX_COMBINED_TAG_SECTION_BYTES - 2);
-    let line = format!("@{section} :{MASK} PRIVMSG #c :hi\r\n");
-    assert_eq!(frame_all(line.as_bytes())?.len(), 1);
-    assert_eq!(frame_all(b"\r\n"), Err(ServerFramingError::EmptyLine));
-    Ok(())
-}
-
-#[test]
 fn the_combined_tag_section_holds_8191_bytes_and_refuses_8192() -> TestResult {
     let section = format!(
         "{};{}",
@@ -104,9 +65,8 @@ fn the_combined_tag_section_holds_8191_bytes_and_refuses_8192() -> TestResult {
     );
     assert_eq!(section.len() + 2, MAX_COMBINED_TAG_SECTION_BYTES);
     let line = format!("@{section} :{MASK} PRIVMSG #c :hi");
-    let lines = frame_all(format!("{line}\r\n").as_bytes())?;
     assert_eq!(
-        decode_error(lines.first().ok_or("no line")?)?,
+        decode_error(&line)?,
         ServerMessageError::Tags(ServerTagError::ClientOnlyValueTooLong)
     );
     let legal_client = largest_legal_client_side();
@@ -114,8 +74,7 @@ fn the_combined_tag_section_holds_8191_bytes_and_refuses_8192() -> TestResult {
         "@{};{legal_client} :{MASK} PRIVMSG #c :hi",
         server_side(MAX_SERVER_TAG_DATA_BYTES)
     );
-    let lines = frame_all(format!("{line}\r\n").as_bytes())?;
-    let message = decode(lines.first().ok_or("no line")?)?;
+    let message = decode(&line)?;
     assert_eq!(
         message.tags().server_data_bytes(),
         MAX_SERVER_TAG_DATA_BYTES
@@ -123,19 +82,7 @@ fn the_combined_tag_section_holds_8191_bytes_and_refuses_8192() -> TestResult {
     assert_eq!(message.tags().client_data_bytes(), legal_client.len());
     assert_eq!(message.tags().len(), 5);
 
-    // One byte more: the framer refuses it as soon as the byte arrives, and
-    // the delimited and tag-level checks agree.
     let over = format!("{section}x");
-    assert_eq!(over.len() + 2, MAX_COMBINED_TAG_SECTION_BYTES + 1);
-    let mut framer = ServerStreamFramer::new()?;
-    assert_eq!(
-        framer.feed(format!("@{over}").as_bytes(), |_| {}),
-        Err(ServerFramingError::TagSectionTooLong)
-    );
-    assert_eq!(
-        ServerFramedLine::new(&format!("@{over} :{SERVER} PING :x")).err(),
-        Some(ServerFramingError::TagSectionTooLong)
-    );
     assert_eq!(tag_error(&over)?, ServerTagError::SectionTooLong);
     Ok(())
 }
@@ -181,106 +128,6 @@ fn each_tag_side_holds_4094_bytes_and_refuses_4095() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn a_full_tag_section_leaves_510_command_bytes() -> TestResult {
-    let section = format!(
-        "{};{}",
-        server_side(MAX_SERVER_TAG_DATA_BYTES),
-        client_side(MAX_CLIENT_TAG_DATA_BYTES)
-    );
-    let command = |bytes: usize| {
-        let head = format!(":{MASK} PRIVMSG #c :");
-        format!("{head}{}", "m".repeat(bytes - head.len()))
-    };
-    let at = format!("@{section} {}", command(510));
-    assert_eq!(at.len(), MAX_PHYSICAL_LINE_BYTES - 2);
-    assert_eq!(frame_all(format!("{at}\r\n").as_bytes())?.len(), 1);
-    assert!(ServerFramedLine::new(&at).is_ok());
-    let over = format!("@{section} {}", command(511));
-    assert_eq!(
-        frame_all(format!("{over}\r\n").as_bytes()),
-        Err(ServerFramingError::LineTooLong)
-    );
-    assert_eq!(
-        ServerFramedLine::new(&over).err(),
-        Some(ServerFramingError::LineTooLong)
-    );
-    // Untagged, the whole 8,701 bytes are command bytes.
-    let head = format!(":{SERVER} NOTICE * :");
-    let untagged = format!(
-        "{head}{}",
-        "n".repeat(MAX_PHYSICAL_LINE_BYTES - 2 - head.len())
-    );
-    assert_eq!(frame_all(format!("{untagged}\r\n").as_bytes())?.len(), 1);
-    assert_eq!(
-        frame_all(format!("{untagged}n\r\n").as_bytes()),
-        Err(ServerFramingError::LineTooLong)
-    );
-    Ok(())
-}
-
-#[test]
-fn framing_is_the_same_for_every_split_of_the_stream() -> TestResult {
-    let stream = format!(
-        ":{SERVER} 001 alice :Welcome \u{e9}\r\n@label=a1 :{SERVER} PONG :x\r\n:{MASK} PRIVMSG #c :\u{1f600}\r\n"
-    );
-    let whole = frame_all(stream.as_bytes())?;
-    assert_eq!(whole.len(), 3);
-    for split in 0..=stream.len() {
-        let (head, tail) = stream.as_bytes().split_at(split);
-        let mut framer = ServerStreamFramer::new()?;
-        let mut lines = Vec::new();
-        framer.feed(head, |line| lines.push(line.as_str().to_owned()))?;
-        framer.feed(tail, |line| lines.push(line.as_str().to_owned()))?;
-        framer.finish()?;
-        assert_eq!(lines, whole, "split at {split}");
-    }
-    let mut framer = ServerStreamFramer::new()?;
-    let mut count = 0_usize;
-    for byte in stream.as_bytes() {
-        count += framer.feed(std::slice::from_ref(byte), |_| {})?;
-    }
-    assert_eq!(count, 3);
-    Ok(())
-}
-
-#[test]
-fn stream_failures_are_typed_and_final() -> TestResult {
-    for (stream, expected) in [
-        (&b"PING\nPONG\r\n"[..], ServerFramingError::BareLineFeed),
-        (&b"PI\rNG\r\n"[..], ServerFramingError::BareCarriageReturn),
-        (&b"PI\0NG\r\n"[..], ServerFramingError::EmbeddedNul),
-        (&b"PING :\xff\r\n"[..], ServerFramingError::InvalidUtf8),
-        (&b"PING :x\r\n\r\n"[..], ServerFramingError::EmptyLine),
-        (&b"PING :partial"[..], ServerFramingError::UnexpectedEof),
-        (&b"PING :partial\r"[..], ServerFramingError::UnexpectedEof),
-        (&b"\r"[..], ServerFramingError::UnexpectedEof),
-    ] {
-        assert_eq!(frame_all(stream), Err(expected), "{stream:?}");
-    }
-    let mut framer = ServerStreamFramer::new()?;
-    framer.feed(b"PING :part", |_| {})?;
-    assert_eq!(framer.timeout(), Err(ServerFramingError::TimedOut));
-    assert_eq!(
-        framer.feed(b"ial\r\n", |_| {}),
-        Err(ServerFramingError::TimedOut)
-    );
-    assert_eq!(framer.failure(), Some(ServerFramingError::TimedOut));
-    let mut idle = ServerStreamFramer::new()?;
-    assert_eq!(idle.timeout(), Ok(()));
-    assert_eq!(idle.finish(), Ok(()));
-    // A delimited line is checked the same way.
-    for (line, expected) in [
-        ("", ServerFramingError::EmptyLine),
-        ("A\0B", ServerFramingError::EmbeddedNul),
-        ("A\rB", ServerFramingError::BareCarriageReturn),
-        ("A\nB", ServerFramingError::BareLineFeed),
-    ] {
-        assert_eq!(ServerFramedLine::new(line).err(), Some(expected));
-    }
-    Ok(())
-}
-
 /// Whether a sender may use `key`, which a reader must then accept too.
 fn is_key_in_both_directions(key: &str) -> bool {
     let sent = parse_client_tags(key).map(|_| ());
@@ -296,7 +143,7 @@ fn is_key_in_both_directions(key: &str) -> bool {
 }
 
 #[test]
-fn both_directions_hold_tag_keys_to_the_ircv3_grammar() -> TestResult {
+fn both_directions_hold_tag_keys_to_the_ircv3_grammar() {
     for key in [
         "a",
         "msgid",
@@ -343,7 +190,6 @@ fn both_directions_hold_tag_keys_to_the_ircv3_grammar() -> TestResult {
     };
     assert!(is_key_in_both_directions(&format!("{}/n", host(253))));
     assert!(!is_key_in_both_directions(&format!("{}/n", host(254))));
-    Ok(())
 }
 
 #[test]

@@ -8,8 +8,10 @@ use agenc_relay_runtime::listener::{
     ListenerSource, ListenerSpec, LocalAdminAdmission, RefusalReason,
 };
 use agenc_relay_runtime::purpose::ListenerPurpose;
-use agenc_relay_runtime::tls::TlsHandshakeError;
-use agenc_relay_transport::{ADMIN_ALPN, ServerTrust, TlsIdentity, client_config, server_config};
+use agenc_relay_transport::{
+    ADMIN_ALPN, CertificateFault, ServerTrust, TlsHandshakeError, TlsIdentity, client_config,
+    server_config,
+};
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::UnixStream;
 
@@ -57,11 +59,17 @@ async fn only_a_known_key_gets_through_the_handshake() -> TestResult {
     let administrator = |seed: u8| TlsIdentity::self_signed(&[seed; 32]);
     let known = vec![*administrator(61)?.key_sha256()];
     let tls = server_config(relay_identity()?, ADMIN_ALPN, Some(known))?;
-    let unknown = RefusalReason::TlsHandshake(TlsHandshakeError::Protocol);
+    let unknown = TlsHandshakeError::Certificate(CertificateFault::OtherKey);
     for (identity, reason) in [
         (Some(administrator(61)?), RefusalReason::AdminOwner),
-        (Some(administrator(62)?), unknown),
-        (None, unknown),
+        (
+            Some(administrator(62)?),
+            RefusalReason::TlsHandshake(unknown),
+        ),
+        (
+            None,
+            RefusalReason::TlsHandshake(TlsHandshakeError::Protocol),
+        ),
     ] {
         let remote = tcp_spec(ListenerPurpose::AdminTls, 1, Some(Arc::clone(&tls)))?;
         let mut harness = Harness::start(vec![remote], Options::default())?;

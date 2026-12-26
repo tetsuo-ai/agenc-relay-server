@@ -3,8 +3,8 @@
 use agenc_relay_auth::{AccountAnswer, AccountCreationInvite, CreationRefusal};
 
 use crate::support::{
-    ArcClient, NewAccount, NodeFixture, TestResult, arcd, assert_contains, create_account, failure,
-    login_session, negotiated, on_a_node_and_on_an_edge, on_configured_nodes, printed,
+    ArcClient, NewAccount, NodeFixture, TestResult, assert_contains, create_account, failure,
+    invitation_text, login_session, negotiated, on_a_node_and_on_an_edge, on_configured_nodes,
 };
 
 const LOGIN: &str = "new-account";
@@ -53,9 +53,7 @@ fn an_invitation_makes_one_account() -> TestResult {
     on_configured_nodes(
         |node| node.replace_in_config("registration = \"open\"", "registration = \"invite\""),
         |place| {
-            let mut invite = arcd();
-            invite.args(["account-invite", "create", "--config"]);
-            let text = printed(invite.arg(&place.owner.config_path).output()?)?;
+            let text = invitation_text(place.owner)?;
             let invitation = || AccountCreationInvite::from_text(&text).map(|(invite, _)| invite);
             assert!(is_uninvited(&ask(place.here, LOGIN, None)?));
             let answer = ask(place.here, LOGIN, Some(invitation()?))?;

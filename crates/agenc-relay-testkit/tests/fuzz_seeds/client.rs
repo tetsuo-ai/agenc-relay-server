@@ -2,12 +2,12 @@
 
 use agenc_relay_client_wire::websocket_transport::{decode_client_header, parse_upgrade};
 use agenc_relay_client_wire::{
-    CanonicalBase64Url, FramedLine, POST_REGISTRATION_COMMANDS, PayloadJoiner, ServerFramedLine,
+    FramedLine, ParsedMessage, PayloadJoiner, RegistrationGrammarError, ServerFramedLine,
     ServerStreamFramer, StreamFramer, WebSocketSubprotocol, WebSocketWire, parse_message,
-    parse_server_message, parse_server_tags, parse_u64_decimal, validate_post_registration_command,
+    parse_server_message, parse_server_tags, parse_time, validate_post_registration_command,
 };
 use agenc_relay_types::{
-    AccountId, ChannelName, DisplayName, Nickname, NormalizedLogin, TypedMask,
+    AccountId, CLIENT_COMMANDS, ChannelName, DisplayName, Nickname, NormalizedLogin, TypedMask,
 };
 
 use crate::{check, seeds};
@@ -16,18 +16,33 @@ fn text(seed: &[u8]) -> &str {
     std::str::from_utf8(seed).unwrap()
 }
 
+fn message(line: &str) -> ParsedMessage {
+    let message = parse_message(FramedLine::new(line).unwrap());
+    message.unwrap().unwrap()
+}
+
 /// A line that a registered client may send.
 fn is_command(name: &str, line: &str) -> bool {
-    let message = parse_message(FramedLine::new(line).unwrap());
-    let message = message.unwrap().unwrap();
+    let message = message(line);
     message.command().eq_ignore_ascii_case(name)
         && validate_post_registration_command(&message).is_ok()
+}
+
+/// Whether a command needs a registration. `CONV` has a target of its own.
+fn needs_registration(command: &str) -> bool {
+    !matches!(
+        validate_post_registration_command(&message(command)),
+        Err(RegistrationGrammarError::UnknownCommand | RegistrationGrammarError::MissingCapability)
+    )
 }
 
 #[test]
 fn every_command_has_a_seed() {
     let seeds = seeds("client_commands");
-    for command in POST_REGISTRATION_COMMANDS {
+    let commands = CLIENT_COMMANDS
+        .iter()
+        .filter(|name| needs_registration(name));
+    for command in commands {
         let name = command.to_ascii_lowercase();
         assert!(is_command(&name, text(&seeds[&name])), "{command}");
     }
@@ -39,13 +54,12 @@ fn names_and_values_can_be_read() {
         let text = text(seed);
         match name {
             "account-id" => AccountId::parse(text).is_ok(),
-            "base64url" => CanonicalBase64Url::parse(text, 1, 96).is_ok(),
             "channel-name" => ChannelName::parse(text).is_ok(),
-            "decimal" => parse_u64_decimal(text).is_ok(),
             "display-name" => DisplayName::prepare(text).is_ok_and(|name| name.as_str() != text),
             "login" => NormalizedLogin::prepare(text).is_ok_and(|login| login.as_str() != text),
             "mask" | "mask-cloak" => TypedMask::parse(text).is_ok(),
             "nickname" => Nickname::parse(text).is_ok(),
+            "timestamp" => parse_time(text).is_some(),
             command => is_command(command, text),
         }
     });
@@ -76,11 +90,12 @@ fn login_payloads_can_be_joined() {
 #[test]
 fn client_streams_have_lines() {
     let seeds = seeds("tcp_framing");
-    for (name, lines) in [("seed-crlf", 1), ("seed-coalesced-lines", 2)] {
+    for (name, expected) in [("seed-crlf", 1), ("seed-coalesced-lines", 2)] {
+        let mut lines = 0;
         let mut framer = StreamFramer::new().unwrap();
-        let progress = framer.feed(&seeds[name], |_| {}).unwrap();
-        assert_eq!(progress.messages, lines, "{name}");
-        framer.finish().unwrap();
+        framer.feed(&seeds[name], |_| lines += 1).unwrap();
+        assert_eq!(lines, expected, "{name}");
+        assert!(framer.buffered().is_empty(), "{name}");
     }
 }
 
@@ -93,7 +108,7 @@ fn server_messages(stream: &[u8]) -> Option<usize> {
         messages += 1;
         is_valid &= parse_server_message(line).is_ok();
     });
-    (is_valid && fed.is_ok() && framer.finish().is_ok()).then_some(messages)
+    (is_valid && fed.is_ok() && framer.buffered().is_empty()).then_some(messages)
 }
 
 #[test]

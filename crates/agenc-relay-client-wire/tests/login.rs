@@ -23,7 +23,7 @@ struct Client {
 impl Client {
     fn new() -> TestResult<Self> {
         let mut client = Self {
-            state: RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass)?,
+            state: RegistrationState::new(0, AccessTokenPolicy::IgnoreCompatibilityPass),
             offered: CapabilityProfile::new(vec![CapabilitySpec::new(
                 "sasl",
                 Some("AGENC-PASSWORD,AGENC-DEVICE"),
@@ -47,20 +47,16 @@ impl Client {
 
     fn answer(&mut self, answer: LoginAnswer) -> TestResult<Vec<SaslAction>> {
         let event = RegistrationEvent::LoginAnswered { attempt: 1, answer };
-        login_steps(self.state.event(event, 2)?)
+        login_steps(self.state.event(event, 2))
     }
 
     /// Everything a registration needs except the end of the negotiation.
     fn introduce(&mut self) -> TestResult {
-        let actions = self.send("NICK alice")?;
-        let Some(RegistrationAction::ReserveNickname { generation, .. }) = actions.first() else {
-            return Err(format!("no reservation: {actions:?}").into());
-        };
-        let event = RegistrationEvent::NicknameReserved {
-            generation: *generation,
+        let reserved = RegistrationEvent::NicknameReserved {
+            nickname: "alice".to_owned(),
             accepted: true,
         };
-        self.state.event(event, 1)?;
+        self.state.event(reserved, 1);
         self.send("USER alice 0 * :Alice")?;
         Ok(())
     }
@@ -194,7 +190,7 @@ fn a_registered_client_cannot_log_in() -> TestResult {
         generation: *generation,
         outcome: RegistrationOutcome::Registered,
     };
-    client.state.event(event, 2)?;
+    client.state.event(event, 2);
     assert!(matches!(
         client.send("AUTHENTICATE AGENC-DEVICE")?.as_slice(),
         [RegistrationAction::AlreadyRegistered]
@@ -214,7 +210,7 @@ fn a_login_has_the_time_of_the_registration() -> TestResult {
     assert!(matches!(
         client
             .state
-            .event(event, REGISTRATION_TIMEOUT_MILLIS)?
+            .event(event, REGISTRATION_TIMEOUT_MILLIS)
             .as_slice(),
         [RegistrationAction::Close(_)]
     ));
@@ -243,8 +239,8 @@ fn the_capability_names_the_mechanisms() {
 fn an_unreachable_account_service_has_its_own_line() -> TestResult {
     let offered = CapabilityProfile::new(vec![CapabilitySpec::new("standard-replies", None)?])?;
     let mut capabilities = CapabilityState::default();
-    capabilities.ls(true, &offered)?;
-    capabilities.request("standard-replies", &offered)?;
+    capabilities.ls(true, &offered);
+    capabilities.request("standard-replies", &offered);
     let reply = |capabilities: &CapabilityState| {
         standard_reply(
             capabilities,

@@ -26,12 +26,12 @@ fn told(answer: &AccountAnswer) -> Option<(AccountId, [u8; 32], u64)> {
     }
 }
 
-fn session_of(account_id: AccountId, generation: u64) -> TestResult<AcceptedLogin> {
-    Ok(AcceptedLogin {
+fn session_of(account_id: AccountId, generation: u64) -> AcceptedLogin {
+    AcceptedLogin {
         account_id,
         device: None,
-        generation: Generation::new(generation)?,
-    })
+        generation: Generation::new(generation),
+    }
 }
 
 #[tokio::test]
@@ -76,7 +76,7 @@ async fn a_proof_counts_once_and_for_a_minute() -> TestResult {
     let LoginReply::Accepted(session, _) = reply.await? else {
         return Err("the proof does not count".into());
     };
-    assert_eq!(session, session_of(account, 1)?);
+    assert_eq!(session, session_of(account, 1));
     let (answer, session) = desk.finish(LoginMechanism::Password, proven).await?;
     assert!(matches!(answer, AccountAnswer::LoginRefused));
     assert_eq!(session, None);
@@ -125,7 +125,7 @@ async fn a_new_password_replaces_the_old_one() -> TestResult {
     let asked = desk.client.finish_password_change(proof, new, challenge)?;
     let (answer, session) = desk.finish(password, asked).await?;
     assert_eq!(told(&answer), Some((account, [5; 32], 0)));
-    assert_eq!(session, Some(session_of(account, 2)?));
+    assert_eq!(session, Some(session_of(account, 2)));
 
     let (answer, session) = desk.finish(password, overtaken).await?;
     assert!(matches!(answer, AccountAnswer::LoginRefused));
@@ -154,7 +154,7 @@ async fn a_new_root_key_makes_the_list_of_devices_void() -> TestResult {
         let action = LoginAction::ReplaceRoot(root);
         let (answer, session) = desk.log_in("quinn", PASSWORD, action).await?;
         assert_eq!(told(&answer), Some((account, root, 7)));
-        assert_eq!(session, Some(session_of(account, 1)?));
+        assert_eq!(session, Some(session_of(account, 1)));
         assert_eq!(desk.take_steps().contains(&Step::Commit), is_change);
         let has_list = desk.row_of(TableId::Roster, account)?.is_some();
         assert_eq!(has_list, root == old.root());
@@ -179,6 +179,7 @@ async fn nobody_logs_in_to_a_suspended_account() -> TestResult {
     desk.context()?.suspend_account_for_test(account, 600)?;
 
     assert_eq!(desk.log_in_device(&phone, &roster).await?, None);
+    assert_eq!(desk.row_of(TableId::Roster, account)?, None);
     for action in [LoginAction::OpenSession, LoginAction::DeleteAccount] {
         let (answer, session) = desk.log_in("quinn", PASSWORD, action).await?;
         assert!(matches!(answer, AccountAnswer::LoginRefused));
@@ -229,7 +230,7 @@ async fn the_only_owner_of_a_channel_cannot_delete_the_account() -> TestResult {
     let mut desk = Desk::new(RegistrationPolicy::Open)?;
     let account = desk.new_account("quinn", [5; 32]).await?;
     let context = desk.context()?;
-    let owner = Some((account, Generation::new(1)?));
+    let owner = Some((account, Generation::new(1)));
     let owner = seed_session(context, 21, "quinn", owner)?;
     let name = || ChannelNameValue::parse("#garden");
     let join = || CanonicalCommand::join(vec![ChannelTarget::new(name()?, false)]);
@@ -256,8 +257,8 @@ async fn the_only_owner_of_a_channel_cannot_delete_the_account() -> TestResult {
 #[tokio::test]
 async fn too_many_attempts_for_one_login_have_to_wait() -> TestResult {
     let mut desk = Desk::new(RegistrationPolicy::Open)?;
-    let attempts = BucketKind::OpaqueAttempt;
-    let burst = RateLimits::defaults().rate(attempts).burst();
+    let attempts = RateKey::OpaqueAttempt;
+    let burst = RateTable::defaults().get(attempts).burst;
     let password = LoginMechanism::Password;
     for _ in 0..burst {
         let (asked, _) = desk.client.start_login("quinn", PASSWORD)?;

@@ -6,7 +6,7 @@ use agenc_relay_conversations::service::ClaimPackages;
 use agenc_relay_conversations::stored::StoredLastResort;
 use agenc_relay_storage::{ReadPlan, StoredKey, TableId};
 
-use super::{Next, Reading, Rows, read, require_time, store};
+use super::{Next, Reading, Rows, charge, read, require_time, store};
 use crate::RuntimeError;
 use crate::conversations::ConversationService;
 use crate::conversations::budgets::Budget;
@@ -81,16 +81,15 @@ impl ConversationService {
         found: Vec<(Pick, Option<Vec<u8>>)>,
     ) -> Next {
         let is_one_time = found.iter().any(|((_, one_time), _)| one_time.is_some());
+        let budget = is_one_time.then_some(Budget::Claims(request.account));
+        let is_left = budget.is_none_or(|one| self.budgets.check(context.now(), one, 1).is_ok());
         let mut update = Update::default();
-        let Some(claimed) = View::of(context).hand_out(found, &mut update)? else {
-            // Somebody else was faster.
+        let claimed = View::of(context).hand_out(found, &mut update)?;
+        let Some(claimed) = claimed.filter(|_| is_left) else {
+            // Others were faster.
             return self.begin_claim(context, caller, request);
         };
-        if is_one_time {
-            let budget = Budget::Claims(request.account);
-            self.budgets.charge(context.now(), budget, 1);
-        }
-        store::<ClaimPackages>(update, claimed)
+        charge(store::<ClaimPackages>(update, claimed), budget)
     }
 
     pub(super) fn packages_read(

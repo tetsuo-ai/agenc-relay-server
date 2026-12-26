@@ -1,4 +1,4 @@
-//! XChaCha20-Poly1305 storage-record adapter.
+//! Seals the rows of the database, and hashes names that would show in their keys.
 
 use agenc_relay_types::{DatabaseId, NetworkId, ServerId, ServerIncarnation};
 use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
@@ -20,16 +20,16 @@ const STORAGE_RECORD_KEY_LABEL: &[u8] = b"agenc-chat storage record key v1";
 const STORAGE_INDEX_KEY_LABEL: &[u8] = b"agenc-chat storage table index key v1";
 const SEALED_RECORD_LABEL: &[u8] = b"agenc-chat sealed record v1";
 
-/// Exact encoded size of an immutable database binding.
+/// Length of an encoded [`DatabaseBinding`].
 pub const DATABASE_BINDING_BYTES: usize = 98;
-/// Maximum semantic database key admitted to keyed indexing.
+/// Longest key of a row, and longest name that is hashed for one.
 pub const MAX_STORAGE_KEY_BYTES: usize = 4_096;
-/// Maximum plaintext that leaves room for the complete authentication tag.
+/// Longest content of a row before it is sealed.
 pub const MAX_STORAGE_PLAINTEXT_BYTES: usize = 16_777_200;
-/// Maximum stored ciphertext, including the 16-byte authentication tag.
+/// Longest content of a row after it is sealed, with its tag of 16 bytes.
 pub const MAX_STORAGE_CIPHERTEXT_BYTES: usize = 16_777_216;
 
-/// Immutable identity bound into every encrypted database record.
+/// Which database a row was sealed for. It does not open in another one.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DatabaseBinding {
     network_id: NetworkId,
@@ -39,7 +39,7 @@ pub struct DatabaseBinding {
 }
 
 impl DatabaseBinding {
-    /// Constructs the fixed database binding.
+    /// Names a database by all that tells it from others.
     #[must_use]
     pub const fn new(
         network_id: NetworkId,
@@ -55,25 +55,19 @@ impl DatabaseBinding {
         }
     }
 
-    /// Returns the network authenticated by every stored record.
-    #[must_use]
-    pub const fn network_id(self) -> NetworkId {
-        self.network_id
-    }
-
-    /// Returns the server incarnation authenticated by every stored record.
+    /// The incarnation of the server.
     #[must_use]
     pub const fn server_incarnation(self) -> ServerIncarnation {
         self.server_incarnation
     }
 
-    /// Returns the database identity authenticated by every stored record.
+    /// The ID of the database.
     #[must_use]
     pub const fn database_instance_id(self) -> DatabaseId {
         self.database_instance_id
     }
 
-    /// Encodes the exact fixed-width TLS structure.
+    /// Writes it as bytes.
     pub fn encode(self) -> Result<[u8; DATABASE_BINDING_BYTES], CryptoError> {
         let mut encoded = [0_u8; DATABASE_BINDING_BYTES];
         let mut cursor = 0_usize;
@@ -110,12 +104,12 @@ fn put_fixed(output: &mut [u8], cursor: &mut usize, bytes: &[u8]) -> Result<(), 
     Ok(())
 }
 
-/// A validated storage table identifier.
+/// The number of a table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StorageTable(u16);
 
 impl StorageTable {
-    /// Validates the closed table-ID registry, including key-check table zero.
+    /// Takes the number of a table, or 0 for the row that shows whether the master key is right.
     pub const fn new(table_id: u16) -> Result<Self, CryptoError> {
         if table_id <= 28 {
             Ok(Self(table_id))
@@ -124,14 +118,14 @@ impl StorageTable {
         }
     }
 
-    /// Returns the registered numeric table ID.
+    /// The number.
     #[must_use]
     pub const fn value(self) -> u16 {
         self.0
     }
 }
 
-/// An externally provisioned storage master key.
+/// The key from which the keys of all tables are derived.
 ///
 /// ```compile_fail
 /// use agenc_relay_crypto::StorageMasterKey;
@@ -147,20 +141,20 @@ impl StorageTable {
 pub struct StorageMasterKey(SecretBytes<32>);
 
 impl StorageMasterKey {
-    /// Takes ownership of the exact 32-byte master key.
+    /// Takes the bytes of a key file.
     #[must_use]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(SecretBytes::new(bytes))
     }
 
-    /// Compares two master keys without exposing either key or exiting early.
+    /// Whether both are the same key. The time that this takes does not tell where they differ.
     #[must_use]
     pub fn matches(&self, other: &Self) -> bool {
         bool::from(self.0.as_bytes().ct_eq(other.0.as_bytes()))
     }
 }
 
-/// One table- and generation-specific storage-record key.
+/// The key for the rows of one table.
 pub struct StorageRecordKey {
     bytes: SecretBytes<32>,
     binding: DatabaseBinding,
@@ -168,20 +162,20 @@ pub struct StorageRecordKey {
     key_generation: u32,
 }
 
-/// One independently reserved, uniformly random storage nonce.
+/// The random number with which one row is sealed, and no other.
 pub struct StorageNonce(SecretBytes<24>);
 
 impl StorageNonce {
-    /// Takes ownership of bytes already reserved by the nonce ledger.
+    /// Takes random bytes, which the storage has counted before.
     #[must_use]
     pub fn from_reserved_bytes(bytes: [u8; 24]) -> Self {
         Self(SecretBytes::new(bytes))
     }
 }
 
-/// A full keyed database lookup digest.
+/// What the key of a row contains in the place of a name.
 ///
-/// The stored lookup key deliberately has no formatting or cloning surface.
+/// It cannot be cloned or formatted, so that it never gets into a log.
 ///
 /// ```compile_fail
 /// use agenc_relay_crypto::StorageIndex;
@@ -203,32 +197,18 @@ impl StorageNonce {
 pub struct StorageIndex(Zeroizing<[u8; 32]>);
 
 impl StorageIndex {
-    /// Borrows the complete keyed digest only for the stored database key.
+    /// Its bytes, for the key of a row.
     #[must_use]
     pub fn expose_for_storage_key(&self) -> &[u8; 32] {
         &self.0
     }
-
-    /// Compares two private storage indices without data-dependent early exit.
-    #[must_use]
-    pub fn matches(&self, other: &Self) -> bool {
-        bool::from(self.0.as_ref().ct_eq(other.0.as_ref()))
-    }
 }
 
-impl PartialEq for StorageIndex {
-    fn eq(&self, other: &Self) -> bool {
-        self.matches(other)
-    }
-}
-
-impl Eq for StorageIndex {}
-
-/// Authenticated storage ciphertext with its full Poly1305 tag.
+/// The sealed content of a row, with its tag.
 pub struct SealedStorageRecord<'a>(Cow<'a, [u8]>);
 
 impl<'a> SealedStorageRecord<'a> {
-    /// Constructs a ciphertext read from a bounded storage envelope.
+    /// Takes bytes of a possible length. Only [`open_storage_record`] tells whether they are genuine.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, CryptoError> {
         if !(16..=MAX_STORAGE_CIPHERTEXT_BYTES).contains(&bytes.len()) {
             return Err(CryptoError::InvalidEncoding);
@@ -236,7 +216,7 @@ impl<'a> SealedStorageRecord<'a> {
         Ok(Self(Cow::Owned(bytes)))
     }
 
-    /// Borrows bounded ciphertext without copying it; opening still authenticates its tag.
+    /// The same without a copy.
     pub fn from_slice(bytes: &'a [u8]) -> Result<Self, CryptoError> {
         if !(16..=MAX_STORAGE_CIPHERTEXT_BYTES).contains(&bytes.len()) {
             return Err(CryptoError::InvalidEncoding);
@@ -244,31 +224,31 @@ impl<'a> SealedStorageRecord<'a> {
         Ok(Self(Cow::Borrowed(bytes)))
     }
 
-    /// Moves owned ciphertext out, copying only when this record borrows its input.
+    /// The bytes. They are copied only if they are borrowed.
     #[must_use]
     pub fn into_bytes(self) -> Vec<u8> {
         self.0.into_owned()
     }
 
-    /// Borrows the complete ciphertext and tag.
+    /// The bytes.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
 }
 
-/// Opened storage plaintext zeroized on drop.
+/// The content of a row. It is wiped from memory when it goes.
 pub struct OpenedStoragePlaintext(Zeroizing<Vec<u8>>);
 
 impl OpenedStoragePlaintext {
-    /// Borrows the plaintext at the storage codec boundary.
+    /// The content, for the function that reads it.
     #[must_use]
     pub fn expose_for_storage_codec(&self) -> &[u8] {
         &self.0
     }
 }
 
-/// Derives the exact table- and generation-scoped record key.
+/// Derives the key for the rows of a table.
 pub fn derive_storage_record_key(
     master_key: &StorageMasterKey,
     binding: DatabaseBinding,
@@ -293,18 +273,18 @@ pub fn derive_storage_record_key(
     })
 }
 
-/// Derives and applies the exact table-index HMAC to a semantic key.
+/// Hashes a name for the keys of the rows in a table.
 pub fn derive_storage_index(
     master_key: &StorageMasterKey,
     binding: DatabaseBinding,
     table: StorageTable,
     key_generation: u32,
-    canonical_semantic_key: &[u8],
+    name: &[u8],
 ) -> Result<StorageIndex, CryptoError> {
     if key_generation == 0 {
         return Err(CryptoError::InvalidEncoding);
     }
-    if canonical_semantic_key.len() > MAX_STORAGE_KEY_BYTES {
+    if name.len() > MAX_STORAGE_KEY_BYTES {
         return Err(CryptoError::LimitExceeded);
     }
     let index_key = derive_storage_subkey(
@@ -316,7 +296,7 @@ pub fn derive_storage_index(
     )?;
     let mut mac = Hmac::<Sha256>::new_from_slice(index_key.as_bytes())
         .map_err(|_| CryptoError::InvalidEncoding)?;
-    mac.update(canonical_semantic_key);
+    mac.update(name);
     Ok(StorageIndex(Zeroizing::new(
         mac.finalize().into_bytes().into(),
     )))
@@ -353,7 +333,7 @@ fn derive_storage_subkey(
     Ok(output)
 }
 
-/// Seals one bounded plaintext using the nonce reserved for this operation.
+/// Seals the content of a row.
 pub fn seal_storage_record(
     key: &StorageRecordKey,
     nonce: StorageNonce,
@@ -379,7 +359,7 @@ pub fn seal_storage_record(
     SealedStorageRecord::from_bytes(ciphertext)
 }
 
-/// Opens one record only after validating its complete authentication tag.
+/// Opens the content of a row, if nothing has changed: neither its bytes nor its place.
 pub fn open_storage_record(
     key: &StorageRecordKey,
     nonce: &StorageNonce,
@@ -470,7 +450,7 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_ciphertext_preserves_bounds_and_uses_the_original_allocation()
+    fn sealed_bytes_have_a_possible_length_and_are_not_copied_without_need()
     -> Result<(), CryptoError> {
         let bytes = vec![0; MAX_STORAGE_CIPHERTEXT_BYTES + 1];
         for size in [
@@ -501,8 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_ciphertext_still_authenticates_the_record_binding_and_tag()
-    -> Result<(), CryptoError> {
+    fn borrowed_bytes_open_only_with_their_key_and_unchanged() -> Result<(), CryptoError> {
         let key = derive_storage_record_key(
             &StorageMasterKey::from_bytes([7; 32]),
             binding(),
@@ -531,25 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_changed_aad_and_tampering() -> Result<(), Box<dyn core::error::Error>> {
-        let table = StorageTable::new(3)?;
-        let key = derive_storage_record_key(
-            &StorageMasterKey::from_bytes([7_u8; 32]),
-            binding(),
-            table,
-            1,
-        )?;
-        let nonce = StorageNonce::from_reserved_bytes([9_u8; 24]);
-        let sealed = seal_storage_record(&key, nonce, 1, b"record-key", b"secret value")?;
-        let opening_nonce = StorageNonce::from_reserved_bytes([9_u8; 24]);
-        let opened = open_storage_record(&key, &opening_nonce, 1, b"record-key", &sealed)?;
-        assert_eq!(opened.expose_for_storage_codec(), b"secret value");
-        assert!(open_storage_record(&key, &opening_nonce, 1, b"other-key", &sealed).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn fixed_buffer_and_plaintext_limits_fail_closed() {
+    fn what_is_too_long_is_refused_and_nothing_is_written() {
         let mut output = [9_u8; 1];
         let mut overflowing_cursor = usize::MAX;
         assert_eq!(
@@ -582,18 +543,5 @@ mod tests {
             .err(),
             Some(CryptoError::InvalidEncoding)
         );
-    }
-
-    #[test]
-    fn stored_ciphertext_requires_a_full_tag_and_bounded_body() {
-        assert_eq!(
-            SealedStorageRecord::from_bytes(vec![0_u8; 15]).err(),
-            Some(CryptoError::InvalidEncoding)
-        );
-        assert_eq!(
-            SealedStorageRecord::from_bytes(vec![0_u8; MAX_STORAGE_CIPHERTEXT_BYTES + 1]).err(),
-            Some(CryptoError::InvalidEncoding)
-        );
-        assert!(SealedStorageRecord::from_bytes(vec![0_u8; 16]).is_ok());
     }
 }

@@ -32,11 +32,11 @@ fn channel_validation_pairs_the_key_mode_with_its_verifier() -> Result<(), Domai
 /// refuses a revision that cannot advance.
 #[test]
 fn account_suspension_advances_both_revisions_or_changes_nothing() -> Result<(), DomainError> {
-    let mut state = DomainState::new()?;
+    let mut state = DomainState::new();
     let account_id = account(1);
     state.accounts.insert(
         account_id,
-        AccountState::new(account_id, [1; 32], Generation::new(1)?, state.revision),
+        AccountState::new(account_id, [1; 32], Generation::new(1), state.revision),
     );
     let before = state.revision;
     let expires_at = UtcSecond::from_unix_seconds(500);
@@ -62,21 +62,21 @@ fn account_suspension_advances_both_revisions_or_changes_nothing() -> Result<(),
     }));
 
     // A state whose revision cannot advance refuses the whole command.
-    let mut exhausted = DomainState::at_revision(Revision::new(u64::MAX)?);
+    let mut exhausted = DomainState::at_revision(Revision::new(u64::MAX));
     exhausted.accounts.insert(
         account_id,
         AccountState::new(
             account_id,
             [1; 32],
-            Generation::new(1)?,
-            Revision::new(u64::MAX)?,
+            Generation::new(1),
+            Revision::new(u64::MAX),
         ),
     );
     assert_eq!(
         exhausted.admin_suspend_account(account_id, expires_at),
         Err(DomainError::Overflow)
     );
-    assert_eq!(exhausted.revision, Revision::new(u64::MAX)?);
+    assert_eq!(exhausted.revision, Revision::new(u64::MAX));
     assert!(
         exhausted
             .account(account_id)
@@ -89,13 +89,13 @@ fn account_suspension_advances_both_revisions_or_changes_nothing() -> Result<(),
 /// neither clears another account's suspension nor advances any revision.
 #[test]
 fn account_restoration_refuses_an_unsuspended_account() -> Result<(), DomainError> {
-    let mut state = DomainState::new()?;
+    let mut state = DomainState::new();
     let restored = account(2);
     let untouched = account(3);
     for account_id in [restored, untouched] {
         state.accounts.insert(
             account_id,
-            AccountState::new(account_id, [1; 32], Generation::new(1)?, state.revision),
+            AccountState::new(account_id, [1; 32], Generation::new(1), state.revision),
         );
     }
     let expires_at = UtcSecond::from_unix_seconds(500);

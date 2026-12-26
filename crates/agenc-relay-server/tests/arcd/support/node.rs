@@ -24,9 +24,9 @@ use super::{
 
 /// The three command rates the fixtures raise above their defaults.
 pub(crate) const RAISED_RATES: &str = "\n[limits.rate.preauth_command]\nrefill_tokens = 10\nrefill_seconds = 1\nburst = 50\n\n[limits.rate.registered_command]\nrefill_tokens = 40\nrefill_seconds = 1\nburst = 200\n\n[limits.rate.expensive_query]\nrefill_tokens = 2\nrefill_seconds = 1\nburst = 10\n";
-/// The connection rates of a node whose test opens many connections; every
-/// client shares one source address.
-const RAISED_CONNECTION_RATES: &str = "\n[limits.rate.new_direct]\nrefill_tokens = 16\nrefill_seconds = 1\nburst = 64\n\n[limits.rate.tls_handshake]\nrefill_tokens = 32\nrefill_seconds = 1\nburst = 128\n";
+/// The rate for a node whose test opens many connections. All of them come from one address.
+const RAISED_CONNECTION_RATE: &str =
+    "\n[limits.rate.new_direct]\nrefill_tokens = 16\nrefill_seconds = 1\nburst = 64\n";
 
 const DATABASE_MAX_BYTES: u64 = 1_073_741_824;
 const BACKUP_MAX_BYTES: u64 = 2_147_483_648;
@@ -307,7 +307,7 @@ pub(crate) fn admit_many_connections(config: &mut String) -> TestResult {
     replace_once(
         config,
         "\n[privacy]",
-        &format!("{RAISED_CONNECTION_RATES}\n[privacy]"),
+        &format!("{RAISED_CONNECTION_RATE}\n[privacy]"),
     )
 }
 

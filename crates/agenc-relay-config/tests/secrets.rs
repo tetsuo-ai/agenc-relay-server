@@ -89,9 +89,13 @@ fn every_secret_comes_from_its_own_file() -> TestResult {
         database,
     );
     let table = StorageTable::new(3)?;
-    let index = |key: &StorageMasterKey| derive_storage_index(key, binding, table, 1, b"record");
-    assert!(
-        index(&secrets.storage_master())?.matches(&index(&StorageMasterKey::from_bytes([1; 32]))?)
+    let index = |key: &StorageMasterKey| {
+        derive_storage_index(key, binding, table, 1, b"record")
+            .map(|index| *index.expose_for_storage_key())
+    };
+    assert_eq!(
+        index(&secrets.storage_master())?,
+        index(&StorageMasterKey::from_bytes([1; 32]))?
     );
     let context = StorageIntegrityContext::new(NETWORK, server, database);
     let guard = |key: &RollbackGuardRootKey| {
@@ -241,7 +245,7 @@ fn the_private_key_of_the_account_service_belongs_to_the_public_key() -> TestRes
 }
 
 #[test]
-fn disabled_listener_material_is_not_required_until_enablement() -> TestResult {
+fn a_listener_that_is_off_needs_no_files() -> TestResult {
     let sandbox = Sandbox::create()?;
     sandbox.populate_host_layout()?;
     let text = format!(
@@ -395,7 +399,7 @@ fn the_digest_changes_with_every_secret_but_not_with_the_order_of_listeners() ->
 }
 
 #[test]
-fn secret_files_must_be_private_regular_and_exactly_sized() -> TestResult {
+fn a_secret_file_is_private_and_has_its_length() -> TestResult {
     let sandbox = Sandbox::create()?;
     let good = sandbox.file("keys/good.key", &[7; 32], 0o600)?;
     assert_eq!(
@@ -468,7 +472,7 @@ fn a_file_swapped_between_stat_and_open_is_rejected() -> TestResult {
 }
 
 #[test]
-fn host_depth_reports_directory_permission_and_public_text_problems() -> TestResult {
+fn a_wrong_directory_or_public_text_is_named() -> TestResult {
     let sandbox = Sandbox::create()?;
     sandbox.populate_host_layout()?;
     let text = sandbox.localize(PUBLIC);
@@ -541,7 +545,7 @@ fn host_depth_reports_directory_permission_and_public_text_problems() -> TestRes
 }
 
 #[test]
-fn host_depth_protects_listener_directories_and_tls_material() -> TestResult {
+fn the_directory_of_a_socket_and_a_certificate_are_checked() -> TestResult {
     let sandbox = Sandbox::create()?;
     sandbox.populate_host_layout()?;
     let resolver = PathResolver::with_base(sandbox.root().join("etc"))?;
@@ -612,7 +616,7 @@ fn a_start_replaces_an_old_socket_but_nothing_else_in_its_place() -> TestResult 
 }
 
 #[test]
-fn host_depth_rejects_writable_directories_and_symlinked_ancestors() -> TestResult {
+fn others_cannot_write_to_a_directory_and_no_link_leads_to_one() -> TestResult {
     let sandbox = Sandbox::create()?;
     sandbox.populate_host_layout()?;
     let text = sandbox.localize(PUBLIC);
@@ -663,7 +667,7 @@ fn host_depth_rejects_writable_directories_and_symlinked_ancestors() -> TestResu
 }
 
 #[test]
-fn host_depth_rejects_hard_links_and_material_under_protected_roots() -> TestResult {
+fn a_key_has_one_name_and_lies_outside_the_directories_of_the_relay() -> TestResult {
     let sandbox = Sandbox::create()?;
     sandbox.populate_host_layout()?;
     let text = sandbox.localize(PUBLIC);
@@ -733,7 +737,34 @@ fn host_depth_rejects_hard_links_and_material_under_protected_roots() -> TestRes
 }
 
 #[test]
-fn secret_files_reject_unprotected_ancestors_and_hard_links() -> TestResult {
+fn a_mistake_that_two_checks_find_is_reported_once() -> TestResult {
+    let sandbox = Sandbox::create()?;
+    sandbox.populate_host_layout()?;
+    let motd = sandbox.file("etc/motd", b"welcome\n", 0o644)?;
+    fs::hard_link(&motd, sandbox.root().join("etc/motd-2"))?;
+    let text = mutate(
+        &sandbox.localize(PUBLIC),
+        "[privacy]\n",
+        &format!("[privacy]\nmotd_file = \"{}\"\n", motd.display()),
+    );
+    let root = sandbox.root().display();
+    let text = mutate(
+        &text,
+        &format!("backup_dir = \"{root}/backups\""),
+        &format!("backup_dir = \"{root}/data/state\""),
+    );
+    let resolver = PathResolver::with_base(sandbox.root().join("etc"))?;
+    let report = Config::parse_text(&text, &resolver, ValidationDepth::Host).err();
+    let issues = report.iter().flat_map(ConfigReport::issues);
+    let keys = issues
+        .map(|issue| issue.key.to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(keys, ["storage.state_dir", "privacy.motd_file"]);
+    Ok(())
+}
+
+#[test]
+fn nobody_else_can_reach_a_secret_file() -> TestResult {
     let sandbox = Sandbox::create()?;
     let loose = sandbox.dir("loose", 0o770)?;
     let under_loose = loose.join("key.key");

@@ -23,8 +23,7 @@ use crate::{
 };
 
 /// Why a plan with these events ends sessions. `None` if they end by themselves.
-#[must_use]
-pub fn session_hide_kind(events: &[DomainEvent]) -> Option<SessionHideKind> {
+pub(crate) fn session_hide_kind(events: &[DomainEvent]) -> Option<SessionHideKind> {
     events.iter().find_map(|event| match event {
         DomainEvent::AccountDeleted(_) => Some(SessionHideKind::AccountDeleted),
         DomainEvent::AccountCredentialReplaced(_)
@@ -567,17 +566,18 @@ pub enum ProjectedEvent {
     PresenceChanged(PresenceChange),
 }
 
-/// The semantic phase of one event copy.
+/// The place of an event among the events of one part of a change. An event never names a session
+/// or a channel that the edge does not have.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum EventPhase {
-    /// Prerequisite `session_visible` or `channel_visible`.
-    Prerequisite = 1,
-    /// The named mutation event.
-    Named = 2,
-    /// Dependent removals and `session_hidden`.
-    Dependent = 3,
-    /// `channel_hidden`.
-    Hidden = 4,
+pub(crate) enum EventPhase {
+    /// What the edge has to know first: a session or a channel.
+    Arrival,
+    /// The change itself.
+    Change,
+    /// The end of a session or an invitation.
+    Departure,
+    /// The end of a channel.
+    ChannelEnd,
 }
 
 impl ProjectedEvent {
@@ -608,24 +608,18 @@ impl ProjectedEvent {
         }
     }
 
-    /// Returns the semantic phase used for intra-mutation ordering.
-    #[must_use]
-    pub const fn phase(&self) -> EventPhase {
+    /// The place of the event among those of one part of a change.
+    pub(crate) const fn phase(&self) -> EventPhase {
         match self {
-            Self::SessionVisible(_) | Self::ChannelVisible(_) => EventPhase::Prerequisite,
-            Self::InviteRemoved {
-                kind: InviteRemovalKind::Expired,
-                ..
-            } => EventPhase::Named,
-            Self::SessionHidden { .. } | Self::InviteRemoved { .. } => EventPhase::Dependent,
-            Self::ChannelHidden { .. } | Self::ChannelDestroyed { .. } => EventPhase::Hidden,
-            _ => EventPhase::Named,
+            Self::SessionVisible(_) | Self::ChannelVisible(_) => EventPhase::Arrival,
+            Self::SessionHidden { .. } | Self::InviteRemoved { .. } => EventPhase::Departure,
+            Self::ChannelHidden { .. } | Self::ChannelDestroyed { .. } => EventPhase::ChannelEnd,
+            _ => EventPhase::Change,
         }
     }
 
-    /// Returns the subject key used for deterministic ordering.
-    #[must_use]
-    pub fn subject_key(&self) -> Vec<u8> {
+    /// What the event is about. Events with the same place are sorted by this.
+    pub(crate) fn subject_key(&self) -> Vec<u8> {
         match self {
             Self::SessionVisible(view)
             | Self::NicknameChanged { view, .. }

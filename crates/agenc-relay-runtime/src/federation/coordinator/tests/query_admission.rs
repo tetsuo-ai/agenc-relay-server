@@ -7,7 +7,6 @@ use agenc_relay_domain::{CanonicalCommand, PlanDecision};
 use agenc_relay_testkit::DomainTestIdentity;
 
 use super::*;
-use crate::runtime_config::RuntimeConfigHandle;
 use crate::test_support::{self, StateCoreFixture, TestResult};
 
 #[path = "query_lifetime.rs"]

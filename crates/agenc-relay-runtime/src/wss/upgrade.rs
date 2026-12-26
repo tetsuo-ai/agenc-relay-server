@@ -1,9 +1,11 @@
+//! The request of a client for a WebSocket.
+
 use std::io;
 use std::time::Duration;
 
 use agenc_relay_client_wire::WebSocketSubprotocol;
 use agenc_relay_client_wire::websocket_transport::{
-    HTTP_UPGRADE_BYTES, UpgradeError, UpgradeResponse, parse_upgrade, upgrade_response,
+    HTTP_UPGRADE_BYTES, UpgradeError, parse_upgrade, upgrade_response,
 };
 use agenc_relay_crypto::websocket_accept_digest;
 use agenc_relay_transport::CLOSE_NOTIFY_GRACE;
@@ -19,6 +21,8 @@ use crate::tls::close_with_notice;
 
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Turns a TLS stream into one with the lines of a WebSocket. The client has five seconds for its
+/// request, counted from the end of the TLS handshake.
 pub(crate) async fn upgrade<T, F>(
     mut stream: T,
     tls_completed: std::time::Instant,
@@ -82,29 +86,22 @@ async fn send<T: AsyncWrite + Unpin>(stream: &mut T, answer: &[u8]) -> io::Resul
 async fn read_request<T, F>(
     stream: &mut T,
     origin_allowed: F,
-) -> Result<(WebSocketSubprotocol, UpgradeResponse), UpgradeError>
+) -> Result<(WebSocketSubprotocol, String), UpgradeError>
 where
     T: AsyncRead + Unpin,
     F: Fn(Option<&str>) -> bool,
 {
-    let mut allocation = Vec::new();
-    allocation
-        .try_reserve_exact(HTTP_UPGRADE_BYTES)
-        .map_err(|_| UpgradeError::Headers)?;
-    allocation.resize(HTTP_UPGRADE_BYTES, 0);
-    let mut buffer = Zeroizing::new(allocation);
+    let mut buffer = Zeroizing::new(vec![0; HTTP_UPGRADE_BYTES]);
     let mut filled = 0_usize;
     loop {
         if let Some(request) = parse_upgrade(buffer.get(..filled).ok_or(UpgradeError::Headers)?)? {
-            // This load is the admission boundary for live Origin policy.
+            // The configuration counts that is in force when the request is complete.
             if !origin_allowed(request.origin()) {
                 return Err(UpgradeError::Origin);
             }
             let protocol = request.subprotocol();
-            return Ok((
-                protocol,
-                upgrade_response(&websocket_accept_digest(request.key()), protocol)?,
-            ));
+            let digest = websocket_accept_digest(request.key());
+            return Ok((protocol, upgrade_response(&digest, protocol)));
         }
         if filled == HTTP_UPGRADE_BYTES {
             return Err(UpgradeError::Headers);

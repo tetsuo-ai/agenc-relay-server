@@ -8,8 +8,8 @@ use agenc_relay_config::{
 use agenc_relay_crypto::OsEntropy;
 use agenc_relay_storage::history_records::parse_history_key;
 use agenc_relay_storage::{
-    BackupTrustKey, InspectedStorage, StateDirectory, StorageEngineLimits, StorageError,
-    StorageLimitWriter, StorageOpenConfig, StorageOwner, TableId,
+    BackupTrustKey, InspectedStorage, StateDirectory, StorageControl, StorageEngineLimits,
+    StorageError, StorageOpenConfig, StorageOwner, TableId,
 };
 use agenc_relay_types::{EntropySource as _, MonotonicClock as _, TransactionId, WallClock as _};
 
@@ -28,7 +28,7 @@ use crate::{RuntimeError, StateCoreSeed};
 pub(super) struct LiveStorage {
     pub(super) budget: Arc<MemoryBudget>,
     pub(super) owner: StorageOwner,
-    pub(super) limit_writer: StorageLimitWriter,
+    pub(super) control: StorageControl,
     pub(super) seed: StateCoreSeed,
     pub(super) keys: KeyDeriver,
     pub(super) reconstruction: Reconstruction,
@@ -54,8 +54,7 @@ impl LiveStorage {
         secrets: &SecretSet,
         process_clock: SystemMonotonicClock,
     ) -> Result<Self, DaemonError> {
-        let mut owner = StorageOwner::start(storage_open_config(config, secrets, state_directory))?;
-        let limit_writer = owner.take_limit_writer()?;
+        let owner = StorageOwner::start(storage_open_config(config, secrets, state_directory))?;
         let seed = StateCoreSeed::from_storage(&owner)?;
         let storage = seed.storage();
         let key_deriver = || {
@@ -97,8 +96,8 @@ impl LiveStorage {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             budget,
+            control: owner.control(),
             owner,
-            limit_writer,
             seed,
             keys,
             reconstruction,

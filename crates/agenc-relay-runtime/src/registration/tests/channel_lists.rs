@@ -1,8 +1,9 @@
 //! Commands that name several channels at once.
 #![forbid(unsafe_code)]
 
+use agenc_relay_config::RateTable;
+
 use super::support::{Node, TestResult, command, saw};
-use crate::admission::RateLimits;
 use crate::connection::ConnectionGeneration;
 use crate::test_support::seed_channels;
 
@@ -65,7 +66,7 @@ async fn a_join_is_carried_out_although_its_names_have_no_room() -> TestResult {
     node.register(1, "alice").await?;
     let guest = node.register(2, "bob").await?;
     let context = node.context()?;
-    context.use_default_limits_for_test()?;
+    context.use_default_limits_for_test();
     let mut others = Vec::new();
     for _ in 0..10 {
         let reader = ConnectionGeneration::new(1);
@@ -125,7 +126,7 @@ async fn the_default_rates_let_a_client_list_many_channels() -> TestResult {
     let names: Vec<String> = (0..CHANNELS).map(|number| format!("#c{number}")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     seed_channels(node.context()?, &names, 1)?;
-    node.context()?.buckets_mut().reload(RateLimits::defaults());
+    node.context()?.buckets_mut().reload(RateTable::defaults());
     let sink = node.register(1, "alice").await?;
     for listed in [CHANNELS, CHANNELS, 2 * CHANNELS] {
         node.line(1, "LIST")?;

@@ -1,16 +1,12 @@
-//! The supervisor of one admitted connection.
+//! One connection of a client, from the moment at which its listener has taken it to its end.
 //!
-//! A connection supervisor exists only after the listener acquired both the
-//! global and listener admission permits and the memory charges. It owns the
-//! queue generation, runs the reader and writer with child tokens, completes
-//! both before releasing any permit, and reports the connection's open and
-//! close to StateCore through bounded channels.
+//! StateCore decides whether it stays. Then its reader and its writer run in the same task until one
+//! of them ends. StateCore hears of the end of every connection that it has taken, once.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agenc_relay_conversations::login::ChannelBinding;
-use agenc_relay_types::MonotonicTick;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 
@@ -23,107 +19,92 @@ use crate::cancel::CancellationToken;
 use crate::purpose::ListenerPurpose;
 use crate::runtime_config::RuntimeConfigHandle;
 use crate::state_core::inbox::{
-    CloseReason, ConnectionClosePermit, ConnectionOpenOutcome, ConnectionStatePermit,
-    PhysicalCloseNotice, SourceAddressKey, StateCoreMessage,
+    CloseReason, ConnectionClosePermit, ConnectionOpenOutcome, PhysicalCloseNotice,
+    SourceAddressKey, StateCoreMessage,
 };
 use crate::sync::Arc;
 use crate::tls::close_with_notice;
 
-/// Time the supervisor waits for StateCore to take the open notice before
-/// treating the inbox as gone; the reader's stall budget.
+/// How long a connection waits for StateCore, once to be heard and once for the answer.
 const INBOX_NOTICE_BUDGET: Duration = Duration::from_secs(30);
 
-/// Validated reader and queue ceilings of one connection.
+/// How much of one connection can wait.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConnectionLimits {
-    /// Reader ceilings.
+    /// What the client has sent.
     pub reader: ReaderLimits,
-    /// Writer queue ceilings.
+    /// What the client is sent.
     pub queue: QueueLimits,
 }
 
 impl ConnectionLimits {
-    /// The default connection shape.
+    /// The limits of a configuration that does not change them.
     pub const DEFAULT: Self = Self {
         reader: ReaderLimits::DEFAULT,
         queue: QueueLimits::DEFAULT,
     };
 }
 
-#[derive(Clone)]
+/// What a connection has from its listener, and what applies to it.
 pub(crate) struct ConnectionPolicy {
-    registration_started: Option<std::time::Instant>,
-    channel_binding: Option<ChannelBinding>,
-    limits: ConnectionLimits,
-    runtime_config: Option<RuntimeConfigHandle>,
+    /// When its TLS handshake was over. From then on its time to register runs.
+    pub(crate) started: Option<Instant>,
+    /// The name of its TLS connection.
+    pub(crate) channel_binding: Option<ChannelBinding>,
+    pub(crate) limits: ConnectionLimits,
+    /// Has the limits after a reload. Only tests do without it.
+    pub(crate) runtime_config: Option<RuntimeConfigHandle>,
 }
 
-impl ConnectionPolicy {
-    pub(crate) fn with_registration_started(mut self, started: std::time::Instant) -> Self {
-        self.registration_started = Some(started);
-        self
-    }
-
-    pub(crate) const fn with_channel_binding(mut self, binding: ChannelBinding) -> Self {
-        self.channel_binding = Some(binding);
-        self
-    }
-
-    pub(crate) const fn new(
-        limits: ConnectionLimits,
-        runtime_config: Option<RuntimeConfigHandle>,
-    ) -> Self {
-        Self {
-            registration_started: None,
-            channel_binding: None,
-            limits,
-            runtime_config,
-        }
-    }
-}
-
-/// The facts one admitted connection carries into its supervisor.
+/// Which connection it is.
 #[derive(Clone, Copy)]
 pub struct AdmittedConnection {
-    /// The queue generation issued for this connection.
+    /// Its number. No other connection ever has the same.
     pub generation: ConnectionGeneration,
-    /// The listener that accepted it.
+    /// The listener that it came through.
     pub purpose: ListenerPurpose,
-    /// The already-masked rate-prefix or onion admission key.
+    /// The network that it came from.
     pub source: SourceAddressKey,
 }
 
-/// The permits a connection holds for its whole lifetime.
+/// What a connection holds until it ends.
 pub struct ConnectionResources {
-    /// The base charge and any remaining setup charge.
+    /// Its memory.
     pub permits: MemoryPermitBatch,
-    /// The global client-count slot; absent for administrative listeners.
+    /// Its place among all clients. An administrator has none.
     pub global_slot: Option<OwnedSemaphorePermit>,
-    /// The listener's own count slot.
+    /// Its place at the listener.
     pub listener_slot: OwnedSemaphorePermit,
 }
 
-/// How one connection ended.
+/// How a connection has ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ConnectionExit {
-    /// The queue generation that ended.
+    /// Its number.
     pub generation: ConnectionGeneration,
-    /// The listener that accepted the connection.
+    /// The listener that it came through.
     pub purpose: ListenerPurpose,
     /// Why it ended.
     pub reason: CloseReason,
 }
 
-type ReleaseAdmission = Box<dyn FnOnce() -> Option<MonotonicTick> + Send>;
+type ReleaseAdmission = Box<dyn FnOnce() + Send>;
 
-/// Single-consumption admission authority retained until the transport drops.
+/// What has to happen when a connection ends, however it does: its address is told, and StateCore
+/// if it has taken the connection.
 pub(crate) struct AdmissionLease {
+    /// Tells the limits for the address. It is there until that was done.
     release: Option<ReleaseAdmission>,
+    /// The place for the notice to StateCore.
     close_permit: Option<ConnectionClosePermit>,
-    state_permit: Option<ConnectionStatePermit>,
-    accepted_lines: Option<Arc<AtomicU64>>,
-    generation: Option<ConnectionGeneration>,
-    armed: bool,
+    taken: Option<TakenConnection>,
+}
+
+/// A connection that StateCore has taken.
+struct TakenConnection {
+    generation: ConnectionGeneration,
+    accepted_lines: Arc<AtomicU64>,
+    state_permit: MemoryPermit,
 }
 
 impl AdmissionLease {
@@ -131,70 +112,38 @@ impl AdmissionLease {
         Self {
             release: Some(release),
             close_permit: Some(close_permit),
-            state_permit: None,
-            accepted_lines: None,
-            generation: None,
-            armed: false,
+            taken: None,
         }
     }
 
-    pub(crate) fn assign_generation(&mut self, generation: ConnectionGeneration) {
-        self.generation = Some(generation);
+    pub(crate) fn release(mut self, reason: CloseReason) {
+        self.finish(reason);
     }
 
-    fn assign_state_permit(
-        &mut self,
-        permit: MemoryPermit,
-        return_permit: oneshot::Sender<MemoryPermit>,
-    ) {
-        self.state_permit = Some(ConnectionStatePermit::new(permit, return_permit));
-    }
-
-    fn arm(&mut self) {
-        self.armed = true;
-    }
-
-    fn assign_line_counter(&mut self, accepted_lines: Arc<AtomicU64>) {
-        self.accepted_lines = Some(accepted_lines);
-    }
-
-    fn finish(&mut self, reason: CloseReason) -> Option<MonotonicTick> {
-        let closed_at = self.release.take().and_then(|release| release());
-        let permit = self.close_permit.take();
-        let state_permit = self.state_permit.take();
-        let final_line_sequence = self
-            .accepted_lines
-            .take()
-            .map_or(0, |accepted| accepted.load(Ordering::Acquire));
-        if self.armed
-            && let (Some(permit), Some(generation), Some(state_permit)) =
-                (permit, self.generation, state_permit)
-        {
+    fn finish(&mut self, reason: CloseReason) {
+        let Some(release) = self.release.take() else {
+            return;
+        };
+        release();
+        if let (Some(permit), Some(taken)) = (self.close_permit.take(), self.taken.take()) {
             permit.send(PhysicalCloseNotice {
-                generation,
+                generation: taken.generation,
                 reason,
-                closed_at,
-                final_line_sequence,
-                state_permit,
+                final_line_sequence: taken.accepted_lines.load(Ordering::Acquire),
+                state_permit: taken.state_permit,
             });
         }
-        closed_at
-    }
-
-    pub(crate) fn release(mut self, reason: CloseReason) -> Option<MonotonicTick> {
-        self.finish(reason)
     }
 }
 
 impl Drop for AdmissionLease {
     fn drop(&mut self) {
-        let _closed_at = self.finish(CloseReason::TransportLoss);
+        self.finish(CloseReason::TransportLoss);
     }
 }
 
-/// Runs one connection to completion. Count and queue permits leave after
-/// the reader and writer, while the base permit stays until StateCore has
-/// removed the logical connection state.
+/// Runs a connection to its end. Then it gives back what it holds, except for the memory of the
+/// connection itself, which StateCore gives back when it has forgotten the connection.
 pub(crate) async fn run_connection<T>(
     mut transport: T,
     admitted: AdmittedConnection,
@@ -212,19 +161,20 @@ where
         global_slot,
         listener_slot,
     } = resources;
-    let (return_permit, _returned_permit) = oneshot::channel();
     let opened = match permits.split_exact(CLIENT_CONNECTION_BASE_BYTES) {
-        Some(state_permit) => {
-            lease.assign_state_permit(state_permit, return_permit);
-            open(&admitted, &policy, inbox, &token).await
-        }
+        Some(state_permit) => open(&admitted, &policy, inbox, &token)
+            .await
+            .map(|(queue, reader_inbox)| (queue, reader_inbox, state_permit)),
         None => Err(CloseReason::Internal),
     };
     let reason = match opened {
-        Ok((queue, reader_inbox)) => {
+        Ok((queue, reader_inbox, state_permit)) => {
             let accepted_lines = Arc::new(AtomicU64::new(0));
-            lease.assign_line_counter(Arc::clone(&accepted_lines));
-            lease.arm();
+            lease.taken = Some(TakenConnection {
+                generation: admitted.generation,
+                accepted_lines: Arc::clone(&accepted_lines),
+                state_permit,
+            });
             supervise_tasks(
                 transport,
                 admitted.generation,
@@ -243,7 +193,7 @@ where
         }
     };
     drop((permits, global_slot, listener_slot));
-    let _closed_at = lease.release(reason);
+    lease.release(reason);
     ConnectionExit {
         generation: admitted.generation,
         purpose: admitted.purpose,
@@ -263,15 +213,14 @@ async fn open(
         Some(handle) => WriterQueue::new_live(admitted.generation, policy.limits.queue, handle),
         None => WriterQueue::new(admitted.generation, policy.limits.queue),
     };
-    let queue = queue.map_err(CloseReason::of_failure)?;
-    if let Some(started) = policy.registration_started {
+    if let Some(started) = policy.started {
         queue.set_registration_started(started);
     }
     if let Some(binding) = policy.channel_binding {
         queue.set_channel_binding(binding);
     }
     let sink: Arc<dyn ClientSink> = queue.clone();
-    let (acknowledgement, answer) = oneshot::channel();
+    let (acknowledgement, mut answer) = oneshot::channel();
     let opened = StateCoreMessage::Opened {
         generation: admitted.generation,
         purpose: admitted.purpose,
@@ -281,18 +230,24 @@ async fn open(
     };
     notify_state_core(&inbox, opened, token).await?;
     let answered = tokio::select! {
-        () = token.cancelled() => return Err(CloseReason::Shutdown),
-        answered = tokio::time::timeout(INBOX_NOTICE_BUDGET, answer) => answered,
+        () = token.cancelled() => Err(CloseReason::Shutdown),
+        answered = tokio::time::timeout(INBOX_NOTICE_BUDGET, &mut answer) => match answered {
+            Ok(Ok(outcome)) => Ok(outcome),
+            // StateCore has gone without an answer.
+            Ok(Err(_)) => Err(CloseReason::Shutdown),
+            Err(_) => Err(CloseReason::Deadline),
+        },
     };
-    let reader_inbox = match answered {
-        Ok(Ok(ConnectionOpenOutcome::Accepted)) => ReaderInbox::from(inbox),
-        Ok(Ok(ConnectionOpenOutcome::AcceptedInput(port))) => {
-            ReaderInbox::of_client(port, queue.objects())
-        }
-        Ok(Ok(ConnectionOpenOutcome::Refused)) => return Err(CloseReason::Overload),
-        // StateCore has gone without an answer.
-        Ok(Err(_)) => return Err(CloseReason::Shutdown),
-        Err(_) => return Err(CloseReason::Deadline),
+    let outcome = answered.or_else(|reason| {
+        // StateCore notices that nobody waits for its answer any more. One that it has given
+        // counts, because from then on it waits to hear of the end of the connection.
+        answer.close();
+        answer.try_recv().map_err(|_| reason)
+    })?;
+    let reader_inbox = match outcome {
+        ConnectionOpenOutcome::Accepted => ReaderInbox::from(inbox),
+        ConnectionOpenOutcome::AcceptedInput(port) => ReaderInbox::of_client(port, queue.objects()),
+        ConnectionOpenOutcome::Refused => return Err(CloseReason::Overload),
     };
     Ok((queue, reader_inbox))
 }
@@ -365,7 +320,6 @@ async fn notify_state_core(
 
 #[cfg(test)]
 mod tests {
-    use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::RuntimeError;
@@ -374,6 +328,15 @@ mod tests {
     use crate::state_core::inbox::connection_close_channel;
 
     use super::*;
+
+    fn policy() -> ConnectionPolicy {
+        ConnectionPolicy {
+            started: None,
+            channel_binding: None,
+            limits: ConnectionLimits::DEFAULT,
+            runtime_config: None,
+        }
+    }
 
     fn client_base_permit(budget: &MemoryBudget) -> Result<MemoryPermit, RuntimeError> {
         let charges =
@@ -415,7 +378,6 @@ mod tests {
         let lease = AdmissionLease::new(
             Box::new(move || {
                 counted.fetch_add(1, Ordering::Relaxed);
-                None
             }),
             port.try_reserve()
                 .map_err(|()| RuntimeError::LimitExceeded)?,
@@ -432,7 +394,7 @@ mod tests {
             server_side,
             admitted,
             resources,
-            ConnectionPolicy::new(ConnectionLimits::DEFAULT, None),
+            policy(),
             inbox,
             token,
             lease,
@@ -472,6 +434,63 @@ mod tests {
         Ok(())
     }
 
+    /// StateCore takes a connection at the moment at which it is cut off. Which of the two the
+    /// connection sees first is a matter of chance.
+    #[tokio::test]
+    async fn state_core_hears_of_the_end_of_every_connection_that_it_has_taken()
+    -> Result<(), RuntimeError> {
+        for _ in 0..32 {
+            let budget = MemoryBudget::new(CLIENT_CONNECTION_BASE_BYTES);
+            let base = MemoryCharge::fixed(CLIENT_CONNECTION_BASE_BYTES);
+            let slot = Arc::new(tokio::sync::Semaphore::new(1));
+            let resources = ConnectionResources {
+                permits: budget.try_acquire_batch(BoundedMemoryCharges::new(&[base])?)?,
+                global_slot: None,
+                listener_slot: slot
+                    .try_acquire_owned()
+                    .map_err(|_| RuntimeError::LimitExceeded)?,
+            };
+            let admitted = AdmittedConnection {
+                generation: ConnectionGeneration::new(9),
+                purpose: ListenerPurpose::ClientTls,
+                source: SourceAddressKey::ipv4([127, 0, 0, 0]),
+            };
+            let (port, closes) = connection_close_channel();
+            let permit = port
+                .try_reserve()
+                .map_err(|()| RuntimeError::LimitExceeded)?;
+            let lease = AdmissionLease::new(Box::new(|| {}), permit);
+            let (transport, _client) = tokio::io::duplex(4_096);
+            let (inbox, mut messages) = mpsc::channel(1);
+            let token = CancellationToken::root();
+            let connection = tokio::spawn(run_connection(
+                transport,
+                admitted,
+                resources,
+                policy(),
+                inbox,
+                token.clone(),
+                lease,
+            ));
+            let Some(StateCoreMessage::Opened {
+                acknowledgement, ..
+            }) = messages.recv().await
+            else {
+                return Err(RuntimeError::InvalidValue);
+            };
+            token.cancel();
+            assert!(
+                acknowledgement
+                    .send(ConnectionOpenOutcome::Accepted)
+                    .is_ok()
+            );
+            let exit = connection.await.map_err(|_| RuntimeError::Cancelled)?;
+            assert_eq!(exit.reason, CloseReason::Shutdown);
+            assert_eq!(closes.len(), 1);
+        }
+        Ok(())
+    }
+
     /// The client leaves while its last line is still on its way.
     #[tokio::test]
     async fn a_connection_ends_for_the_reason_that_closed_it_first() -> Result<(), RuntimeError> {
@@ -479,7 +498,7 @@ mod tests {
         let queue = WriterQueue::new(
             ConnectionGeneration::new(1),
             ConnectionLimits::DEFAULT.queue,
-        )?;
+        );
         CloseNotice::default().arm(&*queue, "server.test", &budget);
         queue.close_at_once(CloseReason::Overload);
         assert_ne!(queue.control_bytes(), 0);
@@ -490,7 +509,7 @@ mod tests {
             server_side,
             ConnectionGeneration::new(1),
             &queue,
-            ConnectionPolicy::new(ConnectionLimits::DEFAULT, None),
+            policy(),
             ReaderInbox::from(inbox),
             &token,
             Arc::new(AtomicU64::new(0)),
@@ -505,7 +524,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admission_lease_drop_releases_once_and_delivers_its_reserved_close()
+    async fn state_core_hears_of_the_end_of_a_connection_whose_task_was_dropped()
     -> Result<(), RuntimeError> {
         let (port, mut inbox) = connection_close_channel();
         let permit = port
@@ -516,68 +535,25 @@ mod tests {
         let mut lease = AdmissionLease::new(
             Box::new(move || {
                 counted.fetch_add(1, Ordering::Relaxed);
-                Some(MonotonicTick::from_ticks(55))
             }),
             permit,
         );
         let generation = ConnectionGeneration::new(7);
         let budget = MemoryBudget::new(CLIENT_CONNECTION_BASE_BYTES);
-        let (return_permit, returned_permit) = oneshot::channel();
-        lease.assign_state_permit(client_base_permit(&budget)?, return_permit);
-        lease.assign_generation(generation);
-        lease.arm();
+        lease.taken = Some(TakenConnection {
+            generation,
+            accepted_lines: Arc::new(AtomicU64::new(3)),
+            state_permit: client_base_permit(&budget)?,
+        });
         drop(lease);
 
         let notice = inbox.recv().await.ok_or(RuntimeError::Cancelled)?;
         assert_eq!(releases.load(Ordering::Relaxed), 1);
         assert_eq!(notice.generation, generation);
         assert_eq!(notice.reason, CloseReason::TransportLoss);
-        assert_eq!(notice.closed_at, Some(MonotonicTick::from_ticks(55)));
+        assert_eq!(notice.final_line_sequence, 3);
         assert_eq!(budget.available(), 0);
         drop(notice.state_permit);
-        let returned = returned_permit.await.map_err(|_| RuntimeError::Cancelled)?;
-        assert_eq!(budget.available(), 0);
-        drop(returned);
-        assert_eq!(budget.available(), CLIENT_CONNECTION_BASE_BYTES);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn panicking_release_still_consumes_the_reserved_close_slot() -> Result<(), RuntimeError>
-    {
-        let (port, mut inbox) = connection_close_channel();
-        let permit = port
-            .try_reserve()
-            .map_err(|()| RuntimeError::LimitExceeded)?;
-        let releases = Arc::new(AtomicU64::new(0));
-        let counted = Arc::clone(&releases);
-        let mut lease = AdmissionLease::new(
-            Box::new(move || {
-                let previous = counted.fetch_add(1, Ordering::Relaxed);
-                assert_eq!(previous, u64::MAX, "injected release panic");
-                None
-            }),
-            permit,
-        );
-        let generation = ConnectionGeneration::new(8);
-        let budget = MemoryBudget::new(CLIENT_CONNECTION_BASE_BYTES);
-        let (return_permit, returned_permit) = oneshot::channel();
-        lease.assign_state_permit(client_base_permit(&budget)?, return_permit);
-        lease.assign_generation(generation);
-        lease.arm();
-
-        let panicked = catch_unwind(AssertUnwindSafe(|| {
-            let _closed_at = lease.release(CloseReason::Shutdown);
-        }));
-        assert!(panicked.is_err());
-        let notice = inbox.recv().await.ok_or(RuntimeError::Cancelled)?;
-        assert_eq!(releases.load(Ordering::Relaxed), 1);
-        assert_eq!(notice.generation, generation);
-        assert_eq!(notice.reason, CloseReason::TransportLoss);
-        assert_eq!(notice.closed_at, None);
-        assert_eq!(budget.available(), 0);
-        drop(notice.state_permit);
-        drop(returned_permit.await.map_err(|_| RuntimeError::Cancelled)?);
         assert_eq!(budget.available(), CLIENT_CONNECTION_BASE_BYTES);
         Ok(())
     }

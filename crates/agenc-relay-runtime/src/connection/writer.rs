@@ -53,8 +53,6 @@ pub async fn run_writer<W: AsyncWrite + Unpin>(
             }
         };
         if let Some(reason) = failure {
-            // A relay that stops waits for this, also if the client has gone.
-            queue.acknowledge_flush();
             return reason;
         }
         is_objects_turn = matches!(next, Next::Frame(_));
@@ -149,7 +147,7 @@ mod tests {
         use crate::budget::{MemoryCharge, PermitCursor};
         use agenc_relay_client_wire::WireMessage;
         let budget = MemoryBudget::new(1_048_576);
-        let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+        let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
         let message = WireMessage::new("server.test", "ERROR", &[], Some("Closing connection"))
             .map_err(|_| RuntimeError::InvalidValue)?;
         let measured = message.measure().map_err(|_| RuntimeError::InvalidValue)?;
@@ -177,7 +175,7 @@ mod tests {
         let (queue, frame_bytes) = three_control_frames()?;
         let (mut peer, transport) = tokio::io::duplex(1);
         let started = tokio::time::Instant::now();
-        let _acknowledgement = queue.close_after_flush(CloseReason::SessionEnded);
+        queue.close_after_flush(CloseReason::SessionEnded);
         let reader_queue = Arc::clone(&queue);
         let reader = tokio::spawn(async move {
             let mut frame = vec![0; frame_bytes];
@@ -186,7 +184,7 @@ mod tests {
                 if peer.read_exact(&mut frame).await.is_err() {
                     return;
                 }
-                let _repeated = reader_queue.close_after_flush(CloseReason::Shutdown);
+                reader_queue.close_after_flush(CloseReason::Shutdown);
             }
         });
         let reason = run_writer(transport, Arc::clone(&queue), CancellationToken::root()).await;
@@ -211,7 +209,7 @@ mod tests {
         let closing_queue = Arc::clone(&queue);
         let closer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(10)).await;
-            let _acknowledgement = closing_queue.close_after_flush(CloseReason::SessionEnded);
+            closing_queue.close_after_flush(CloseReason::SessionEnded);
         });
         let reader = tokio::spawn(async move {
             let mut frame = vec![0; frame_bytes];
@@ -232,38 +230,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn orderly_shutdown_acknowledges_only_after_the_writer_finishes()
-    -> Result<(), RuntimeError> {
-        let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
-        let (_peer, transport) = tokio::io::duplex(1_024);
-        let acknowledgement = queue.shutdown_after_flush();
-        assert!(!acknowledgement.is_acknowledged());
-        let writer = tokio::spawn(run_writer(
-            transport,
-            Arc::clone(&queue),
-            CancellationToken::root(),
-        ));
-        tokio::time::timeout(Duration::from_secs(1), acknowledgement.wait())
-            .await
-            .map_err(|_| RuntimeError::Cancelled)?;
-        assert!(acknowledgement.is_acknowledged());
-        assert_eq!(
-            writer.await.map_err(|_| RuntimeError::Cancelled)?,
-            CloseReason::Shutdown
-        );
-        Ok(())
-    }
-
-    #[tokio::test]
     async fn a_relay_that_stops_does_not_wait_for_a_client_that_has_gone()
     -> Result<(), RuntimeError> {
         let (queue, _) = three_control_frames()?;
         let (peer, transport) = tokio::io::duplex(1_024);
         drop(peer);
-        let acknowledgement = queue.shutdown_after_flush();
+        queue.close_after_flush(CloseReason::Shutdown);
         let reason = run_writer(transport, Arc::clone(&queue), CancellationToken::root()).await;
         assert_eq!(reason, CloseReason::TransportLoss);
-        assert!(acknowledgement.is_acknowledged());
         Ok(())
     }
 
@@ -272,43 +246,19 @@ mod tests {
     -> Result<(), RuntimeError> {
         let (queue, _) = three_control_frames()?;
         let (_peer, transport) = tokio::io::duplex(1);
-        let acknowledgement = queue.shutdown_after_flush();
+        queue.close_after_flush(CloseReason::Shutdown);
         let token = CancellationToken::root();
         let started = tokio::time::Instant::now();
         let limit = Duration::from_secs(5);
         let cancel = async {
             tokio::time::sleep(limit).await;
-            assert!(!acknowledgement.is_acknowledged());
             token.cancel();
         };
         let writer = run_writer(transport, Arc::clone(&queue), token.clone());
         let (reason, ()) = tokio::join!(writer, cancel);
         assert_eq!(reason, CloseReason::Shutdown);
         assert_eq!(started.elapsed(), limit);
-        assert!(acknowledgement.is_acknowledged());
         assert_eq!(queue.control_bytes(), 0);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn orderly_shutdown_remembers_a_writer_that_already_finished() -> Result<(), RuntimeError>
-    {
-        let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
-        let (_peer, transport) = tokio::io::duplex(1_024);
-        let writer = tokio::spawn(run_writer(
-            transport,
-            Arc::clone(&queue),
-            CancellationToken::root(),
-        ));
-        let _flushed = queue.close_after_flush(CloseReason::Shutdown);
-        assert_eq!(
-            writer.await.map_err(|_| RuntimeError::Cancelled)?,
-            CloseReason::Shutdown
-        );
-
-        let acknowledgement = queue.shutdown_after_flush();
-        assert!(acknowledgement.is_acknowledged());
-        acknowledgement.wait().await;
         Ok(())
     }
 }

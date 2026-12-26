@@ -19,12 +19,12 @@ use agenc_relay_crypto::{
     DatabaseBinding, StorageDigest, StorageMasterKey, TrackedStateHasher, tracked_record_commitment,
 };
 
-use super::{
-    CheckpointOutcome, CheckpointReceipt, EngineCommitFailure, MAX_STORAGE_BYTES,
-    MIN_CHECKPOINT_MANIFESTS, PreparedState, STATE_META_KEY, StorageEngine, backup_charge,
-    indeterminate, meta_records_charge, rejected, row_charges, tracked_commitment_tuple,
-    verification_failure,
-};
+use super::commit::{PreparedState, backup_charge, meta_records_charge, row_charges};
+use super::figures::{CheckpointOutcome, CheckpointReceipt};
+use super::ledger::{tracked_commitment_tuple, verification_failure};
+use super::limits::{MAX_STORAGE_BYTES, MIN_CHECKPOINT_MANIFESTS};
+use super::steps::{EngineCommitFailure, indeterminate, rejected};
+use super::{STATE_META_KEY, StorageEngine};
 use crate::bounded::OperationAllowance;
 use crate::redb_store::{RedbWrite, SnapshotScan};
 use crate::{
@@ -149,7 +149,8 @@ impl StorageEngine {
             Err(error) => CheckpointStage::Scanned(Err(error)),
         };
         self.checkpoint_job = Some(CheckpointJob { cut, stage });
-        self.publish_runtime_facts();
+        self.control
+            .set_checkpoint_ready(self.checkpoint_is_scanned());
     }
 
     fn begin_scan(&self) -> Result<CheckpointScan, StorageError> {
@@ -205,14 +206,14 @@ impl StorageEngine {
         });
         if let Some(scanned) = scanned.transpose() {
             job.stage = CheckpointStage::Scanned(scanned);
-            self.publish_runtime_facts();
+            self.control.set_checkpoint_ready(true);
         }
     }
 
     /// Gives a checkpoint up that is not installed yet.
     pub(crate) fn abandon_checkpoint(&mut self) {
         self.checkpoint_job = None;
-        self.publish_runtime_facts();
+        self.control.set_checkpoint_ready(false);
     }
 
     /// Installs a checkpoint for the present state, unless the last one covers it.
@@ -235,6 +236,7 @@ impl StorageEngine {
     ///
     /// Nonces that were drawn for a refused installation are used up, as after a refused batch.
     pub(crate) fn install_checkpoint(&mut self) -> CheckpointOutcome {
+        self.control.set_checkpoint_ready(false);
         let installed = match self.checkpoint_job.take() {
             Some(CheckpointJob {
                 cut,
@@ -244,7 +246,7 @@ impl StorageEngine {
                 .and_then(|rows| self.install_scanned_checkpoint(cut, rows)),
             _ => Err(rejected(StorageError::StaleState)),
         };
-        let outcome = match installed {
+        match installed {
             Ok(receipt) => {
                 self.schedule_checkpoint();
                 CheckpointOutcome::Installed(receipt)
@@ -253,14 +255,8 @@ impl StorageEngine {
                 self.postpone_checkpoint();
                 CheckpointOutcome::Rejected(error)
             }
-            Err(EngineCommitFailure::Indeterminate) => {
-                self.runtime_limits.poison_checkpoint();
-                CheckpointOutcome::Indeterminate
-            }
-        };
-        self.publish_runtime_facts();
-        self.runtime_limits.finish_checkpoint();
-        outcome
+            Err(EngineCommitFailure::Indeterminate) => CheckpointOutcome::Indeterminate,
+        }
     }
 
     /// Lets some more manifests gather before the next checkpoint starts.
@@ -278,7 +274,6 @@ impl StorageEngine {
         cut: CheckpointCut,
         rows: TrackedRows,
     ) -> Result<CheckpointReceipt, EngineCommitFailure> {
-        self.runtime_limits.begin_checkpoint().map_err(rejected)?;
         let faults = self.state_directory.faults();
         faults
             .check(
@@ -292,7 +287,7 @@ impl StorageEngine {
             .state_directory
             .admit_transaction(self.limits.fixed_reserve_bytes, self.limits.reserve_percent)
             .map_err(rejected)?;
-        let mut allowance = self.operation_allowance(2).map_err(rejected)?;
+        let mut allowance = self.operation_allowance().map_err(rejected)?;
         let nonces = self
             .draw_nonces(2, &mut allowance)?
             .try_into()
@@ -316,7 +311,6 @@ impl StorageEngine {
             state_generation: state.state_generation,
             logical_database_bytes: state.logical_database_bytes,
             backup_stream_bytes: state.backup_stream_bytes,
-            rollback_guard_hash: self.guard.complete_hash().map_err(indeterminate)?,
         })
     }
 
@@ -455,7 +449,7 @@ impl StorageEngine {
             key: STATE_META_KEY,
             value: Some(&next.record),
         }])?;
-        let charged = transaction.commit(&next.step.reservation.encode().map_err(rejected)?)?;
+        let charged = transaction.commit(&next.reservation.encode().map_err(rejected)?)?;
         faults
             .check(
                 StorageFaultSite::CheckpointPrune,

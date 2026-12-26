@@ -3,10 +3,13 @@
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 
+use rustix::process::{Resource, getrlimit};
 use tokio::net::{TcpSocket, TcpStream};
 
 use super::refusal;
-use crate::support::{AdminClient, DaemonProcess, NodeFixture, TestResult, arcd, limited_arcd};
+use crate::support::{
+    AdminClient, DaemonProcess, NodeFixture, TestResult, arcd, limited_arcd, start_node,
+};
 
 const STRANGERS: u8 = 100;
 
@@ -54,25 +57,40 @@ fn a_relay_that_accepts_more_connections_than_it_may_have_files_does_not_start()
     Ok(())
 }
 
+/// A limit for locked memory, or the lower one that the tests have themselves and cannot lift.
+fn locked_memory(kibibytes: u64) -> String {
+    let allowed = getrlimit(Resource::Memlock).maximum;
+    let allowed = allowed.map_or(u64::MAX, |bytes| bytes / 1_024);
+    format!("-l {}", kibibytes.min(allowed))
+}
+
 /// A login shell may often lock an eighth of the memory of its host. A relay that locked its memory
 /// under such a limit would end as soon as it needs more.
 #[test]
 fn a_relay_serves_where_it_may_lock_only_a_part_of_its_memory() -> TestResult {
     let node = NodeFixture::standalone()?;
-    let mut daemon = DaemonProcess::start_limited(&node.config_path, "-l 262144")?;
+    let mut daemon = DaemonProcess::start_limited(&node.config_path, &locked_memory(262_144))?;
     let mut operator = AdminClient::connect(&node)?;
     operator.run("BACKUP CREATE with little locked memory")?;
     daemon.shut_down(&node, "tested")
 }
 
 #[test]
-fn a_relay_that_has_to_lock_its_memory_does_not_start_where_it_may_not() -> TestResult {
+fn a_relay_that_has_to_lock_its_memory_starts_only_where_it_may() -> TestResult {
     let node = NodeFixture::standalone()?;
     node.replace_in_config(
         "require_locked_secrets = false",
         "require_locked_secrets = true",
     )?;
-    does_not_start(&node, "-l 2097152", "require_locked_secrets")
+    does_not_start(&node, &locked_memory(2_097_152), "require_locked_secrets")?;
+    let needed = node.load_config()?.server.address_space_bytes();
+    let allowed = getrlimit(Resource::Memlock).maximum;
+    if allowed.is_some_and(|allowed| allowed < needed) {
+        return Ok(());
+    }
+    let mut daemon = start_node(&node)?;
+    AdminClient::connect(&node)?.run("INFO")?;
+    daemon.shut_down(&node, "tested")
 }
 
 /// Port 1 is open only to root and to a program with the capability for it.
@@ -87,7 +105,7 @@ fn a_relay_does_not_start_with_a_port_that_it_may_not_open() -> TestResult {
     node.replace_in_config(&format!("127.0.0.1:{port}\""), "127.0.0.1:1\"")?;
     for (command, expected) in [
         ("check-config", "CAP_NET_BIND_SERVICE"),
-        ("serve", "address=127.0.0.1:1 error=EACCES"),
+        ("serve", "cannot listen at 127.0.0.1:1: Permission denied"),
     ] {
         let output = arcd()
             .args([command, "--config"])

@@ -23,7 +23,6 @@ use agenc_relay_types::{
 use crate::RuntimeError;
 use crate::StateCoreSeed;
 use crate::accounts::{LoginOwner, RowEnd};
-use crate::bridge::storage::read_blocking;
 use crate::conversations::FoundRows;
 use crate::state_core::durable::{DOMAIN_RECORD_SCHEMA, DurableIndex, HeadCounters, KeyDeriver};
 
@@ -207,7 +206,7 @@ pub fn reconstruct(
     // The domain also counts changes that are not stored, so its rows can be ahead of the count of
     // storage. It goes on behind both: no row ever gets an older revision than it had.
     let revision = seed.storage().state_generation().max(scan.newest_revision);
-    let revision = Revision::new(revision).map_err(|_| RuntimeError::InvalidValue)?;
+    let revision = Revision::new(revision);
     let domain = DomainState::restore(
         revision,
         scan.accounts.into_values().collect(),
@@ -234,7 +233,7 @@ pub(crate) trait RowSource {
 
 impl RowSource for StoragePort {
     fn read_rows(&self, plan: ReadPlan) -> Result<ReadResult, RuntimeError> {
-        read_blocking(self, plan)
+        Ok(self.read(plan)?)
     }
 }
 

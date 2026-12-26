@@ -1,6 +1,6 @@
-//! Projection paths reached only by QUIT, invites held by several
-//! principals, another spelling of a nickname, and a mode command that
-//! changes nothing.
+//! What the edges hear in rare cases: clients that leave together,
+//! invitations of several people, another spelling of a nickname, and a mode
+//! command that changes nothing.
 #![forbid(unsafe_code)]
 
 use super::*;
@@ -63,55 +63,56 @@ fn mode_bits_omit_the_topic_bit_when_topics_are_unprotected() {
     );
 }
 
-/// A QUIT plan lists the channel departures before the session hide, and
-/// the projection folds those departures into one hide carrying the
-/// client's own reason.
+/// One event for each of them says from which channels it is gone, and why.
 #[test]
-fn a_client_quit_carries_its_reason_and_folds_its_parts_into_the_hide() -> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
+fn clients_that_leave_together_have_their_own_last_words() -> Result<(), DomainError> {
+    let mut harness = Harness::new();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
-    join(&mut harness, alice)?;
-    join(&mut harness, bob)?;
-    let channel = channel_of(&harness)?;
-    let quit = || {
-        Ok(CanonicalCommand::quit(Some(DepartureReason::try_from_str(
-            "gone fishing",
-            ControlPolicy::RejectAll,
-        )?)))
-    };
-    let context = MutationContext {
-        reason: Some("gone fishing".to_owned()),
-        hide_kind: Some(SessionHideKind::ClientQuit),
-        ..MutationContext::default()
-    };
-    let projection = harness.run(bob, quit, &context)?;
-    assert_eq!(
-        kinds(&events_for(&projection, EDGE_B)),
-        vec![K::SessionHidden, K::ChannelHidden]
-    );
-    assert_eq!(
-        kinds(&events_for(&projection, EDGE_A)),
-        vec![K::SessionHidden]
-    );
-    for edge in [EDGE_A, EDGE_B] {
-        let Some(ProjectedEvent::SessionHidden {
-            source,
-            channels,
-            kind,
-            reason,
-            ..
-        }) = events_for(&projection, edge).first().copied()
-        else {
-            return Err(DomainError::InvariantViolation);
-        };
-        assert_eq!(source.user_id, bob);
-        assert_eq!(*kind, SessionHideKind::ClientQuit);
-        assert_eq!(reason, "gone fishing");
-        let listed: Vec<ChannelInstanceId> = channels.iter().map(|(listed, _)| *listed).collect();
-        assert_eq!(listed, vec![channel]);
+    let carol = harness.open(3, EDGE_B)?;
+    let dave = harness.open(4, EDGE_A)?;
+    for user in [alice, bob, carol, dave] {
+        join(&mut harness, user)?;
     }
-    assert!(harness.state.session(bob).is_none());
+    let channel = channel_of(&harness)?;
+    let plan = harness
+        .state
+        .plan_sessions_disconnected([bob, carol, dave])?;
+    let last_words = [(bob, "gone fishing"), (dave, "Ping timeout")];
+    let context = MutationContext {
+        last_words: last_words
+            .map(|(user, words)| (user, words.to_owned()))
+            .into(),
+        ..MutationContext::of_ends(SessionHideKind::ClientQuit)
+    };
+    let projection = harness.commit(plan, &context)?;
+    for (edge, last) in [(EDGE_A, None), (EDGE_B, Some(K::ChannelHidden))] {
+        let events = events_for(&projection, edge);
+        let expected: Vec<K> = [K::SessionHidden; 3].into_iter().chain(last).collect();
+        assert_eq!(kinds(&events), expected);
+        let mut told = BTreeMap::new();
+        for event in events {
+            if let ProjectedEvent::SessionHidden {
+                source,
+                channels,
+                kind,
+                reason,
+                ..
+            } = event
+            {
+                assert_eq!(*kind, SessionHideKind::ClientQuit);
+                let left = channels.iter().map(|(left, _)| *left);
+                assert_eq!(left.collect::<Vec<_>>(), [channel]);
+                told.insert(source.user_id, reason.as_str());
+            }
+        }
+        let silent = [(carol, "")];
+        assert_eq!(told, last_words.into_iter().chain(silent).collect());
+    }
+    assert_eq!(
+        harness.state.session_user_ids().collect::<Vec<_>>(),
+        [alice]
+    );
     Ok(())
 }
 
@@ -120,7 +121,7 @@ fn a_client_quit_carries_its_reason_and_folds_its_parts_into_the_hide() -> Resul
 #[test]
 fn hiding_one_invited_guest_leaves_the_other_principals_invite_in_place() -> Result<(), DomainError>
 {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let alice = harness.open(1, EDGE_A)?;
     let _bob = harness.open(2, EDGE_A)?;
     let carol = harness.open(3, EDGE_B)?;
@@ -148,7 +149,7 @@ fn hiding_one_invited_guest_leaves_the_other_principals_invite_in_place() -> Res
 /// The coordinator tells its own clients of somebody whom an edge serves.
 #[test]
 fn a_lost_session_is_told_to_everybody_it_shares_a_channel_with() -> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, LOCAL)?;
     let stranger = harness.open(3, LOCAL)?;
@@ -162,7 +163,7 @@ fn a_lost_session_is_told_to_everybody_it_shares_a_channel_with() -> Result<(), 
 
 #[test]
 fn a_cleared_topic_reaches_the_edges_of_the_channel() -> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let alice = harness.open(1, LOCAL)?;
     let bob = harness.open(2, EDGE_A)?;
     join(&mut harness, alice)?;
@@ -182,11 +183,10 @@ fn a_cleared_topic_reaches_the_edges_of_the_channel() -> Result<(), DomainError>
     Ok(())
 }
 
-/// A mode command that leaves every mode as it was projects no event; the
-/// member edges only re-receive their unchanged standing records.
+/// The edges in the channel hear nothing. Only their rows of the channel are written again.
 #[test]
 fn a_mode_command_without_an_effective_change_projects_nothing() -> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
     join(&mut harness, alice)?;
@@ -198,19 +198,20 @@ fn a_mode_command_without_an_effective_change_projects_nothing() -> Result<(), D
         ..MutationContext::default()
     };
     let projection = harness.run(alice, build, &context)?;
-    assert_eq!(projection.event_count(), 0);
-    assert!(
-        projection
-            .edges
-            .iter()
-            .all(|delta| delta.removals.is_empty())
-    );
+    assert_eq!(event_count(&projection), 0);
+    for delta in &projection.edges {
+        assert!(delta.removals.is_empty());
+        let [ProjectionRecord::ChannelDetail(detail)] = delta.upserts.as_slice() else {
+            return Err(DomainError::NotFound);
+        };
+        assert!(detail.name == name);
+    }
     Ok(())
 }
 
 #[test]
 fn another_spelling_of_a_nickname_reaches_the_edges() -> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
     join(&mut harness, alice)?;

@@ -5,10 +5,9 @@ use std::sync::Arc;
 
 use agenc_relay_runtime::listener::RefusalReason;
 use agenc_relay_runtime::purpose::ListenerPurpose;
-use agenc_relay_runtime::tls::TlsHandshakeError;
 use agenc_relay_transport::{
-    CLIENT_ALPN, ServerTrust, TlsConfigError, TlsHandshakeError as ClientHandshakeError,
-    TlsIdentity, client_config, server_config,
+    CLIENT_ALPN, CertificateFault, ServerTrust, TlsConfigError, TlsHandshakeError, TlsIdentity,
+    client_config, server_config,
 };
 use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
@@ -49,10 +48,13 @@ async fn a_client_accepts_the_certificate_for_its_name_from_an_authority_it_trus
     assert_eq!(harness.line(generation).await?, "PING x");
 
     let distrustful = client_config(trust(None)?, CLIENT_ALPN, None)?;
-    for (tls, name) in [(public, "another.example"), (distrustful, RELAY_NAME)] {
+    for (tls, name, fault) in [
+        (public, "another.example", CertificateFault::OtherName),
+        (distrustful, RELAY_NAME, CertificateFault::UnknownIssuer),
+    ] {
         let socket = TcpStream::connect(address).await?;
         let refusal = handshake(socket, tls, name).await?.err();
-        assert_eq!(refusal, Some(ClientHandshakeError::Protocol));
+        assert_eq!(refusal, Some(TlsHandshakeError::Certificate(fault)));
         let reason = RefusalReason::TlsHandshake(TlsHandshakeError::Protocol);
         assert_eq!(
             harness.event().await?,

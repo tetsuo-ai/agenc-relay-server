@@ -7,9 +7,7 @@ use agenc_relay_domain::{
     EntropyPurpose, ExternalInputRequest, ExternalInputs, MutationPlan, PlanDecision, Role,
     SessionState, TargetFailure,
 };
-use agenc_relay_testkit::{
-    DomainTestIdentity, apply_plan, create_account, generation, open_session, plan,
-};
+use agenc_relay_testkit::{DomainTestIdentity, apply_plan, create_account, open_session, plan};
 use agenc_relay_types::{
     AccountId, ChannelInstanceId, EntryId, Generation, InviteId, MessageId, MonotonicTick,
     UtcMillisecond, UtcSecond,
@@ -50,7 +48,7 @@ pub(crate) struct World {
 impl World {
     pub(crate) fn new() -> Self {
         Self {
-            state: DomainState::new().unwrap(),
+            state: DomainState::new(),
             tick: TICK,
             key_verdict: Some(true),
             encrypted_channels: BTreeSet::new(),
@@ -81,10 +79,7 @@ impl World {
         nickname: &str,
     ) -> DomainTestIdentity {
         self.last_person += 1;
-        let account = (
-            of.account_id.unwrap(),
-            generation(SESSION_GENERATION).unwrap(),
-        );
+        let account = (of.account_id.unwrap(), Generation::new(SESSION_GENERATION));
         open_session(&mut self.state, self.last_person, nickname, Some(account)).unwrap()
     }
 
@@ -116,6 +111,12 @@ impl World {
     pub(crate) fn run(&mut self, who: DomainTestIdentity, command: impl Command) -> ApplyReceipt {
         let plan = self.plan(who, command);
         self.apply(plan)
+    }
+
+    /// Ends the session of somebody whose connection is gone.
+    pub(crate) fn disconnect(&mut self, who: DomainTestIdentity) {
+        let plan = self.state.plan_session_disconnected(who.user_id).unwrap();
+        self.apply(plan);
     }
 
     /// Carries out a plan, and checks that its writes bring the stored rows up to date and

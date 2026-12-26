@@ -2,7 +2,7 @@
 //! keep their links, and what ends goes.
 #![forbid(unsafe_code)]
 
-use super::ended_edges::{is_linked, stay_away, with_clients};
+use super::ended_edges::{HALF_THE_GRACE, is_linked, stay_away, with_clients};
 use super::full_edges::is_busy;
 use super::history_tests::complete;
 use super::stepped_relay::SteppedRelay;
@@ -44,7 +44,7 @@ async fn a_client_of_an_edge_can_ask_and_leave_without_room() -> TestResult {
 async fn an_edge_that_stays_away_ends_without_room() -> TestResult {
     let (mut relay, edge, origins) = full().await?;
     stay_away(&mut relay, &edge).await?;
-    relay.step(1).await?;
+    relay.step(HALF_THE_GRACE).await?;
     for origin in &origins {
         let (_, user) = session(origin)?;
         assert!(!relay.has_session(user)?);

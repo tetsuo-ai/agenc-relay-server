@@ -227,7 +227,7 @@ fn a_listener_presents_the_announced_key() -> TestResult {
         assert_eq!(
             refusal(runtime_parts(config, &secrets))?,
             format!(
-                "key-parsing: network.{setting}: this is not the key that \
+                "network.{setting}: this is not the key that \
                  the listener presents; `arcd identity` prints the right value"
             )
         );
@@ -324,7 +324,7 @@ fn a_certificate_is_refused_with_the_name_of_its_listener_or_file() -> TestResul
         let secrets = SecretSet::load(&config)?;
         assert_eq!(
             refusal(runtime_parts(&config, &secrets))?,
-            format!("TLS startup of \"public-tls\" failed: {refused}")
+            format!("the TLS files of \"public-tls\" cannot be used: {refused}")
         );
     }
 

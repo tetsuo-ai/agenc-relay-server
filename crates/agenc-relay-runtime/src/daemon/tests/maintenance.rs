@@ -3,15 +3,15 @@
 
 use std::time::Duration;
 
+use agenc_relay_config::RateTable;
 use agenc_relay_types::{MonotonicClock, MonotonicTick};
 use tokio::sync::mpsc;
-use tokio::task::{JoinHandle, yield_now};
-use tokio::time::{Instant, advance, sleep};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, sleep};
 
 use super::*;
 use crate::RuntimeError;
-use crate::admission::prefix::PREFIX_ERASURE_MILLIS;
-use crate::admission::{RateLimits, TransportAdmission};
+use crate::admission::TransportAdmission;
 use crate::budget::MemoryBudget;
 use crate::cancel::CancellationToken;
 use crate::daemon::maintenance::run_maintenance;
@@ -42,11 +42,11 @@ struct Maintenance {
 /// Starts the maintenance for a state owner that takes one event at a time.
 fn start() -> TestResult<Maintenance> {
     let admission = Arc::new(TransportAdmission::new(
-        RateLimits::defaults(),
+        RateTable::defaults(),
         8,
         Arc::new(MemoryBudget::new(1_048_576)),
         Box::new(TestClock(Instant::now())),
-    )?);
+    ));
     let stop = CancellationToken::root();
     let (sender, state_owner) = mpsc::channel(1);
     let maintenance = run_maintenance(stop.clone(), sender, Arc::clone(&admission));
@@ -114,17 +114,8 @@ async fn the_maintenance_ends_with_the_daemon_or_the_state_owner() -> TestResult
     Ok(())
 }
 
-/// Moves the clock and gives the maintenance the turns that it needs. A sleep would never end if
-/// the maintenance worked without a pause.
-async fn go_on(time: Duration) {
-    advance(time).await;
-    for _ in 0..1_000 {
-        yield_now().await;
-    }
-}
-
 #[tokio::test(start_paused = true)]
-async fn an_address_is_forgotten_some_time_after_its_last_connection() -> TestResult {
+async fn a_network_is_forgotten_a_minute_after_its_last_connection() -> TestResult {
     let maintenance = start()?;
     let admission = &maintenance.admission;
     let address = SourceAddressKey::ipv4([192, 0, 2, 7]);
@@ -132,13 +123,9 @@ async fn an_address_is_forgotten_some_time_after_its_last_connection() -> TestRe
     for _ in 0..2 {
         assert_eq!(admission.admit(purpose, address), AdmissionVerdict::Admit);
         admission.released(purpose, address);
-        let limit = Duration::from_millis(PREFIX_ERASURE_MILLIS);
-        let moment = Duration::from_millis(10);
-        assert_eq!(admission.prefix_erasure_delay(), Some(limit));
-        go_on(limit - moment).await;
-        assert_eq!(admission.prefix_erasure_delay(), Some(moment));
-        go_on(moment).await;
-        assert_eq!(admission.prefix_erasure_delay(), None);
+        assert_ne!(admission.networks(), 0);
+        sleep(MINUTE + Duration::from_millis(1)).await;
+        assert_eq!(admission.networks(), 0);
     }
     Ok(())
 }

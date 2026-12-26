@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agenc_relay_client_wire::{RenderedMessage, WireMessage};
@@ -32,10 +32,9 @@ use agenc_relay_runtime::state_core::inbox::{
 };
 use agenc_relay_runtime::tls::HandshakeLimiter;
 use agenc_relay_transport::{
-    CLIENT_ALPN, ClientTlsStream, ServerTrust, TlsHandshakeError, TlsIdentity, client_config,
+    CLIENT_ALPN, ServerTrust, TlsHandshakeError, TlsIdentity, TlsStream, client_config,
     server_config,
 };
-use agenc_relay_types::MonotonicTick;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite};
@@ -43,7 +42,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-pub(crate) type Client = ClientTlsStream<TcpStream>;
+pub(crate) type Client = TlsStream<TcpStream>;
 pub(crate) type Sink = Arc<dyn ClientSink>;
 type Frame = Arc<RenderedMessage<MemoryPermit>>;
 
@@ -62,10 +61,10 @@ pub(crate) enum Event {
 /// Passes on what the listeners tell, in order.
 pub(crate) struct Observer {
     events: mpsc::Sender<Event>,
-    /// Makes the task of the next connection fail.
-    pub(crate) fails_next: AtomicBool,
     /// How many handshakes have ended.
     pub(crate) handshakes: AtomicU64,
+    admitted: AtomicU64,
+    refused: AtomicU64,
 }
 
 impl ConnectionObserver for Observer {
@@ -74,10 +73,7 @@ impl ConnectionObserver for Observer {
     }
 
     fn admitted(&self, connection: &AdmittedConnection) {
-        assert!(
-            !self.fails_next.swap(false, Ordering::SeqCst),
-            "this connection fails on purpose"
-        );
+        self.admitted.fetch_add(1, Ordering::SeqCst);
         let _ = self.events.try_send(Event::Admitted(connection.purpose));
     }
 
@@ -86,6 +82,7 @@ impl ConnectionObserver for Observer {
     }
 
     fn refused(&self, purpose: ListenerPurpose, reason: RefusalReason) {
+        self.refused.fetch_add(1, Ordering::SeqCst);
         let _ = self.events.try_send(Event::Refused(purpose, reason));
     }
 
@@ -143,9 +140,8 @@ impl AcceptAdmission for CountingAdmission {
         AdmissionVerdict::Admit
     }
 
-    fn released(&self, _: ListenerPurpose, _: SourceAddressKey) -> Option<MonotonicTick> {
+    fn released(&self, _: ListenerPurpose, _: SourceAddressKey) {
         self.released.fetch_add(1, Ordering::SeqCst);
-        None
     }
 }
 
@@ -189,7 +185,8 @@ impl Harness {
         let (sender, events) = mpsc::channel(256);
         let observer = Arc::new(Observer {
             events: sender,
-            fails_next: AtomicBool::new(false),
+            admitted: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
             handshakes: AtomicU64::new(0),
         });
         let (sender, inbox) = mpsc::channel(options.inbox_capacity);
@@ -326,12 +323,12 @@ impl Harness {
         assert!(held <= self.set.addresses().len(), "handshake slots");
     }
 
-    /// Ends the listeners, checks that everything has come back, and returns how many sockets were
-    /// admitted and how many refused.
+    /// Ends the listeners, checks that everything has come back, and returns how many clients were
+    /// admitted and how many connections refused.
     pub(crate) async fn finish(self) -> TestResult<(u64, u64)> {
-        self.set.stop_accepting();
-        self.set.cancel_connections();
-        let exits = tokio::time::timeout(PATIENCE, self.set.join()).await??;
+        self.set.control().stop_accepting();
+        self.set.control().cancel_connections();
+        tokio::time::timeout(PATIENCE, self.set.join()).await??;
         // The memory of a connection comes back when the relay has seen that it closed.
         drop(self.closes);
         assert_eq!(self.budget.charged(), 0, "memory");
@@ -340,8 +337,8 @@ impl Harness {
             self.client_slots.available_permits(),
             self.client_slot_count
         );
-        let admitted = exits.iter().map(|exit| exit.admitted).sum();
-        let refused = exits.iter().map(|exit| exit.refused).sum();
+        let told = [&self.observer.admitted, &self.observer.refused];
+        let [admitted, refused] = told.map(|count| count.load(Ordering::SeqCst));
         Ok((admitted, refused))
     }
 }
@@ -404,18 +401,18 @@ pub(crate) async fn handshake<S>(
     socket: S,
     tls: Arc<ClientConfig>,
     name: &'static str,
-) -> TestResult<Result<ClientTlsStream<S>, TlsHandshakeError>>
+) -> TestResult<Result<TlsStream<S>, TlsHandshakeError>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let alpn = tls.alpn_protocols.first().cloned().unwrap_or_default();
     let name = ServerName::try_from(name)?;
-    let handshake = ClientTlsStream::handshake(socket, tls, name, &alpn);
+    let handshake = TlsStream::connect(socket, tls, name, &alpn);
     Ok(tokio::time::timeout(PATIENCE, handshake).await?)
 }
 
 /// Reads to the end of the stream, which the relay has to announce.
-pub(crate) async fn rest<S>(client: &mut ClientTlsStream<S>) -> TestResult<String>
+pub(crate) async fn rest<S>(client: &mut TlsStream<S>) -> TestResult<String>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {

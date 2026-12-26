@@ -1,5 +1,10 @@
 //! What the administration asks of the state owner.
 
+pub(super) mod changes;
+mod figures;
+mod purge;
+pub(crate) mod show;
+
 use std::collections::BTreeMap;
 
 use agenc_relay_admin::{
@@ -9,7 +14,7 @@ use agenc_relay_conversations::identity::ConversationId;
 use agenc_relay_types::{AccountId, ChannelInstanceId, ServerId, UserId, UtcSecond};
 use tokio::sync::{mpsc, oneshot};
 
-use super::admin_show::Shown;
+use self::show::Shown;
 use crate::conversations::{CONVERSATION_FIGURES, Conversations};
 use crate::observe::metrics::STATS_RATE_FIELDS;
 
@@ -75,7 +80,9 @@ impl AdminMutation {
                 account, seconds, ..
             } => Some(Self::SuspendAccount {
                 account_id: account,
-                expires_at: UtcSecond::new(tbs.created_at.checked_add(seconds.get())?).ok()?,
+                expires_at: UtcSecond::from_unix_seconds(
+                    tbs.created_at.checked_add(seconds.get())?,
+                ),
             }),
             AdminCommand::AccountRestore { account, .. } => Some(Self::RestoreAccount(account)),
             AdminCommand::ChannelQuarantine { channel, .. } => {
@@ -125,6 +132,17 @@ impl AdminCoreSnapshot {
             StatsSelector::Conversations => &self.conversations,
             StatsSelector::Rates => &self.rates,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn figure(
+        &self,
+        selector: StatsSelector,
+        name: &str,
+    ) -> crate::test_support::TestResult<u64> {
+        let mut figures = selector.fields().iter().zip(self.values(selector));
+        let figure = figures.find(|(shown, _)| **shown == name);
+        Ok(*figure.ok_or("no such figure")?.1)
     }
 
     pub(crate) fn with_observed_runtime(

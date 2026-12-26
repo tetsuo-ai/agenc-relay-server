@@ -11,6 +11,7 @@ use super::{EdgeFederation, Violation, history, origin};
 use crate::client_render::Unanswered;
 use crate::connection::ConnectionGeneration;
 use crate::federation::codec::results::{ResultArm, ResultObject, reply_line, result_budget};
+use crate::registration::session::NoSession;
 use crate::state_core::StateCoreContext;
 
 /// Reads a result and checks that it belongs to its request. There is none if nobody waits for it:
@@ -121,6 +122,7 @@ fn outcome(
             answer: login_answer(result),
         }),
         PendingKind::Command { message } | PendingKind::History { message } => {
+            request.held.retain(|held| !held.is_repeated);
             let mut answer = request.begin_answer(message);
             answer.lines.append(&mut lines);
             Some(answered(answer, result))
@@ -145,7 +147,11 @@ fn session_opened(
             return EdgeCompletion::RegistrationRefused {
                 generation,
                 event_generation,
-                nickname_in_use: matches!(result, ResultArm::Failed(PublicErrorCode::BADSTATE)),
+                why: match result {
+                    ResultArm::Failed(PublicErrorCode::BADSTATE) => NoSession::NicknameInUse,
+                    ResultArm::Failed(PublicErrorCode::NOTALLOWED) => NoSession::NotAllowed,
+                    _ => NoSession::Unanswered(Unanswered::Busy),
+                },
             };
         }
     };

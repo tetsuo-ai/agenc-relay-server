@@ -1,5 +1,5 @@
-//! Administrative requests are refused at the safe point with one exact
-//! failure and never leave a half-submitted commit behind.
+//! What the state owner cannot do for an operator it refuses with the exact failure, and nothing
+//! of it is left behind.
 #![forbid(unsafe_code)]
 
 use agenc_relay_admin::{
@@ -10,7 +10,7 @@ use agenc_relay_domain::{CanonicalCommand, ChannelCommand};
 use agenc_relay_testkit::DomainTestIdentity;
 use agenc_relay_types::{ServerId, SessionId, UserId, UtcSecond};
 
-use super::support::{account_plan, change, join};
+use super::support::{account_plan, change, join, observe};
 use super::*;
 use crate::state_core::admin::{
     AdminCoreFailure, AdminCoreRequest, AdminCoreResult, AdminMutation,
@@ -341,14 +341,18 @@ fn admin_commits_without_transaction_entropy_end_the_core_before_submission() ->
     Ok(())
 }
 
-#[test]
-fn a_retention_checkpoint_over_events_storage_never_held_is_refused() -> TestResult {
+#[tokio::test]
+async fn a_retention_checkpoint_over_events_storage_never_held_is_refused() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![9; 4096])?;
     let state = fixture.state_mut()?;
+    let observed = observe(state);
     let (exit, answer) = ask(state, retention)?;
     assert!(exit.is_none(), "{exit:?}");
     assert_eq!(answer, Some(Err(AdminCoreFailure::StorageUnavailable)));
     assert!(state.context.admin_commit.is_none());
+    drop(fixture);
+    let errors = observed.logged("storage_refused", "error").await;
+    assert_eq!(errors, ["storage_damaged"]);
     Ok(())
 }
 

@@ -1,18 +1,15 @@
-//! Bounded splitting of one federation line into its tag, prefix, command,
-//! and parameters.
+//! Splits a line between relays into its tag, prefix, command and parameters.
 //!
-//! Federation lines are a narrow subset of the IRC line grammar: at most one
-//! `@agenc.ag/fed=` tag, a mandatory server prefix, an uppercase command, and
-//! space-separated parameters that never start with a colon. The client
-//! parser deliberately rejects prefixed lines, so this splitter exists
-//! instead of widening it.
+//! Such a line has at most one tag, `@agenc.ag/fed=`, then always the name of the relay that sends
+//! it, a command, and parameters that never begin with a colon. The parser for the lines of clients
+//! refuses a prefix.
 
 use agenc_relay_federation_wire::FEDERATION_FRAGMENT_TAG_NAME;
 
 /// The most parameters any command form carries, plus its subcommand.
 pub const MAX_LINE_PARAMETERS: usize = 8;
 
-/// Closed reasons a line cannot be split.
+/// Why a line cannot be split.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LineError {
     /// The line was empty or had no command.

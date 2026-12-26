@@ -1,18 +1,19 @@
-//! FORIGIN RESET, ADD, UPDATE, END, DEL, and READY on the coordinator.
+//! The connections that an edge declares: FORIGIN RESET, ADD, UPDATE, END, DEL and READY.
 
 mod change;
 pub(super) use change::{OriginChange, advanced_row};
 
 use std::collections::BTreeSet;
 
-use agenc_relay_domain::federation::{OriginDeclaration, OriginKey, OriginPrincipal, OriginStatus};
+use agenc_relay_domain::federation::{OriginDeclaration, OriginKey, OriginStatus};
 use agenc_relay_federation_wire::{
-    AssembledObject, DecodeBudget, FederationFrame, OriginDescriptor, OriginRecord, SchemaObject,
+    AssembledObject, DecodeBudget, FederationFrame, OriginAccount, OriginDescriptor, OriginRecord,
+    OriginSession, SchemaObject,
 };
 use agenc_relay_storage::federation_records::PeerPhase;
-use agenc_relay_types::{Generation, ServerId, ServerIncarnation, UserId};
+use agenc_relay_types::{ServerId, ServerIncarnation, UserId};
 
-use super::{FederationCoordinator, PendingCommit, Violation, gathered, grace};
+use super::{FederationCoordinator, PendingCommit, Violation, gathered};
 use crate::federation::{IngressCharge, LinkId};
 use crate::state_core::StateCoreContext;
 
@@ -31,10 +32,9 @@ pub(super) struct HeldOrigin {
     pub(super) expires_at: Option<u64>,
 }
 
-/// Accepts FORIGIN RESET for the live incarnation.
+/// Accepts FORIGIN RESET, once over each link.
 pub(super) fn reset(
     coordinator: &mut FederationCoordinator,
-    context: &mut StateCoreContext,
     peer: ServerId,
     incarnation: ServerIncarnation,
 ) -> Result<(), Violation> {
@@ -46,20 +46,10 @@ pub(super) fn reset(
     if live.incarnation != incarnation {
         return Err(Violation::Misaddressed);
     }
-    context.suspend_federation_peer(peer);
-    if state.fence_pending || state.phase == PeerPhase::Expired {
-        return Err(Violation::Origin);
-    }
-    let replaced = state.incarnation.is_some_and(|old| old != incarnation);
-    if replaced && state.phase != PeerPhase::Clean {
-        // Everything about the old incarnation ends before the new one can start.
-        grace::end(coordinator, context, peer);
-        return Err(Violation::Origin);
-    }
     coordinator
         .origins
         .reset(peer, incarnation)
-        .map_err(|_| Violation::Origin)?;
+        .map_err(|_| Violation::Phase)?;
     state.incarnation = Some(incarnation);
     state.phase = PeerPhase::Suspended;
     Ok(())
@@ -88,17 +78,15 @@ pub(super) fn declare(
     };
     check_descriptor(coordinator, peer, &descriptor, &record, object)?;
     check_order(coordinator, key, &record, object, update)?;
-    let principal = match principal_of(context, peer, &record) {
-        Ok(principal) => principal,
-        Err(PrincipalFault::Removed) => {
-            return refuse(coordinator, context, link, key, charge);
-        }
-        Err(PrincipalFault::Violation(violation)) => return Err(violation),
-    };
+    if let Some(session) = record.session
+        && !is_open(context, peer, session, record.account)?
+    {
+        return refuse(coordinator, context, link, key, charge);
+    }
     let declaration = OriginDeclaration {
         origin: key,
         generation: record.generation,
-        principal,
+        session: record.session.map(|session| session.user_id),
         object_id: *object.object_id().as_bytes(),
     };
     let proposed = if update {
@@ -126,11 +114,10 @@ pub(super) fn declare(
     Ok(())
 }
 
-/// Refuses a declaration naming a session or account this coordinator
-/// removed after the edge's link carried it: nothing is
-/// acknowledged, and the origin closes at the generation and next sequence
-/// it holds, durably, as a deletion at that point would, with the sessions it
-/// owns. The link stays up, and the edge hears of the end of the session.
+/// Refuses a declaration of a session that has ended here before the
+/// declaration came: nothing is acknowledged, and the origin closes at the
+/// generation and next sequence it holds, durably, as a deletion at that point
+/// would. The link stays up, and the edge hears of the end of the session.
 fn refuse(
     coordinator: &mut FederationCoordinator,
     context: &StateCoreContext,
@@ -178,8 +165,7 @@ pub(super) fn sessions_of(
     let named = coordinator
         .origins
         .origin(key)
-        .and_then(|entry| entry.principal.session)
-        .map(|(_, user)| user);
+        .and_then(|entry| entry.session);
     let opened = coordinator
         .held_origins
         .get(key)
@@ -276,56 +262,31 @@ fn check_order(
     }
 }
 
-/// Why a declared principal is not adopted.
-enum PrincipalFault {
-    /// The session the declaration names is no longer live here, or no
-    /// longer authenticated as the declared account: this coordinator
-    /// removed it after the edge's link carried the declaration.
-    Removed,
-    /// The declaration contradicts the live session it names or its own
-    /// encoding.
-    Violation(Violation),
-}
-
-/// Validates the declared principal against live sessions hosted by the edge.
-fn principal_of(
+/// Whether a session that an edge declares is still open. If it is, it has to be a session of this
+/// edge with this user and this account.
+fn is_open(
     context: &StateCoreContext,
     peer: ServerId,
-    record: &OriginRecord,
-) -> Result<OriginPrincipal, PrincipalFault> {
-    let session = match record.session {
-        None => None,
-        Some(session) => {
-            let live = context
-                .domain()
-                .user_for_session(session.session_id)
-                .and_then(|user_id| context.domain().session(user_id))
-                .ok_or(PrincipalFault::Removed)?;
-            if live.user_id() != session.user_id || live.home_server_id() != peer {
-                return Err(PrincipalFault::Violation(Violation::Origin));
-            }
-            Some((session.session_id, session.user_id))
-        }
+    declared: OriginSession,
+    account: Option<OriginAccount>,
+) -> Result<bool, Violation> {
+    let domain = context.domain();
+    let user = domain.user_for_session(declared.session_id);
+    let Some(session) = user.and_then(|user| domain.session(user)) else {
+        return Ok(false);
     };
-    let account = record
-        .account
-        .map(|account| {
-            Generation::new(account.account_session_generation)
-                .map(|generation| (account.account_id, generation))
-        })
-        .transpose()
-        .map_err(|_| PrincipalFault::Violation(Violation::Codec))?;
-    // A declared account must be the one the live session authenticated;
-    // an unauthenticated declaration may omit it.
-    if let Some((account_id, _)) = account {
-        let live_account = session
-            .and_then(|(_, user_id)| context.domain().session(user_id))
-            .and_then(|live| live.account_id());
-        if live_account != Some(account_id) {
-            return Err(PrincipalFault::Removed);
-        }
+    let its_account = session.account_id().map(|account_id| OriginAccount {
+        account_id,
+        account_session_generation: session.account_session_generation().get(),
+    });
+    let is_right = session.home_server_id() == peer
+        && session.user_id() == declared.user_id
+        && its_account == account;
+    if is_right {
+        Ok(true)
+    } else {
+        Err(Violation::Origin)
     }
-    Ok(OriginPrincipal { session, account })
 }
 
 /// Accepts FORIGIN DEL. The deletion of an origin that has ended already, or that this
@@ -413,7 +374,6 @@ fn ready(
         .get_mut(&peer)
         .ok_or(Violation::Misaddressed)?;
     state.phase = PeerPhase::Ready;
-    grace::cancel_grace(context, peer);
     state.ending_sessions.extend(orphans);
     coordinator
         .stage_rows(

@@ -20,19 +20,6 @@ const LINE_KEY: &str = "invitation=";
 /// Length of an encoded invitation.
 pub const ACCOUNT_CREATION_INVITE_BYTES: usize = CONTENT_BYTES + 32;
 
-/// Whether an invitation is valid now: `not_before <= now < expires_at`.
-///
-/// START, FINISH and the moment before the account is stored all ask this function, so an
-/// invitation that expires in between creates no account.
-#[must_use]
-pub fn invitation_interval_admits(
-    not_before: UtcSecond,
-    expires_at: UtcSecond,
-    now: UtcSecond,
-) -> bool {
-    not_before <= now && now < expires_at
-}
-
 /// One invitation. Whoever holds its bytes can use it, so they are erased with it.
 ///
 /// ```compile_fail
@@ -108,9 +95,7 @@ impl AccountCreationInvite {
         now: UtcSecond,
     ) -> Result<(), AuthError> {
         self.check_lifetime()?;
-        if self.network_id != expected_network
-            || !invitation_interval_admits(self.not_before, self.expires_at, now)
-        {
+        if self.network_id != expected_network || now < self.not_before || now >= self.expires_at {
             return Err(AuthError::InvitationRejected);
         }
         Ok(())

@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 #![no_main]
 
+//! What a relay sends, as a client reads it. The input is a stream of lines, and also one line and
+//! the tags of a line. Whether the stream comes at once or in pieces makes no difference. The first
+//! 32 bytes say how long the pieces are.
+
 use agenc_relay_client_wire::{
     ServerCommand, ServerFramedLine, ServerFramingError, ServerMessageError, ServerStreamFramer,
     parse_server_message, parse_server_tags, unescape_server_tag_value,
@@ -42,7 +46,7 @@ fuzz_target!(|data: &[u8]| {
 struct Run {
     lines: Vec<ObservedLine>,
     framing: Result<(), ServerFramingError>,
-    finish: Option<Result<(), ServerFramingError>>,
+    rest: Vec<u8>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -69,7 +73,7 @@ fn run(payload: &[u8], schedule: &[usize]) -> Run {
         return Run {
             lines: Vec::new(),
             framing: Err(ServerFramingError::AllocationFailed),
-            finish: None,
+            rest: Vec::new(),
         };
     };
     let mut lines = Vec::new();
@@ -103,7 +107,7 @@ fn run(payload: &[u8], schedule: &[usize]) -> Run {
             return Run {
                 lines,
                 framing: Err(error),
-                finish: None,
+                rest: Vec::new(),
             };
         }
         offset = end;
@@ -112,7 +116,7 @@ fn run(payload: &[u8], schedule: &[usize]) -> Run {
     Run {
         lines,
         framing: Ok(()),
-        finish: Some(framer.finish()),
+        rest: framer.buffered().to_vec(),
     }
 }
 

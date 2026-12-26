@@ -63,8 +63,21 @@ fn live(
     Ok((owner, member, account, name))
 }
 
-fn refused(outcome: Result<FanoutRequest, RuntimeError>) -> bool {
-    matches!(outcome, Err(RuntimeError::InvalidValue))
+/// Whether a command cannot be shown because it does not fit the plan.
+fn misfits(
+    context: &StateCoreContext,
+    actor: DomainTestIdentity,
+    command: &CanonicalCommand,
+    plan: &MutationPlan,
+) -> TestResult<bool> {
+    let reply = ReplyInput {
+        requester: actor.user_id,
+        generation: ConnectionGeneration::new(1),
+        capabilities: &CapabilityState::default(),
+        request: &parsed("TIME")?,
+    };
+    let shown = render_mutation(context, bound(actor), reply, command, plan);
+    Ok(matches!(shown, Err(RuntimeError::InvalidValue)))
 }
 
 #[test]
@@ -76,15 +89,9 @@ fn stale_plans_are_refused_by_every_renderer() -> TestResult {
     let stale = mutation(plan_live(context, owner, &join_of(&other))?)?;
     joined(context, member, &ChannelNameValue::parse("#third")?)?;
     let command = join_of(&other)();
-    assert!(refused(render_mutation(
-        context,
-        bound(owner),
-        None,
-        &command?,
-        &stale
-    )));
-    let kind = SessionHideKind::OriginExpired;
-    assert!(refused(render_ended_sessions(context, &stale, kind)));
+    assert!(misfits(context, owner, &command?, &stale)?);
+    let shown = render_ended_sessions(context, &stale, &MutationContext::default());
+    assert!(matches!(shown, Err(RuntimeError::InvalidValue)));
     Ok(())
 }
 
@@ -101,23 +108,11 @@ fn join_renderings_bind_each_target_to_one_planned_channel() -> TestResult {
             ChannelTarget::new(second.clone(), false),
         ])
     })?)?;
-    assert!(refused(render_mutation(
-        context,
-        bound(member),
-        None,
-        &join_of(&first)()?,
-        &both
-    )));
+    assert!(misfits(context, member, &join_of(&first)()?, &both)?);
 
     let third = seed_session(context, 3, "LiveThird", None)?;
     let existing = mutation(plan_live(context, third, &join_of(&name))?)?;
-    assert!(refused(render_mutation(
-        context,
-        bound(third),
-        None,
-        &join_of(&first)()?,
-        &existing
-    )));
+    assert!(misfits(context, third, &join_of(&first)()?, &existing)?);
     let _ = owner;
     Ok(())
 }
@@ -134,13 +129,7 @@ fn parts_kicks_topics_invites_and_messages_must_match_their_plan() -> TestResult
         CanonicalCommand::part(vec![name.clone()], None)
     })?)?;
     let part_command = CanonicalCommand::part(vec![name.clone()], None)?;
-    assert!(refused(render_mutation(
-        context,
-        bound(owner),
-        None,
-        &part_command,
-        &part
-    )));
+    assert!(misfits(context, owner, &part_command, &part)?);
 
     let join = mutation(plan_live(
         context,
@@ -151,21 +140,9 @@ fn parts_kicks_topics_invites_and_messages_must_match_their_plan() -> TestResult
         name.clone(),
         TopicText::try_from_str("hello", ControlPolicy::RejectAll)?,
     );
-    assert!(refused(render_mutation(
-        context,
-        bound(owner),
-        None,
-        &topic,
-        &join
-    )));
+    assert!(misfits(context, owner, &topic, &join)?);
     let invite = CanonicalCommand::invite(NicknameValue::parse("LiveMember")?, other.clone());
-    assert!(refused(render_mutation(
-        context,
-        bound(owner),
-        None,
-        &invite,
-        &join
-    )));
+    assert!(misfits(context, owner, &invite, &join)?);
 
     let kick = mutation(plan_live(context, owner, &|| {
         CanonicalCommand::kick(
@@ -179,13 +156,7 @@ fn parts_kicks_topics_invites_and_messages_must_match_their_plan() -> TestResult
         vec![NicknameValue::parse("LiveMember")?],
         None,
     )?;
-    assert!(refused(render_mutation(
-        context,
-        bound(owner),
-        None,
-        &elsewhere,
-        &kick
-    )));
+    assert!(misfits(context, owner, &elsewhere, &kick)?);
 
     let message = || {
         Ok(CanonicalCommand::message(MessageCommand::new(
@@ -195,13 +166,7 @@ fn parts_kicks_topics_invites_and_messages_must_match_their_plan() -> TestResult
         )?))
     };
     let said = mutation(plan_live(context, owner, &message)?)?;
-    assert!(refused(render_mutation(
-        context,
-        bound(member),
-        None,
-        &message()?,
-        &said
-    )));
+    assert!(misfits(context, member, &message()?, &said)?);
     Ok(())
 }
 
@@ -225,6 +190,6 @@ fn channel_registration_notes_need_standard_replies() -> TestResult {
         capabilities: &capabilities,
         request: &request,
     };
-    render_mutation(context, bound(owner), Some(reply), &register()?, &plan)?;
+    render_mutation(context, bound(owner), reply, &register()?, &plan)?;
     Ok(())
 }

@@ -28,9 +28,6 @@ pub struct ConfigDiff {
     pub reloadable: Vec<SchemaKey>,
     /// Those that need a restart.
     pub restart_only: Vec<SchemaKey>,
-    /// The first of `[limits]` that a running relay would raise. An operator can do that, a
-    /// signal cannot.
-    pub raised_limit: Option<SchemaKey>,
 }
 
 impl ConfigDiff {
@@ -172,10 +169,10 @@ impl ConfigDiff {
             to.crypto_worker_threads,
         );
         let (old, new) = (from.shutdown, to.shutdown);
-        table.lower("quiesce_seconds", old.quiesce_seconds, new.quiesce_seconds);
-        table.lower("drain_seconds", old.drain_seconds, new.drain_seconds);
-        table.lower("flush_seconds", old.flush_seconds, new.flush_seconds);
-        table.lower("stop_seconds", old.stop_seconds, new.stop_seconds);
+        table.reload("quiesce_seconds", old.quiesce_seconds, new.quiesce_seconds);
+        table.reload("drain_seconds", old.drain_seconds, new.drain_seconds);
+        table.reload("flush_seconds", old.flush_seconds, new.flush_seconds);
+        table.reload("stop_seconds", old.stop_seconds, new.stop_seconds);
         table.restart(
             "require_locked_secrets",
             from.require_locked_secrets,
@@ -187,7 +184,7 @@ impl ConfigDiff {
         table.restart("enabled", from.enabled, to.enabled);
         table.restart("purpose", from.purpose, to.purpose);
         table.restart("bind", &from.bind, &to.bind);
-        table.lower("max_connections", from.max_connections, to.max_connections);
+        table.reload("max_connections", from.max_connections, to.max_connections);
         let (old, new) = (from.tls.as_ref(), to.tls.as_ref());
         table.restart(
             "tls_private_key_file",
@@ -298,7 +295,7 @@ impl ConfigDiff {
             &from.backup_trust_manifest_file,
             &to.backup_trust_manifest_file,
         );
-        table.lower(
+        table.reload(
             "database_max_bytes",
             from.database_max_bytes,
             to.database_max_bytes,
@@ -374,7 +371,7 @@ impl ConfigDiff {
             from.default_direct_messages,
             to.default_direct_messages,
         );
-        table.lower("max_contacts", from.max_contacts, to.max_contacts);
+        table.reload("max_contacts", from.max_contacts, to.max_contacts);
     }
 
     fn conversations(&mut self, from: ConversationsConfig, to: ConversationsConfig) {
@@ -389,17 +386,13 @@ impl ConfigDiff {
     }
 
     fn limits(&mut self, from: &LimitsConfig, to: &LimitsConfig) {
+        let mut table = self.table("limits");
         for row in &LIMIT_ROWS {
             let (old, new) = (from.values.get(row.key), to.values.get(row.key));
-            let mut table = self.table("limits");
             if LINK_LIMITS.contains(&row.key) {
                 table.restart(row.name, old, new);
             } else {
                 table.reload(row.name, old, new);
-                if new > old {
-                    let raised = table.key(row.name);
-                    self.raised_limit.get_or_insert(raised);
-                }
             }
         }
         let mut table = self.table("limits.rate");
@@ -410,7 +403,7 @@ impl ConfigDiff {
 
     fn privacy(&mut self, from: &PrivacyConfig, to: &PrivacyConfig) {
         let mut table = self.table("privacy");
-        table.lower(
+        table.reload(
             "log_retention_hours",
             from.log_retention_hours,
             to.log_retention_hours,
@@ -422,7 +415,7 @@ impl ConfigDiff {
             from.secret_lookup_floor_milliseconds,
             to.secret_lookup_floor_milliseconds,
         );
-        table.restart("whowas_records", from.whowas_records, to.whowas_records);
+        table.reload("whowas_records", from.whowas_records, to.whowas_records);
         table.reload("motd_file", &from.motd_file, &to.motd_file);
         table.reload(
             "public_info_file",
@@ -496,15 +489,6 @@ impl TableDiff<'_> {
     fn restart<T: PartialEq>(&mut self, field: &'static str, from: T, to: T) {
         if from != to {
             self.changed_at_a_restart(field);
-        }
-    }
-
-    /// Compares a setting that needs a restart only if it is higher than before.
-    fn lower(&mut self, field: &'static str, from: u64, to: u64) {
-        if to > from {
-            self.changed_at_a_restart(field);
-        } else {
-            self.reload(field, from, to);
         }
     }
 }

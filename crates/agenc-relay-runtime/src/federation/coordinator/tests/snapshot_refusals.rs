@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! FRESUME, the base snapshot and its READY refuse every frame that arrives
-//! outside their one permitted phase, and a generation nobody can finish is
-//! dropped with its link.
+//! An edge begins a link once, and says READY only for the snapshot that it has got. A snapshot
+//! that nobody can finish goes with its link.
 
 use super::*;
 use crate::state_core::timers::{TimedId, TimerEntry, TimerKind};
@@ -135,8 +134,14 @@ fn fire(bench: &mut Bench, kind: TimerKind, id: TimedId) -> TestResult<bool> {
 }
 
 #[test]
-fn a_link_resumes_once() -> TestResult {
+fn a_link_begins_once() -> TestResult {
     let mut bench = linked()?;
+    let identity = bench.open_snapshot()?;
+    let again = bench.resume(10, DeliveryCursor::Empty);
+    assert_eq!(again, Err(Violation::Phase), "its snapshot is under way");
+    let peer = bench.peer()?;
+    peer.snapshot = None;
+    peer.ready_identity = Some(identity);
     for sending in [
         Delivery::Live,
         Delivery::FromOutbox {
@@ -145,10 +150,9 @@ fn a_link_resumes_once() -> TestResult {
         },
     ] {
         bench.peer()?.delivery = sending;
-        assert_eq!(
-            bench.resume(1, DeliveryCursor::Empty),
-            Err(Violation::Phase)
-        );
+        let again = bench.resume(10, DeliveryCursor::Empty);
+        assert_eq!(again, Err(Violation::Phase));
+        assert_eq!(bench.ready(identity), Err(Violation::Phase));
     }
     Ok(())
 }
@@ -172,6 +176,22 @@ async fn a_retained_empty_cursor_resumes_without_a_snapshot() -> TestResult {
     let state = bench.peer()?;
     assert!(matches!(state.delivery, Delivery::Live));
     assert!(state.snapshot.is_none());
+    Ok(())
+}
+
+/// An edge that has the copy says READY for it again instead.
+#[tokio::test]
+async fn a_copy_that_is_not_in_use_yet_cannot_go_on() -> TestResult {
+    let mut bench = linked()?;
+    let generation = bench.open_snapshot()?.projection_generation;
+    bench.store().await?;
+    let snapshot = bench.peer()?.snapshot.as_mut().ok_or("snapshot")?;
+    snapshot.ready = true;
+    snapshot.link = LinkId::new(0);
+    assert_eq!(bench.resume(generation, DeliveryCursor::Empty), Ok(()));
+    let state = bench.peer()?;
+    assert_eq!(state.projection_generation, generation + 1);
+    assert!(matches!(state.delivery, Delivery::Stopped));
     Ok(())
 }
 
@@ -207,28 +227,6 @@ async fn a_cursor_the_coordinator_never_retained_opens_the_next_generation() -> 
 }
 
 #[test]
-fn a_resume_during_an_unfinished_snapshot_opens_a_fresh_generation() -> TestResult {
-    let mut bench = linked()?;
-    let first = bench.open_snapshot()?;
-    assert_eq!(first.projection_generation, 10, "counts on from the edge");
-    bench.coordinator.pending = None;
-    bench
-        .fixture
-        .state_mut()?
-        .reject_fixture_batch_before_submission(agenc_relay_storage::StorageError::QueueFull)?;
-    assert_eq!(bench.resume(10, DeliveryCursor::Empty), Ok(()));
-    let second = bench
-        .peer()?
-        .snapshot
-        .as_ref()
-        .map(|snapshot| snapshot.identity)
-        .ok_or("snapshot")?;
-    assert_eq!(second.projection_generation, 11);
-    assert_ne!(second.snapshot_token, first.snapshot_token);
-    Ok(())
-}
-
-#[test]
 fn ready_is_refused_while_it_answers_no_snapshot() -> TestResult {
     let mut bench = linked()?;
     let stranger_identity = SnapshotIdentity {
@@ -242,12 +240,6 @@ fn ready_is_refused_while_it_answers_no_snapshot() -> TestResult {
     assert_eq!(bench.ready(stranger_identity), Err(Violation::Phase));
     bench.peer()?.delivery = Delivery::Stopped;
     let identity = bench.open_snapshot()?;
-    assert_eq!(
-        bench.ready(identity),
-        Err(Violation::Ceiling),
-        "the marker row is still pending"
-    );
-    bench.coordinator.pending = None;
     assert_eq!(
         bench.ready(identity),
         Err(Violation::Origin),
@@ -294,6 +286,8 @@ fn a_rejected_snapshot_drops_its_generation_and_retires_only_its_own_link() -> T
     snapshot::rejected(&mut bench.coordinator, context, STRANGER);
     snapshot::rejected(&mut bench.coordinator, context, PEER);
     assert!(bench.peer()?.snapshot.is_none());
+    let outbox = &bench.peer()?.outbox;
+    assert!(outbox.snapshot_required && outbox.dirty);
     assert!(
         bench.peer()?.live.is_none(),
         "the snapshot's link is retired"
@@ -343,8 +337,8 @@ fn a_timer_without_a_snapshot_ends_no_link() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn an_expired_snapshot_is_dropped_with_its_link_unless_ready_arrived() -> TestResult {
+#[tokio::test]
+async fn an_expired_snapshot_is_dropped_with_its_link_unless_ready_arrived() -> TestResult {
     let mut bench = linked()?;
     let _identity = bench.open_snapshot()?;
     if let Some(snapshot) = bench.peer()?.snapshot.as_mut() {
@@ -359,7 +353,8 @@ fn an_expired_snapshot_is_dropped_with_its_link_unless_ready_arrived() -> TestRe
     assert!(fire(&mut bench, expiry, TimedId::Peer(PEER))?);
     assert!(bench.peer()?.snapshot.is_none());
     assert!(bench.peer()?.live.is_none());
-    assert_eq!(bench.coordinator.counters.violations, 1);
+    let reason = LinkCloseReason::Violation(Violation::SlowConsumer);
+    assert_eq!(bench.queue.ended().await, reason);
     Ok(())
 }
 

@@ -22,9 +22,8 @@ use agenc_relay_federation_wire::{
     SchemaObject, decode_request_operation, federation_object_id, split_fragments,
 };
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, EventId, FederationRole, Generation, NetworkId, OriginId,
-    PublicCloak, RecoveryEpoch, Revision, ServerId, ServerIncarnation, SessionId, UserId,
-    UtcSecond,
+    AccountId, ChannelInstanceId, EventId, Generation, NetworkId, OriginId, PublicCloak,
+    RecoveryEpoch, Revision, ServerId, ServerIncarnation, SessionId, UserId, UtcSecond,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -44,6 +43,10 @@ use crate::state_core::inbox::{
 use crate::test_support::{FrameSink, StateCoreFixture, received, report_closed, varied_entropy};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+/// How others see the client of the tests.
+const QUINN: &str = "quinn!u-aaaaaaaaaa@h-bbbbbbbbbbbbbbbb.invalid";
+
 mod calls;
 mod commands;
 mod connections;
@@ -189,7 +192,7 @@ fn waiting_command(
         header,
         bytes,
         sent: true,
-        echoes: Vec::new(),
+        held: Vec::new(),
     })
 }
 
@@ -361,7 +364,7 @@ async fn resync_snapshot_receipt_survives_link_loss_while_the_last_page_commits(
 }
 
 #[test]
-fn resync_restored_pending_snapshot_rejects_a_wrong_digest() -> TestResult {
+fn resync_restored_pending_snapshot_rejects_a_wrong_digest() {
     use agenc_relay_storage::federation_records::{
         ProjectionGenerationState, ProjectionMarkerRecord,
     };
@@ -387,7 +390,6 @@ fn resync_restored_pending_snapshot_rejects_a_wrong_digest() -> TestResult {
         result.is_err(),
         "authenticated marker bytes still need their snapshot digest checked"
     );
-    Ok(())
 }
 
 #[tokio::test]
@@ -524,18 +526,11 @@ fn resync_assembled(
 }
 
 fn coordinator_identity() -> PeerIdentity {
-    PeerIdentity::new(
-        COORDINATOR,
-        COORDINATOR_NAME,
-        FederationRole::Coordinator,
-        [12; 32],
-        [13; 32],
-    )
+    PeerIdentity::new(COORDINATOR, COORDINATOR_NAME, [12; 32], [13; 32])
 }
 
-#[tokio::test]
-async fn resync_rejected_snapshot_install_retires_the_edge_link() -> TestResult {
-    let mut fixture = StateCoreFixture::new(varied_entropy())?;
+#[test]
+fn resync_rejected_snapshot_install_retires_the_edge_link() {
     let mut edge = EdgeFederation::new(EdgeConfig {
         network_id: NETWORK,
         server_id: EDGE,
@@ -551,14 +546,13 @@ async fn resync_rejected_snapshot_install_retires_the_edge_link() -> TestResult 
     });
     edge.phase = Phase::Snapshot;
     edge.commit = Some(PendingCommit::SnapshotInstalled);
-    edge.batch_rejected(fixture.context_mut()?);
+    edge.batch_rejected();
     assert_eq!(
         edge.phase,
         Phase::Down,
         "do not wait for remote snapshot expiry"
     );
     assert!(edge.commit.is_none());
-    Ok(())
 }
 
 /// The scripted coordinator side of the link.
@@ -838,7 +832,7 @@ impl Hub {
         self.state_generation += 1;
         let generation = self.state_generation;
         let mut record = session_record(session_id, user_id, nickname, generation, 1)?;
-        let first = Generation::new(1)?;
+        let first = Generation::new(1);
         record.account = account.map(|account| (account, first));
         let visible = ProjectedEvent::SessionVisible(SessionEventView {
             source: record.source_view(),
@@ -980,7 +974,7 @@ fn session_record(
         session_id,
         user_id,
         home_server_id: EDGE,
-        session_revision: Revision::new(revision)?,
+        session_revision: Revision::new(revision),
         account: None,
         nickname: NicknameValue::parse(nickname)?,
         display_name: DisplayNameValue::prepare("Real Name")?,
@@ -1015,7 +1009,7 @@ where
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel(8);
     let (federation, federation_receiver) = mpsc::channel(64);
-    parts.state.install_federation_inbox(federation_receiver)?;
+    parts.state.install_federation_inbox(federation_receiver);
     let (close_port, close_inbox) = connection_close_channel();
     let (lifecycle, lifecycle_receiver) = lifecycle_channel();
     let token = crate::cancel::CancellationToken::root();
@@ -1079,7 +1073,7 @@ impl Client {
     }
 
     /// Reports the physical close of the connection after its last line.
-    fn close(&self, closes: &ConnectionClosePort) -> TestResult {
+    pub(crate) fn close(&self, closes: &ConnectionClosePort) -> TestResult {
         let reason = CloseReason::TransportLoss;
         report_closed(closes, self.generation, reason, self.sequence)
     }
@@ -1169,7 +1163,7 @@ async fn an_edge_registers_a_client_and_brings_it_into_a_channel() -> TestResult
             !early.iter().any(|line| line.contains(" JOIN ")),
             "{early:?}"
         );
-        let own = WireMessage::new("quinn!user@host", "JOIN", &["#Edge"], None)?;
+        let own = WireMessage::new(QUINN, "JOIN", &["#Edge"], None)?;
         hub.answer((&header, &bytes), vec![own, topic]).await?;
 
         let (header, names, bytes) = hub.next_request().await?;
@@ -1212,7 +1206,7 @@ fn numeric(code: u16, middle: &[&str], text: &str) -> TestResult<WireMessage> {
 fn joined(hub: &mut Hub, user_id: UserId) -> TestResult<[ProjectedEvent; 2]> {
     let channel_id = ChannelInstanceId::from_bytes([63; 16]);
     hub.state_generation += 1;
-    let revision = Revision::new(hub.state_generation)?;
+    let revision = Revision::new(hub.state_generation);
     let channel = ProjectedEvent::ChannelVisible(ChannelDetailRecord {
         channel_id,
         name: ChannelNameValue::parse("#Edge")?,
@@ -1460,7 +1454,7 @@ pub(crate) fn start_node(
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel(8);
     let (federation, federation_receiver) = mpsc::channel(64);
-    parts.state.install_federation_inbox(federation_receiver)?;
+    parts.state.install_federation_inbox(federation_receiver);
     let (closes, close_inbox) = connection_close_channel();
     let (lifecycle, lifecycle_receiver) = lifecycle_channel();
     let token = crate::cancel::CancellationToken::root();
@@ -1490,17 +1484,11 @@ pub(crate) fn start_node(
 }
 
 fn hub_identity() -> PeerIdentity {
-    PeerIdentity::new(
-        HUB,
-        HUB_NAME,
-        FederationRole::Coordinator,
-        [16; 32],
-        [17; 32],
-    )
+    PeerIdentity::new(HUB, HUB_NAME, [16; 32], [17; 32])
 }
 
 fn edge_identity() -> PeerIdentity {
-    PeerIdentity::new(EDGE, EDGE_NAME, FederationRole::Edge, [14; 32], [15; 32])
+    PeerIdentity::new(EDGE, EDGE_NAME, [14; 32], [15; 32])
 }
 
 /// Registers a fresh connection once the edge reports the network as

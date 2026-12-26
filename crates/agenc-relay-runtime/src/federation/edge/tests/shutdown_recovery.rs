@@ -138,7 +138,7 @@ async fn an_edge_stops_inside_its_budgets_with_an_unanswered_federated_request()
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel(8);
     let (federation, federation_receiver) = mpsc::channel(64);
-    parts.state.install_federation_inbox(federation_receiver)?;
+    parts.state.install_federation_inbox(federation_receiver);
     let (close_port, close_inbox) = connection_close_channel();
     let (lifecycle, lifecycle_receiver) = lifecycle_channel();
     let storage = &fixture;

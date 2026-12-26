@@ -779,18 +779,14 @@ mod tests {
             ("ACCT NICK RESERVE Other", DomainCommandKind::Acct),
             ("ACCT SETTINGS", DomainCommandKind::AcctSettings),
         ];
-        let domain = DomainState::new()?;
+        let domain = DomainState::new();
         for (line, expected) in cases {
             let message = parsed(line)
                 .map_err(|error| io::Error::other(format!("{line}: parse failed: {error}")))?;
-            let proof = validate_post_registration_command(&message)
+            let kind = validate_post_registration_command(&message)
                 .map_err(|error| io::Error::other(format!("{line}: grammar failed: {error}")))?;
-            let command = convert(
-                &domain,
-                RegisteredCommandKind::Public(proof.kind()),
-                &message,
-            )
-            .map_err(|error| io::Error::other(format!("{line}: conversion failed: {error}")))?;
+            let command = convert(&domain, RegisteredCommandKind::Public(kind), &message)
+                .map_err(|error| io::Error::other(format!("{line}: conversion failed: {error}")))?;
             assert_eq!(command.kind(), expected, "{line}");
         }
         Ok(())
@@ -798,7 +794,7 @@ mod tests {
 
     #[test]
     fn channel_mode_list_and_multi_change_remain_distinct() -> Result<(), Box<dyn Error>> {
-        let domain = DomainState::new()?;
+        let domain = DomainState::new();
         let list = converted(&domain, "MODE #room b")?;
         assert!(matches!(
             list.view(),
@@ -815,7 +811,7 @@ mod tests {
 
     #[test]
     fn a_channel_key_has_eight_to_256_bytes_and_fits_into_a_join() -> Result<(), Box<dyn Error>> {
-        let domain = DomainState::new()?;
+        let domain = DomainState::new();
         for length in [8, 256] {
             let line = format!("MODE #room +k {}", "k".repeat(length));
             let command = converted(&domain, &line)?;
@@ -859,10 +855,10 @@ mod tests {
         line: &str,
     ) -> Result<agenc_relay_domain::CanonicalCommand, Box<dyn Error>> {
         let message = parsed(line)?;
-        let proof = validate_post_registration_command(&message)?;
+        let kind = validate_post_registration_command(&message)?;
         Ok(convert(
             domain,
-            RegisteredCommandKind::Public(proof.kind()),
+            RegisteredCommandKind::Public(kind),
             &message,
         )?)
     }
@@ -870,7 +866,7 @@ mod tests {
     #[test]
     fn mask_removal_conversion_does_not_disclose_channel_or_entry_existence()
     -> Result<(), Box<dyn Error>> {
-        let domain = DomainState::new()?;
+        let domain = DomainState::new();
         for line in [
             "MODE #absent -b $n:blocked",
             "MODE #absent -e $n:blocked",
@@ -908,9 +904,9 @@ mod tests {
     /// Why the conversion of one syntactically valid command failed.
     fn refused_line(line: &str) -> Result<Option<RuntimeError>, Box<dyn Error>> {
         let message = parsed(line)?;
-        let proof = validate_post_registration_command(&message)?;
-        let kind = RegisteredCommandKind::Public(proof.kind());
-        Ok(convert(&DomainState::new()?, kind, &message).err())
+        let kind = validate_post_registration_command(&message)?;
+        let kind = RegisteredCommandKind::Public(kind);
+        Ok(convert(&DomainState::new(), kind, &message).err())
     }
 
     #[test]
@@ -944,7 +940,7 @@ mod tests {
 
     #[test]
     fn setting_a_mode_that_is_always_on_changes_nothing() -> Result<(), Box<dyn Error>> {
-        let domain = DomainState::new()?;
+        let domain = DomainState::new();
         for line in ["MODE #room +n", "MODE #room +nn"] {
             let command = converted(&domain, line)?;
             assert!(

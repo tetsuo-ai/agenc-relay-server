@@ -1,10 +1,8 @@
-//! What a client needs before it can connect: the relay descriptor, the endpoints in it, and the
-//! SOCKS5 exchange with a local Tor.
+//! What a client needs before it can connect: the relay descriptor and the endpoints in it.
 #![forbid(unsafe_code)]
 
 pub mod endpoint;
 pub mod onboarding;
-pub mod socks;
 
 use std::fmt;
 

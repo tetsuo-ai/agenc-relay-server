@@ -1,17 +1,9 @@
-//! Synchronization primitives behind one crate-local alias.
-//!
-//! Production code names standard-library primitives through this module so
-//! the schedule models can compile the same sources under the loom
-//! scheduler without a compile-time configuration flag.
+//! What several threads share.
 
 pub(crate) use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-/// Locks a mutex and keeps serving after a poisoned guard.
-///
-/// Poisoning is an application policy, not a soundness guarantee: every
-/// ledger protected here holds only checked counters, so a panic elsewhere
-/// leaves the counter consistent and the runtime terminates through the
-/// panic hook rather than through a second failure at this lock.
+/// Locks a mutex, also if a thread has panicked with the lock. The panic ends the relay, so that
+/// nobody has to deal with it here.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

@@ -126,12 +126,8 @@ mod tests {
             |_| {},
         )
         .ok_or(ClockError::Unavailable)?;
-        let event = reporter.crash_event();
-        assert_eq!(event.code(), LogEventCode::Crash);
-        assert_eq!(event.severity(), Severity::Critical);
-        let rendered = event.to_string();
-        assert!(rendered.contains("crash"));
-        assert!(rendered.contains("1700000000"));
+        let rendered = reporter.crash_event().to_string();
+        assert!(rendered.starts_with("event=crash severity=critical utc=1700000000 "));
         assert!(!rendered.contains("panicked"));
         assert_eq!(CRASH_EXIT_CODE, 70);
         Ok(())

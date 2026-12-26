@@ -34,7 +34,7 @@ mod recipients;
 mod reference_fences;
 
 fn revision(value: u64) -> Revision {
-    Revision::new(value).unwrap_or_else(|_| revision(0))
+    Revision::new(value)
 }
 
 fn account_id() -> AccountId {
@@ -134,7 +134,7 @@ fn snapshot_install_validates_order_references_and_locality() -> TestResult {
     assert_eq!(replica.install(8, remote), Err(ReplicaError::WrongHome));
     let unreferenced_account = vec![ProjectionRecord::Account(AccountRecord {
         account_id: account_id(),
-        account_session_generation: Generation::new(1)?,
+        account_session_generation: Generation::new(1),
         account_revision: revision(1),
     })];
     assert_eq!(
@@ -143,7 +143,7 @@ fn snapshot_install_validates_order_references_and_locality() -> TestResult {
     );
     let zero_account = vec![ProjectionRecord::Account(AccountRecord {
         account_id: account_id(),
-        account_session_generation: Generation::new(0)?,
+        account_session_generation: Generation::new(0),
         account_revision: revision(1),
     })];
     assert_eq!(
@@ -156,13 +156,13 @@ fn snapshot_install_validates_order_references_and_locality() -> TestResult {
         replica.install(8, vec![ProjectionRecord::ChannelDetail(bad_detail)]),
         Err(ReplicaError::InvalidRecord)
     );
-    let account = Some((account_id(), Generation::new(2)?));
+    let account = Some((account_id(), Generation::new(2)));
     let authenticated = session(1, LOCAL, account)?;
     let mismatched = vec![
         ProjectionRecord::Session(authenticated.clone()),
         ProjectionRecord::Account(AccountRecord {
             account_id: account_id(),
-            account_session_generation: Generation::new(1)?,
+            account_session_generation: Generation::new(1),
             account_revision: revision(1),
         }),
     ];
@@ -174,7 +174,7 @@ fn snapshot_install_validates_order_references_and_locality() -> TestResult {
         ProjectionRecord::Session(authenticated),
         ProjectionRecord::Account(AccountRecord {
             account_id: account_id(),
-            account_session_generation: Generation::new(2)?,
+            account_session_generation: Generation::new(2),
             account_revision: revision(1),
         }),
     ];
@@ -326,11 +326,11 @@ fn event_application_enforces_revision_and_home_rules() -> TestResult {
 #[test]
 fn session_hidden_and_invites_erase_dependent_state() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
-    let account = Some((account_id(), Generation::new(2)?));
+    let account = Some((account_id(), Generation::new(2)));
     let alice = session(1, LOCAL, account)?;
     let record = AccountRecord {
         account_id: account_id(),
-        account_session_generation: Generation::new(2)?,
+        account_session_generation: Generation::new(2),
         account_revision: revision(1),
     };
     assert_eq!(
@@ -342,7 +342,7 @@ fn session_hidden_and_invites_erase_dependent_state() -> TestResult {
     replica.apply(&ProjectedEvent::AccountStateChanged(record), 1)?;
     replica.validate()?;
     let mut wrong_generation = alice.clone();
-    wrong_generation.account = Some((account_id(), Generation::new(3)?));
+    wrong_generation.account = Some((account_id(), Generation::new(3)));
     assert_eq!(
         replica.apply(
             &ProjectedEvent::SessionVisible(view(&wrong_generation, true)),
@@ -429,12 +429,12 @@ fn session_hidden_and_invites_erase_dependent_state() -> TestResult {
     Ok(())
 }
 
-fn account_record(revision_value: u64) -> Result<AccountRecord, DomainError> {
-    Ok(AccountRecord {
+fn account_record(revision_value: u64) -> AccountRecord {
+    AccountRecord {
         account_id: account_id(),
-        account_session_generation: Generation::new(2)?,
+        account_session_generation: Generation::new(2),
         account_revision: revision(revision_value),
-    })
+    }
 }
 
 fn invite_record(channel: u8, invite: u8, target: crate::Principal, rev: u64) -> InviteRecord {
@@ -462,10 +462,10 @@ fn invited(record: InviteRecord, inviter: &SessionRecord, rev: u64) -> Projected
 #[test]
 fn validation_reports_invites_whose_hosting_account_left() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
-    let account = Some((account_id(), Generation::new(2)?));
+    let account = Some((account_id(), Generation::new(2)));
     let alice = session(1, LOCAL, account)?;
     replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
-    replica.apply(&ProjectedEvent::AccountStateChanged(account_record(1)?), 1)?;
+    replica.apply(&ProjectedEvent::AccountStateChanged(account_record(1)), 1)?;
     replica.apply(&ProjectedEvent::ChannelVisible(detail(2, 1)?), 1)?;
     let target = crate::Principal::Account(account_id());
     replica.apply(&invited(invite_record(2, 3, target, 2), &alice, 2), 2)?;
@@ -675,12 +675,12 @@ fn policy_changes_reject_regressed_or_foreign_revisions() -> TestResult {
 #[test]
 fn account_state_accepts_equal_or_newer_revisions() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
-    let account = Some((account_id(), Generation::new(2)?));
+    let account = Some((account_id(), Generation::new(2)));
     let alice = session(1, LOCAL, account)?;
     replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
-    replica.apply(&ProjectedEvent::AccountStateChanged(account_record(1)?), 1)?;
-    replica.apply(&ProjectedEvent::AccountStateChanged(account_record(1)?), 2)?;
-    replica.apply(&ProjectedEvent::AccountStateChanged(account_record(3)?), 3)?;
+    replica.apply(&ProjectedEvent::AccountStateChanged(account_record(1)), 1)?;
+    replica.apply(&ProjectedEvent::AccountStateChanged(account_record(1)), 2)?;
+    replica.apply(&ProjectedEvent::AccountStateChanged(account_record(3)), 3)?;
     assert_eq!(
         replica
             .account(account_id())
@@ -698,11 +698,11 @@ fn snapshot_rejects_each_malformed_record_shape() -> TestResult {
     assert_eq!(
         install(
             &mut replica,
-            vec![ProjectionRecord::Account(account_record(0)?)]
+            vec![ProjectionRecord::Account(account_record(0))]
         ),
         Err(ReplicaError::InvalidRecord)
     );
-    let zero_generation = session(1, LOCAL, Some((account_id(), Generation::new(0)?)))?;
+    let zero_generation = session(1, LOCAL, Some((account_id(), Generation::new(0))))?;
     assert_eq!(
         install(
             &mut replica,
@@ -743,12 +743,12 @@ fn snapshot_rejects_each_malformed_record_shape() -> TestResult {
 #[test]
 fn an_account_goes_with_its_last_session() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
-    let account = Some((account_id(), Generation::new(2)?));
+    let account = Some((account_id(), Generation::new(2)));
     let alice = session(1, LOCAL, account)?;
     let bob = session(2, LOCAL, account)?;
     replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
     replica.apply(&ProjectedEvent::SessionVisible(view(&bob, true)), 1)?;
-    replica.apply(&ProjectedEvent::AccountStateChanged(account_record(1)?), 1)?;
+    replica.apply(&ProjectedEvent::AccountStateChanged(account_record(1)), 1)?;
     let hidden = |session: &SessionRecord| ProjectedEvent::SessionHidden {
         source: source(session),
         last_revision: revision(1),
@@ -774,12 +774,12 @@ fn an_account_goes_with_its_last_session() -> TestResult {
 
 #[test]
 fn a_session_keeps_the_account_with_which_it_became_visible() -> TestResult {
-    let account = Some((account_id(), Generation::new(2)?));
+    let account = Some((account_id(), Generation::new(2)));
     let other = Some((
         AccountId::from_random(AccountRandomId::from_bytes([6; 16])),
-        Generation::new(2)?,
+        Generation::new(2),
     ));
-    let newer_generation = Some((account_id(), Generation::new(3)?));
+    let newer_generation = Some((account_id(), Generation::new(3)));
     for (held, named) in [
         (account, None),
         (account, other),
@@ -1006,7 +1006,7 @@ fn a_channel_between_its_bracketing_events_is_admitted_only_by_the_recovered_ins
     // An account no session references still refuses, because `apply` drops
     // it with the last session that held it.
     let mut orphan_account = entries;
-    orphan_account.push(ProjectionRecord::Account(account_record(1)?));
+    orphan_account.push(ProjectionRecord::Account(account_record(1)));
     orphan_account.sort_by_key(ProjectionRecord::key);
     assert_eq!(
         EdgeReplica::new(LOCAL).install_recovered(7, orphan_account),
@@ -1021,7 +1021,7 @@ fn a_channel_between_its_bracketing_events_is_admitted_only_by_the_recovered_ins
 /// record, or an invitation whose target has no session.
 #[test]
 fn a_session_between_its_events_is_admitted_only_by_the_recovered_install() -> TestResult {
-    let account = Some((account_id(), Generation::new(2)?));
+    let account = Some((account_id(), Generation::new(2)));
     let alice = session(1, LOCAL, account)?;
     let target = crate::Principal::Account(account_id());
 
@@ -1044,8 +1044,8 @@ fn a_session_between_its_events_is_admitted_only_by_the_recovered_install() -> T
     }
 
     // An account record of another generation is wrong, not late.
-    let mut newer = account_record(1)?;
-    newer.account_session_generation = Generation::new(3)?;
+    let mut newer = account_record(1);
+    newer.account_session_generation = Generation::new(3);
     assert_eq!(
         EdgeReplica::new(LOCAL).install_recovered(
             7,

@@ -6,8 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use agenc_relay_admin::{OperatorRecord, OperatorRegistry};
 use agenc_relay_config::{
     Bound, ConfigError, DirectMessageDefault, FileFault, LIMIT_ROWS, LimitKey, MAX_CONTACTS,
-    NodeRole, OperatorConfig, PathResolver, RATE_ROWS, RateSpec, RateTable, RegistrationPolicy,
-    SecretSet, ShutdownPhases,
+    NodeRole, OperatorConfig, PathResolver, RegistrationPolicy, SecretSet, ShutdownPhases,
 };
 use agenc_relay_crypto::CryptoWorkerConfig;
 use agenc_relay_domain::{
@@ -18,11 +17,10 @@ use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 use super::*;
 use crate::RuntimeError;
-use crate::admission::{BucketKind, RateLimits};
 use crate::daemon::open_files::allow_open_files;
 use crate::daemon::prepare::{
-    account_policy, check_configuration, configured_rates, connection_limits, crypto_workers,
-    memory_budget, operational_limits, require_coordinator, runtime_parts,
+    account_policy, check_configuration, connection_limits, crypto_workers, memory_budget,
+    operational_limits, require_coordinator, runtime_parts,
 };
 use crate::daemon::recovery::{accounting_ceilings, storage_engine_limits};
 use crate::runtime_config::RuntimeConfigParts;
@@ -42,12 +40,6 @@ fn config() -> TestResult<Config> {
 /// What a start and a reload prepare from the configuration and its files.
 fn parts(config: &Config) -> Result<RuntimeConfigParts, DaemonError> {
     Ok(runtime_parts(config, &SecretSet::load(config)?)?.0)
-}
-
-/// The rate that a bucket has.
-fn rate(limits: &RateLimits, kind: BucketKind) -> RateSpec {
-    let rate = limits.rate(kind);
-    RateSpec::new(rate.refill_tokens(), rate.refill_seconds(), rate.burst())
 }
 
 #[test]
@@ -148,42 +140,8 @@ fn a_relay_may_open_a_file_for_each_connection_and_a_thousand_others() -> TestRe
 }
 
 #[test]
-fn the_rates_that_nobody_configures_are_the_built_in_ones() {
-    let (configured, built_in) = (RateTable::defaults(), RateLimits::defaults());
-    for kind in BucketKind::ALL {
-        let rows: Vec<_> = RATE_ROWS
-            .iter()
-            .filter(|row| row.name == kind.config_name())
-            .map(|row| configured.get(row.key))
-            .collect();
-        assert_eq!(rows, [rate(&built_in, kind)], "{}", kind.config_name());
-    }
-}
-
-#[test]
-fn every_bucket_gets_the_rate_of_its_own_row() -> TestResult {
-    let mut config = config()?;
-    for (row, seconds) in RATE_ROWS.iter().zip(2_000..) {
-        let slow = RateSpec::new(1, seconds, 1);
-        config.limits.rates = config.limits.rates.with(row.key, slow);
-    }
-    let rates = configured_rates(&config)?;
-    for kind in BucketKind::ALL {
-        let name = kind.config_name();
-        let row = RATE_ROWS.iter().find(|row| row.name == name);
-        let expected = config.limits.rates.get(row.ok_or(name)?.key);
-        assert_eq!(rate(&rates, kind), expected, "{name}");
-    }
-    Ok(())
-}
-
-#[test]
 fn whatever_the_configuration_allows_can_be_served() -> TestResult {
     let mut config = config()?;
-    for row in &RATE_ROWS {
-        config.limits.rates = config.limits.rates.with(row.key, row.hard);
-    }
-    configured_rates(&config)?;
     config.server.crypto_worker_threads = 1;
     for pick in [|bound: Bound| bound.minimum, |bound: Bound| bound.maximum] {
         for row in &LIMIT_ROWS {

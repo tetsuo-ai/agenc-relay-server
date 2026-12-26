@@ -8,7 +8,7 @@ use agenc_relay_storage::{InitialStorageRecord, TableId};
 use crate::federation::edge::EdgeRestoreStep;
 use crate::state_core::timers::TimerHeap;
 
-fn live_edge(context: &mut StateCoreContext) -> TestResult<(EdgeFederation, LinkQueue)> {
+fn live_edge(context: &mut StateCoreContext) -> (EdgeFederation, LinkQueue) {
     *context.timers_mut() = TimerHeap::new();
     let mut edge = resync_edge();
     let (handle, queue) = link_queue(1 << 20);
@@ -19,7 +19,7 @@ fn live_edge(context: &mut StateCoreContext) -> TestResult<(EdgeFederation, Link
     });
     edge.installed = Some(COORDINATOR_DATABASE);
     edge.phase = Phase::Active;
-    Ok((edge, queue))
+    (edge, queue)
 }
 
 /// Restores another edge from the rows that are stored now. It must know what this one knows.
@@ -91,7 +91,7 @@ fn delivered(
 #[tokio::test]
 async fn an_edge_that_is_killed_knows_everything_that_it_has_stored() -> TestResult {
     let mut fixture = StateCoreFixture::new(varied_entropy())?;
-    let (mut edge, _queue) = live_edge(fixture.context_mut()?)?;
+    let (mut edge, _queue) = live_edge(fixture.context_mut()?);
     let mut sequence = 0_u64;
     for size in [1, 2, 16, 1, 28] {
         for _ in 0..size {

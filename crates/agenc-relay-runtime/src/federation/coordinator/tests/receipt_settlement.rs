@@ -2,7 +2,7 @@
 
 //! What a committed or refused batch publishes.
 
-use agenc_relay_domain::federation::{OriginEntry, OriginPrincipal, OriginStatus};
+use agenc_relay_domain::federation::{OriginEntry, OriginStatus};
 use agenc_relay_types::OriginId;
 
 use super::*;
@@ -37,7 +37,7 @@ fn declare_staged_origin(coordinator: &mut FederationCoordinator) -> OriginKey {
             generation: 1,
             next_sequence: 3,
             object_id: [1; 32],
-            principal: OriginPrincipal::UNREGISTERED,
+            session: None,
             status: OriginStatus::Live,
             deleted_after: None,
         },

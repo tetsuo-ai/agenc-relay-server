@@ -330,8 +330,7 @@ fn real_storage_initialization_injects_every_durable_boundary() -> Result<(), Bo
         StorageFaultSite::Allocation,
         StorageFaultSite::RecordWrite,
         StorageFaultSite::TransactionBegin,
-        StorageFaultSite::TransactionPhaseOne,
-        StorageFaultSite::TransactionPhaseTwo,
+        StorageFaultSite::TransactionFlush,
         StorageFaultSite::DatabaseSync,
         StorageFaultSite::NonceDraw,
         StorageFaultSite::GuardTemporaryCreate,
@@ -360,15 +359,9 @@ fn every_commit_fault_reopens_to_exact_prior_or_successor_state() -> Result<(), 
         StorageFaultSite::Allocation,
         StorageFaultSite::RecordWrite,
         StorageFaultSite::TransactionBegin,
-        StorageFaultSite::TransactionPhaseOne,
-        StorageFaultSite::TransactionPhaseTwo,
+        StorageFaultSite::TransactionFlush,
         StorageFaultSite::DatabaseSync,
         StorageFaultSite::NonceDraw,
-        StorageFaultSite::GuardTemporaryCreate,
-        StorageFaultSite::GuardWrite,
-        StorageFaultSite::GuardFileSync,
-        StorageFaultSite::GuardRename,
-        StorageFaultSite::GuardDirectorySync,
         StorageFaultSite::Batch,
     ] {
         for boundary in [StorageFaultBoundary::Before, StorageFaultBoundary::After] {
@@ -377,6 +370,8 @@ fn every_commit_fault_reopens_to_exact_prior_or_successor_state() -> Result<(), 
             let state_directory =
                 StateDirectory::open_with_faults(fixture.directory.path(), faults.clone())?;
             let owner = StorageOwner::start(live_open_config(state_directory))?;
+            let guard = fixture.directory.path().join("rollback.guard");
+            let guard_of_start = fs::read(&guard)?;
             faults.arm_after_current(1)?;
             let outcome = owner
                 .port()
@@ -391,6 +386,10 @@ fn every_commit_fault_reopens_to_exact_prior_or_successor_state() -> Result<(), 
             );
             faults.verify_fired()?;
             owner.shutdown()?;
+            // A storage that ends with a failure leaves the guard to the next start.
+            if matches!(outcome, CommitOutcome::Indeterminate) {
+                assert_eq!(fs::read(&guard)?, guard_of_start, "{site:?} {boundary:?}");
+            }
 
             let reopened = StorageOwner::start(live_open_config(StateDirectory::open(
                 fixture.directory.path(),

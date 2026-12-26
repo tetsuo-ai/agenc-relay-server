@@ -45,16 +45,21 @@ impl<P: Party> Friend<P> {
         name: &str,
         count: usize,
     ) -> TestResult<Self> {
-        let mut friend = Self {
-            name: name.to_owned(),
-            person: new_person(fixture, name)?,
-            roster: None,
-            phones: Vec::new(),
-        };
+        let mut friend = Self::new(name, new_person(fixture, name)?);
         for _ in 0..count {
             friend.add_phone(fixture)?;
         }
         Ok(friend)
+    }
+
+    /// Somebody who has an account and no phone yet.
+    pub(crate) fn new(name: &str, person: Person) -> Self {
+        Self {
+            name: name.to_owned(),
+            person,
+            roster: None,
+            phones: Vec::new(),
+        }
     }
 
     /// Brings a new phone online. The relay learns the longer list of devices from its login.
@@ -178,6 +183,11 @@ impl<P: Party> OnlinePhone<P> {
             let (id, bytes) = self.object()?;
             self.keep(id, &bytes)?;
         }
+    }
+
+    /// The next notice that came while the phone waited for something else.
+    pub(crate) fn waiting_notice(&mut self) -> Option<Notice> {
+        self.notices.pop_front()
     }
 
     fn keep(&mut self, id: u32, notice: &[u8]) -> TestResult {

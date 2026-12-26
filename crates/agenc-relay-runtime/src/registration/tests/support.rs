@@ -12,7 +12,7 @@ use agenc_relay_conversations::Encoded as _;
 use agenc_relay_conversations::login::DeviceLoginChallenge;
 use agenc_relay_conversations::service::{Answer, Operation, Request};
 use agenc_relay_storage::StorageError;
-use agenc_relay_types::{AccountId, FederationRole, LoginMechanism};
+use agenc_relay_types::{AccountId, LoginMechanism};
 use tokio::sync::mpsc;
 
 use super::*;
@@ -31,7 +31,7 @@ use crate::test_support::{
 
 use crate::state_core::{AdminCoreResult, StateCore};
 pub(super) use crate::test_support::TestResult;
-use crate::test_support::audit::audit_event;
+use crate::test_support::audit::{audit_event_of, signed_command};
 
 /// The name of every node under test.
 pub(super) const NODE: &str = "server.example";
@@ -83,7 +83,6 @@ fn coordinator_identity() -> PeerIdentity {
     PeerIdentity::new(
         ServerId::from_bytes([90; 16]),
         "hub.example",
-        FederationRole::Coordinator,
         [12; 32],
         [13; 32],
     )
@@ -366,7 +365,7 @@ impl Node {
     fn start(&mut self) -> TestResult {
         let context = self.context()?;
         context.set_monotonic_for_test(10);
-        context.use_default_limits_for_test()?;
+        context.use_default_limits_for_test();
         Ok(())
     }
 
@@ -771,12 +770,22 @@ impl Node {
 
     /// Lets an operator change something. The answer can come after several batches.
     pub(super) async fn operate(&mut self, command: &str) -> TestResult<AdminCoreResult> {
-        let event = audit_event(AdminAuditPhase::CommittedMutation, command)?;
-        let mut answer = self.fixture.state_mut()?.step_fixture_mutation(event)?;
+        let mut answer = self.begin_operation(command)?;
         while self.context()?.is_storing() {
             self.settle().await?;
         }
         Ok(answer.try_recv()?)
+    }
+
+    /// Hands a change by an operator to storage. The result is what the operator waits for.
+    pub(super) fn begin_operation(
+        &mut self,
+        command: &str,
+    ) -> TestResult<oneshot::Receiver<AdminCoreResult>> {
+        let now = self.context()?.utc_now()?.get();
+        let command = signed_command(command)?;
+        let event = audit_event_of(AdminAuditPhase::CommittedMutation, &command, now)?;
+        self.fixture.state_mut()?.step_fixture_mutation(event)
     }
 
     /// Has somebody count and log what the node does from now on.

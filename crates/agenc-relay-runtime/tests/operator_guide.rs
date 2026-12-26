@@ -58,10 +58,7 @@ fn the_guide_explains_every_reason_of_a_refused_reload() {
     let reasons = [
         ReloadRefusalReason::InvalidConfig,
         ReloadRefusalReason::RestartRequired,
-        ReloadRefusalReason::LimitRaised,
         ReloadRefusalReason::BelowUse,
-        ReloadRefusalReason::Busy,
-        ReloadRefusalReason::StorageUnavailable,
     ];
     let reasons: BTreeSet<_> = reasons.map(ReloadRefusalReason::label).into();
     assert_eq!(explained(section), reasons);

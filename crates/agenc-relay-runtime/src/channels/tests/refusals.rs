@@ -3,7 +3,7 @@
 
 use agenc_relay_client_wire::{ChannelControlCommand, PostRegistrationCommandKind};
 
-use super::support::{decision, keys, locked_channel, parsed};
+use super::support::{decision, keys, locked_channel, parsed, typed};
 use super::*;
 use crate::bridge::crypto::ChannelKeyVerdict;
 use crate::test_support::{StateCoreFixture, TestResult, bind_live_session, bound, seed_session};
@@ -11,10 +11,6 @@ use crate::test_support::{StateCoreFixture, TestResult, bind_live_session, bound
 fn executor() -> RegisteredCommandExecutor {
     let ChannelKeys { verifier, dummy } = keys();
     RegisteredCommandExecutor::new(verifier, dummy)
-}
-
-fn guest(context: &mut StateCoreContext) -> TestResult<BoundSession> {
-    Ok(bound(seed_session(context, 35, "Guest", None)?))
 }
 
 fn deadline(
@@ -78,7 +74,7 @@ async fn a_completion_for_an_unowned_job_is_ignored() -> TestResult {
         ))),
     };
     assert!(executor.crypto_completed(context, message).is_ok());
-    assert!(executor.reload_ready());
+    assert!(executor.is_settled());
     Ok(())
 }
 
@@ -88,7 +84,7 @@ async fn closing_a_connection_without_a_continuation_cancels_nothing() -> TestRe
     let context = fixture.context_mut()?;
     let mut executor = executor();
     executor.connection_closed(context, ConnectionGeneration::new(6));
-    assert!(executor.reload_ready());
+    assert!(executor.is_settled());
 
     let generation = ConnectionGeneration::new(7);
     executor
@@ -97,18 +93,6 @@ async fn closing_a_connection_without_a_continuation_cancels_nothing() -> TestRe
     executor.connection_closed(context, generation);
     assert!(executor.pending.is_empty());
     assert!(executor.by_sequence.is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_refusal_with_no_reply_path_is_an_internal_error() -> TestResult {
-    let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
-    let context = fixture.context_mut()?;
-    let actor = guest(context)?;
-    assert_eq!(
-        render_durable_stage_refusal(context, actor, None, StageRefused::Busy).err(),
-        Some(RuntimeError::LimitExceeded)
-    );
     Ok(())
 }
 
@@ -135,29 +119,43 @@ async fn a_refused_command_is_answered_busy_unless_it_is_a_notice() -> TestResul
             },
         };
         let before = sink.lines().len();
-        let staged = render_durable_stage_refusal(context, actor, Some(reply), StageRefused::Busy)?;
+        let staged = render_durable_stage_refusal(context, actor, reply, StageRefused::Busy)?;
         assert_eq!(staged, ResultClass::Busy);
         assert_eq!(sink.lines().len() - before, answered, "{line}");
     }
     Ok(())
 }
 
+/// A change is stored before it is answered.
 #[tokio::test]
-async fn a_rejected_plan_without_a_reply_path_is_still_classified() -> TestResult {
+async fn a_plan_that_changes_nothing_is_answered_at_once() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
     let context = fixture.context_mut()?;
     let owner = locked_channel(context)?;
-    let stranger = guest(context)?;
-    let rejected = decision(context, stranger, "JOIN #locked")?;
-    assert!(matches!(rejected, PlanDecision::Rejected(_)));
-    assert_eq!(
-        complete_nonmutation(context, stranger, None, rejected)?,
-        ResultClass::Rejected
-    );
-    let mutation = decision(context, owner, "MODE #locked +s")?;
-    assert_eq!(
-        complete_nonmutation(context, owner, None, mutation).err(),
-        Some(RuntimeError::InvalidValue)
+    let stranger = seed_session(context, 35, "Guest", None)?;
+    let sink = bind_live_session(context, 8, stranger, CapabilityState::default(), true)?;
+    let capabilities = CapabilityState::default();
+    for (actor, line, expected) in [
+        (bound(stranger), "JOIN #locked", Ok(ResultClass::Rejected)),
+        (owner, "MODE #locked +s", Err(RuntimeError::InvalidValue)),
+    ] {
+        let decision = decision(context, actor, line)?;
+        let (kind, message) = typed(line)?;
+        let reply = ClientReply {
+            generation: ConnectionGeneration::new(8),
+            capabilities: &capabilities,
+            request: TypedCommand {
+                kind,
+                message: &message,
+            },
+        };
+        let answered = complete_nonmutation(context, actor, reply, decision);
+        assert_eq!(answered, expected, "{line}");
+    }
+    let lines = sink.lines();
+    assert!(
+        matches!(&lines[..], [line] if line.contains(" 475 Guest #locked ")),
+        "{lines:?}"
     );
     Ok(())
 }

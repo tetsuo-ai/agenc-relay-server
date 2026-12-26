@@ -90,9 +90,7 @@ fn a_check_and_a_start_find_a_lost_page_of_the_state_of_conversations() -> TestR
 /// Ends a state owner that never ran.
 async fn end(live: LiveState) -> TestResult {
     let (storage, crypto) = live.state.into_bridges();
-    let (storage, crypto) = join_bridges(storage, crypto).await;
-    storage?;
-    crypto?;
+    join_bridges(storage, crypto).await;
     Ok(live.owner.shutdown()?)
 }
 
@@ -227,16 +225,16 @@ async fn a_relay_with_a_full_database_refuses_newcomers_and_goes_on() -> TestRes
     let relay = Relay::new()?;
     let config = relay.config()?;
     let start = Start::new(&config)?;
-    let storage = start.open_storage()?;
-    let mut full = config.clone();
-    full.storage.database_max_bytes = storage.reconstruction.head.logical_database_bytes;
-    let built = start.build_as(&full, storage)?;
-    let built = built.map_err(|failure| failure.1)?;
+    let built = start.build(start.open_storage()?)?;
+    let mut built = built.map_err(|failure| failure.1)?;
+    built.0.state.fill_fixture_database();
     let visit = run_built(&config, built, async |relay| {
         for nickname in ["alice", "bob"] {
             let mut guest = relay.connect().await?;
             guest.say(&format!("NICK {nickname}")).await?;
             guest.say("USER guest 0 * :A guest").await?;
+            let busy = format!(" 263 {nickname} USER :Server is busy");
+            guest.hear(&busy).await?;
             guest.hear(" ERROR :Registration rejected").await?;
         }
         Ok(())

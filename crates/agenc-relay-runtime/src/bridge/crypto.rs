@@ -1,22 +1,17 @@
-//! The crypto bridge: the closed runtime job set over the bounded crypto
-//! pool and the bounded completion path back to StateCore.
+//! The way of cryptographic work from StateCore to the crypto workers and back.
 //!
-//! Every job copies only bounded owned inputs, and secret outputs are wrapped
-//! in types without `Debug`. The pool holds two jobs per worker. The bridge
-//! awaits each of them in a supervised task and forwards its outcome into a
-//! channel of the same capacity. All other jobs wait in the bridge until
-//! StateCore has taken a result.
+//! The pool of the workers holds two jobs for each of them. For every job in
+//! the pool a small task waits for the result and hands it to StateCore. All
+//! other jobs wait here until StateCore has taken a result.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::future::Future;
 use std::time::Duration;
 
 use agenc_relay_auth::{AuthError, CHANNEL_KEY_HASH_BYTES, CHANNEL_KEY_SALT_BYTES};
 use agenc_relay_client_wire::{MAX_CHANNEL_KEY_BYTES, MIN_CHANNEL_KEY_BYTES};
 use agenc_relay_crypto::{
-    BoundedCryptoPool, CRYPTO_QUEUE_SLOTS_PER_WORKER, CRYPTO_WORKER_RESERVED_BYTES, CryptoError,
-    CryptoJob, CryptoPoolShutdown, CryptoPort as _, CryptoWorkerConfig, CryptoWorkerError,
-    JobCancellationToken, JobClass,
+    BoundedCryptoPool, CryptoError, CryptoJob, CryptoWorkerConfig, CryptoWorkerError,
+    JobCancellationToken, JobClass, JobHandle,
 };
 use subtle::ConstantTimeEq as _;
 use tokio::sync::mpsc;
@@ -29,7 +24,7 @@ use crate::bridge::{CryptoCompletionMessage, CryptoJobId};
 use crate::conversations::{ConversationJob, ConversationJobOutput};
 use crate::sync::Arc;
 
-/// Delay between nonblocking crypto-worker shutdown polls.
+/// The time between two looks at whether the workers have ended.
 const CRYPTO_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(1);
 /// Channel keys that may wait for a worker. One keeps it busy much longer than anything else does,
 /// and a client waits half a minute at most, so that later ones had better come again.
@@ -47,24 +42,22 @@ pub trait ChannelKeyVerifier: Send + Sync {
     ) -> Result<[u8; CHANNEL_KEY_HASH_BYTES], CryptoError>;
 }
 
-/// The domain-owned stored salt and hash of one channel secret.
+/// The salt and the hash that are stored of a channel key.
 pub use agenc_relay_domain::ChannelKeyVerifier as ChannelKeyVerifierRecord;
 
-/// What a channel-key job compares against.
+/// What a key from a client is compared with.
 ///
-/// Every syntactically valid nonempty JOIN key runs exactly one derivation
-/// in the same work class whether or not the channel exists or has a key; the
-/// startup dummy record makes the absent case indistinguishable by timing and
-/// never matches.
+/// If the channel has no key or does not exist, the work is done all the same. Otherwise the time
+/// that it takes would tell.
 #[derive(Clone, Copy)]
 pub enum ChannelKeyTarget {
-    /// The channel's stored verifier.
+    /// What is stored of the key of the channel.
     Stored(ChannelKeyVerifierRecord),
-    /// The process-wide dummy verifier; the verdict is always `false`.
+    /// A made-up record, which no key matches.
     Dummy(ChannelKeyVerifierRecord),
 }
 
-/// One channel-key verification.
+/// The check of a key from a client.
 pub struct ChannelKeyVerifyJob {
     verifier: Arc<dyn ChannelKeyVerifier>,
     target: ChannelKeyTarget,
@@ -94,15 +87,14 @@ impl ChannelKeyVerifyJob {
             Ok(derived) => bool::from(derived.ct_eq(record.hash())),
             Err(_) => false,
         };
-        // A dummy target performs the full derivation but never matches; the
-        // bitwise AND keeps the comparison result independent of the target.
+        // The bitwise AND takes the same time for a made-up record.
         ChannelKeyVerdict {
             matches: matches & real,
         }
     }
 }
 
-/// One channel-key verifier construction.
+/// Makes the record of a new key.
 pub struct ChannelKeyConstructJob {
     verifier: Arc<dyn ChannelKeyVerifier>,
     salt: [u8; CHANNEL_KEY_SALT_BYTES],
@@ -139,7 +131,7 @@ fn channel_key(candidate: Vec<u8>) -> Result<Zeroizing<Vec<u8>>, RuntimeError> {
     }
 }
 
-/// The outcome of one channel-key verification.
+/// The result of the check of a key.
 #[derive(Clone, Copy)]
 pub struct ChannelKeyVerdict {
     matches: bool,
@@ -151,18 +143,18 @@ impl ChannelKeyVerdict {
         Self { matches }
     }
 
-    /// Returns whether the candidate matched a stored verifier.
+    /// Whether the channel has this key.
     #[must_use]
     pub const fn matches(self) -> bool {
         self.matches
     }
 }
 
-/// The closed set of blocking crypto jobs the runtime submits.
+/// The work that StateCore has for the crypto workers.
 pub enum RuntimeCryptoJob {
-    /// One Argon2id channel-key verification.
+    /// The check of a channel key.
     ChannelKeyVerify(ChannelKeyVerifyJob),
-    /// One Argon2id channel-key verifier construction.
+    /// The record of a new channel key.
     ChannelKeyConstruct(ChannelKeyConstructJob),
     /// One step of a login.
     #[expect(private_interfaces, reason = "only the account service makes one")]
@@ -172,11 +164,11 @@ pub enum RuntimeCryptoJob {
     Conversation(Box<ConversationJob>),
 }
 
-/// The closed set of job outputs; secret-bearing payloads have no `Debug`.
+/// The result of a job. It can hold secrets and therefore has no `Debug`.
 pub enum CryptoJobOutput {
-    /// A channel-key verdict.
+    /// Whether a channel key is right.
     ChannelKey(ChannelKeyVerdict),
-    /// A newly derived channel-key verifier, or the closed crypto failure.
+    /// The record of a new channel key.
     ChannelKeyConstruct(Result<ChannelKeyVerifierRecord, CryptoError>),
     /// The result of one step of a login.
     #[expect(private_interfaces, reason = "only the account service reads one")]
@@ -209,11 +201,12 @@ impl CryptoJob for RuntimeCryptoJob {
 
 /// The path from StateCore into the crypto pool and back.
 pub struct CryptoBridge {
-    pool: Option<BoundedCryptoPool<RuntimeCryptoJob>>,
+    /// The jobs in the pool, until StateCore has taken their results. They are cancelled before
+    /// the pool goes, which waits for its workers.
+    active: BTreeMap<CryptoJobId, JobCancellationToken>,
+    pool: BoundedCryptoPool<RuntimeCryptoJob>,
     /// Each forwards the result of one job.
     waiters: JoinSet<()>,
-    /// The jobs in the pool, until StateCore has taken their results.
-    active: BTreeMap<CryptoJobId, JobCancellationToken>,
     /// The jobs that have to wait. Those of one class wait in the order in which they came.
     waiting: BTreeMap<JobClass, VecDeque<(CryptoJobId, RuntimeCryptoJob)>>,
     capacity: usize,
@@ -221,25 +214,8 @@ pub struct CryptoBridge {
     next_job: u64,
 }
 
-struct CryptoBridgeShutdown {
-    pool: Option<CryptoPoolShutdown>,
-    waiters: JoinSet<()>,
-}
-
-impl CryptoBridgeShutdown {
-    async fn wait(mut self) {
-        self.waiters.shutdown().await;
-        let Some(pool) = self.pool.as_mut() else {
-            return;
-        };
-        while !pool.try_complete() {
-            tokio::time::sleep(CRYPTO_SHUTDOWN_POLL_INTERVAL).await;
-        }
-    }
-}
-
 impl CryptoBridge {
-    /// Starts the pool and returns the sole completion receiver.
+    /// Starts the workers. StateCore takes the results from the receiver.
     pub fn start(
         config: CryptoWorkerConfig,
     ) -> Result<
@@ -249,22 +225,14 @@ impl CryptoBridge {
         ),
         RuntimeError,
     > {
-        let reserved = config
-            .reserved_memory_bytes()
-            .map_err(worker_error_to_runtime)?;
-        let workers = usize::try_from(reserved / CRYPTO_WORKER_RESERVED_BYTES)
-            .map_err(|_| RuntimeError::Overflow)?;
-        let capacity = workers
-            .checked_mul(CRYPTO_QUEUE_SLOTS_PER_WORKER)
-            .filter(|capacity| *capacity > 0)
-            .ok_or(RuntimeError::InvalidValue)?;
-        let pool = BoundedCryptoPool::start(config).map_err(worker_error_to_runtime)?;
+        let capacity = config.capacity();
+        let pool = BoundedCryptoPool::start(config).map_err(|_| RuntimeError::LimitExceeded)?;
         let (completions, receiver) = mpsc::channel(capacity);
         Ok((
             Self {
-                pool: Some(pool),
-                waiters: JoinSet::new(),
                 active: BTreeMap::new(),
+                pool,
+                waiters: JoinSet::new(),
                 waiting: BTreeMap::new(),
                 capacity,
                 completions,
@@ -285,8 +253,7 @@ impl CryptoBridge {
             return Err(CryptoWorkerError::QueueFull);
         }
         let job_id = CryptoJobId::new(self.next_job);
-        let next = self.next_job.checked_add(1);
-        self.next_job = next.ok_or(CryptoWorkerError::ShuttingDown)?;
+        self.next_job += 1;
         waiting.push_back((job_id, job));
         self.start_waiting();
         Ok(job_id)
@@ -302,9 +269,7 @@ impl CryptoBridge {
     /// class has reached its limit lets the others pass.
     fn start_waiting(&mut self) {
         let mut held_back = Vec::new();
-        while self.active.len() < self.capacity
-            && let Some(pool) = &self.pool
-        {
+        while self.active.len() < self.capacity {
             let lines = self.waiting.iter_mut();
             let next = lines
                 .filter(|(class, line)| !line.is_empty() && !held_back.contains(*class))
@@ -315,32 +280,25 @@ impl CryptoBridge {
             let Some((job_id, job)) = line.pop_front() else {
                 return;
             };
-            match pool.try_submit(job) {
+            match self.pool.try_submit(job) {
                 Ok(handle) => {
                     self.active.insert(job_id, handle.cancellation_token());
-                    self.forward(job_id, handle.completion());
+                    self.forward(job_id, handle);
                 }
-                Err(refused) if refused.reason() == CryptoWorkerError::QueueFull => {
-                    line.push_front((job_id, refused.into_job()));
+                Err(job) => {
+                    line.push_front((job_id, job));
                     held_back.push(*class);
-                }
-                Err(refused) => {
-                    self.forward(job_id, std::future::ready(Err(refused.reason())));
                 }
             }
         }
     }
 
     /// Hands StateCore the result of a job once it is there.
-    fn forward(
-        &mut self,
-        job_id: CryptoJobId,
-        output: impl Future<Output = Result<CryptoJobOutput, CryptoWorkerError>> + Send + 'static,
-    ) {
+    fn forward(&mut self, job_id: CryptoJobId, handle: JobHandle<CryptoJobOutput>) {
         while self.waiters.try_join_next().is_some() {}
         let completions = self.completions.clone();
         self.waiters.spawn(async move {
-            let output = output.await;
+            let output = handle.completion().await;
             let message = CryptoCompletionMessage { job_id, output };
             let _is_heard = completions.send(message).await.is_ok();
         });
@@ -365,10 +323,15 @@ impl CryptoBridge {
         self.active.len().saturating_add(waiting)
     }
 
+    /// The number of jobs that the pool has taken.
+    #[cfg(test)]
+    pub(crate) fn admitted(&self) -> usize {
+        self.active.len()
+    }
+
     pub(crate) fn reload_job_limits(&mut self, channel_job_limit: usize, opaque_job_limit: usize) {
-        if let Some(pool) = &self.pool {
-            pool.reload_job_limits(channel_job_limit, opaque_job_limit);
-        }
+        self.pool
+            .reload_job_limits(channel_job_limit, opaque_job_limit);
         self.start_waiting();
     }
 
@@ -378,49 +341,12 @@ impl CryptoBridge {
         self.capacity
     }
 
-    /// Aborts every waiter and polls workers until every pool thread is joined.
-    pub async fn shutdown(self) -> Result<(), RuntimeError> {
-        self.into_shutdown().wait().await;
-        Ok(())
-    }
-
-    fn into_shutdown(mut self) -> CryptoBridgeShutdown {
-        self.cancel_all();
-        self.waiters.abort_all();
-        CryptoBridgeShutdown {
-            pool: self.pool.take().map(BoundedCryptoPool::into_shutdown),
-            waiters: std::mem::take(&mut self.waiters),
+    /// Cancels all jobs, and waits until the workers have ended those that they have begun.
+    pub async fn shutdown(self) {
+        drop(self.active);
+        let workers = self.pool.into_shutdown();
+        while !workers.is_complete() {
+            tokio::time::sleep(CRYPTO_SHUTDOWN_POLL_INTERVAL).await;
         }
-    }
-
-    fn cancel_all(&mut self) {
-        for cancellation in self.active.values() {
-            cancellation.cancel_before_start();
-        }
-        self.active.clear();
-        self.waiting.clear();
-    }
-}
-
-/// Dropping aborts waiters and joins pool workers. Production async ownership
-/// paths call [`CryptoBridge::shutdown`] before Drop.
-impl Drop for CryptoBridge {
-    fn drop(&mut self) {
-        self.cancel_all();
-        self.waiters.abort_all();
-        if let Some(pool) = self.pool.take() {
-            pool.shutdown();
-        }
-    }
-}
-
-const fn worker_error_to_runtime(error: CryptoWorkerError) -> RuntimeError {
-    match error {
-        CryptoWorkerError::InvalidConfiguration => RuntimeError::InvalidValue,
-        CryptoWorkerError::WorkerSpawnFailed
-        | CryptoWorkerError::QueueFull
-        | CryptoWorkerError::CancelledBeforeStart
-        | CryptoWorkerError::WorkerPanicked
-        | CryptoWorkerError::ShuttingDown => RuntimeError::LimitExceeded,
     }
 }

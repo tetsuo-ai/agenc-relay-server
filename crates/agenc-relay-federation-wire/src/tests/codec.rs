@@ -48,7 +48,7 @@ fn primitive_validation_rejects_each_width_and_shape_mismatch() {
 }
 
 #[test]
-fn enum_nested_and_optional_fixed_guards_fail_closed() -> Result<(), CodecError> {
+fn enum_nested_and_optional_fixed_guards_fail_closed() {
     assert_eq!(validate_enum("missing", 1), Err(CodecError::UnknownSchema));
     assert_eq!(
         validate_enum("ModeDirection", u64::from(u16::MAX) + 1),
@@ -101,7 +101,6 @@ fn enum_nested_and_optional_fixed_guards_fail_closed() -> Result<(), CodecError>
         ),
         Ok(())
     );
-    Ok(())
 }
 
 #[test]
@@ -122,7 +121,7 @@ fn explicit_depth_limit_rejects_before_input_or_allocation() {
 }
 
 #[test]
-fn iterative_machines_reject_impossible_or_overdeep_states() -> Result<(), CodecError> {
+fn iterative_machines_reject_impossible_or_overdeep_states() {
     let empty_schema = schema("result.answered");
     let spare_frame = SchemaFrame {
         schema: empty_schema,
@@ -175,7 +174,6 @@ fn iterative_machines_reject_impossible_or_overdeep_states() -> Result<(), Codec
         cursor: usize::MAX,
     };
     assert_eq!(decoder.read(1).err(), Some(CodecError::Overflow));
-    Ok(())
 }
 
 #[test]
@@ -404,7 +402,7 @@ fn codec_errors_render_closed_messages() {
 }
 
 #[test]
-fn decoded_and_measured_shape_guards_reject_extra_fields() -> Result<(), CodecError> {
+fn decoded_and_measured_shape_guards_reject_extra_fields() {
     let empty_schema = schema("result.answered");
     let extra_field = [WireValue::Unsigned(0)];
 
@@ -425,8 +423,6 @@ fn decoded_and_measured_shape_guards_reject_extra_fields() -> Result<(), CodecEr
         validate_value(FieldKind::Uint8, &WireValue::Unsigned(u64::from(u8::MAX))),
         Ok(())
     );
-
-    Ok(())
 }
 
 #[test]

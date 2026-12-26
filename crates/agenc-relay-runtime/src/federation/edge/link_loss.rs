@@ -7,8 +7,10 @@ use super::request::{EdgeCompletion, PendingKind};
 use super::{EdgeFederation, history};
 use crate::client_render::Unanswered;
 use crate::connection::ConnectionGeneration;
+use crate::registration::session::NoSession;
 
-/// Answers every login, registration, command and request that waits for the coordinator.
+/// Answers every login, registration, command and request that waits for the coordinator. A client
+/// reads what events have told of its command so far, and that the outcome is not known.
 ///
 /// The requests stay and are sent again over the next link, because the
 /// coordinator counts the requests of a connection. Nobody waits for their
@@ -41,9 +43,10 @@ fn answer(edge: &mut EdgeFederation, id: RequestId) -> Option<EdgeCompletion> {
         // what others send to it.
         PendingKind::SessionOpen {
             event_generation, ..
-        } => Some(EdgeCompletion::RegistrationLost {
+        } => Some(EdgeCompletion::RegistrationRefused {
             generation,
             event_generation,
+            why: NoSession::Unanswered(Unanswered::LinkLost),
         }),
         PendingKind::Login { attempt } => Some(EdgeCompletion::LoginAnswered {
             generation,

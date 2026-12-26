@@ -1,24 +1,13 @@
-//! Loopback listener addresses for fixtures that start `arcd`.
+//! Addresses for the listeners of test nodes.
 //!
-//! The daemon rejects port 0 in its configuration, so a fixture must name a
-//! concrete port before the daemon binds it. Probing `127.0.0.1:0`, closing the probe, and handing the port to the
-//! daemon leaves a window in which the kernel gives the same ephemeral port
-//! to any other socket on the host: nextest runs one process per test, so an
-//! in-process claim set would never see the other processes, and the daemon
-//! would fail its bind with `EADDRINUSE`.
+//! A configuration has to name a port before the daemon opens it. If a test asked the kernel for a
+//! free port and closed it again, another program could get it in the meantime. So the ports come
+//! from outside of the range from which the kernel takes its own (`ip_local_port_range`), and a
+//! test process holds a lock on a file for each of its ports until it ends. The other tests, which
+//! nextest runs in processes of their own, see these locks.
 //!
-//! This allocator removes the window instead of narrowing it:
-//!
-//! * ports come only from outside the kernel's ephemeral range
-//!   (`ip_local_port_range`), so neither an outgoing connection nor a
-//!   port-0 bind anywhere on the host can be handed a fixture port; and
-//! * each port is claimed with an exclusive advisory lock on a per-port file
-//!   that the claiming process holds until it exits, so no other test
-//!   process, nor another fixture in this process, selects it, and a crashed
-//!   test releases its claims with its descriptors.
-//!
-//! The probe bind that follows the lock only skips a port that some
-//! unrelated, fixed-port service already holds.
+//! A test also opens each port once before it takes it, because some service may have it.
+
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};

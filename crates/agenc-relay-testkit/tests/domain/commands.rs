@@ -57,7 +57,6 @@ fn command(line: &str) -> CanonicalCommand {
     let words: Vec<&str> = message.parameters().iter().map(String::as_str).collect();
     match (message.command(), words.as_slice()) {
         ("NICK", [name]) => CanonicalCommand::nick(nick(name)),
-        ("QUIT", []) => CanonicalCommand::quit(None),
         ("JOIN", [names]) => join(names, 0),
         ("JOIN", [names, keys]) => join(names, keys.split(',').count()),
         ("PART", [names]) => CanonicalCommand::part(channels(names), None).unwrap(),

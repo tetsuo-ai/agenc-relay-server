@@ -1,4 +1,4 @@
-//! Path resolution against the configuration file and host-depth path checks.
+//! The files and directories that the configuration names, and who may be able to use them.
 
 use std::fs;
 use std::io::Read as _;
@@ -26,28 +26,27 @@ pub(crate) const RUNTIME_DIR_RULE: &str = "use a directory other than server.dat
 pub(crate) const FILE_LOCATION_RULE: &str =
     "keep this file outside the state, backup and runtime directories";
 
-/// Resolves relative configuration paths against the configuration file's
-/// canonical parent directory.
+/// Makes the paths of a configuration absolute. They begin at the directory of its file.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PathResolver {
     base: Option<PathBuf>,
 }
 
 impl PathResolver {
-    /// A resolver with no base: relative paths are rejected.
+    /// Refuses relative paths.
     #[must_use]
     pub const fn none() -> Self {
         Self { base: None }
     }
 
-    /// A resolver rooted at the canonical parent of the configuration file.
+    /// Relative paths begin at the directory of this file.
     pub fn for_config_file(path: &Path) -> Result<Self, ConfigError> {
         let parent = path.parent().ok_or(ConfigError::InvalidValue)?;
         let base = fs::canonicalize(parent).map_err(|error| FileFault::from_io(&error))?;
         Self::with_base(base)
     }
 
-    /// A resolver rooted at an explicit absolute directory.
+    /// Relative paths begin at this directory.
     pub fn with_base(base: PathBuf) -> Result<Self, ConfigError> {
         if !base.is_absolute() || base.components().any(is_unsafe_component) {
             return Err(ConfigError::InvalidValue);
@@ -55,7 +54,7 @@ impl PathResolver {
         Ok(Self { base: Some(base) })
     }
 
-    /// Resolves one configured path to an absolute, dot-free path.
+    /// Returns the absolute path. One with `.` or `..` is refused.
     pub fn resolve(&self, text: &str) -> Result<PathBuf, ConfigError> {
         let path = Path::new(text);
         if path.is_absolute() {
@@ -90,7 +89,7 @@ pub(crate) fn optional_path(
         .transpose()
 }
 
-/// Validates an absolute path with no `.` or `..` components.
+/// Checks that a path is absolute and has no `.` or `..`.
 pub(crate) fn absolute_path(text: &str) -> Result<PathBuf, ConfigError> {
     let path = PathBuf::from(text);
     if !path.is_absolute() || path.components().any(is_unsafe_component) {
@@ -103,33 +102,8 @@ pub(crate) fn is_unsafe_component(component: Component<'_>) -> bool {
     matches!(component, Component::CurDir | Component::ParentDir)
 }
 
-/// Reads one protected regular file from a single no-follow descriptor, bounded
-/// by `maximum` bytes. Group- or world-writable files and files whose identity,
-/// size, mode, or modification metadata changes during the read are rejected.
-///
-/// # Errors
-///
-/// Returns a closed configuration error when the path, descriptor metadata,
-/// allocation, read, or stability check fails.
+/// Reads a file that only the relay and root can change, of at most `maximum` bytes.
 pub fn read_protected_bytes(path: &Path, maximum: u64) -> Result<Vec<u8>, ConfigError> {
-    read_protected_bytes_with_hook(path, maximum, || {})
-}
-
-/// The same as [`read_protected_bytes`] with a hook between the first
-/// descriptor status check and the bounded read, so tests can prove that a
-/// file which grows, changes, or is replaced after inspection is rejected
-/// and that the declared maximum is enforced on the descriptor before any
-/// allocation.
-///
-/// # Errors
-///
-/// Returns a closed configuration error when the path, descriptor metadata,
-/// allocation, read, or stability check fails.
-pub fn read_protected_bytes_with_hook(
-    path: &Path,
-    maximum: u64,
-    after_initial_status: impl FnOnce(),
-) -> Result<Vec<u8>, ConfigError> {
     if !path.is_absolute() || path.components().any(is_unsafe_component) {
         return Err(ConfigError::InvalidValue);
     }
@@ -142,10 +116,10 @@ pub fn read_protected_bytes_with_hook(
         Mode::empty(),
     )
     .map_err(|error| FileFault::from_io(&error.into()))?;
-    read_opened_protected_bytes(fs::File::from(fd), maximum, after_initial_status)
+    read_opened_protected_bytes(fs::File::from(fd), maximum, || {})
 }
 
-/// Reads one protected regular UTF-8 text file bounded by `maximum` bytes.
+/// Reads such a file with a text in UTF-8.
 pub(crate) fn read_protected_text(path: &Path, maximum: u64) -> Result<String, ConfigError> {
     let bytes = read_protected_bytes(path, maximum)?;
     String::from_utf8(bytes).map_err(|_| FileFault::NotText.into())
@@ -208,6 +182,7 @@ fn check_file_status(status: &Stat, maximum: u64) -> Result<ProtectedFileStatus,
     })
 }
 
+/// Reads an open file and refuses it if it changes meanwhile. Tests change it with the hook.
 fn read_opened_protected_bytes(
     mut file: fs::File,
     maximum: u64,
@@ -216,32 +191,26 @@ fn read_opened_protected_bytes(
     let before = protected_file_status(&file, maximum)?;
     after_initial_status();
 
-    let read_limit = maximum.checked_add(1).ok_or(ConfigError::Overflow)?;
-    let capacity = usize::try_from(read_limit).map_err(|_| ConfigError::Overflow)?;
     let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(capacity)
-        .map_err(|_| FileFault::Refused)?;
+    // One byte more shows that the file has grown.
     file.by_ref()
-        .take(read_limit)
+        .take(maximum.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| FileFault::from_io(&error))?;
 
     let after = protected_file_status(&file, maximum)?;
-    let bytes_read = u64::try_from(bytes.len()).map_err(|_| ConfigError::Overflow)?;
-    if before != after || bytes_read != after.size {
+    if before != after || usize::try_from(after.size) != Ok(bytes.len()) {
         return Err(FileFault::Changed.into());
     }
     Ok(bytes)
 }
 
-/// Returns whether `candidate` is `root` or lies strictly below it.
+/// Whether a path is this directory or lies below it.
 pub(crate) fn is_within(candidate: &Path, root: &Path) -> bool {
     candidate.starts_with(root)
 }
 
-/// Runs the stage-3 host checks: directory existence and types, state and
-/// secret directory permissions, and public text file limits.
+/// Checks the files and directories, but leaves the secrets to [`crate::SecretSet::load`].
 pub(crate) fn verify_host_paths(config: &Config, sink: &mut IssueSink) {
     let stage = ValidationStage::PathsAndFileTypes;
     check_directory(
@@ -515,28 +484,21 @@ fn verify_protected_material_locations(config: &Config, sink: &mut IssueSink) {
     }
 }
 
-/// The one local account, beyond root and the caller itself, whose file
-/// ownership an offline command trusts. It is set at
-/// most once per process by the explicit `--service-user` option of an
-/// offline command; `serve` never sets it.
+/// The account that `--service-user` names. Its files are trusted beside those of root and of the
+/// caller.
 static TRUSTED_SERVICE_UID: OnceLock<u32> = OnceLock::new();
 
 const LOCAL_ACCOUNT_DATABASE: &str = "/etc/passwd";
 const MAX_LOCAL_ACCOUNT_DATABASE_BYTES: u64 = 1_048_576;
 const MAX_ACCOUNT_NAME_BYTES: usize = 32;
 
-/// Trusts the file ownership of the local account `name` for the rest of
-/// the process, resolving it from the local account database read as a
-/// bounded protected file, never from a configuration key, an input file,
-/// or directory ownership.
+/// Trusts the files of this account for the rest of the process.
 ///
 /// # Errors
 ///
-/// Refused when the caller's effective UID is neither zero nor that
-/// account's UID, when the name is malformed or unknown, when the database
-/// cannot be read as a protected file, or when a different account was
-/// already trusted by this process.
-pub fn trust_service_account(name: &str) -> Result<u32, ConfigError> {
+/// `/etc/passwd` cannot be used or has no such account, or the caller is neither root nor this
+/// account.
+pub fn trust_service_account(name: &str) -> Result<(), ConfigError> {
     let database = read_protected_bytes(
         Path::new(LOCAL_ACCOUNT_DATABASE),
         MAX_LOCAL_ACCOUNT_DATABASE_BYTES,
@@ -550,19 +512,19 @@ fn trust_service_uid(
     trusted: &OnceLock<u32>,
     uid: u32,
     effective_uid: u32,
-) -> Result<u32, ConfigError> {
+) -> Result<(), ConfigError> {
     if effective_uid != 0 && effective_uid != uid {
-        return Err(ConfigError::HostControl);
+        return Err(ConfigError::Conflict(
+            "only root can use the files of others",
+        ));
     }
-    if trusted.set(uid).is_err() && trusted.get() != Some(&uid) {
-        return Err(ConfigError::HostControl);
+    if *trusted.get_or_init(|| uid) != uid {
+        return Err(ConfigError::Conflict("one account is trusted already"));
     }
-    Ok(uid)
+    Ok(())
 }
 
-/// Resolves one `name:password:uid:...` record of the local account
-/// database. The name is 1 through 32 portable account-name bytes and the
-/// UID is a canonical decimal.
+/// Finds the user ID of an account in the lines `name:password:uid:...` of `/etc/passwd`.
 pub(crate) fn resolve_local_account(name: &str, database: &[u8]) -> Result<u32, ConfigError> {
     if !portable_account_name(name) {
         return Err(ConfigError::InvalidValue);
@@ -581,8 +543,7 @@ pub(crate) fn resolve_local_account(name: &str, database: &[u8]) -> Result<u32, 
     Err(ConfigError::InvalidValue)
 }
 
-/// A portable account name: 1 through 32 bytes of ASCII letters, digits,
-/// `_`, `-`, or `.`, not starting with `-`.
+/// A name has 1 to 32 ASCII letters, digits, `_`, `-` and `.`, and does not start with `-`.
 fn portable_account_name(name: &str) -> bool {
     let portable = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.');
     !name.is_empty()
@@ -591,7 +552,7 @@ fn portable_account_name(name: &str) -> bool {
         && name.bytes().all(portable)
 }
 
-/// A canonical decimal UID field: no sign, no leading zero, within `u32`.
+/// Reads a user ID, which has neither a sign nor leading zeros.
 fn canonical_uid(field: &[u8]) -> Result<u32, ConfigError> {
     let digits = !field.is_empty() && field.iter().all(u8::is_ascii_digit);
     if !digits || (field.len() > 1 && field.starts_with(b"0")) {
@@ -709,8 +670,7 @@ mod tests {
         PhysicalDirectory, absolute_path, can_enter, check_file_status, check_own_directory,
         check_private_directory, directory_metadata, load_public_text, owner_rule,
         protected_ancestors, read_opened_protected_bytes, read_protected_bytes,
-        read_protected_bytes_with_hook, read_protected_text, resolve_local_account,
-        trust_service_uid,
+        read_protected_text, resolve_local_account, trust_service_uid,
     };
     use crate::error::{ConfigError, FileFault};
 
@@ -789,7 +749,7 @@ mod tests {
     }
 
     #[test]
-    fn opened_descriptor_never_reads_a_path_replacement() -> TestResult {
+    fn a_file_that_takes_the_place_of_an_open_one_is_not_read() -> TestResult {
         let directory = TestDirectory::create()?;
         let path = directory.file("public.txt", b"original", 0o600)?;
         let displaced = directory.path("displaced.txt");
@@ -809,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_bytes_reject_a_final_symlink() -> TestResult {
+    fn a_link_is_not_followed() -> TestResult {
         let directory = TestDirectory::create()?;
         let target = directory.file("target.txt", b"target", 0o600)?;
         let link = directory.path("link.txt");
@@ -823,7 +783,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_bytes_reject_an_unprotected_ancestor() -> TestResult {
+    fn a_file_is_refused_if_others_can_write_to_a_directory_above_it() -> TestResult {
         let directory = TestDirectory::create()?;
         let loose = directory.path("loose");
         fs::create_dir(&loose)?;
@@ -840,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_bytes_reject_a_hard_link() -> TestResult {
+    fn a_file_with_a_second_name_is_refused() -> TestResult {
         let directory = TestDirectory::create()?;
         let path = directory.file("public.txt", b"public", 0o600)?;
         let alias = directory.path("public-alias.txt");
@@ -858,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn physical_directories_recognize_a_canonical_alias() -> TestResult {
+    fn a_directory_is_recognised_under_another_name() -> TestResult {
         let directory = TestDirectory::create()?;
         let physical = directory.path("physical");
         fs::create_dir(&physical)?;
@@ -885,7 +845,7 @@ mod tests {
     }
 
     #[test]
-    fn physical_directory_rejects_unreadable_or_changed_ancestry() -> TestResult {
+    fn nothing_is_said_about_a_path_that_does_not_exist() -> TestResult {
         let directory = TestDirectory::create()?;
         let physical = directory.path("physical");
         fs::create_dir(&physical)?;
@@ -901,41 +861,20 @@ mod tests {
     }
 
     #[test]
-    fn protected_bytes_admit_exactly_the_maximum_and_reject_a_sparse_oversize() -> TestResult {
+    fn a_file_that_is_too_long_is_refused_before_it_is_read() -> TestResult {
         let directory = TestDirectory::create()?;
-        let exact = directory.file("exact.bin", &[0x5a; 64], 0o600)?;
-        assert_eq!(read_protected_bytes(&exact, 64)?, vec![0x5a; 64]);
+        let path = directory.file("file", &[0x5a; 64], 0o600)?;
+        assert_eq!(read_protected_bytes(&path, 64)?, vec![0x5a; 64]);
 
-        // A sparse file has the oversize length on its descriptor status
-        // before a single byte is allocated or read.
-        let sparse = directory.file("sparse.bin", b"", 0o600)?;
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&sparse)?
-            .set_len(65)?;
-        let mut hook_fired = false;
-        assert_eq!(
-            read_protected_bytes_with_hook(&sparse, 64, || hook_fired = true),
-            Err(ConfigError::File(FileFault::TooLong(64)))
-        );
-        assert!(!hook_fired, "an oversize file is refused before the read");
+        let mut is_read = false;
+        let result = read_opened_protected_bytes(fs::File::open(&path)?, 63, || is_read = true);
+        assert_eq!(result, Err(ConfigError::File(FileFault::TooLong(63))));
+        assert!(!is_read);
         Ok(())
     }
 
     #[test]
-    fn protected_bytes_reject_growth_through_the_public_hook() -> TestResult {
-        let directory = TestDirectory::create()?;
-        let path = directory.file("growing.bin", b"1234", 0o600)?;
-        let result = read_protected_bytes_with_hook(&path, 8, || {
-            assert!(fs::write(&path, b"12345678").is_ok());
-        });
-        assert_eq!(result, Err(ConfigError::File(FileFault::Changed)));
-        assert_eq!(read_protected_bytes(&path, 8)?, b"12345678".to_vec());
-        Ok(())
-    }
-
-    #[test]
-    fn local_account_resolution_is_exact_and_bounded() {
+    fn the_user_id_of_an_account_is_the_one_in_its_line() {
         let database = b"root:x:0:0:root:/root:/bin/bash\narcd:x:987:987::/var/lib/arcd:/usr/sbin/nologin\nbroken:x:07:1::/:/bin/false\nempty:x::1::/:/bin/false\nsigned:x:+5:1::/:/bin/false\nhuge:x:4294967296:1::/:/bin/false\n";
         assert_eq!(resolve_local_account("root", database), Ok(0));
         assert_eq!(resolve_local_account("arcd", database), Ok(987));
@@ -951,7 +890,6 @@ mod tests {
             resolve_local_account("empty", database),
             Err(ConfigError::InvalidValue)
         );
-        // `u32::from_str` accepts a leading `+`; a canonical UID field does not.
         assert_eq!(
             resolve_local_account("signed", database),
             Err(ConfigError::InvalidValue)
@@ -1052,36 +990,39 @@ mod tests {
     }
 
     #[test]
-    fn service_account_trust_requires_root_or_the_account_and_is_set_once() {
+    fn only_root_can_trust_another_account_and_only_one() {
         let trusted = OnceLock::new();
         let trust = |uid, effective_uid| trust_service_uid(&trusted, uid, effective_uid);
-        // A caller that is neither root nor the account cannot widen trust.
-        assert_eq!(trust(987, 1000), Err(ConfigError::HostControl));
-        assert_eq!(trust(0, 1000), Err(ConfigError::HostControl));
-        // Root trusts the named account once; a different account is refused
-        // for the rest of the process and the first choice stays in force.
-        assert_eq!(trust(987, 0), Ok(987));
-        assert_eq!(trust(987, 987), Ok(987));
-        assert_eq!(trust(988, 0), Err(ConfigError::HostControl));
+        let not_root = Err(ConfigError::Conflict(
+            "only root can use the files of others",
+        ));
+        assert_eq!(trust(987, 1000), not_root);
+        assert_eq!(trust(0, 1000), not_root);
+        assert_eq!(trust(987, 0), Ok(()));
+        assert_eq!(trust(987, 987), Ok(()));
+        assert_eq!(
+            trust(988, 0),
+            Err(ConfigError::Conflict("one account is trusted already"))
+        );
         assert_eq!(trusted.get(), Some(&987));
     }
 
     #[test]
-    fn protected_bytes_reject_growth_after_initial_status() -> TestResult {
+    fn a_file_that_grows_while_it_is_read_is_refused() -> TestResult {
         let directory = TestDirectory::create()?;
-        let path = directory.file("growing.txt", b"1234", 0o600)?;
-        let file = fs::File::open(&path)?;
-
-        let result = read_opened_protected_bytes(file, 4, || {
-            assert!(fs::write(&path, b"12345").is_ok());
-        });
-
-        assert_eq!(result, Err(ConfigError::File(FileFault::TooLong(4))));
+        for (maximum, fault) in [(4, FileFault::TooLong(4)), (8, FileFault::Changed)] {
+            let path = directory.file("growing.txt", b"1234", 0o600)?;
+            let file = fs::File::open(&path)?;
+            let result = read_opened_protected_bytes(file, maximum, || {
+                assert!(fs::write(&path, b"12345").is_ok());
+            });
+            assert_eq!(result, Err(ConfigError::File(fault)));
+        }
         Ok(())
     }
 
     #[test]
-    fn protected_bytes_reject_mode_change_after_initial_status() -> TestResult {
+    fn a_file_that_others_can_write_to_meanwhile_is_refused() -> TestResult {
         let directory = TestDirectory::create()?;
         let path = directory.file("mode.txt", b"protected", 0o600)?;
         let file = fs::File::open(&path)?;
@@ -1095,7 +1036,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_bytes_reject_same_size_content_mutation() -> TestResult {
+    fn a_file_that_changes_while_it_is_read_is_refused() -> TestResult {
         let directory = TestDirectory::create()?;
         let path = directory.file("mutable.txt", b"1234", 0o600)?;
         set_modified(&path, 1_000_000)?;
@@ -1111,19 +1052,7 @@ mod tests {
     }
 
     #[test]
-    fn protected_bytes_reject_maximum_plus_one_bytes() -> TestResult {
-        let directory = TestDirectory::create()?;
-        let path = directory.file("large.txt", b"12345", 0o600)?;
-
-        assert_eq!(
-            read_protected_bytes(&path, 4),
-            Err(ConfigError::File(FileFault::TooLong(4)))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn protected_bytes_preserve_non_utf8_while_text_rejects_it() -> TestResult {
+    fn only_a_text_has_to_be_utf_8() -> TestResult {
         let directory = TestDirectory::create()?;
         let path = directory.file("binary.data", &[0xff, 0x00], 0o600)?;
 
@@ -1176,68 +1105,39 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_must_be_absolute_a_real_directory_and_closed_to_group_and_world() -> TestResult {
+    fn a_directory_is_a_real_one_that_others_cannot_write_to() -> TestResult {
         let directory = TestDirectory::create()?;
-        assert_eq!(
-            directory_metadata(Path::new("relative"), None).err(),
-            Some(ConfigError::InvalidValue)
-        );
-        let file = directory.file("plain", b"x", 0o600)?;
-        assert_eq!(
-            directory_metadata(&file, None).err(),
-            Some(ConfigError::File(FileFault::WrongKind)),
-            "a regular file is not a directory"
-        );
-        let open = directory.path("open");
-        fs::create_dir(&open)?;
-        fs::set_permissions(&open, fs::Permissions::from_mode(0o770))?;
-        assert_eq!(
-            directory_metadata(&open, None).err(),
-            Some(ConfigError::File(FileFault::WritableByOthers)),
-            "group write is refused"
-        );
-        let closed = directory.path("closed");
-        fs::create_dir(&closed)?;
-        fs::set_permissions(&closed, fs::Permissions::from_mode(0o750))?;
-        assert_eq!(
-            directory_metadata(&closed, Some(0o700)).err(),
-            Some(ConfigError::File(FileFault::WrongMode(0o700))),
-            "an exact mode is enforced"
-        );
-        assert!(directory_metadata(&closed, Some(0o750)).is_ok());
-        assert!(directory_metadata(&closed, None).is_ok());
-        Ok(())
-    }
-
-    #[test]
-    fn directory_metadata_refuses_relative_unsafe_symlinked_file_and_loose_paths() -> TestResult {
-        let directory = TestDirectory::create()?;
-        assert!(directory_metadata(Path::new("relative/state"), None).is_err());
-        let unsafe_path = directory.root.join("..").join("state");
-        assert!(directory_metadata(&unsafe_path, None).is_err());
-        let file = directory.file("plain", b"x", 0o600)?;
-        assert!(directory_metadata(&file, None).is_err(), "a regular file");
-        let real = directory.path("real");
-        fs::create_dir(&real)?;
-        fs::set_permissions(&real, fs::Permissions::from_mode(0o700))?;
+        let with_mode = |name: &str, mode| -> io::Result<PathBuf> {
+            let path = directory.path(name);
+            fs::create_dir(&path)?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            Ok(path)
+        };
+        let open = with_mode("open", 0o770)?;
+        let closed = with_mode("closed", 0o750)?;
         let link = directory.path("link");
-        symlink(&real, &link)?;
-        assert!(
-            directory_metadata(&link, None).is_err(),
-            "a symlink to a directory"
-        );
-        assert!(directory_metadata(&real, None).is_ok());
-        assert!(
-            directory_metadata(&real, Some(0o750)).is_err(),
-            "an exact mode that differs"
-        );
-        let loose = directory.path("loose");
-        fs::create_dir(&loose)?;
-        fs::set_permissions(&loose, fs::Permissions::from_mode(0o770))?;
-        assert!(
-            directory_metadata(&loose, None).is_err(),
-            "a group-writable directory"
-        );
+        symlink(&closed, &link)?;
+        let file = directory.file("plain", b"x", 0o600)?;
+        for (path, mode, refusal) in [
+            (closed.as_path(), None, None),
+            (&closed, Some(0o750), None),
+            (
+                &closed,
+                Some(0o700),
+                Some(FileFault::WrongMode(0o700).into()),
+            ),
+            (&open, None, Some(FileFault::WritableByOthers.into())),
+            (&file, None, Some(FileFault::WrongKind.into())),
+            (&link, None, Some(FileFault::WrongKind.into())),
+            (Path::new("relative"), None, Some(ConfigError::InvalidValue)),
+            (
+                &closed.join("../closed"),
+                None,
+                Some(ConfigError::InvalidValue),
+            ),
+        ] {
+            assert_eq!(directory_metadata(path, mode).err(), refusal, "{path:?}");
+        }
         Ok(())
     }
 }

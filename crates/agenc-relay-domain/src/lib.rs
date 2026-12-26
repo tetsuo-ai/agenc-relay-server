@@ -41,8 +41,8 @@ pub use model::{
     MAX_CONTACTS_PER_ACCOUNT, MAX_INVITES_PER_CHANNEL, MAX_MASK_ENTRIES_PER_LIST,
     MAX_MEMBERS_PER_CHANNEL, MAX_MONITORED_NICKNAMES, MAX_RESERVED_NICKNAMES,
     MAX_ROLE_GRANTS_PER_CHANNEL, MAX_SESSIONS_PER_ACCOUNT, Membership, NicknameValue,
-    OperationalLimitValues, OperationalLimits, OperationalUsage, PersistencePolicy, PresencePolicy,
-    Principal, Role, SessionSeed, SessionState, TopicText, Visibility,
+    OperationalLimitValues, OperationalLimits, PersistencePolicy, PresencePolicy, Principal, Role,
+    SessionSeed, SessionState, TopicText, Visibility,
 };
 pub use persist::{
     DurableAccount, DurableChannel, DurableInvite, DurableListEntry, DurableMembership,

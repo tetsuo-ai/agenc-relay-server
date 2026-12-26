@@ -1,13 +1,13 @@
 //! The one line that an operator reads when the relay does not start, or stops.
 #![forbid(unsafe_code)]
 
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use agenc_relay_config::ConfigError;
 use agenc_relay_crypto::CryptoError;
 use agenc_relay_storage::{StorageError, TableId};
 use agenc_relay_transport::TlsConfigError;
+use rustix::io::Errno;
 
 use super::*;
 use crate::RuntimeError;
@@ -25,8 +25,9 @@ const STALE: StorageError = StorageError::StaleState;
 fn each_failure_says_in_one_line_what_failed() -> TestResult {
     let lines = [
         (
-            DaemonError::HostControl(ConfigError::HostControl),
-            "process hardening failed: host control unavailable",
+            DaemonError::CoreDumps,
+            "the operating system does not let the relay switch off core dumps, which would hold \
+             its keys",
         ),
         (
             DaemonError::UnlockedMemory,
@@ -66,8 +67,8 @@ fn each_failure_says_in_one_line_what_failed() -> TestResult {
         ),
         (
             DaemonError::Tls("public-tls".into(), TlsConfigError::InvalidPrivateKey),
-            "TLS startup of \"public-tls\" failed: TLS private key is malformed or does not belong to \
-             its certificate",
+            "the TLS files of \"public-tls\" cannot be used: TLS private key is malformed or does not \
+             belong to its certificate",
         ),
         (
             DaemonError::from(STALE),
@@ -78,19 +79,21 @@ fn each_failure_says_in_one_line_what_failed() -> TestResult {
             "runtime startup failed: storage owner failed: storage state is stale or inconsistent",
         ),
         (
-            DaemonError::from(ListenerError::TcpBind {
-                address: "192.0.2.7:6697".parse()?,
-                kind: ErrorKind::AddrInUse,
-                os_error: Some(98),
-            }),
-            "listener startup failed: listener socket could not be bound: address=192.0.2.7:6697 \
-             error=EADDRINUSE os_error=98",
+            DaemonError::from(ListenerError::TcpBind(
+                "192.0.2.7:6697".parse()?,
+                Errno::ADDRINUSE,
+            )),
+            "listener startup failed: cannot listen at 192.0.2.7:6697: Address already in use (os \
+             error 98)",
         ),
         (
             DaemonError::RuntimeStart,
             "the operating system did not start the threads of the relay",
         ),
-        (DaemonError::TaskFailed, "a supervised daemon owner failed"),
+        (
+            DaemonError::TaskFailed,
+            "a part of the relay has ended by itself",
+        ),
         (
             DaemonError::UntrustedSigner(
                 "moderation.audit_signing_private_key_file",
@@ -110,10 +113,6 @@ fn each_failure_says_in_one_line_what_failed() -> TestResult {
             "the state owner stopped: state core committed state unusable: a plan projection \
              failed",
         ),
-        (
-            DaemonError::ShutdownTimeout,
-            "daemon shutdown exceeded its deadline",
-        ),
     ];
     for (error, line) in lines {
         assert_eq!(error.to_string(), line);
@@ -123,25 +122,25 @@ fn each_failure_says_in_one_line_what_failed() -> TestResult {
 }
 
 #[test]
-fn a_failed_shutdown_names_its_phase_and_the_owner() {
-    let owners = [
-        (ShutdownFailure::StateCore, "state_core"),
-        (ShutdownFailure::Writer, "writer"),
-        (ShutdownFailure::Administration, "administration"),
-        (ShutdownFailure::Storage, "storage"),
-        (ShutdownFailure::Join, "join"),
+fn a_stop_that_failed_names_the_setting_or_what_failed() {
+    let parts = [
+        (ShutdownFailure::StateCore, "the state owner"),
+        (ShutdownFailure::Writer, "the log or a listener"),
+        (ShutdownFailure::Administration, "the administration"),
+        (ShutdownFailure::Storage, "the storage"),
+        (ShutdownFailure::Join, "a task"),
     ];
     for phase in ShutdownPhase::ALL {
         let label = phase.label();
-        for (failure, owner) in owners {
+        for (failure, part) in parts {
             assert_eq!(
                 DaemonError::ShutdownFailed(phase, failure).to_string(),
-                format!("daemon shutdown failed: phase={label} owner={owner}")
+                format!("the relay did not stop in order: {part} failed in the phase {label}")
             );
         }
         assert_eq!(
             DaemonError::ShutdownPhaseTimeout(phase).to_string(),
-            format!("daemon shutdown exceeded its deadline: phase={label}")
+            format!("the relay did not stop in time: {label}_seconds in [server] were not enough")
         );
     }
 }

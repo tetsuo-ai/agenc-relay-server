@@ -86,21 +86,21 @@ fn durable_row(
 
 /// A membership whose channel and member were never projected. The replica
 /// refuses it as a dangling reference.
-fn dangling_membership() -> TestResult<ProjectionRecord> {
-    Ok(ProjectionRecord::Membership(MembershipRecord {
+fn dangling_membership() -> ProjectionRecord {
+    ProjectionRecord::Membership(MembershipRecord {
         channel_id: ChannelInstanceId::from_bytes([91; 16]),
         user_id: UserId::from_bytes([92; 16]),
         role: Role::Member,
-        membership_revision: Revision::new(4)?,
-        joined_at: agenc_relay_types::UtcSecond::new(1_700_000_000)?,
-    }))
+        membership_revision: Revision::new(4),
+        joined_at: agenc_relay_types::UtcSecond::from_unix_seconds(1_700_000_000),
+    })
 }
 
 #[tokio::test]
 async fn a_projection_the_replica_refuses_names_the_replica_and_not_the_storage_layer() -> TestResult
 {
     let mut records = peer_row(1, 1).map(|row| vec![row])?;
-    records.push(projection_row(1, &dangling_membership()?)?);
+    records.push(projection_row(1, &dangling_membership())?);
     let fixture =
         StateCoreFixture::with_registration_router_and_records(varied_entropy(), records)?;
     let mut edge = resync_edge();
@@ -180,7 +180,7 @@ async fn a_dangling_membership_beside_the_same_rows_still_refuses() -> TestResul
     // Re-declare the coordinator row for the larger set, then seed the rest.
     let mut records = vec![peer_row(1, u64::try_from(entries)?.saturating_add(1))?];
     records.extend(rows.into_iter().skip(1));
-    records.push(projection_row(1, &dangling_membership()?)?);
+    records.push(projection_row(1, &dangling_membership())?);
     let fixture =
         StateCoreFixture::with_registration_router_and_records(varied_entropy(), records)?;
     let mut edge = resync_edge();
@@ -204,7 +204,7 @@ fn bracketed_channel_rows() -> TestResult<(Vec<InitialStorageRecord>, usize)> {
         session_id: SessionId::from_bytes([41; 16]),
         user_id: UserId::from_bytes([42; 16]),
         home_server_id: EDGE,
-        session_revision: Revision::new(1)?,
+        session_revision: Revision::new(1),
         account: None,
         nickname: NicknameValue::parse("member")?,
         display_name: DisplayNameValue::prepare("Member")?,
@@ -225,8 +225,8 @@ fn bracketed_channel_rows() -> TestResult<(Vec<InitialStorageRecord>, usize)> {
             channel_id: joined,
             user_id: session.user_id,
             role: Role::Member,
-            membership_revision: Revision::new(1)?,
-            joined_at: agenc_relay_types::UtcSecond::new(1_700_000_000)?,
+            membership_revision: Revision::new(1),
+            joined_at: agenc_relay_types::UtcSecond::from_unix_seconds(1_700_000_000),
         }),
     ];
     let count = entries.len();
@@ -245,7 +245,7 @@ fn channel_detail(
     Ok(agenc_relay_domain::federation::ChannelDetailRecord {
         channel_id,
         name: agenc_relay_domain::ChannelNameValue::parse(name)?,
-        channel_revision: Revision::new(1)?,
+        channel_revision: Revision::new(1),
         visibility: agenc_relay_domain::Visibility::Listed,
         persistence: agenc_relay_domain::PersistencePolicy::Ephemeral,
         simple_mode_bits: 4,

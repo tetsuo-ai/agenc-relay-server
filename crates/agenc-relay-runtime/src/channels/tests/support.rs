@@ -45,7 +45,7 @@ pub(super) fn plan(
         message: &message,
     };
     let canonical = command.convert(context)?;
-    let planned = plan_session_command(context, actor, canonical, Some(command), Metered::No);
+    let planned = plan_session_command(context, actor, canonical, command, Metered::No);
     let planned = planned.map_err(|_| format!("{line} is refused before it is planned"))?;
     Ok((planned, message))
 }

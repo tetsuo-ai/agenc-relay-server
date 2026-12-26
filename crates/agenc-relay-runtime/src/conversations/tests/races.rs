@@ -524,6 +524,28 @@ async fn the_second_of_two_rosters_has_to_know_the_first() -> TestResult {
 }
 
 #[tokio::test]
+async fn the_number_of_a_roster_may_be_a_minute_ahead_of_the_relay() -> TestResult {
+    let mut desk = Desk::new()?;
+    let ann = desk.add_member(1, 1).await?;
+    let now = desk.now();
+    let latest = now + 60_000;
+    let known = roster_number(&mut desk, ann.account())?;
+    for (number, is_good) in [(latest + 1, false), (latest, true)] {
+        let roster = ann.person.sign_roster_with(number, &ann.phones, now);
+        let put = PutRoster {
+            roster: roster.as_bytes().to_vec(),
+            replaces: 0,
+            approved: None,
+        };
+        let answer = desk.ask_as(&ann.phones[0], &put).await?;
+        assert_eq!(answer.is_ok(), is_good, "{answer:?}");
+        let now_known = roster_number(&mut desk, ann.account())?;
+        assert_eq!(now_known, if is_good { number } else { known });
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn two_devices_may_deliver_the_same_roster_at_once() -> TestResult {
     let mut desk = Desk::new()?;
     let mut ann = desk.add_member(1, 2).await?;

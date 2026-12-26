@@ -162,6 +162,14 @@ impl Update {
         self.drafts.get(&id).is_some_and(|draft| draft.is_over)
     }
 
+    /// The conversations that change.
+    pub(super) fn conversations(&self) -> impl Iterator<Item = ConversationId> {
+        let closing = self.closing.map(|closing| match closing {
+            Closing::Rows { id, .. } | Closing::Record(id) => id,
+        });
+        self.drafts.keys().copied().chain(closing)
+    }
+
     /// Whether nothing changes.
     pub(crate) fn is_empty(&self) -> bool {
         self.drafts.is_empty()

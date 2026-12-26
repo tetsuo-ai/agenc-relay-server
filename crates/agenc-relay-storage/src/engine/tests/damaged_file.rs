@@ -39,26 +39,33 @@ enum Damage {
 type Rows = BTreeSet<(TableId, Vec<u8>, Vec<u8>)>;
 
 /// A database file with its guard.
-struct Files {
-    database: Vec<u8>,
-    guard: Vec<u8>,
+#[derive(Clone)]
+pub(super) struct Files {
+    pub(super) database: Vec<u8>,
+    pub(super) guard: Vec<u8>,
 }
 
-/// A small database that has pages of every kind.
-struct Sample {
-    /// As a process leaves it that comes to its end.
-    closed: Files,
-    /// As a killed one leaves it.
-    killed: Files,
+/// All rows after one of the commits.
+#[derive(Clone)]
+struct State {
+    commits: u64,
     tracked_rows: Rows,
     bulk_rows: Rows,
-    /// Before the last change.
+}
+
+/// A small database that has pages of every kind, as the end of a process leaves it.
+struct Sample {
+    files: Files,
+    /// The database before its last commit.
     older_database: Vec<u8>,
     older_bulk_rows: Rows,
+    /// The states in which a start can find it. After a crash it goes back to the state before the
+    /// last commit if something of the last one is damaged.
+    states: Vec<State>,
 }
 
 impl Files {
-    fn read(path: &Path) -> Result<Self, StorageError> {
+    pub(super) fn read(path: &Path) -> Result<Self, StorageError> {
         let read = |name| std::fs::read(path.join(name)).map_err(crate::filesystem_rejected);
         Ok(Self {
             database: read("database.redb")?,
@@ -66,15 +73,26 @@ impl Files {
         })
     }
 
-    fn write(&self, path: &Path) -> Result<(), StorageError> {
+    pub(super) fn write(&self, path: &Path) -> Result<(), StorageError> {
         let write = |name, bytes: &[u8]| std::fs::write(path.join(name), bytes);
         write("database.redb", &self.database).map_err(crate::filesystem_rejected)?;
         write("rollback.guard", &self.guard).map_err(crate::filesystem_rejected)
     }
 }
 
+impl State {
+    fn of(engine: &StorageEngine) -> Result<Self, StorageError> {
+        Ok(Self {
+            commits: engine.state_meta.tbs().storage_commit_sequence,
+            tracked_rows: stored_rows(engine, TableId::is_integrity_tracked)?,
+            bulk_rows: stored_rows(engine, TableId::is_bulk)?,
+        })
+    }
+}
+
 impl Sample {
-    fn create() -> Result<Self, StorageError> {
+    /// The process has stopped the storage, or it was killed.
+    fn create(is_killed: bool) -> Result<Self, StorageError> {
         let mut fixture = EngineFixture::create()?;
         let engine = fixture.engine_mut()?;
         let large_rows = [put(DATA, 40, 20_000, 1), put(DATA, 41, 5_000, 1)];
@@ -85,8 +103,8 @@ impl Sample {
         committed(commit(engine, 0..40, rows.collect::<Result<_, _>>()?)?)?;
         run_checkpoint(engine);
         committed(commit(engine, 40..60, vec![put(DATA, 3, 310, 2)?])?)?;
-        let older_bulk_rows = stored_rows(engine, TableId::is_bulk)?;
-        let older = Files::read(&fixture.path)?;
+        let older = State::of(engine)?;
+        let older_database = Files::read(&fixture.path)?.database;
 
         let engine = fixture.engine_mut()?;
         let replaced = vec![
@@ -95,30 +113,32 @@ impl Sample {
             put(STATE, 7, 200, 3)?,
         ];
         committed(commit(engine, 60..63, replaced)?)?;
-        let tracked_rows = stored_rows(engine, TableId::is_integrity_tracked)?;
-        let bulk_rows = stored_rows(engine, TableId::is_bulk)?;
-        let killed = Files::read(&fixture.path)?;
-        drop(fixture.engine.take());
+        let mut states = vec![State::of(engine)?];
+        let older_bulk_rows = older.bulk_rows.clone();
+        if is_killed {
+            states.push(older);
+        } else {
+            engine.close_bounded(true);
+            drop(fixture.engine.take());
+        }
         Ok(Self {
-            closed: Files::read(&fixture.path)?,
-            killed,
-            tracked_rows,
-            bulk_rows,
-            older_database: older.database,
+            files: Files::read(&fixture.path)?,
+            older_database,
             older_bulk_rows,
+            states,
         })
     }
 
     /// The file with this damage, or nothing if it changes nothing.
-    fn damaged(&self, files: &Files, page: usize, damage: Damage) -> Option<Files> {
-        let mut database = files.database.clone();
+    fn damaged(&self, page: usize, damage: Damage) -> Option<Files> {
+        let mut database = self.files.database.clone();
         let place = page * PAGE..(page + 1) * PAGE;
         match damage {
             Damage::Bit { offset, bit } => database[place.start + offset] ^= 1 << bit,
             Damage::Filled(byte) => database[place].fill(byte),
             Damage::NoRows => database[place.start + 2..place.start + 4].fill(0),
             Damage::Misplaced => {
-                let next = files.database.get(place.end..place.end + PAGE)?;
+                let next = self.files.database.get(place.end..place.end + PAGE)?;
                 database[place].copy_from_slice(next);
             }
             Damage::Outdated => {
@@ -127,25 +147,25 @@ impl Sample {
             }
             Damage::CutOff => database.truncate(place.start),
         }
-        (database != files.database).then(|| Files {
+        (database != self.files.database).then(|| Files {
             database,
-            guard: files.guard.clone(),
+            guard: self.files.guard.clone(),
         })
     }
 
     /// Uses the database once with each of these kinds of damage.
-    fn use_with(&self, files: &Files, damages: &[(usize, Damage)]) -> Result<(), StorageError> {
+    fn use_with(&self, damages: &[(usize, Damage)]) -> Result<(), StorageError> {
         let next = AtomicUsize::new(0);
         let work = || -> Result<(), StorageError> {
             let mut fixture = EngineFixture::create()?;
             drop(fixture.engine.take());
             while let Some((page, damage)) = damages.get(next.fetch_add(1, Ordering::Relaxed)) {
-                let Some(damaged) = self.damaged(files, *page, *damage) else {
+                let Some(damaged) = self.damaged(*page, *damage) else {
                     continue;
                 };
                 damaged.write(&fixture.path)?;
                 let used = catch_unwind(AssertUnwindSafe(|| {
-                    self.use_damaged(&fixture.path, *page, *damage)
+                    self.use_damaged(&fixture.path, *damage)
                 }));
                 assert!(matches!(used, Ok(Ok(()))), "{page} {damage:?} {used:?}");
             }
@@ -161,16 +181,17 @@ impl Sample {
 
     /// Does what a relay does: the check before a start, the start, reads and a change. The disk
     /// can also fail later, so what comes after the start is tried in any case.
-    fn use_damaged(&self, path: &Path, page: usize, damage: Damage) -> Result<(), StorageError> {
-        let inspected = inspect_storage(inspection_config(path)?).map(drop);
+    fn use_damaged(&self, path: &Path, damage: Damage) -> Result<(), StorageError> {
+        let inspected = inspect_storage(inspection_config(path)?)
+            .map(|storage| stored_rows(&storage.engine, TableId::is_bulk).is_ok());
         let opened = open_fixture_engine(path, StorageFaultInjector::disabled());
         let started = opened
             .as_ref()
             .is_ok_and(|engine| engine.startup_scan().is_ok());
         match inspected {
-            // A debug build of redb looks at all pages when it opens a file for writing, and so
-            // the start finds more than the check.
-            Ok(_) => assert!(started || page > 0),
+            // A debug build of redb looks at all pages when it opens a file for writing. So there the
+            // start also finds damage that costs only rows of a bulk table.
+            Ok(has_all_bulk_rows) => assert!(started || !has_all_bulk_rows),
             Err(StorageError::DatabaseNotClosed) => {}
             Err(error) => {
                 assert!(!started);
@@ -184,12 +205,16 @@ impl Sample {
                 return Ok(());
             }
         };
+        let commits = engine.state_meta.tbs().storage_commit_sequence;
+        let state = self.states.iter().find(|state| state.commits == commits);
+        let state = state.ok_or(StorageError::StaleState)?;
         if started {
             let tracked_rows = stored_rows(&engine, TableId::is_integrity_tracked)?;
-            assert!(tracked_rows == self.tracked_rows);
+            assert!(tracked_rows == state.tracked_rows);
         }
-        self.check_tracked_rows(&engine)?;
-        self.check_bulk_rows(&engine, damage)?;
+        state.check_tracked_rows(&engine)?;
+        let outdated = matches!(damage, Damage::Outdated).then_some(&self.older_bulk_rows);
+        state.check_bulk_rows(&engine, outdated)?;
         let changes = vec![
             put(DATA, 10, 400, 9)?,
             BulkWrite::delete(DATA, bulk_key(11)?)?,
@@ -199,14 +224,17 @@ impl Sample {
         match commit(&mut engine, 70..72, changes)? {
             CommitOutcome::Committed(_) if started => engine.verify_completely()?,
             CommitOutcome::Rejected(error) => assert_names_damage(error),
-            CommitOutcome::Committed(_) | CommitOutcome::Indeterminate => {}
+            CommitOutcome::Committed(_) => {}
+            CommitOutcome::Indeterminate => assert!(!started),
         }
         if let CheckpointOutcome::Rejected(error) = run_checkpoint(&mut engine) {
             assert_names_damage(error);
         }
         Ok(())
     }
+}
 
+impl State {
     /// No tracked row is missing: it can be opened or gives an error.
     fn check_tracked_rows(&self, engine: &StorageEngine) -> Result<(), StorageError> {
         for (table, key, plaintext) in &self.tracked_rows {
@@ -219,7 +247,11 @@ impl Sample {
     }
 
     /// Each bulk row that can be opened has been stored under its key.
-    fn check_bulk_rows(&self, engine: &StorageEngine, damage: Damage) -> Result<(), StorageError> {
+    fn check_bulk_rows(
+        &self,
+        engine: &StorageEngine,
+        outdated: Option<&Rows>,
+    ) -> Result<(), StorageError> {
         let mut keys = [DATA, STATE]
             .into_iter()
             .flat_map(|table| read_keys(engine, table))
@@ -234,8 +266,7 @@ impl Sample {
                 continue;
             };
             let row = (table, key, found.expose_for_storage_codec().to_vec());
-            let is_outdated =
-                matches!(damage, Damage::Outdated) && self.older_bulk_rows.contains(&row);
+            let is_outdated = outdated.is_some_and(|rows| rows.contains(&row));
             assert!(self.bulk_rows.contains(&row) || is_outdated, "{row:?}");
         }
         Ok(())
@@ -343,25 +374,24 @@ fn read_keys(engine: &StorageEngine, table: TableId) -> Vec<(TableId, Vec<u8>)> 
 
 #[test]
 fn a_damaged_page_is_an_error_or_does_no_harm() -> Result<(), StorageError> {
-    let sample = Sample::create()?;
-    sample.use_with(&sample.closed, &damages(&sample.closed))
+    let sample = Sample::create(false)?;
+    sample.use_with(&damages(&sample.files))
 }
 
 #[test]
 fn a_damaged_page_is_an_error_or_does_no_harm_after_a_crash() -> Result<(), StorageError> {
-    let sample = Sample::create()?;
-    sample.use_with(&sample.killed, &damages(&sample.killed))
+    let sample = Sample::create(true)?;
+    sample.use_with(&damages(&sample.files))
 }
 
 #[test]
 fn a_damaged_header_is_an_error_or_does_no_harm() -> Result<(), StorageError> {
-    let sample = Sample::create()?;
     let bits = std::array::from_fn::<_, HEADER, _>(|offset| {
         let bit = offset % 8;
         (0, Damage::Bit { offset, bit })
     });
-    sample.use_with(&sample.closed, &bits)?;
-    sample.use_with(&sample.killed, &bits)
+    Sample::create(false)?.use_with(&bits)?;
+    Sample::create(true)?.use_with(&bits)
 }
 
 /// The sealed row with this number as it lies in the file.
@@ -436,16 +466,99 @@ fn a_damaged_key_does_not_hide_another_row() -> Result<(), StorageError> {
     Ok(())
 }
 
+/// The disk has lost the change of a page from which rows were deleted, so an older one is there
+/// with more rows than the table has counted.
 #[test]
-fn after_a_crash_a_damaged_bulk_row_stops_the_start() -> Result<(), StorageError> {
+fn rows_that_were_not_counted_can_be_deleted() -> Result<(), StorageError> {
+    let delete = |number| BulkWrite::delete(DATA, bulk_key(number)?);
+    let mut fixture = EngineFixture::create()?;
+    let engine = fixture.engine_mut()?;
+    let small_rows = (0..6).map(|number| put(DATA, number, 300, 1));
+    let large_rows = (10..13).map(|number| put(DATA, number, 3_000, 1));
+    let rows = small_rows.chain(large_rows).collect::<Result<_, _>>()?;
+    committed(commit(engine, 0..1, rows)?)?;
+    let small_row = sealed_row(engine, 1)?;
+    let before = Files::read(&fixture.path)?.database;
+
+    let engine = fixture.engine_mut()?;
+    let mut changes = (0..5).map(delete).collect::<Result<Vec<_>, _>>()?;
+    changes.push(put(DATA, 5, 3_000, 2)?);
+    committed(commit(engine, 1..2, changes)?)?;
+    let large_row = sealed_row(engine, 5)?;
+    engine.close_bounded(true);
+    drop(fixture.engine.take());
+    let mut files = Files::read(&fixture.path)?;
+    let page_with = |database: &[u8], row: &[u8]| {
+        let mut places = database.windows(row.len());
+        let page = places.position(|found| found == row).unwrap() / PAGE;
+        page * PAGE..(page + 1) * PAGE
+    };
+    let old = page_with(&before, &small_row);
+    let new = page_with(&files.database, &large_row);
+    files.database[new].copy_from_slice(&before[old]);
+
+    let one_by_one = (0..13).map(delete).collect::<Result<Vec<_>, _>>()?;
+    let at_once = BulkWrite::delete_range(DATA, bulk_key(0)?, bulk_key(13)?, 100)?;
+    for changes in [one_by_one, vec![at_once]] {
+        files.write(&fixture.path)?;
+        fixture.reopen()?;
+        let engine = fixture.engine_mut()?;
+        assert_eq!(read_keys(engine, DATA).len(), 9);
+        committed(commit(engine, 2..3, changes)?)?;
+        assert_eq!(read_keys(engine, DATA).len(), 0);
+        committed(commit(engine, 3..4, vec![put(DATA, 1, 300, 3)?])?)?;
+        assert_eq!(read_keys(engine, DATA).len(), 1);
+        drop(fixture.engine.take());
+    }
+    Ok(())
+}
+
+/// The engine looks at all pages then. It cannot tell a damaged page that only the last batch has
+/// written from one that did not reach the disk.
+#[test]
+fn after_a_crash_a_damaged_row_stops_the_start_or_costs_the_last_batch() -> Result<(), StorageError>
+{
     let mut fixture = EngineFixture::create()?;
     let engine = fixture.engine_mut()?;
     committed(commit(engine, 0..1, vec![put(DATA, 1, 300, 1)?])?)?;
-    let row = sealed_row(engine, 1)?;
-    let mut files = Files::read(&fixture.path)?;
+    committed(commit(engine, 1..2, vec![put(DATA, 2, 300, 1)?])?)?;
+    let (old, new) = (sealed_row(engine, 1)?, sealed_row(engine, 2)?);
+    let files = Files::read(&fixture.path)?;
     drop(fixture.engine.take());
-    damage_copies(&mut files, &row, 200);
-    files.write(&fixture.path)?;
+
+    let mut damaged = files.clone();
+    damage_copies(&mut damaged, &old, 200);
+    damaged.write(&fixture.path)?;
     assert_eq!(fixture.reopen(), Err(StorageError::InvalidEncoding));
+
+    let mut damaged = files;
+    damage_copies(&mut damaged, &new, 200);
+    damaged.write(&fixture.path)?;
+    fixture.reopen()?;
+    let engine = fixture.engine_mut()?;
+    engine.startup_scan()?;
+    assert_eq!(engine.state_meta.tbs().storage_commit_sequence, 1);
+    assert_eq!(stored_rows(engine, TableId::is_bulk)?.len(), 1);
     Ok(())
+}
+
+#[test]
+fn after_a_crash_a_damaged_batch_that_the_guard_names_stops_the_start() -> Result<(), StorageError>
+{
+    let mut fixture = EngineFixture::create()?;
+    let engine = fixture.engine_mut()?;
+    committed(commit(engine, 0..1, Vec::new())?)?;
+    committed(commit(engine, 1..2, vec![put(DATA, 1, 300, 1)?])?)?;
+    engine.replace_guard()?;
+    let row = sealed_row(engine, 1)?;
+    let files = Files::read(&fixture.path)?;
+    drop(fixture.engine.take());
+
+    let mut damaged = files.clone();
+    damage_copies(&mut damaged, &row, 200);
+    damaged.write(&fixture.path)?;
+    assert_eq!(fixture.reopen(), Err(StorageError::StaleState));
+
+    files.write(&fixture.path)?;
+    fixture.reopen()
 }

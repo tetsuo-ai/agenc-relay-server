@@ -18,9 +18,8 @@ use super::{blocking, is_busy, show};
 use crate::RuntimeError;
 use crate::budget::{BoundedMemoryCharges, MemoryBudgetPort as _, MemoryCharge, MemoryPermitBatch};
 use crate::connection::ConnectionGeneration;
-use crate::observe::health::HealthSnapshot;
 use crate::offline::describe_storage_error;
-use crate::runtime_config::public_text_chunks;
+use crate::runtime_config::{ReloadRefusal, Reloaded, public_text_chunks};
 use crate::state_core::{AdminCoreFailure, AdminCoreResult, PeerLink};
 
 /// How long `STATS` waits for its figures.
@@ -31,8 +30,7 @@ const STATISTICS_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) enum Failure {
     /// The operator is told, and the relay goes on. The lines say what the refusal does not.
     Refused(AdminRefusal, Vec<String>),
-    /// The log does not tell any more what the relay did, or nothing can be added to it. The relay
-    /// stops, and the next start puts it right.
+    /// The log cannot be read any more, or is not what the relay takes it for. The relay stops.
     Fatal(RuntimeError),
 }
 
@@ -45,6 +43,20 @@ impl From<AdminRefusal> for Failure {
 impl From<AdminCoreFailure> for Failure {
     fn from(failure: AdminCoreFailure) -> Self {
         refusal(failure).into()
+    }
+}
+
+impl From<ReloadRefusal> for Failure {
+    fn from(refusal: ReloadRefusal) -> Self {
+        let word = match refusal {
+            ReloadRefusal::RestartRequired(_) | ReloadRefusal::RestartMaterialChanged => {
+                AdminRefusal::RestartRequired
+            }
+            ReloadRefusal::InvalidConfig { .. } | ReloadRefusal::BelowUse(_) => {
+                AdminRefusal::InvalidConfig
+            }
+        };
+        Self::Refused(word, refusal.details())
     }
 }
 
@@ -74,7 +86,10 @@ impl AdminOwner {
         generation: ConnectionGeneration,
         event: &AdminCommandEvent,
     ) -> Result<(), RuntimeError> {
-        let (answer, is_done) = match self.carry_out(generation, event).await {
+        if event.needs_confirmation {
+            return self.ask_to_confirm(generation, event);
+        }
+        let (answer, is_done) = match self.carry_out(event).await {
             Ok(answer) => (answer, true),
             Err(Failure::Refused(refusal, details)) => {
                 let details = details.into_iter().map(AdminReply::Text);
@@ -98,16 +113,13 @@ impl AdminOwner {
         Ok(())
     }
 
-    async fn carry_out(
-        &mut self,
-        generation: ConnectionGeneration,
-        event: &AdminCommandEvent,
-    ) -> Result<Answer, Failure> {
-        if event.needs_confirmation {
-            return self.ask_to_confirm(generation, event);
-        }
+    async fn carry_out(&mut self, event: &AdminCommandEvent) -> Result<Answer, Failure> {
         let (command, signed) = (&event.command, &event.signed);
-        match Recording::of(command) {
+        let recording = Recording::of(command);
+        if recording != Recording::Nothing {
+            self.complete_log().await?;
+        }
+        match recording {
             Recording::Nothing => Ok(Answer::done(command, "The relay is here")),
             Recording::Observation => match command {
                 AdminCommand::AuditExport(range) => self.export(*range, signed).await,
@@ -119,13 +131,7 @@ impl AdminOwner {
                 self.audit.event_stored(&event).map_err(Failure::Fatal)?;
                 Ok(Answer::done(command, "The change is stored"))
             }
-            Recording::Action => {
-                let text = match command {
-                    AdminCommand::Rehash(_) => self.rehash(signed).await?.to_owned(),
-                    _ => self.act(command, signed).await?,
-                };
-                Ok(Answer::done(command, text))
-            }
+            Recording::Action => Ok(Answer::done(command, self.act(command, signed).await?)),
             Recording::Ending => {
                 self.record(signed, AdminAuditPhase::Intent).await?;
                 let (action, text) = match command {
@@ -146,17 +152,18 @@ impl AdminOwner {
         &mut self,
         generation: ConnectionGeneration,
         event: &AdminCommandEvent,
-    ) -> Result<Answer, Failure> {
-        let token = ConfirmationToken::from_bytes(self.random().map_err(Failure::Fatal)?);
+    ) -> Result<(), RuntimeError> {
+        let token = ConfirmationToken::from_bytes(self.random()?);
         let now = self.services.monotonic.now();
-        self.sessions
-            .get_mut(&generation)
-            .and_then(|connected| {
-                let session = &mut connected.session;
-                session.issue_confirmation(token, now, event).ok()
-            })
-            .map(|line| Answer::of(vec![line]))
-            .ok_or_else(|| AdminRefusal::Confirmation.into())
+        let question = self.sessions.get_mut(&generation).and_then(|connected| {
+            let session = &mut connected.session;
+            session.issue_confirmation(token, now, event).ok()
+        });
+        let line = question.unwrap_or_else(|| {
+            AdminReply::Refused(AdminRefusal::Confirmation).render(event.command.verb())
+        });
+        self.send(generation, vec![line]);
+        Ok(())
     }
 
     fn now(&self) -> Result<u64, AdminRefusal> {
@@ -180,7 +187,7 @@ impl AdminOwner {
     }
 
     /// Stores the next event of the log.
-    pub(super) async fn record(
+    async fn record(
         &mut self,
         command: &SignedCommand,
         phase: AdminAuditPhase,
@@ -191,20 +198,26 @@ impl AdminOwner {
         Ok(event)
     }
 
-    /// Stores how an action went. Nothing can follow in the log without it.
-    pub(super) async fn record_outcome(
-        &mut self,
-        command: &SignedCommand,
-        success: bool,
-    ) -> Result<(), RuntimeError> {
+    /// Stores how the last action went, if the log does not say it yet. Nothing else can follow
+    /// in the log before that.
+    async fn complete_log(&mut self) -> Result<(), Failure> {
+        let (Some(success), Some(intent)) = (self.outcome, self.audit.unfinished().cloned()) else {
+            return Ok(());
+        };
         let phase = if success {
             AdminAuditPhase::OutcomeSuccess
         } else {
             AdminAuditPhase::OutcomeFailure
         };
-        match self.record(command, phase).await {
-            Ok(_) => Ok(()),
-            Err(Failure::Refused(..)) => Err(RuntimeError::Storage(StorageError::Unavailable)),
+        self.record(&intent.tbs().command, phase).await?;
+        self.outcome = None;
+        Ok(())
+    }
+
+    /// Does the same if the database takes it. Otherwise it is done before the next command.
+    pub(super) async fn try_to_complete_log(&mut self) -> Result<(), RuntimeError> {
+        match self.complete_log().await {
+            Ok(()) | Err(Failure::Refused(..)) => Ok(()),
             Err(Failure::Fatal(error)) => Err(error),
         }
     }
@@ -217,9 +230,8 @@ impl AdminOwner {
     ) -> Result<String, Failure> {
         let intent = self.record(signed, AdminAuditPhase::Intent).await?;
         let result = self.perform(command, &intent).await;
-        self.record_outcome(signed, result.is_ok())
-            .await
-            .map_err(Failure::Fatal)?;
+        self.outcome = Some(result.is_ok());
+        self.try_to_complete_log().await.map_err(Failure::Fatal)?;
         result
     }
 
@@ -236,6 +248,10 @@ impl AdminOwner {
                 core.kill(*user).await.map_err(refusal)?;
                 "The connection is closed"
             }
+            AdminCommand::Rehash(_) => match self.services.reload.reload().await? {
+                Reloaded::Changed => "The new configuration is in effect",
+                Reloaded::Unchanged => "The configuration has not changed",
+            },
             AdminCommand::Connect { server, .. } => {
                 let peer = links?.connect(*server);
                 peer.map_err(|_| AdminRefusal::InvalidTarget)?;
@@ -280,8 +296,7 @@ impl AdminOwner {
         let Some(intent) = self.audit.unfinished().cloned() else {
             return Ok(());
         };
-        let signed = &intent.tbs().command;
-        let command = AdminCommand::parse_exact(&signed.tbs.command)
+        let command = AdminCommand::parse_exact(&intent.tbs().command.tbs.command)
             .map_err(|_| RuntimeError::InvalidValue)?;
         let core = &self.services.core;
         let success = match command {
@@ -292,6 +307,8 @@ impl AdminOwner {
             ),
             AdminCommand::PeerQuarantine { server, .. } => is_done(core.lock_out(server).await),
             AdminCommand::PeerRestore { server, .. } => is_done(core.let_in(server).await),
+            // The start has read the configuration.
+            AdminCommand::Rehash(_) => true,
             // A database that was restored from this very backup proves that it was made.
             AdminCommand::BackupCreate(_) => {
                 self.services.restored_backup_time == Some(intent.tbs().created_at)
@@ -300,7 +317,8 @@ impl AdminOwner {
             // The start has undone what there was of it.
             _ => false,
         };
-        self.record_outcome(signed, success).await
+        self.outcome = Some(success);
+        Ok(())
     }
 
     /// Answers a question about the relay and records that the operator asked.
@@ -328,11 +346,10 @@ impl AdminOwner {
                 vec![figure("unix_seconds", self.now()?), done("TIME")]
             }
             AdminCommand::Info => {
-                let now = services.monotonic.now();
-                let health = HealthSnapshot::capture(&services.readiness, &services.liveness, now);
+                let is_live = services.liveness.is_live(services.monotonic.now());
                 vec![
-                    figure("ready", health.readiness.ready().into()),
-                    figure("live", health.liveness.live().into()),
+                    figure("ready", services.readiness.ready().into()),
+                    figure("live", is_live.into()),
                     done("INFO"),
                 ]
             }

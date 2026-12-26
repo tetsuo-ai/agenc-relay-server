@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use agenc_relay_federation_wire::{
-    FederationFragment, FederationHash32, SnapshotIdentity, snapshot_digest,
+    DeliveryCursor, FederationFragment, FederationHash32, SnapshotIdentity, snapshot_digest,
 };
 use agenc_relay_storage::StorageError;
 
@@ -200,6 +200,36 @@ async fn a_snapshot_that_is_not_active_yet_deletes_nothing() -> TestResult {
     assert!(relay.idle()?);
     relay.store().await?;
     assert_eq!(relay.rows()?, [(3, 2)]);
+    Ok(())
+}
+
+/// It still has the copy before it, but the coordinator has kept nothing of what came after that.
+#[tokio::test]
+async fn an_edge_that_cannot_store_a_snapshot_asks_for_another_one() -> TestResult {
+    let mut relay = Stepped::new()?;
+    relay.install(2, 3).await?;
+    let _queue = resync_snapshot_link(&mut relay.edge);
+    relay.hear(&Snapshot::new(3, 1)?)?;
+    sync::continue_install(&mut relay.edge, relay.core.context_mut()?);
+    let core = relay.core.state_mut()?;
+    core.reject_fixture_batch_before_submission(StorageError::LimitExceeded)?;
+    relay.edge.batch_rejected();
+    assert!(relay.edge.live.is_none());
+
+    let mut queue = resync_snapshot_link(&mut relay.edge);
+    sync::begin(&mut relay.edge);
+    let said = next_frame(&mut queue).await?;
+    let FederationFrame::Resume {
+        projection_generation,
+        cursor: DeliveryCursor::At {
+            delivery_sequence, ..
+        },
+        ..
+    } = said
+    else {
+        return Err("it does not ask for anything".into());
+    };
+    assert_eq!((projection_generation, delivery_sequence), (3, u64::MAX));
     Ok(())
 }
 
@@ -406,7 +436,7 @@ async fn rows_that_the_storage_keeps_for_now_go_after_the_next_snapshot() -> Tes
     assert!(relay.idle()?);
     let core = relay.core.state_mut()?;
     core.reject_fixture_batch_before_submission(StorageError::QueueFull)?;
-    relay.edge.batch_rejected(relay.core.context_mut()?);
+    relay.edge.batch_rejected();
     assert!(!relay.edge.has_idle_work());
     assert!(relay.edge.live.is_some());
     assert_eq!(relay.rows()?, [(2, 4), (3, 4)]);

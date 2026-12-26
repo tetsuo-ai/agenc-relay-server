@@ -150,7 +150,7 @@ async fn a_batch_ends_before_the_end_of_a_session_that_it_answers() -> TestResul
     let source = source(fixture.recipient, "recipient", 1)?;
     let end = ProjectedEvent::SessionHidden {
         source,
-        last_revision: Revision::new(1)?,
+        last_revision: Revision::new(1),
         kind: SessionHideKind::OperatorRemoved,
         channels: Vec::new(),
         reason: "removed by operator".to_owned(),
@@ -217,7 +217,7 @@ async fn an_answer_goes_with_the_batch_that_cannot_be_stored() -> TestResult {
     let full = agenc_relay_storage::StorageError::LimitExceeded;
     let state = fixture.core.state_mut()?;
     state.reject_fixture_batch_before_submission(full)?;
-    fixture.edge.batch_rejected(fixture.core.context_mut()?);
+    fixture.edge.batch_rejected();
     assert!(!fixture.edge.has_work());
     assert!(fixture.edge.pending.contains_key(&request));
     assert_outputs(&fixture.sink, 0);

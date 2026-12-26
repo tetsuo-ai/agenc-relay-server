@@ -297,8 +297,7 @@ impl SessionTable {
         Ok(())
     }
 
-    /// Refreshes local rendering state without changing the registered identity.
-    /// An unchanged state requires no allocation; a failed copy leaves it intact.
+    /// Takes over what the client of a session has enabled by now.
     pub(crate) fn refresh_capabilities(
         &mut self,
         generation: ConnectionGeneration,
@@ -313,11 +312,7 @@ impl SessionTable {
             return Err(RuntimeError::InvalidValue);
         }
         if entry.capabilities.as_ref() != Some(capabilities) {
-            entry.capabilities = Some(
-                capabilities
-                    .try_clone()
-                    .map_err(|_| RuntimeError::MemoryExhausted)?,
-            );
+            entry.capabilities = Some(capabilities.clone());
         }
         Ok(())
     }
@@ -438,17 +433,6 @@ impl SessionTable {
         self.connections.keys().copied()
     }
 
-    /// Clones every live sink in generation order for an owner-wide control
-    /// action such as orderly shutdown.
-    #[must_use]
-    pub fn live_sinks(&self) -> Vec<Arc<dyn ClientSink>> {
-        self.connections
-            .values()
-            .filter(|entry| !entry.sink_gone)
-            .map(|entry| Arc::clone(&entry.sink))
-            .collect()
-    }
-
     /// Lists every connection whose transport is still live together with the
     /// memory of the lines that wait for its client and of the objects of the
     /// encrypted chats that it carries.
@@ -473,9 +457,7 @@ impl SessionTable {
     /// Sums input-free queue snapshots for every live client sink.
     #[must_use]
     pub fn queue_snapshot(&self) -> ClientQueueSnapshot {
-        self.query_usage.global(self.base_queue_snapshot(), |user| {
-            self.base_query_usage(user).query_snapshots()
-        })
+        self.query_usage.global(self.base_queue_snapshot())
     }
 
     /// Where the permits of queries are counted.
@@ -487,46 +469,20 @@ impl SessionTable {
     /// new ones, so the rest of the snapshot stays empty.
     pub(super) fn permitted_queries(&self) -> ClientQueueSnapshot {
         let (rows, bytes) = (self.query_totals.rows(), self.query_totals.bytes());
-        ClientQueueSnapshot::with_query_usage(0, 0, 0, rows, bytes, 0, 0)
+        ClientQueueSnapshot::default().with_queries(0, rows, bytes)
     }
 
     /// The rows and bytes that all queries hold, with a permit or a lease.
     pub(super) fn live_queries(&self) -> ClientQueueSnapshot {
-        self.query_usage.global(self.permitted_queries(), |_| 0)
+        self.query_usage.global(self.permitted_queries())
     }
 
     fn base_queue_snapshot(&self) -> ClientQueueSnapshot {
-        let mut queued_bytes = 0_u64;
-        let mut capacity_bytes = 0_u64;
-        let mut query_snapshots = 0_u64;
-        let mut query_rows = 0_u64;
-        let mut query_bytes = 0_u64;
-        let mut largest_query_rows = 0_u64;
-        let mut max_query_snapshots_per_session = 0_u64;
-        for snapshot in self
-            .connections
+        self.connections
             .values()
             .filter(|entry| !entry.sink_gone)
             .map(ConnectionEntry::queue_snapshot)
-        {
-            queued_bytes = queued_bytes.saturating_add(snapshot.queued_bytes());
-            capacity_bytes = capacity_bytes.saturating_add(snapshot.capacity_bytes());
-            query_snapshots = query_snapshots.saturating_add(snapshot.query_snapshots());
-            query_rows = query_rows.saturating_add(snapshot.query_rows());
-            query_bytes = query_bytes.saturating_add(snapshot.query_bytes());
-            largest_query_rows = largest_query_rows.max(snapshot.largest_query_rows());
-            max_query_snapshots_per_session =
-                max_query_snapshots_per_session.max(snapshot.max_query_snapshots_per_session());
-        }
-        ClientQueueSnapshot::with_query_usage(
-            queued_bytes,
-            capacity_bytes,
-            query_snapshots,
-            query_rows,
-            query_bytes,
-            largest_query_rows,
-            max_query_snapshots_per_session,
-        )
+            .fold(ClientQueueSnapshot::default(), ClientQueueSnapshot::plus)
     }
 
     /// Counts a connection-owned snapshot before its final frame is queued.
@@ -599,19 +555,8 @@ impl SessionTable {
 impl ConnectionEntry {
     fn queue_snapshot(&self) -> ClientQueueSnapshot {
         let queued = self.sink.queue_snapshot();
-        let Some((rows, bytes)) = self.active_query else {
-            return queued;
-        };
-        let count = queued.query_snapshots().saturating_add(1);
-        ClientQueueSnapshot::with_query_usage(
-            queued.queued_bytes(),
-            queued.capacity_bytes(),
-            count,
-            queued.query_rows().saturating_add(rows),
-            queued.query_bytes().saturating_add(bytes),
-            queued.largest_query_rows().max(rows),
-            count,
-        )
+        self.active_query
+            .map_or(queued, |(rows, bytes)| queued.with_queries(1, rows, bytes))
     }
 }
 
@@ -623,7 +568,6 @@ mod tests {
         BoundedSharedClientFrames, ClientQueueDemand, ClientQueueReservation, QueueAllocationError,
         SinkReserveError, TentativeClientQueueReservation,
     };
-    use agenc_relay_client_wire::{CapabilityProfile, CapabilitySpec};
     use agenc_relay_types::SessionId;
 
     struct ClosedSink(ConnectionGeneration);
@@ -654,8 +598,6 @@ mod tests {
             ),
             (2, 30, 3_072)
         );
-        assert_eq!(usage.largest_query_rows(), 20);
-        assert_eq!(usage.max_query_snapshots_per_session(), 1);
         let individual = table
             .query_snapshot_for(first)
             .ok_or(RuntimeError::InvalidValue)?;
@@ -748,12 +690,7 @@ mod tests {
 
         fn close_at_once(&self, _reason: crate::state_core::inbox::CloseReason) {}
 
-        fn close_after_flush(
-            &self,
-            _reason: crate::state_core::inbox::CloseReason,
-        ) -> crate::connection::FlushAcknowledgement {
-            crate::connection::FlushAcknowledgement::complete()
-        }
+        fn close_after_flush(&self, _reason: crate::state_core::inbox::CloseReason) {}
 
         fn queue_snapshot(&self) -> crate::connection::ClientQueueSnapshot {
             crate::connection::ClientQueueSnapshot::default()
@@ -772,20 +709,7 @@ mod tests {
     }
 
     fn enabled_capability(name: &str) -> Result<CapabilityState, RuntimeError> {
-        let capability = CapabilitySpec::new(name, None).map_err(|_| RuntimeError::InvalidValue)?;
-        let profile =
-            CapabilityProfile::new(vec![capability]).map_err(|_| RuntimeError::InvalidValue)?;
-        let mut state = CapabilityState::default();
-        state
-            .ls(true, &profile)
-            .map_err(|_| RuntimeError::InvalidValue)?;
-        let reply = state
-            .request(name, &profile)
-            .map_err(|_| RuntimeError::InvalidValue)?;
-        if !matches!(reply, agenc_relay_client_wire::CapRequestReply::Ack(_)) {
-            return Err(RuntimeError::InvalidValue);
-        }
-        Ok(state)
+        CapabilityState::with_enabled(name).map_err(|_| RuntimeError::InvalidValue)
     }
 
     #[test]
@@ -869,8 +793,8 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn physical_close_waits_for_accepted_lines_without_reopening_a_policy_close()
+    #[test]
+    fn physical_close_waits_for_accepted_lines_without_reopening_a_policy_close()
     -> Result<(), RuntimeError> {
         let mut table = SessionTable::new();
         let generation = ConnectionGeneration::new(5);
@@ -885,16 +809,11 @@ mod tests {
         let charges = BoundedMemoryCharges::new(&[MemoryCharge::fixed(1)])?;
         let mut permits = budget.try_acquire_batch(charges)?;
         let permit = permits.split_exact(1).ok_or(RuntimeError::InvalidValue)?;
-        let (return_permit, returned_permit) = tokio::sync::oneshot::channel();
         let notice = PhysicalCloseNotice {
             generation,
             reason: crate::state_core::inbox::CloseReason::TransportLoss,
-            closed_at: Some(MonotonicTick::from_ticks(2)),
             final_line_sequence: 2,
-            state_permit: crate::state_core::inbox::ConnectionStatePermit::new(
-                permit,
-                return_permit,
-            ),
+            state_permit: permit,
         };
         assert!(
             table
@@ -912,8 +831,8 @@ mod tests {
             .ok_or(RuntimeError::InvalidValue)?;
         assert!(!second.route);
         let completed = second.completed_close.ok_or(RuntimeError::InvalidValue)?;
-        drop(completed.state_permit);
-        drop(returned_permit.await.map_err(|_| RuntimeError::Cancelled)?);
+        assert_eq!(budget.available(), 0);
+        drop(completed);
         assert_eq!(budget.available(), 1);
         assert!(table.close(generation).is_some());
         Ok(())

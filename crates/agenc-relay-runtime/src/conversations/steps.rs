@@ -26,6 +26,7 @@ use self::messages::{acknowledge, begin_fetch};
 use self::packages::Picked;
 use self::rosters::{begin_rosters, finish_rosters};
 use super::ConversationService;
+use super::budgets::Budget;
 use super::change::{Changed, Refused};
 use super::jobs::ConversationJobOutput;
 use super::lanes::{Caller, Order};
@@ -81,8 +82,16 @@ pub(super) struct Change {
     pub(super) update: Update,
     /// What changes for the accounts.
     pub(super) plan: Option<MutationPlan>,
-    /// A new device whose link is approved with it.
+    pub(super) then: Then,
+}
+
+/// What follows in memory when a change is stored.
+#[derive(Default)]
+pub(super) struct Then {
+    /// The link of a new device is approved.
     pub(super) approved: Option<(Box<Roster>, LinkApproved)>,
+    /// There is one less in this budget.
+    pub(super) budget: Option<Budget>,
 }
 
 /// The rows that storage has read. A row that cannot be opened is missing.
@@ -129,6 +138,15 @@ fn store<O: Operation>(update: Update, output: O::Output) -> Next {
     Ok(Step::Change(Box::new(change), answer))
 }
 
+/// When the change is stored, there is one less in the budget.
+fn charge(next: Next, budget: Option<Budget>) -> Next {
+    let mut step = next?;
+    if let Step::Change(change, _) = &mut step {
+        change.then.budget = budget;
+    }
+    Ok(step)
+}
+
 fn read(plan: ReadPlan, bytes: usize, reading: Reading) -> Next {
     let read = Read {
         plan,
@@ -169,24 +187,15 @@ impl ConversationService {
         request: &Request,
     ) -> Next {
         let view = View::of(context);
-        let now = context.now();
         match request {
             Request::GetRosters(get) => begin_rosters(context, &caller.principal, get),
-            Request::PutRoster(put) => {
-                require_time(context)?;
-                let mut links = put.approved.iter().map(|approved| approved.link);
-                if links.any(|link| !self.links.has(link, now)) {
-                    return Err(Failure::NotFound.into());
-                }
-                Ok(Step::Check(None))
-            }
             Request::DescribeAccounts(describe) => {
                 done::<DescribeAccounts>(Ok(view.describe(caller, describe)))
             }
             Request::FindAccount(find) => done::<FindAccount>(view.find_account(caller, find)),
             Request::FindChannel(find) => done::<FindChannel>(view.find_channel(caller, find)),
             Request::ListChannels(list) => done::<ListChannels>(Ok(view.list_channels(list))),
-            Request::PutPackages(_) | Request::Create(_) => {
+            Request::PutRoster(_) | Request::PutPackages(_) | Request::Create(_) => {
                 require_time(context)?;
                 Ok(Step::Check(None))
             }
@@ -276,11 +285,8 @@ impl ConversationService {
                     return Err(known.stale().into());
                 }
                 let next = next.map_err(|refusal| self.refuse_commit(context, commit, &refusal))?;
-                let step = change::<Commit>(|update| view.commit(&caller, commit, *next, update))?;
-                if let Some(budget) = commit_budget(&view, &caller, commit) {
-                    self.budgets.charge(context.now(), budget, 1);
-                }
-                Ok(step)
+                let step = change::<Commit>(|update| view.commit(&caller, commit, *next, update));
+                charge(step, commit_budget(&view, &caller, commit))
             }
             (ConversationJobOutput::Failed, _) => {
                 context.conversation_check_failed();

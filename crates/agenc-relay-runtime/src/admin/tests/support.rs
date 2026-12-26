@@ -27,8 +27,7 @@ use crate::cancel::CancellationToken;
 use crate::federation::owner::FederationControl;
 use crate::observe::health::{Liveness, ReadinessGate};
 use crate::runtime_config::{
-    ConfigRevision, PreparedReload, ReloadPort, RuntimeConfigHandle, RuntimeConfigParts,
-    RuntimeConfigSnapshot, reload_preparation_channel,
+    RuntimeConfigHandle, RuntimeConfigParts, RuntimeConfigSnapshot, reload_orders,
 };
 use crate::state_core::admin::admin_core_channel;
 use crate::state_core::reconstruct::scan_table;
@@ -185,7 +184,7 @@ impl Relay {
 
     pub(super) fn with(fixture: StateCoreFixture) -> TestResult<Self> {
         let (config, parts) = configuration(|_, _| Ok(()))?;
-        let first = RuntimeConfigSnapshot::from_parts(ConfigRevision::INITIAL, config, parts);
+        let first = RuntimeConfigSnapshot::from_parts(config, parts);
         Ok(Self {
             fixture,
             clock: TestClock::at(NOW),
@@ -265,38 +264,19 @@ impl Relay {
         &self,
         change: impl FnOnce(&mut Config, &mut RuntimeConfigParts) -> TestResult,
     ) -> TestResult {
-        let current = self.config.load().revision();
         let (config, parts) = configuration(change)?;
-        let revision = ConfigRevision::new(current.get() + 1)?;
-        let next = Arc::new(RuntimeConfigSnapshot::from_parts(revision, config, parts));
-        self.config.publish_after(current, next, || Ok(()))?;
+        let next = RuntimeConfigSnapshot::from_parts(config, parts);
+        self.config.publish(Arc::new(next));
         Ok(())
     }
 
-    /// Prepares the usual configuration with some changes, as the daemon does it for `REHASH`.
-    pub(super) fn prepare(
-        &self,
-        change: impl FnOnce(&mut Config, &mut RuntimeConfigParts) -> TestResult,
-    ) -> TestResult<PreparedReload> {
-        let (config, parts) = configuration(change)?;
-        let mut prepared = PreparedReload::new(&self.config.load(), config, parts)?;
-        prepared.attach_lease(self.config.begin_reload()?);
-        Ok(prepared)
-    }
-
     pub(super) fn start(&mut self) -> TestResult<Running> {
-        let (reload, _admission) = self.fixture.install_reload_port(self.config.clone())?;
-        self.start_with(reload)
-    }
-
-    /// Starts with somebody else in the state owner's place where new configurations come in.
-    pub(super) fn start_with(&mut self, reload: ReloadPort) -> TestResult<Running> {
         let identity = RelayIdentity {
             network_id: self.fixture.identity.network_id,
             server_id: self.fixture.identity.server_id,
         };
         let core = self.fixture.install_admin_port()?;
-        let (reload, reloads) = reload_preparation_channel(reload);
+        let (reload, reloads) = reload_orders();
         let (observer, observed) = observer();
         let (ticks, clock) = (self.ticks.clone(), self.clock.clone());
         let context = self.fixture.context_mut()?;

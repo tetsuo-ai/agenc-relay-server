@@ -13,7 +13,8 @@ use crate::RuntimeError;
 use crate::conversations::Update;
 use crate::state_core::durable::RecordWrite;
 use crate::state_core::fanout::FanoutRequest;
-use crate::state_core::{DurableAdmission, StageRefused, Staging, StateCore, StateCoreContext};
+use crate::state_core::staging::{DurableAdmission, Staging};
+use crate::state_core::{StageRefused, StateCore, StateCoreContext};
 
 use super::capture::encode_row;
 use super::{HistoryMutation, HistoryState, acquire, corrupt};
@@ -241,10 +242,7 @@ impl StateCoreContext {
 impl StateCore {
     pub(in crate::state_core) fn maintain_history(&mut self) {
         self.complete_history_purge();
-        if self.checkpoint_pending.is_some()
-            || self.reload_pending.is_some()
-            || self.reload_provisional.is_some()
-        {
+        if self.checkpoint_pending.is_some() {
             return;
         }
         // Resource pressure postpones deletion; expiry and purge predicates still hide

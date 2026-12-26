@@ -1,6 +1,9 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
+//! What the relay stores of the messages in a channel. The input is read as each kind of row. Each
+//! has one encoding, so what is accepted is written again byte for byte.
+
 use agenc_relay_storage::history_records::{
     HistoryControlRecord, HistoryCoordinatorResultRecord, HistoryMessageRecord,
 };

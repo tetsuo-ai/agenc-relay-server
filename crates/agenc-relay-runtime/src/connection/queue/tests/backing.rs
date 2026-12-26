@@ -107,7 +107,7 @@ fn an_empty_queue_takes_its_first_storage_only_for_a_multi_frame_demand() -> Tes
     let budget = MemoryBudget::new(64 * 1_048_576);
     let one = frame(&budget, "one")?;
     let two = frame(&budget, "two")?;
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
     let idle = budget.charged();
 
     commit(&budget, &queue, std::slice::from_ref(&one))?;
@@ -134,7 +134,7 @@ fn an_empty_queue_takes_its_first_storage_only_for_a_multi_frame_demand() -> Tes
 fn partial_drain_keeps_storage_until_the_final_frame_of_its_demand() -> TestResult {
     let budget = MemoryBudget::new(64 * 1_048_576);
     let shared = frame(&budget, "shared")?;
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
     let idle = budget.charged();
     let frames = vec![shared.clone(); 481];
     commit(&budget, &queue, &frames)?;
@@ -166,7 +166,7 @@ fn default_and_hard_maxima_admit_every_batch_with_exact_storage_charges() -> Tes
         ),
     ] {
         let budget = MemoryBudget::new(64 * 1_048_576);
-        let queue = WriterQueue::new(ConnectionGeneration::new(1), limits)?;
+        let queue = WriterQueue::new(ConnectionGeneration::new(1), limits);
         let mut held = Vec::new();
         for _ in 0..batches {
             let tentative = queue
@@ -203,7 +203,7 @@ fn default_and_hard_maxima_admit_every_batch_with_exact_storage_charges() -> Tes
 #[test]
 fn a_configured_item_ceiling_refuses_before_any_storage_is_charged() -> TestResult {
     let limits = QueueLimits::new(400_000, 100, 2 + CONTROL_ITEM_SLOTS)?;
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), limits)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), limits);
     assert_eq!(
         queue.try_reserve(ClientQueueDemand::new(vec![1; 3])?).err(),
         Some(SinkReserveError::Full)
@@ -220,7 +220,7 @@ fn cancellation_before_and_after_prepare_returns_counts_permit_and_storage() -> 
     let budget = MemoryBudget::new(64 * 1_048_576);
     let text = frame(&budget, "cancel")?;
     let frames = vec![text.clone(); 3];
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
     let idle = budget.charged();
 
     let tentative = queue
@@ -257,8 +257,8 @@ fn consumer_drop_releases_every_queued_storage_and_shared_frame_charge_once() ->
     let budget = MemoryBudget::new(64 * 1_048_576);
     let shared = frame(&budget, "fanout")?;
     let frame_charge = budget.charged();
-    let first = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
-    let second = WriterQueue::new(ConnectionGeneration::new(2), QueueLimits::DEFAULT)?;
+    let first = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
+    let second = WriterQueue::new(ConnectionGeneration::new(2), QueueLimits::DEFAULT);
     commit(&budget, &first, &[shared.clone(), shared.clone()])?;
     commit(&budget, &second, &[shared.clone(), shared.clone()])?;
     commit(&budget, &second, std::slice::from_ref(&shared))?;
@@ -279,7 +279,7 @@ fn consumer_drop_releases_every_queued_storage_and_shared_frame_charge_once() ->
 fn a_query_snapshot_on_charged_storage_drains_with_the_final_frame() -> TestResult {
     let budget = MemoryBudget::new(64 * 1_048_576);
     let row = frame(&budget, "row")?;
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
     let frames = vec![row.clone(); 3];
     let snapshot = backing(&budget, 8_192)?.ok_or(RuntimeError::InvalidValue)?;
     let prepared = prepare(&budget, &queue, &frames)?
@@ -301,7 +301,7 @@ fn a_query_snapshot_on_charged_storage_drains_with_the_final_frame() -> TestResu
 #[test]
 fn a_short_line_counts_for_the_memory_that_it_takes() -> TestResult {
     let budget = MemoryBudget::new(64 * 1_048_576);
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
     for _ in 0..10 {
         commit(&budget, &queue, &[frame(&budget, "x")?])?;
     }
@@ -330,8 +330,8 @@ fn a_commit_to_another_generation_or_after_close_discards_its_storage() -> TestR
     let budget = MemoryBudget::new(64 * 1_048_576);
     let text = frame(&budget, "fence")?;
     let frames = vec![text.clone(); 2];
-    let earlier = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
-    let later = WriterQueue::new(ConnectionGeneration::new(2), QueueLimits::DEFAULT)?;
+    let earlier = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
+    let later = WriterQueue::new(ConnectionGeneration::new(2), QueueLimits::DEFAULT);
     let idle = budget.charged();
 
     let prepared = prepare(&budget, &earlier, &frames)?;
@@ -358,7 +358,7 @@ fn a_multi_frame_reservation_without_prepared_storage_excludes_the_whole_sink() 
     let budget = MemoryBudget::new(64 * 1_048_576);
     let text = frame(&budget, "foreign")?;
     let frames = vec![text.clone(); 2];
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
     let ledger: Arc<dyn QueueReservationLedger> = queue.shared.clone();
     {
         let mut state = lock(&queue.shared.state);
@@ -390,7 +390,7 @@ fn a_multi_frame_reservation_without_prepared_storage_excludes_the_whole_sink() 
 fn a_full_entry_ring_excludes_the_sink_instead_of_dropping_a_frame() -> TestResult {
     let budget = MemoryBudget::new(64 * 1_048_576);
     let text = frame(&budget, "ring")?;
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
     let prepared = prepare(&budget, &queue, std::slice::from_ref(&text))?;
     {
         let mut state = lock(&queue.shared.state);
@@ -413,7 +413,7 @@ fn the_ring_holds_every_admissible_batch_and_the_control_reserve() -> TestResult
     let budget = MemoryBudget::new(64 * 1_048_576);
     let small = frame(&budget, "s")?;
     let limits = QueueLimits::new(MAX_OUTPUT_BYTES, MAX_CONTROL_OUTPUT_BYTES, MAX_QUEUE_ITEMS)?;
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), limits)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), limits);
     for _ in 0..MAX_RESPONSE_BATCHES {
         let prepared = prepare(&budget, &queue, &[small.clone(), small.clone()])?;
         assert!(prepared.cell_is_absent(), "the ring holds this demand");
@@ -447,7 +447,7 @@ fn the_emergency_control_frame_needs_no_storage_under_normal_exhaustion() -> Tes
     let budget = MemoryBudget::new(64 * 1_048_576);
     let text = frame(&budget, "fatal")?;
     let limits = QueueLimits::new(1_200, 400, 2 + CONTROL_ITEM_SLOTS)?;
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), limits)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), limits);
     commit(&budget, &queue, &[text.clone(), text.clone()])?;
     assert_eq!(
         queue.try_reserve(ClientQueueDemand::new(vec![1])?).err(),
@@ -466,13 +466,13 @@ fn the_emergency_control_frame_needs_no_storage_under_normal_exhaustion() -> Tes
 }
 
 #[tokio::test]
-async fn shutdown_after_flush_delivers_charged_storage_then_releases_it() -> TestResult {
+async fn an_orderly_close_delivers_charged_storage_then_releases_it() -> TestResult {
     let budget = MemoryBudget::new(64 * 1_048_576);
     let text = frame(&budget, "flush")?;
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
     let idle = budget.charged();
     commit(&budget, &queue, &[text.clone(), text.clone(), text.clone()])?;
-    let acknowledgement = queue.shutdown_after_flush();
+    queue.close_after_flush(CloseReason::Shutdown);
     assert_eq!(
         budget.charged(),
         idle + 4_096,
@@ -484,10 +484,8 @@ async fn shutdown_after_flush_delivers_charged_storage_then_releases_it() -> Tes
         queue.pop(),
         QueuePop::Closed(CloseReason::Shutdown)
     ));
-    queue.acknowledge_flush();
-    acknowledgement.wait().await;
 
-    let immediate = WriterQueue::new(ConnectionGeneration::new(2), QueueLimits::DEFAULT)?;
+    let immediate = WriterQueue::new(ConnectionGeneration::new(2), QueueLimits::DEFAULT);
     commit(&budget, &immediate, &[text.clone(), text.clone()])?;
     assert_eq!(budget.charged(), idle + 4_096);
     immediate.close_at_once(CloseReason::SlowConsumer);
@@ -504,7 +502,7 @@ fn a_frame_group_bound_to_another_reservation_is_discarded_whole() -> TestResult
     let budget = MemoryBudget::new(64 * 1_048_576);
     let text = frame(&budget, "token")?;
     let frames = vec![text.clone(); 2];
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
     let idle = budget.charged();
     let first = prepare(&budget, &queue, &frames)?;
     let second = prepare(&budget, &queue, &frames)?;
@@ -527,10 +525,10 @@ fn a_frame_group_bound_to_another_reservation_is_discarded_whole() -> TestResult
 }
 
 #[test]
-fn draining_a_smaller_query_snapshot_first_keeps_the_largest_until_it_drains() -> TestResult {
+fn a_query_snapshot_counts_until_its_last_frame_has_gone() -> TestResult {
     let budget = MemoryBudget::new(64 * 1_048_576);
     let row = frame(&budget, "row")?;
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
     for rows in [9_u64, 20] {
         let frames = vec![row.clone(); 2];
         let snapshot = backing(&budget, 4_096)?.ok_or(RuntimeError::InvalidValue)?;
@@ -539,18 +537,21 @@ fn draining_a_smaller_query_snapshot_first_keeps_the_largest_until_it_drains() -
         let bound = BoundedSharedClientFrames::for_reservation(&prepared, frames)?;
         queue.commit(prepared, bound);
     }
-    assert_eq!(queue.queue_snapshot().largest_query_rows(), 20);
+    let held = || {
+        let held = queue.queue_snapshot();
+        (
+            held.query_snapshots(),
+            held.query_rows(),
+            held.query_bytes(),
+        )
+    };
+    assert_eq!(held(), (2, 29, 8_192));
     assert!(matches!(queue.pop(), QueuePop::Frame(_)));
+    assert_eq!(held(), (2, 29, 8_192));
     assert!(matches!(queue.pop(), QueuePop::Frame(_)));
-    let after_smaller = queue.queue_snapshot();
-    assert_eq!(after_smaller.query_snapshots(), 1);
-    assert_eq!(
-        after_smaller.largest_query_rows(),
-        20,
-        "the smaller drain leaves the largest"
-    );
+    assert_eq!(held(), (1, 20, 4_096));
     assert_eq!(drain(&queue).len(), 2);
-    assert_eq!(queue.queue_snapshot().largest_query_rows(), 0);
+    assert_eq!(held(), (0, 0, 0));
     Ok(())
 }
 
@@ -568,7 +569,7 @@ fn texts(frames: &[SharedClientFrame]) -> Vec<String> {
 #[test]
 fn small_demands_beyond_the_ring_queue_in_order_and_return_every_charge() -> TestResult {
     let budget = MemoryBudget::new(64 * 1_048_576);
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
     let idle = budget.charged();
     let mut expected = Vec::new();
     for index in 0..32 {
@@ -597,7 +598,7 @@ fn small_demands_beyond_the_ring_queue_in_order_and_return_every_charge() -> Tes
 #[test]
 fn a_ring_demand_committed_after_an_overflow_demand_drains_after_it() -> TestResult {
     let budget = MemoryBudget::new(64 * 1_048_576);
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
     let lines: Vec<SharedClientFrame> = (0..6)
         .map(|index| frame(&budget, &format!("line-{index}")))
         .collect::<TestResult<_>>()?;
@@ -621,7 +622,7 @@ fn a_ring_demand_committed_after_an_overflow_demand_drains_after_it() -> TestRes
 fn the_item_ceiling_still_refuses_the_demand_that_crosses_it() -> TestResult {
     let budget = MemoryBudget::new(64 * 1_048_576);
     let limits = QueueLimits::new(4_096, 1_024, 6 + CONTROL_ITEM_SLOTS)?;
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), limits)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), limits);
     let line = frame(&budget, "x")?;
     for _ in 0..6 {
         commit(&budget, &queue, std::slice::from_ref(&line))?;
@@ -640,7 +641,7 @@ fn the_item_ceiling_still_refuses_the_demand_that_crosses_it() -> TestResult {
 #[test]
 fn a_slow_consumer_close_delivers_only_the_armed_error_line() -> TestResult {
     let budget = MemoryBudget::new(64 * 1_048_576);
-    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+    let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
     let notice = frame(&budget, "ERROR notice")?;
     queue.arm_slow_consumer_notice(notice.clone());
     for _ in 0..8 {
@@ -667,7 +668,7 @@ fn only_a_client_whose_output_is_the_cause_hears_about_it() -> TestResult {
         (CloseReason::Shutdown, false),
     ] {
         let budget = MemoryBudget::new(64 * 1_048_576);
-        let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT)?;
+        let queue = WriterQueue::new(ConnectionGeneration::new(1), QueueLimits::DEFAULT);
         queue.arm_slow_consumer_notice(frame(&budget, "ERROR notice")?);
         commit(&budget, &queue, &[frame(&budget, "queued")?])?;
         queue.close_at_once(reason);

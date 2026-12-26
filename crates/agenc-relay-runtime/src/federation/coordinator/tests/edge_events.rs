@@ -350,7 +350,7 @@ async fn an_acknowledgement_covers_all_events_before_it() -> TestResult {
     assert_eq!(state.unacked.len(), 1);
     let bytes = u64::try_from(row(3)?.event_object.len())?;
     assert_eq!(state.unacked_bytes, bytes);
-    let stored = resync_read_peer(&mut outbox.core, PEER).await?;
+    let stored = read_peer(&mut outbox.core, PEER).await?;
     assert_eq!(
         stored.cursor.map(|cursor| cursor.delivery_sequence),
         Some(2)
@@ -495,6 +495,22 @@ async fn rows_that_the_storage_keeps_for_now_go_after_the_next_start() -> TestRe
     outbox.idle()?;
     outbox.store().await?;
     assert_eq!(outbox.rows_before_the_snapshot()?, 0);
+    Ok(())
+}
+
+/// The rows of the events are still there.
+#[tokio::test]
+async fn an_edge_that_has_lost_what_it_acknowledged_gets_a_snapshot() -> TestResult {
+    for cursor in [DeliveryCursor::Empty, cursor(0)] {
+        let mut outbox = Outbox::resumed_with_rows(4)?;
+        outbox.deliver(0..4)?;
+        outbox.acknowledge(1, event_id(1))?;
+        outbox.connect()?;
+        outbox.resume(1, cursor)?;
+        outbox.store().await?;
+        let answer = outbox.next_frame().await?;
+        assert!(matches!(answer, FederationFrame::ResumeSnapshot { .. }));
+    }
     Ok(())
 }
 

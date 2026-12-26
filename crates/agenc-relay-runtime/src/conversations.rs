@@ -5,8 +5,8 @@
 //! who has to get an answer.
 //!
 //! What the relay knows of the conversations is in [`Conversations`], which belongs to the state
-//! core. The service keeps the requests that are not answered yet. Each goes through one or several
-//! [steps](steps), and its answer leaves when everything that it says is stored.
+//! owner. The service keeps the requests that are not answered yet. Each goes through one or
+//! several `steps`, and its answer leaves when everything that it says is stored.
 
 mod budgets;
 mod change;
@@ -29,10 +29,9 @@ use std::collections::{BTreeMap, VecDeque};
 
 use agenc_relay_conversations::Encoded as _;
 use agenc_relay_conversations::check::Checker;
-use agenc_relay_conversations::identity::{ConversationId, Roster};
-use agenc_relay_conversations::link::LinkApproved;
+use agenc_relay_conversations::identity::ConversationId;
 use agenc_relay_conversations::service::{Failure, Request};
-use agenc_relay_domain::federation::SessionHideKind;
+use agenc_relay_domain::federation::MutationContext;
 use agenc_relay_storage::StorageError;
 use agenc_relay_types::{NetworkId, UserId};
 
@@ -54,7 +53,7 @@ use change::Refused;
 use lanes::{Caller, Lanes, Order};
 use links::Links;
 use objects::Objects;
-use steps::{Change, Next, Read, Reading, Step};
+use steps::{Change, Next, Read, Reading, Step, Then};
 use upkeep::Upkeep;
 
 pub(crate) use jobs::{ConversationJob, ConversationJobOutput};
@@ -101,8 +100,8 @@ impl Asker {
 
 /// What is being stored.
 enum Staged {
-    /// What these requests change, and the answers to them.
-    Requests(Vec<(Order, Vec<u8>)>, Option<(Box<Roster>, LinkApproved)>),
+    /// What these requests change, the answers to them, and what else follows.
+    Requests(Vec<(Order, Vec<u8>)>, Then),
     /// What the relay does by itself.
     Upkeep,
 }
@@ -182,7 +181,7 @@ impl ConversationService {
 
     /// Whether [`Self::work`] has something to do.
     pub(crate) fn has_work(&self, context: &StateCoreContext) -> bool {
-        !self.lanes.is_empty() || self.upkeep.has_work(context.conversations())
+        !self.lanes.is_empty() || self.upkeep.has_work(context)
     }
 
     /// Goes on with the requests that wait, and stages at most one batch. The state owner calls it
@@ -269,11 +268,14 @@ impl ConversationService {
 
     /// The batch that was pending is stored.
     pub(crate) fn batch_applied(&mut self, context: &mut StateCoreContext) {
-        let Some(Staged::Requests(orders, approved)) = self.staged.take() else {
+        let Some(Staged::Requests(orders, then)) = self.staged.take() else {
             return;
         };
-        if let Some((roster, approved)) = approved {
+        if let Some((roster, approved)) = then.approved {
             self.approve(context, &roster, approved);
+        }
+        if let Some(budget) = then.budget {
+            self.budgets.charge(context.now(), budget, 1);
         }
         for (order, answer) in orders {
             self.finish(context, order, answer);
@@ -357,10 +359,10 @@ impl ConversationService {
 
     /// Lets the relay do a step of its own work.
     fn do_upkeep(&mut self, context: &mut StateCoreContext) {
-        if !self.upkeep.has_work(context.conversations()) {
+        if !self.upkeep.has_work(context) {
             return;
         }
-        match self.upkeep.next(context) {
+        context.tidy_up(|context| match self.upkeep.next(context) {
             Ok(update) if update.is_empty() => {}
             Ok(update) => {
                 let change = Change {
@@ -369,8 +371,8 @@ impl ConversationService {
                 };
                 self.stage(context, change, Staged::Upkeep);
             }
-            Err(_) => self.upkeep.rejected(),
-        }
+            Err(_) => self.upkeep.rejected(context),
+        });
     }
 
     /// Starts requests until one of them changes something. Messages are collected, so that one
@@ -416,7 +418,7 @@ impl ConversationService {
                 update: messages,
                 ..Change::default()
             };
-            self.stage(context, change, Staged::Requests(sent, None));
+            self.stage(context, change, Staged::Requests(sent, Then::default()));
         }
     }
 
@@ -439,8 +441,8 @@ impl ConversationService {
             Ok(Step::Check(group)) => self.check(context, order, group),
             Ok(Step::Wait(id)) => self.commits.entry(id).or_default().push_back(order),
             Ok(Step::Change(mut change, answer)) => {
-                let approved = change.approved.take();
-                let staged = Staged::Requests(vec![(order, answer)], approved);
+                let then = std::mem::take(&mut change.then);
+                let staged = Staged::Requests(vec![(order, answer)], then);
                 if change.update.is_empty() && change.plan.is_none() {
                     self.staged = Some(staged);
                     self.batch_applied(context);
@@ -472,7 +474,7 @@ impl ConversationService {
                     self.refuse(context, order, failure.clone().into());
                 }
             }
-            Some(Staged::Upkeep) => self.upkeep.rejected(),
+            Some(Staged::Upkeep) => self.upkeep.rejected(context),
             None => {}
         }
     }
@@ -538,7 +540,7 @@ fn stage(context: &mut StateCoreContext, change: Change) -> Result<StageAccepted
             .plan_account_service_checkpoint()
             .map_err(StageRefused::Domain)?,
     };
-    let lines = render_ended_sessions(context, &plan, SessionHideKind::SecurityFenced)
+    let lines = render_ended_sessions(context, &plan, &MutationContext::default())
         .map_err(|error| StageRefused::Fanout(error.into()))?;
     context.stage_conversations(plan, lines, change.update)
 }

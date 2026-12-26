@@ -193,8 +193,9 @@ fn next_steps(request: &InitRequest, by_root: bool) -> String {
     let mut steps = Vec::new();
     if request.onion {
         steps.push(format!(
-            "Let Tor forward an onion service to the relay. Put this into the torrc, let the \
-             account of Tor into {runtime}, and restart Tor:\n\
+            "Let Tor forward an onion service to the relay. Allow it to connect to the socket, as \
+             deploy/README.md\n\
+             \x20  describes, put this into the torrc, and restart Tor:\n\
              \x20    HiddenServiceDir /var/lib/tor/arcd\n\
              \x20    HiddenServiceVersion 3\n\
              \x20    HiddenServicePort 6697 unix:{runtime}/onion.sock\n\

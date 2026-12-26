@@ -381,7 +381,7 @@ fn a_replaced_credential_reports_every_session_it_closes() -> Result<(), DomainE
     open(state, session_seed(4, Some(f.owner_account), 1)?)?;
     monitor(state, f.outsider.user_id, &["test1", "test4"])?;
     monitor(state, f.owner.user_id, &["test4"])?;
-    let (plan, _) = state.plan_account_credential_replaced(f.owner_account, Generation::new(1)?)?;
+    let (plan, _) = state.plan_account_credential_replaced(f.owner_account, Generation::new(1))?;
     assert_eq!(
         commit(state, plan)?,
         ["test3: -test1 -test4"],

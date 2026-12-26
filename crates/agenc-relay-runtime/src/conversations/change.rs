@@ -163,7 +163,7 @@ impl View<'_> {
         Ok(Created { conversation: id })
     }
 
-    /// Whether everybody can join a channel of this name in the base chat.
+    /// Whether everybody can join a channel of this name in the plain chat.
     fn is_plain_channel(&self, policy: &ConversationPolicy) -> bool {
         let Kind::Channel(channel) = &policy.kind else {
             return false;

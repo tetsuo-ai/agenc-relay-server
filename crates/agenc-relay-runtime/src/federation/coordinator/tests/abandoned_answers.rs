@@ -36,12 +36,9 @@ pub(super) fn other_names(session: SessionId, cursor: [u8; 32]) -> FederatedOper
 }
 
 async fn kept_answers(admin: &AdminCorePort) -> TestResult<u64> {
-    let counters = admin.snapshot().await;
-    let counters = counters.map_err(|failure| format!("{failure:?}"))?;
-    let names = StatsSelector::Queues.fields().iter();
-    let mut figures = names.zip(counters.values(StatsSelector::Queues));
-    let kept = figures.find(|(name, _)| **name == "query_snapshots");
-    Ok(*kept.ok_or("no figure")?.1)
+    let shown = admin.snapshot().await;
+    let shown = shown.map_err(|failure| format!("{failure:?}"))?;
+    shown.figure(StatsSelector::Queues, "query_snapshots")
 }
 
 #[tokio::test]

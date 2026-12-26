@@ -31,7 +31,7 @@ async fn connections_that_the_router_does_not_know_change_nothing() -> TestResul
     let sink = harness.open(1, true)?;
     harness.close(8)?;
     assert_eq!(harness.router.connections.len(), 1);
-    assert!(harness.router.pending_closures.is_empty());
+    assert!(harness.router.ended.is_empty());
     let context = harness.fixture.context_mut()?;
     let answer = LoginAnswer::Accepted(Vec::new());
     let router = &mut harness.router;
@@ -134,15 +134,15 @@ async fn a_changed_configuration_applies_to_the_next_client() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_reload_waits_for_a_registration_that_is_being_stored() -> TestResult {
+async fn a_stop_waits_for_a_registration_that_is_being_stored() -> TestResult {
     let mut harness = Harness::new(Role::Hosted)?;
     let _sink = harness.open(1, true)?;
-    assert!(harness.router.reload_ready());
+    assert!(harness.router.is_settled());
     harness.line(1, "NICK pending")?;
     harness.line(1, "USER pending 0 * :Pending")?;
-    assert!(!harness.router.reload_ready());
+    assert!(!harness.router.is_settled());
     harness.settle().await?;
-    assert!(harness.router.reload_ready());
+    assert!(harness.router.is_settled());
     Ok(())
 }
 
@@ -156,7 +156,7 @@ async fn an_idle_node_stores_nothing() -> TestResult {
         }
         harness.router.batch_settled(context);
         assert!(!context.is_storing());
-        assert!(harness.router.reload_ready());
+        assert!(harness.router.is_settled());
     }
     Ok(())
 }
@@ -304,10 +304,11 @@ async fn a_client_whose_session_cannot_be_stored_is_turned_away() -> TestResult 
             sessions.unbind_session(generation, bound)?;
         }
         reject(&mut harness, Some(StagedOrigin::silent(generation)))?;
-        assert_eq!(
-            sink.lines(),
-            [":server.example ERROR :Registration rejected"]
-        );
+        let told = [
+            ":server.example 263 unlucky USER :Server is busy",
+            ":server.example ERROR :Registration rejected",
+        ];
+        assert_eq!(sink.lines(), told);
         assert!(harness.sink_gone(1)?);
         assert!(harness.router.pending_registrations.is_empty());
         assert!(harness.router.leases.is_empty());

@@ -122,14 +122,13 @@ impl StateCoreContext {
     pub(crate) fn prepare_local_join(
         &mut self,
         bound: BoundSession,
-        reply: Option<ReplyInput<'_>>,
+        reply: ReplyInput<'_>,
         command: &CanonicalCommand,
         plan: &MutationPlan,
     ) -> Result<Option<PreparedLocalJoin>, RuntimeError> {
-        let reply = reply.filter(|reply| !self.sessions.has_left(reply.generation));
-        let Some(reply) = reply else {
+        if self.sessions.has_left(reply.generation) {
             return Ok(None);
-        };
+        }
         let channels = accepted_channels(command, plan, bound)?;
         if channels.is_empty() {
             return Ok(None);
@@ -495,7 +494,7 @@ mod tests {
             return Err("owner JOIN plan".into());
         };
         let mut prepared = context
-            .prepare_local_join(test_support::bound(owner), Some(reply), &command, &plan)?
+            .prepare_local_join(test_support::bound(owner), reply, &command, &plan)?
             .ok_or("prepared snapshot")?;
         let (fanout, frames) = crate::mutation_render::render_mutation_and_answer(
             context,
@@ -745,7 +744,7 @@ mod tests {
             false,
         )])?;
         context
-            .prepare_local_join(bound, Some(reply), &command, plan)?
+            .prepare_local_join(bound, reply, &command, plan)?
             .ok_or_else(|| "repeated snapshot".into())
     }
 
@@ -834,12 +833,7 @@ mod tests {
             return Err("requester JOIN plan".into());
         };
         let mut prepared = context
-            .prepare_local_join(
-                test_support::bound(requester),
-                Some(reply),
-                &command()?,
-                &plan,
-            )?
+            .prepare_local_join(test_support::bound(requester), reply, &command()?, &plan)?
             .ok_or("prepared snapshot")?;
         let bounds = (prepared.max_rows, prepared.max_frames);
         test_support::apply_live_plan(context, plan)?;
@@ -946,12 +940,7 @@ mod tests {
             return Err("requester JOIN plan".into());
         };
         let mut prepared = context
-            .prepare_local_join(
-                test_support::bound(requester),
-                Some(reply),
-                &command()?,
-                &plan,
-            )?
+            .prepare_local_join(test_support::bound(requester), reply, &command()?, &plan)?
             .ok_or("prepared snapshot")?;
         let bounds = (prepared.max_rows, prepared.max_frames);
         test_support::apply_live_plan(context, plan)?;

@@ -1,99 +1,69 @@
-//! Checked quantities whose units remain visible at call sites.
+//! Numbers that say what they count.
 
 use crate::{ClockError, EntropyError, ValidationError};
 
 macro_rules! quantity {
-    ($name:ident, $minimum:expr, $maximum:expr, $documentation:literal) => {
-        #[doc = $documentation]
+    ($(#[$documentation:meta])* $name:ident, $constructor:ident) => {
+        $(#[$documentation])*
         #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
         pub struct $name(u64);
 
         impl $name {
-            /// Inclusive minimum accepted by this domain.
-            pub const MIN: u64 = $minimum;
-            /// Inclusive maximum accepted by this domain.
-            pub const MAX: u64 = $maximum;
-
-            /// Constructs a checked quantity.
-            pub const fn new(value: u64) -> Result<Self, ValidationError> {
-                if value < Self::MIN || value > Self::MAX {
-                    return Err(ValidationError::OutOfRange);
-                }
-                Ok(Self(value))
+            /// The number `value` in the unit of this type.
+            #[must_use]
+            pub const fn $constructor(value: u64) -> Self {
+                Self(value)
             }
 
-            /// Returns the primitive value in this type's documented unit.
+            /// Returns the number.
             #[must_use]
             pub const fn get(self) -> u64 {
                 self.0
             }
 
-            /// Adds a primitive quantity while retaining this domain's bound.
+            /// Adds `amount`, and fails instead of wrapping around.
             pub const fn checked_add(self, amount: u64) -> Result<Self, ValidationError> {
-                let Some(value) = self.0.checked_add(amount) else {
-                    return Err(ValidationError::Overflow);
-                };
-                Self::new(value)
-            }
-
-            /// Subtracts a primitive quantity without wrapping.
-            pub const fn checked_sub(self, amount: u64) -> Result<Self, ValidationError> {
-                let Some(value) = self.0.checked_sub(amount) else {
-                    return Err(ValidationError::Underflow);
-                };
-                Self::new(value)
+                match self.0.checked_add(amount) {
+                    Some(value) => Ok(Self(value)),
+                    None => Err(ValidationError::Overflow),
+                }
             }
         }
     };
 }
 
 quantity!(
+    /// A time in whole seconds since the start of 1970 in UTC.
     UtcSecond,
-    0,
-    u64::MAX,
-    "An unsigned UTC wall-clock timestamp measured in whole Unix seconds."
+    from_unix_seconds
 );
 quantity!(
+    /// A time in milliseconds since the start of 1970 in UTC.
     UtcMillisecond,
-    0,
-    u64::MAX,
-    "An unsigned UTC wall-clock timestamp measured in Unix milliseconds."
+    from_unix_milliseconds
 );
 quantity!(
+    /// Milliseconds of a clock that never goes back. They mean something only within one process.
     MonotonicTick,
-    0,
-    u64::MAX,
-    "A process-local monotonic clock tick with no wall-time meaning."
+    from_ticks
 );
-quantity!(Revision, 0, u64::MAX, "A checked state revision.");
-quantity!(Generation, 0, u64::MAX, "A checked state generation.");
-
-impl MonotonicTick {
-    /// Constructs any representable process-local tick.
-    #[must_use]
-    pub const fn from_ticks(ticks: u64) -> Self {
-        Self(ticks)
-    }
-}
+quantity!(
+    /// The number of a state. Every change gives the next one.
+    Revision,
+    new
+);
+quantity!(
+    /// The number of a life of something that can begin anew.
+    Generation,
+    new
+);
 
 impl UtcSecond {
-    /// The Unix epoch, useful for deterministic fixtures with no wall clock.
+    /// The start of 1970, for tests without a clock.
     pub const UNIX_EPOCH: Self = Self(0);
-
-    /// Constructs any representable whole-second Unix timestamp.
-    #[must_use]
-    pub const fn from_unix_seconds(seconds: u64) -> Self {
-        Self(seconds)
-    }
 }
 
 impl UtcMillisecond {
-    /// Constructs any representable timestamp.
-    #[must_use]
-    pub const fn from_unix_milliseconds(milliseconds: u64) -> Self {
-        Self(milliseconds)
-    }
-
     /// The second in which it lies.
     #[must_use]
     pub const fn second(self) -> UtcSecond {
@@ -102,23 +72,24 @@ impl UtcMillisecond {
 }
 
 impl Revision {
-    /// The first nonzero authoritative state revision.
+    /// The first revision that something can have.
     pub const INITIAL: Self = Self(1);
 }
 
-/// Supplies unpredictable bytes to identifier constructors.
+/// Where random bytes come from.
 pub trait EntropySource {
-    /// Fills the complete destination or leaves its documented state unchanged.
+    /// Fills all of `destination`, or fails.
     fn fill_exact(&mut self, destination: &mut [u8]) -> Result<(), EntropyError>;
 }
 
-/// Supplies process-local monotonic time.
+/// A clock that never goes back.
 pub trait MonotonicClock {
-    /// Returns the current monotonic tick.
+    /// The present time.
     fn now(&self) -> MonotonicTick;
 }
 
-/// Supplies UTC wall time separately from monotonic policy time.
+/// The clock of the machine. It can be set, so it is only for times that people or other machines
+/// see.
 pub trait WallClock {
     /// Reads the clock.
     fn utc_milliseconds(&self) -> Result<UtcMillisecond, ClockError>;

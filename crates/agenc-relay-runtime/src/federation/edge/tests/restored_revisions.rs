@@ -65,7 +65,7 @@ async fn joined_restart(coalesce: bool) -> TestResult<(StateCoreFixture, EdgeFed
         ProjectedEvent::ChannelVisible(ChannelDetailRecord {
             channel_id: CHANNEL,
             name: ChannelNameValue::parse("#kept")?,
-            channel_revision: Revision::new(11)?,
+            channel_revision: Revision::new(11),
             visibility: Visibility::Listed,
             persistence: PersistencePolicy::Ephemeral,
             simple_mode_bits: 4,
@@ -86,12 +86,12 @@ async fn joined_restart(coalesce: bool) -> TestResult<(StateCoreFixture, EdgeFed
                     channel_id: CHANNEL,
                     user_id: MEMBER,
                     role: Role::Owner,
-                    membership_revision: Revision::new(13)?,
+                    membership_revision: Revision::new(13),
                     joined_at: UtcSecond::from_unix_seconds(5),
                 },
                 source: source(MEMBER, "kept", 1)?,
             },
-            home_session_revision: Some(Revision::new(13)?),
+            home_session_revision: Some(Revision::new(13)),
             display_name: DisplayNameValue::prepare("Kept")?,
         },
     )?;
@@ -109,14 +109,14 @@ async fn joined_restart(coalesce: bool) -> TestResult<(StateCoreFixture, EdgeFed
             .channel(CHANNEL)
             .ok_or("live channel")?
             .channel_revision,
-        Revision::new(13)?
+        Revision::new(13)
     );
     assert_eq!(
         edge.replica
             .session(MEMBER)
             .ok_or("live session")?
             .session_revision,
-        Revision::new(13)?
+        Revision::new(13)
     );
     let mut restarted = resync_edge();
     core.restore_edge_state(&mut restarted)?;
@@ -137,7 +137,7 @@ async fn message_after_restart(coalesce: bool) -> TestResult {
             kind: agenc_relay_domain::MessageKind::Privmsg,
             target: DeliveryTarget::Channel(CHANNEL),
             sender: source(MEMBER, "kept", 1)?,
-            target_revision: Revision::new(13)?,
+            target_revision: Revision::new(13),
             received_unix_milliseconds: 1_000,
             tags: Vec::new(),
             body: "after restart".to_owned(),
@@ -166,7 +166,7 @@ async fn a_single_join_receipt_preserves_the_home_session_revision() -> TestResu
             .session(MEMBER)
             .ok_or("restored session")?
             .session_revision,
-        Revision::new(13)?
+        Revision::new(13)
     );
     Ok(())
 }
@@ -179,7 +179,7 @@ async fn a_batched_join_receipt_preserves_the_home_session_revision() -> TestRes
             .session(MEMBER)
             .ok_or("restored session")?
             .session_revision,
-        Revision::new(13)?
+        Revision::new(13)
     );
     Ok(())
 }

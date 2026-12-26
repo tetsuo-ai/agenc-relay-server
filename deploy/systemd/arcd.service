@@ -46,6 +46,9 @@ KillSignal=SIGTERM
 TimeoutStartSec=infinity
 TimeoutStopSec=120
 Restart=on-failure
+# The relay ends with 75 when an operator lets it restart. That is no failure.
+SuccessExitStatus=75
+RestartForceExitStatus=75
 
 [Install]
 WantedBy=multi-user.target

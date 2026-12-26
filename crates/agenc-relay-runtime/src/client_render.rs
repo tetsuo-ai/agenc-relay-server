@@ -232,6 +232,8 @@ pub(crate) fn reports_errors(command: &str) -> bool {
 /// Why a command ends without the answer of the node that serves it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Unanswered {
+    /// The node cannot carry it out now.
+    Busy,
     /// The link to the coordinator is down, so the command was not sent.
     NetworkDown,
     /// The link broke with the command on its way.
@@ -253,6 +255,7 @@ impl Unanswered {
             return Ok(Vec::new());
         }
         let (code, text) = match self {
+            Self::Busy => (PublicErrorCode::SERVERBUSY, BUSY),
             Self::NetworkDown => (
                 PublicErrorCode::NETWORKUNAVAILABLE,
                 "The network is unavailable",
@@ -779,10 +782,7 @@ pub(crate) fn page_frames(
 mod tests {
     use std::error::Error;
 
-    use agenc_relay_client_wire::{
-        CapRequestReply, CapabilityProfile, CapabilitySpec, FramedLine, OutputBudget, RenderError,
-        parse_message,
-    };
+    use agenc_relay_client_wire::{FramedLine, OutputBudget, RenderError, parse_message};
 
     use super::*;
     use crate::test_support::text_of;
@@ -810,20 +810,17 @@ mod tests {
     }
 
     fn standard_capabilities() -> Result<CapabilityState, Box<dyn Error>> {
-        let advertised =
-            CapabilityProfile::new(vec![CapabilitySpec::new("standard-replies", None)?])?;
-        let mut capabilities = CapabilityState::default();
-        capabilities.ls(true, &advertised)?;
-        assert!(matches!(
-            capabilities.request("standard-replies", &advertised)?,
-            CapRequestReply::Ack(_)
-        ));
-        Ok(capabilities)
+        Ok(CapabilityState::with_enabled("standard-replies")?)
     }
 
     #[test]
     fn a_client_reads_in_its_own_way_why_a_command_has_no_answer() -> Result<(), Box<dyn Error>> {
         for (reason, standard, plain) in [
+            (
+                Unanswered::Busy,
+                "FAIL WHO SERVER_BUSY :Server is busy",
+                "263 alice WHO :Server is busy",
+            ),
             (
                 Unanswered::NetworkDown,
                 "FAIL WHO NETWORK_UNAVAILABLE :The network is unavailable",

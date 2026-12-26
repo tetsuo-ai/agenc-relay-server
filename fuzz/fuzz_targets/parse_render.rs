@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 #![no_main]
 
+//! The lines that the relay writes. The input is a line of a client: its tags are read and written
+//! again. The bytes of the input also choose the sender, the command, the parameters and the tags of
+//! a line to write.
+
 use agenc_relay_client_wire::{
-    CapabilityProfile, CapabilitySpec, CapabilityState, FramedLine, MAX_CLIENT_ONLY_VALUE_BYTES,
-    MAX_CLIENT_TAG_DATA_BYTES, MAX_COMMAND_BYTES, MAX_PHYSICAL_LINE_BYTES,
-    MAX_SERVER_TAG_DATA_BYTES, OutputBudget, RenderError, WireMessage, parse_client_tags,
-    parse_message, render_tags,
+    CapabilityState, FramedLine, MAX_CLIENT_ONLY_VALUE_BYTES, MAX_CLIENT_TAG_DATA_BYTES,
+    MAX_COMMAND_BYTES, MAX_PHYSICAL_LINE_BYTES, MAX_SERVER_TAG_DATA_BYTES, OutputBudget,
+    RenderError, WireMessage, parse_client_tags, parse_message, render_tags,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -54,14 +57,13 @@ fuzz_target!(|data: &[u8]| {
         && !parsed.tags().is_empty()
         && let Ok(canonical) = render_tags(parsed.tags())
     {
-        assert_eq!(parsed.wire_bytes(), text.len());
         assert!(parsed.tags().len() <= MAX_CLIENT_TAG_DATA_BYTES.div_ceil(2));
         let reparsed = parse_client_tags(&canonical);
         assert_eq!(reparsed.as_ref(), Ok(parsed.tags()));
         assert_eq!(reparsed.and_then(|tags| render_tags(&tags)), Ok(canonical),);
     }
 
-    let Ok(capabilities) = message_tag_capabilities() else {
+    let Ok(capabilities) = CapabilityState::with_enabled("message-tags") else {
         return;
     };
 
@@ -403,12 +405,4 @@ fn safe_text(data: &[u8], maximum: usize) -> String {
         .take(maximum)
         .map(|byte| char::from(b'a'.saturating_add(*byte % 26)))
         .collect()
-}
-
-fn message_tag_capabilities() -> Result<CapabilityState, agenc_relay_client_wire::CapError> {
-    let profile = CapabilityProfile::new(vec![CapabilitySpec::new("message-tags", None)?])?;
-    let mut capabilities = CapabilityState::default();
-    capabilities.ls(true, &profile)?;
-    capabilities.request("message-tags", &profile)?;
-    Ok(capabilities)
 }

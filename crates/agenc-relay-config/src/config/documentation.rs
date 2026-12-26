@@ -89,7 +89,7 @@ fn with(table: &str, setting: &str, value: Option<Value>) -> Option<Config> {
     };
     let mut sink = IssueSink::default();
     let config = parse_tables(&root, &PathResolver::none(), &mut sink);
-    config.filter(|_| !sink.has_structural_issue())
+    config.filter(|_| sink.is_empty())
 }
 
 /// The value that a cell of the document names.
@@ -226,7 +226,6 @@ fn check(table: &str, setting: &str, value: &str, default: &str, change: &str) {
     let up = reloads(&name, &first, &second);
     match change {
         "reload" => assert!(down && up, "{name}"),
-        "lower" => assert!(down && !up, "{name}"),
         "restart" => assert!(!down && !up, "{name}"),
         other => panic!("{name}: {other}"),
     }

@@ -1,5 +1,5 @@
-//! The bounded link loop: framing, reassembly, keepalive, and the two queues
-//! between a link and the state owner.
+//! A running link: it reads and writes lines, puts objects together and keeps the link alive. The
+//! two queues between a link and the state owner are here as well.
 
 mod objects;
 mod queue;
@@ -39,9 +39,9 @@ use crate::tls::close_with_notice;
 
 /// Items the state owner can hold from one link before reads pause.
 pub const INBOUND_QUEUE_ITEMS: usize = 256;
-/// The shared per-link ingress budget for reassembly and queued items.
+/// The most bytes of a link that wait for the state owner or for the rest of their object.
 pub const INBOUND_BUDGET_BYTES: u32 = 16 * 1024 * 1024;
-/// Nominal ingress charge of one control frame.
+/// What a frame without an object counts for among them.
 pub const CONTROL_FRAME_CHARGE_BYTES: u32 = 1_024;
 /// How long a link waits for the state owner before closing.
 pub const INGRESS_STALL_BUDGET: Duration = Duration::from_secs(30);
@@ -135,8 +135,8 @@ impl<S: AsyncRead + Unpin> FrameReader<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> FrameReader<S> {
-    /// Splits the transport after the hello so the link loop can own the
-    /// read and write halves separately. Lines already buffered survive.
+    /// Splits the transport, so that a link can read and write at the same time. Lines that have
+    /// arrived already stay.
     pub fn split(self) -> (FrameReader<tokio::io::ReadHalf<S>>, tokio::io::WriteHalf<S>) {
         let (read, write) = tokio::io::split(self.stream);
         (
@@ -216,7 +216,7 @@ pub struct LinkContext {
     pub budget: Arc<Semaphore>,
     /// Takes the objects of the encrypted chats, if the peer may send any.
     pub objects: Option<Joining>,
-    /// The owning cancellation token.
+    /// Cancelled when the link has to end.
     pub token: CancellationToken,
 }
 
@@ -273,7 +273,7 @@ where
         assembler: FragmentAssembler::new(),
         reservations: BTreeMap::new(),
         next_sweep: started + ASSEMBLY_SWEEP,
-        started,
+        parts_since: started,
         context,
     };
     // The state owner knows best why a link ends, and the reader better than the writer.
@@ -310,7 +310,7 @@ async fn write_lines<W: AsyncWrite + Unpin>(
             Some(line) = keepalive.recv() => line.into_text(),
             line = queue.next_line(local_name) => match line {
                 Some(line) => line,
-                None => return LinkCloseReason::QueueClosed,
+                None => return LinkCloseReason::Cancelled,
             },
         };
         if write_text(writer, &line).await.is_err() {
@@ -327,7 +327,8 @@ struct LinkReader<R> {
     assembler: FragmentAssembler,
     reservations: BTreeMap<[u8; 32], OwnedSemaphorePermit>,
     next_sweep: Instant,
-    started: Instant,
+    /// The beginning of the time that counts for the parts of objects.
+    parts_since: Instant,
     context: LinkContext,
 }
 
@@ -350,6 +351,8 @@ impl<R: AsyncRead + Unpin> LinkReader<R> {
             if let Err(reason) = outcome {
                 return reason;
             }
+            // Parts that have come while this relay did not read are not late.
+            self.parts_since += now.elapsed();
         }
     }
 
@@ -414,7 +417,8 @@ impl<R: AsyncRead + Unpin> LinkReader<R> {
         }
     }
 
-    /// Runs the reassembly sweep and the keepalive step that fell due.
+    /// Ends the link if a part of an object or an answer is late, or asks whether the peer is
+    /// still there.
     fn on_deadline<E: EntropySource>(
         &mut self,
         entropy: &mut E,
@@ -427,7 +431,7 @@ impl<R: AsyncRead + Unpin> LinkReader<R> {
             return Err(LinkCloseReason::Assembly(AssemblyError::Timeout));
         }
         if now >= self.next_sweep {
-            if self.assembler.expire(millis_since(self.started, now)) > 0 {
+            if self.assembler.expire(millis_since(self.parts_since, now)) > 0 {
                 return Err(LinkCloseReason::Assembly(AssemblyError::Timeout));
             }
             self.next_sweep = now + ASSEMBLY_SWEEP;
@@ -483,7 +487,7 @@ impl<R: AsyncRead + Unpin> LinkReader<R> {
             let permit = acquire(&self.context, fragment.total()).await?;
             self.reservations.insert(object_id, permit);
         }
-        let now = millis_since(self.started, now);
+        let now = millis_since(self.parts_since, now);
         match self.assembler.admit(key, fragment, now) {
             Ok(AssemblyProgress::Incomplete { .. }) => Ok(()),
             Ok(AssemblyProgress::Complete(object)) => {
@@ -536,8 +540,7 @@ pub(crate) fn carrier_of(
     Ok((carrier, key))
 }
 
-/// Fingerprints the command form and every descriptor parameter so later
-/// fragments must repeat them exactly.
+/// Stands for the command and all its parameters. Every part of an object has to repeat them.
 pub(crate) fn descriptor_key(carrier: &ObjectCarrier) -> FragmentDescriptorKey {
     match carrier {
         ObjectCarrier::Request(descriptor) | ObjectCarrier::Result(descriptor) => {
@@ -609,7 +612,7 @@ async fn acquire(
     let budget = Arc::clone(&context.budget);
     match tokio::time::timeout(INGRESS_STALL_BUDGET, budget.acquire_many_owned(bytes)).await {
         Ok(Ok(permit)) => Ok(permit),
-        Ok(Err(_)) => Err(LinkCloseReason::QueueClosed),
+        Ok(Err(_)) => Err(LinkCloseReason::Cancelled),
         Err(_) => Err(LinkCloseReason::IngressStall),
     }
 }
@@ -636,25 +639,9 @@ async fn forward_charged(
     };
     match tokio::time::timeout(INGRESS_STALL_BUDGET, context.inbound.send(message)).await {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => Err(LinkCloseReason::QueueClosed),
+        Ok(Err(_)) => Err(LinkCloseReason::Cancelled),
         Err(_) => Err(LinkCloseReason::IngressStall),
     }
-}
-
-/// Delivers a link lifecycle notice that carries no peer bytes.
-pub async fn notify(
-    inbound: &mpsc::Sender<FederationInbound>,
-    link: LinkId,
-    peer: ServerId,
-    event: LinkEvent,
-) -> bool {
-    let message = FederationInbound {
-        link,
-        peer,
-        event,
-        charge: None,
-    };
-    inbound.send(message).await.is_ok()
 }
 
 #[cfg(test)]

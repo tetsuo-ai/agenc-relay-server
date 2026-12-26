@@ -19,10 +19,10 @@ fn room() -> Result<ChannelNameValue, DomainError> {
     ChannelNameValue::parse("#room")
 }
 
-fn three_edges() -> Result<Harness, DomainError> {
-    let mut harness = Harness::new()?;
+fn three_edges() -> Harness {
+    let mut harness = Harness::new();
     harness.replicas.insert(EDGE_C, EdgeReplica::new(EDGE_C));
-    Ok(harness)
+    harness
 }
 
 fn join(harness: &mut Harness, user: UserId) -> Result<(), DomainError> {
@@ -105,7 +105,7 @@ fn heard(edges: &[ServerId]) -> [Vec<K>; 3] {
 #[test]
 fn an_invite_hosted_elsewhere_advances_the_channel_on_every_member_edge() -> Result<(), DomainError>
 {
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_A)?;
     harness.open(3, EDGE_B)?;
@@ -141,7 +141,7 @@ fn invite_user(harness: &mut Harness, inviter: UserId, target: u8) -> Result<(),
 
 #[test]
 fn a_closed_guest_leaves_no_invite_behind_on_its_home_edge() -> Result<(), DomainError> {
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_A)?;
     join(&mut harness, alice)?;
@@ -162,7 +162,7 @@ fn a_closed_guest_leaves_no_invite_behind_on_its_home_edge() -> Result<(), Domai
 
 #[test]
 fn a_closed_guest_invite_advances_the_channel_on_every_member_edge() -> Result<(), DomainError> {
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
     let carol = harness.open(3, EDGE_C)?;
@@ -185,7 +185,7 @@ fn a_closed_guest_invite_advances_the_channel_on_every_member_edge() -> Result<(
 
 #[test]
 fn an_expired_invite_advances_the_channel_on_edges_that_held_no_copy() -> Result<(), DomainError> {
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let alice = harness.open(1, EDGE_A)?;
     harness.open(2, EDGE_B)?;
     let carol = harness.open(3, EDGE_C)?;
@@ -211,7 +211,7 @@ fn an_expired_invite_advances_the_channel_on_edges_that_held_no_copy() -> Result
 
 #[test]
 fn a_reprojected_invite_repeats_the_current_channel_revision() -> Result<(), DomainError> {
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let alice = harness.open(1, EDGE_A)?;
     let (_, account) = harness.open_registered(2, EDGE_B, 41)?;
     join(&mut harness, alice)?;
@@ -255,7 +255,7 @@ fn a_reprojected_invite_repeats_the_current_channel_revision() -> Result<(), Dom
 /// that its edge names in the next request.
 #[test]
 fn a_repeated_session_setting_keeps_the_revision_its_edge_holds() -> Result<(), DomainError> {
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let alice = harness.open(1, EDGE_A)?;
     let settings: [&dyn Fn() -> Result<CanonicalCommand, DomainError>; 2] = [
         &|| {
@@ -296,7 +296,7 @@ fn a_repeated_session_setting_keeps_the_revision_its_edge_holds() -> Result<(), 
 #[test]
 fn a_mode_command_without_an_effective_change_keeps_the_channel_revision_edges_hold()
 -> Result<(), DomainError> {
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
     join(&mut harness, alice)?;
@@ -338,7 +338,7 @@ fn a_mode_command_without_an_effective_change_keeps_the_channel_revision_edges_h
 #[test]
 fn a_cleared_topic_that_was_not_set_keeps_the_channel_revision_edges_hold()
 -> Result<(), DomainError> {
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
     join(&mut harness, alice)?;
@@ -362,7 +362,7 @@ fn a_cleared_topic_that_was_not_set_keeps_the_channel_revision_edges_hold()
 
 #[test]
 fn a_repeated_history_policy_keeps_the_channel_revision_edges_hold() -> Result<(), DomainError> {
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let (alice, _) = harness.open_registered(1, EDGE_A, 41)?;
     join(&mut harness, alice)?;
     let channel = harness
@@ -395,7 +395,7 @@ fn a_repeated_history_policy_keeps_the_channel_revision_edges_hold() -> Result<(
 /// No edge hears that an operator has deleted the messages of a channel or closed it.
 #[test]
 fn a_change_by_an_operator_keeps_the_channel_revision_edges_hold() -> Result<(), DomainError> {
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let (alice, _) = harness.open_registered(1, EDGE_A, 41)?;
     let bob = harness.open(2, EDGE_B)?;
     join(&mut harness, alice)?;
@@ -425,7 +425,7 @@ fn a_change_by_an_operator_keeps_the_channel_revision_edges_hold() -> Result<(),
 #[test]
 fn a_repeated_setting_keeps_the_revisions_that_edges_hold() -> Result<(), DomainError> {
     type Build<'a> = &'a dyn Fn() -> Result<CanonicalCommand, DomainError>;
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let (bob, account) = harness.open_registered(2, EDGE_B, 43)?;
     let settings: [Build<'_>; 3] = [
         &|| {
@@ -484,7 +484,7 @@ fn relabel(
 
 #[test]
 fn a_new_label_reaches_the_home_and_member_edges_of_each_session() -> Result<(), DomainError> {
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let alice = harness.open(1, EDGE_A)?;
     let (bob, _) = harness.open_registered(2, EDGE_B, 43)?;
     // Alice and bob share the room; carol, alone on edge C, shares nothing.
@@ -560,7 +560,7 @@ fn recipients(
 
 #[test]
 fn every_edge_tells_the_members_that_a_session_meets_of_its_changes() -> Result<(), DomainError> {
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let alice = harness.open(1, EDGE_A)?;
     let (bob, _) = harness.open_registered(2, EDGE_B, 43)?;
     let dave = harness.open(4, EDGE_B)?;
@@ -647,7 +647,7 @@ fn only_an_effective_setting_advances_the_account() -> Result<(), DomainError> {
             false,
         ),
     ];
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let (alice, account) = harness.open_registered(1, EDGE_A, 41)?;
     for (step, (setting, effective)) in settings.into_iter().enumerate() {
         let revision = |harness: &Harness| harness.state.account(account).map(|it| it.revision());
@@ -663,7 +663,7 @@ fn only_an_effective_setting_advances_the_account() -> Result<(), DomainError> {
 
 #[test]
 fn a_cleared_label_is_gone_from_every_view_of_the_session() -> Result<(), DomainError> {
-    let mut harness = three_edges()?;
+    let mut harness = three_edges();
     let alice = harness.open(1, EDGE_A)?;
     let (bob, _) = harness.open_registered(2, EDGE_B, 41)?;
     join(&mut harness, alice)?;

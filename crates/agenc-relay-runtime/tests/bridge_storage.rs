@@ -14,10 +14,7 @@ use agenc_relay_domain::{
     DirectMessagePolicy, DurableAccount, GuestDirectMessagePolicy, PresencePolicy,
 };
 use agenc_relay_runtime::bridge::MAX_STORAGE_READS;
-use agenc_relay_runtime::bridge::storage::{
-    BridgeFailure, CompletionLedger, StartedStorageBridge, StorageBridge, SubmitError,
-    classify_completion,
-};
+use agenc_relay_runtime::bridge::storage::{StartedStorageBridge, StorageBridge};
 use agenc_relay_storage::{
     AccountRecordBody, CheckpointOutcome, CommitOutcome, DatabaseHeaderTbs, InitialStorageRecord,
     LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState, PersistentRecordValue, ReadPlan, RecordMutation,
@@ -134,7 +131,24 @@ impl Database {
     }
 
     fn start(&self) -> TestResult<(StorageOwner, StartedStorageBridge)> {
-        let owner = self.open(StorageFaultInjector::disabled())?;
+        self.start_with(StorageFaultInjector::disabled())
+    }
+
+    /// Nobody can tell whether the first batch is stored.
+    fn start_with_fault(&self) -> TestResult<(StorageOwner, StartedStorageBridge)> {
+        let fault = StorageFaultCase {
+            site: StorageFaultSite::TransactionFlush,
+            boundary: StorageFaultBoundary::After,
+        };
+        // The first flush is that of the nonces.
+        self.start_with(StorageFaultInjector::new(fault, 2)?)
+    }
+
+    fn start_with(
+        &self,
+        faults: StorageFaultInjector,
+    ) -> TestResult<(StorageOwner, StartedStorageBridge)> {
+        let owner = self.open(faults)?;
         let bridge = StorageBridge::start(owner.port())?;
         Ok((owner, bridge))
     }
@@ -149,7 +163,7 @@ impl Database {
             1,
             None,
             Vec::new(),
-            AccountRecordBody::encode(&account(seed)?)?,
+            AccountRecordBody::encode(&account(seed))?,
         )?
         .encode()?;
         Ok(StorageMutationBatch::new(
@@ -181,8 +195,8 @@ fn account_key(seed: u8) -> Result<StoredKey, StorageError> {
     StoredKey::new(text.into_bytes())
 }
 
-fn account(seed: u8) -> TestResult<DurableAccount> {
-    Ok(DurableAccount {
+fn account(seed: u8) -> DurableAccount {
+    DurableAccount {
         account_id: AccountRandomId::from_bytes([seed; 16]).to_account_id(),
         root: [seed; 32],
         roster_number: 0,
@@ -193,10 +207,10 @@ fn account(seed: u8) -> TestResult<DurableAccount> {
         direct_messages: DirectMessagePolicy::Allow,
         contacts: Vec::new(),
         reserved_nicknames: Vec::new(),
-        session_generation: Generation::new(1)?,
-        revision: Revision::new(1)?,
+        session_generation: Generation::new(1),
+        revision: Revision::new(1),
         admin_suspension_expires_at: None,
-    })
+    }
 }
 
 async fn next<T>(receiver: &mut Receiver<T>) -> TestResult<T> {
@@ -220,17 +234,17 @@ async fn a_commit_and_a_read_are_answered_under_their_own_numbers() -> TestResul
     assert_eq!(receipt.transaction_id, transaction(1));
     assert_eq!(receipt.storage_commit_sequence, 1);
     assert_eq!(receipt.state_generation, 1);
-    assert_eq!(bridge.in_flight(), 0);
+    assert_eq!(bridge.jobs(), 0);
 
     let present = bridge.submit_read(ReadPlan::exact(TableId::Account, account_key(1)?))?;
     let absent = bridge.submit_read(ReadPlan::exact(TableId::Account, account_key(2)?))?;
+    assert_ne!(present, absent);
     for (read, records) in [(present, 1), (absent, 0)] {
         let message = next(&mut reads).await?;
         assert_eq!(message.read_id, read);
         assert_eq!(message.result?.records.len(), records);
     }
-    assert!(bridge.failure().is_none());
-    bridge.shutdown()?;
+    drop(bridge);
     owner.shutdown()?;
     Ok(())
 }
@@ -267,12 +281,7 @@ async fn a_commit_does_not_wait_until_somebody_takes_the_results_of_reads() -> T
     }
     assert_eq!(answered, submitted);
     assert_eq!(bridge.jobs(), 0);
-    assert!(bridge.failure().is_none());
-    bridge.shutdown()?;
-    assert!(
-        reads.recv().await.is_none(),
-        "the lane ends with the bridge"
-    );
+    drop(bridge);
     owner.shutdown()?;
     Ok(())
 }
@@ -298,7 +307,7 @@ async fn a_read_that_storage_cannot_take_any_more_is_answered_with_the_reason() 
     }
     assert_eq!(answered, submitted);
     assert_eq!(bridge.jobs(), 0);
-    bridge.shutdown()?;
+    drop(bridge);
     Ok(())
 }
 
@@ -317,7 +326,7 @@ async fn a_batch_for_another_state_is_rejected_and_the_next_one_is_committed() -
     let message = next(&mut commits).await?;
     assert_eq!(message.transaction_id, transaction(2));
     assert!(matches!(message.outcome, CommitOutcome::Committed(_)));
-    bridge.shutdown()?;
+    drop(bridge);
     owner.shutdown()?;
     Ok(())
 }
@@ -344,47 +353,32 @@ async fn a_checkpoint_is_installed_once_for_the_same_commits() -> TestResult {
     let message = next(&mut checkpoints).await?;
     assert_eq!(message.checkpoint_id, second);
     assert!(matches!(message.outcome, CheckpointOutcome::NotNeeded));
-    bridge.shutdown()?;
-    owner.shutdown()?;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_transaction_that_is_submitted_twice_stops_the_bridge() -> TestResult {
-    let database = Database::create()?;
-    let (owner, (bridge, mut commits, _reads, _checkpoints)) = database.start()?;
-    let refusal = SubmitError::Bridge(BridgeFailure::DuplicateTransaction);
-    // Both are ready before the first one goes, which is still under way when the second comes.
-    let (first, second) = (database.batch(3, 0, 0)?, database.batch(3, 1, 1)?);
-    bridge.submit(first)?;
-    assert_eq!(bridge.submit(second).err(), Some(refusal));
-    assert_eq!(bridge.failure(), Some(BridgeFailure::DuplicateTransaction));
-    let answer = tokio::time::timeout(Duration::from_secs(60), commits.recv()).await?;
-    assert!(answer.is_none(), "whose answer it would be is unknown");
-    assert_eq!(bridge.submit(database.batch(4, 1, 1)?).err(), Some(refusal));
     drop(bridge);
     owner.shutdown()?;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_lost_receiver_stops_the_bridge() -> TestResult {
+async fn the_thread_ends_with_the_last_answer_also_if_nobody_hears_it() -> TestResult {
     let database = Database::create()?;
-    let (owner, (bridge, commits, _reads, _checkpoints)) = database.start()?;
-    drop(commits);
+    let faults = StorageFaultInjector::disabled().with_held_checkpoint_scan();
+    let started = database.start_with(faults.clone())?;
+    let (owner, (mut bridge, mut commits, reads, checkpoints)) = started;
     bridge.submit(database.batch(5, 0, 0)?)?;
+    next(&mut commits).await?;
+    drop((commits, reads, checkpoints));
+    bridge.submit_checkpoint()?;
+    let thread = bridge.into_shutdown();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let is_too_early = thread.is_complete();
+    faults.release_checkpoint_scan();
+    assert!(!is_too_early, "storage has not answered");
     tokio::time::timeout(Duration::from_secs(60), async {
-        while bridge.failure().is_none() {
+        while !thread.is_complete() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await?;
-    assert_eq!(bridge.failure(), Some(BridgeFailure::ReceiverLost));
-    assert_eq!(
-        bridge.submit(database.batch(6, 1, 1)?).err(),
-        Some(SubmitError::Bridge(BridgeFailure::ReceiverLost))
-    );
-    bridge.shutdown()?;
     owner.shutdown()?;
     Ok(())
 }
@@ -396,63 +390,46 @@ async fn a_batch_that_storage_does_not_take_is_not_in_flight() -> TestResult {
     owner.shutdown()?;
     assert_eq!(
         bridge.submit(database.batch(7, 0, 0)?).err(),
-        Some(SubmitError::Storage(StorageError::Unavailable))
+        Some(StorageError::Unavailable)
     );
-    assert_eq!(bridge.in_flight(), 0);
-    assert!(bridge.failure().is_none());
-    bridge.shutdown()?;
+    assert_eq!(bridge.jobs(), 0);
+    drop(bridge);
     assert!(commits.recv().await.is_none(), "nothing is answered");
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_fault_after_the_guard_is_replaced_leaves_the_commit_indeterminate() -> TestResult {
+async fn a_fault_after_the_batch_is_on_the_disk_leaves_the_commit_indeterminate() -> TestResult {
     let database = Database::create()?;
-    let fault = StorageFaultCase {
-        site: StorageFaultSite::GuardRename,
-        boundary: StorageFaultBoundary::After,
-    };
-    let owner = database.open(StorageFaultInjector::new(fault, 1)?)?;
-    let (bridge, mut commits, _reads, _checkpoints) = StorageBridge::start(owner.port())?;
+    let (owner, (bridge, mut commits, _reads, _checkpoints)) = database.start_with_fault()?;
     bridge.submit(database.batch(8, 0, 0)?)?;
     let message = next(&mut commits).await?;
     assert_eq!(message.transaction_id, transaction(8));
     assert!(matches!(message.outcome, CommitOutcome::Indeterminate));
-    bridge.shutdown()?;
+    drop(bridge);
     let _ = owner.shutdown();
     Ok(())
 }
 
-#[test]
-fn the_ledger_admits_a_transaction_again_after_its_end_and_keeps_its_first_failure() -> TestResult {
-    let (one, other) = (transaction(1), transaction(2));
-    let ledger = CompletionLedger::new();
-    ledger.begin(one)?;
-    ledger.abandon(one);
-    assert_eq!(ledger.in_flight(), 0);
-    ledger.begin(one)?;
-    ledger.finish(one)?;
-    assert_eq!(
-        ledger.finish(other),
-        Err(BridgeFailure::DuplicateTransaction),
-        "this one never began"
-    );
-    ledger.fail(BridgeFailure::ReceiverLost);
-    assert_eq!(ledger.failure(), Some(BridgeFailure::DuplicateTransaction));
-    assert_eq!(ledger.begin(one), Err(BridgeFailure::DuplicateTransaction));
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_that_storage_does_not_answer_is_indeterminate() -> TestResult {
+    let database = Database::create()?;
+    let (owner, (bridge, mut commits, _reads, _checkpoints)) = database.start_with_fault()?;
+    // Storage ends after the first one.
+    let (first, second) = (database.batch(8, 0, 0)?, database.batch(9, 1, 1)?);
+    bridge.submit(first)?;
+    let submitted = bridge.submit(second);
+    next(&mut commits).await?;
+    match submitted {
+        Ok(_) => {
+            let message = next(&mut commits).await?;
+            assert_eq!(message.transaction_id, transaction(9));
+            assert!(matches!(message.outcome, CommitOutcome::Indeterminate));
+        }
+        // It has ended before the second one came.
+        Err(error) => assert_eq!(error, StorageError::Unavailable),
+    }
+    drop(bridge);
+    let _ = owner.shutdown();
     Ok(())
-}
-
-#[test]
-fn an_answer_that_never_comes_is_indeterminate() {
-    let (outcome, failure) = classify_completion(Err(StorageError::Unavailable));
-    assert!(matches!(outcome, CommitOutcome::Indeterminate));
-    assert_eq!(failure, Some(BridgeFailure::SenderLost));
-    let rejected = CommitOutcome::Rejected(StorageError::QueueFull);
-    let (outcome, failure) = classify_completion(Ok(rejected));
-    assert!(matches!(
-        outcome,
-        CommitOutcome::Rejected(StorageError::QueueFull)
-    ));
-    assert!(failure.is_none());
 }

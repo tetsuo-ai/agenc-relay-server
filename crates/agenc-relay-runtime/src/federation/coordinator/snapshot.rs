@@ -1,11 +1,9 @@
 //! The snapshot for an edge whose events are gone.
 //!
-//! It opens a new projection generation: the cut is derived from the live
-//! state at one safe point, every later event is reserved under the new
-//! generation from sequence zero, and the edge receives BEGIN, the entries and
-//! END as soon as the generation is stored. The cut rows are written behind
-//! bounded batches. When they are complete and the edge has said READY, it
-//! gets the ACTIVE line.
+//! It begins a new projection generation with all that the edge may know at this moment. Every
+//! later event belongs to this generation and waits. As soon as the generation is stored, the edge
+//! gets BEGIN, the entries and END. The rows of the entries are stored beside that, some with each
+//! batch. When all are there and the edge has said READY, it gets ACTIVE and then the events.
 
 use agenc_relay_domain::federation::{CoordinatorProjection, MAX_EDGE_ENTRIES, ProjectionRecord};
 use agenc_relay_federation_wire::{
@@ -28,9 +26,9 @@ use crate::state_core::durable::RecordWrite;
 use crate::state_core::projector::EdgeDelivery;
 use crate::state_core::timers::{TimedId, TimerEntry, TimerKind};
 
-/// Cut rows written per checkpoint batch.
+/// The most rows of a snapshot that one batch writes.
 const WRITE_BATCH_ROWS: usize = 256;
-/// The fixed snapshot token lifetime.
+/// How long an edge may take until it has stored a snapshot.
 pub(super) const SNAPSHOT_TOKEN_MILLIS: u64 = 15 * 60 * 1_000;
 
 /// One snapshot in progress or awaiting READY.
@@ -55,7 +53,7 @@ impl Snapshot {
     }
 }
 
-/// The derived cut of one edge before it becomes a generation.
+/// What an edge may know at one moment.
 struct Cut {
     records: Vec<ProjectionRecord>,
     entries: Vec<Vec<u8>>,
@@ -63,7 +61,7 @@ struct Cut {
     state_generation: u64,
 }
 
-/// Derives and bounds the cut for a new generation at the current state.
+/// Collects what an edge may know now, if one can hold so much.
 fn build_cut(
     coordinator: &FederationCoordinator,
     context: &StateCoreContext,
@@ -135,7 +133,6 @@ pub(super) fn begin(
         state_generation: cut.state_generation,
         snapshot_digest: cut.digest,
     };
-    open_generation(coordinator, context, peer, link, identity, cut);
     let deadline = context
         .now()
         .checked_add(SNAPSHOT_TOKEN_MILLIS)
@@ -148,12 +145,12 @@ pub(super) fn begin(
             TimedId::Peer(peer),
         )
         .map_err(|_| Violation::Ceiling)?;
-    stage_marker(
-        coordinator,
-        context,
-        peer,
-        ProjectionGenerationState::Pending,
-    )
+    open_generation(coordinator, context, peer, link, identity, cut);
+    let marker = ProjectionGenerationState::Pending;
+    if stage_marker(coordinator, context, peer, marker).is_err() {
+        rejected(coordinator, context, peer);
+    }
+    Ok(())
 }
 
 /// A batch of the generation is stored. After the first one the edge hears of it: FRESUME SNAPSHOT
@@ -184,8 +181,8 @@ pub(super) fn stored(
     }
 }
 
-/// From this safe point every event and standing delta for the edge is
-/// reserved under the new generation from sequence zero.
+/// From now on the events and the entries of the edge belong to the new generation. Its events
+/// begin with number 0.
 fn open_generation(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -312,8 +309,7 @@ fn send_end(
     );
 }
 
-/// Writes the next batch of cut rows that no later mutation replaced, and records READY after the
-/// last one.
+/// Writes the next rows of the snapshot, and records READY after the last ones.
 pub(super) fn continue_write(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -328,9 +324,9 @@ pub(super) fn continue_write(
     }
 }
 
-/// Records that the edge has stored the snapshot, now that the rows of the cut are complete: a
-/// start reads back from them which entries the edge has. If the storage does not take the record,
-/// the next round of the work tries again.
+/// Records that the edge has stored the snapshot, now that all its rows are there: a start reads
+/// back from them which entries the edge has. If the storage does not take the record, the next
+/// round of the work tries again.
 fn record_ready(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -351,9 +347,8 @@ pub(super) enum WriteStep {
     Done,
 }
 
-/// Stages the next page of cut rows. A page whose staging is refused stays
-/// queued at the same position: `continue_work` writes it once the
-/// batch slot is free, so no row of the generation is skipped.
+/// Hands the next rows of the snapshot to the storage. If that is not possible now, they are the
+/// next ones again.
 pub(super) fn write_batch(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -415,8 +410,7 @@ fn advance_write(coordinator: &mut FederationCoordinator, peer: ServerId, end: u
     }
 }
 
-/// The row for one cut record, or `None` when a later mutation already
-/// wrote or removed the key under this generation.
+/// The row of an entry of the snapshot, or `None` if a later change has written or removed it.
 fn cut_row(
     coordinator: &FederationCoordinator,
     context: &StateCoreContext,
@@ -473,7 +467,7 @@ fn entry_row(
     RecordWrite::put(TableId::EdgeProjection, stored, plaintext).map_err(|_| Violation::Codec)
 }
 
-/// Encodes the marker row that heads the peer's current generation.
+/// The row that says which snapshot a generation has begun with, and whether the edge has it.
 fn marker_row(
     peer: ServerId,
     state: &super::PeerState,
@@ -516,7 +510,7 @@ fn marker_row(
     RecordWrite::put(TableId::EdgeProjection, key, plaintext).map_err(|_| Violation::Codec)
 }
 
-/// Persists the generation marker with the peer row in one batch.
+/// Stores this row together with the row of the edge.
 fn stage_marker(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -566,13 +560,13 @@ pub(super) fn ready(
     peer: ServerId,
     identity: SnapshotIdentity,
 ) -> Result<(), Violation> {
-    if coordinator.pending.is_some() {
-        return Err(Violation::Ceiling);
-    }
     let state = coordinator
         .peers
         .get_mut(&peer)
         .ok_or(Violation::Misaddressed)?;
+    if !matches!(state.delivery, Delivery::Stopped) {
+        return Err(Violation::Phase);
+    }
     if let Some(snapshot) = state.snapshot.as_mut() {
         if snapshot.identity != identity || !snapshot.end_sent {
             return Err(Violation::Origin);
@@ -583,7 +577,7 @@ pub(super) fn ready(
         return Ok(());
     }
     if state.ready_identity == Some(identity) && !state.outbox.snapshot_required {
-        // A re-sent READY after reconnect gets the byte-identical ACTIVE.
+        // The edge has not heard ACTIVE over its last link.
         let frame = FederationFrame::SnapshotActive {
             edge_server_id: peer,
             identity,
@@ -593,15 +587,11 @@ pub(super) fn ready(
         }
         return Ok(());
     }
-    if !matches!(state.delivery, Delivery::Stopped) {
-        return Err(Violation::Phase);
-    }
     let known = identity.projection_generation;
     begin(coordinator, context, link, peer, known)
 }
 
-/// Finishes READY once its marker is durable: ACTIVE is sent and the edge
-/// receives the events reserved since the cut.
+/// READY is recorded. The edge gets ACTIVE and the events since the snapshot.
 pub(super) fn ready_committed(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -617,8 +607,6 @@ pub(super) fn ready_committed(
         .timers_mut()
         .cancel(TimerKind::FederationSnapshotExpiry, TimedId::Peer(peer));
     state.ready_identity = Some(snapshot.identity);
-    // Projection activation preserves origin authority. A replacement RESET
-    // still needs the durable Clean phase; origin replay alone advances Ready.
     let frame = FederationFrame::SnapshotActive {
         edge_server_id: peer,
         identity: snapshot.identity,
@@ -629,11 +617,9 @@ pub(super) fn ready_committed(
     }
 }
 
-/// Drops a generation whose marker or READY row did not persist and retires
-/// its link. Storage refused the batch (disk pressure, most often), and no
-/// later event re-stages the marker, so the edge would otherwise sit in the
-/// snapshot phase until the token expired. Reconnecting resumes from the
-/// edge's committed projection once storage accepts writes again.
+/// The storage has refused a batch of the snapshot. The edge loses its link and asks for another
+/// snapshot over the next one. Until then nothing more is stored for it, because the storage may
+/// not know the new generation, and a start would use the number again.
 pub(super) fn rejected(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -642,6 +628,11 @@ pub(super) fn rejected(
     let Some(state) = coordinator.peers.get_mut(&peer) else {
         return;
     };
+    state.outbox.snapshot_required = true;
+    state.outbox.dirty = true;
+    if let Some(projector) = context.federation_mut() {
+        projector.require_snapshot(peer);
+    }
     let Some(snapshot) = state.snapshot.take() else {
         return;
     };
@@ -668,7 +659,7 @@ pub(super) fn timer_fired(
     true
 }
 
-/// Discards a snapshot whose READY never arrived within the token lifetime.
+/// Discards a snapshot that the edge has not stored in time.
 fn expire(coordinator: &mut FederationCoordinator, context: &mut StateCoreContext, peer: ServerId) {
     let Some(state) = coordinator.peers.get_mut(&peer) else {
         return;
@@ -682,6 +673,6 @@ fn expire(coordinator: &mut FederationCoordinator, context: &mut StateCoreContex
     let link = snapshot.link;
     state.snapshot = None;
     if state.live.as_ref().is_some_and(|live| live.link == link) {
-        coordinator.fail_link(context, link, peer, Violation::Phase);
+        coordinator.fail_link(context, link, peer, Violation::SlowConsumer);
     }
 }

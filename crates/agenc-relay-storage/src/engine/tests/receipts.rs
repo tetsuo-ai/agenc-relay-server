@@ -80,7 +80,6 @@ fn a_receipt_is_enough_to_change_the_same_rows_again() -> Result<(), StorageErro
         logical_database_bytes: state.logical_database_bytes,
         bulk_database_bytes: state.bulk_database_bytes,
         backup_stream_bytes: state.backup_stream_bytes,
-        rollback_guard_hash: engine.guard.complete_hash()?,
         records: Vec::new(),
         range_deletions: Vec::new(),
     };
@@ -141,6 +140,5 @@ fn a_receipt_is_enough_to_change_the_same_rows_again() -> Result<(), StorageErro
     let state = engine.state_meta.tbs();
     assert_eq!(third.logical_database_bytes, state.logical_database_bytes);
     assert_eq!(third.backup_stream_bytes, state.backup_stream_bytes);
-    assert_eq!(third.rollback_guard_hash, engine.guard.complete_hash()?);
     engine.verify_completely()
 }

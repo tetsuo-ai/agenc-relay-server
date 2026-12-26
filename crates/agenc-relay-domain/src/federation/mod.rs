@@ -1,9 +1,7 @@
-//! Pure federation state logic.
+//! What the relays of a network know of each other: the connections that the edges declare, what
+//! each edge may know, the copy that an edge keeps, and the cursors of long answers.
 //!
-//! Everything here is deterministic and free of I/O: origin lifecycle and
-//! replay classification, least-information projection derivation, the
-//! edge's committed replica, and query-cursor bindings. The runtime supplies
-//! clocks, entropy, storage, and wire encoding.
+//! Nothing here reads a clock, draws random numbers, stores or sends anything. The runtime does.
 
 pub mod origin;
 pub mod projection;
@@ -13,7 +11,7 @@ pub mod replica;
 
 pub use origin::{
     EdgeLink, EdgePhase, OperationKey, OriginDeclaration, OriginEntry, OriginError, OriginKey,
-    OriginPrincipal, OriginStatus, OriginTable, ReplayDecision, RetainedRequest,
+    OriginStatus, OriginTable, ReplayDecision, RetainedRequest,
 };
 pub use projection::{
     CoordinatorProjection, EdgeDelta, EdgeStanding, MAX_EDGE_ENTRIES, MutationContext,
@@ -25,8 +23,8 @@ pub use query_cursor::{
 };
 pub use record::{
     AccountRecord, ActorView, ChannelDetailRecord, DeliveredMessageRecord, DeliveryTarget,
-    EventPhase, InviteRecord, InviteRemovalKind, MembershipRecord, MembershipView, ProjectedEvent,
+    InviteRecord, InviteRemovalKind, MembershipRecord, MembershipView, ProjectedEvent,
     ProjectedModeChange, ProjectionKey, ProjectionRecord, SessionEventView, SessionHideKind,
-    SessionRecord, SourceView, generic_reason, session_hide_kind,
+    SessionRecord, SourceView, generic_reason,
 };
 pub use replica::{ApplyOutcome, EdgeReplica, ReplicaError};

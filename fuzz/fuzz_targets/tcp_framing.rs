@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 #![no_main]
 
+//! What a client sends over TLS. The input is a stream of lines. Whether it comes at once or in
+//! pieces makes no difference. The first 32 bytes say how long the pieces are.
+
 use agenc_relay_client_wire::{FramingError, MessageParseError, StreamFramer, read_line};
 use libfuzzer_sys::fuzz_target;
 
@@ -19,9 +22,8 @@ fuzz_target!(|data: &[u8]| {
 #[derive(Debug, Eq, PartialEq)]
 struct Run {
     lines: Vec<ObservedLine>,
-    empty_lines: usize,
     framing: Result<(), FramingError>,
-    finish: Option<Result<(), FramingError>>,
+    rest: Vec<u8>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -43,13 +45,11 @@ fn run(payload: &[u8], schedule: &[usize]) -> Run {
     let Ok(mut framer) = StreamFramer::new() else {
         return Run {
             lines: Vec::new(),
-            empty_lines: 0,
             framing: Err(FramingError::AllocationFailed),
-            finish: None,
+            rest: Vec::new(),
         };
     };
     let mut lines = Vec::new();
-    let mut empty_lines = 0usize;
     let mut offset = 0usize;
     let mut schedule_index = 0usize;
     while offset < payload.len() {
@@ -78,26 +78,20 @@ fn run(payload: &[u8], schedule: &[usize]) -> Run {
                 parsed,
             });
         });
-        let progress = match result {
-            Ok(progress) => progress,
-            Err(error) => {
-                return Run {
-                    lines,
-                    empty_lines: 0,
-                    framing: Err(error),
-                    finish: None,
-                };
-            }
-        };
-        empty_lines = empty_lines.saturating_add(progress.empty_lines);
+        if let Err(error) = result {
+            return Run {
+                lines,
+                framing: Err(error),
+                rest: Vec::new(),
+            };
+        }
         offset = end;
         schedule_index = schedule_index.saturating_add(1);
     }
     Run {
         lines,
-        empty_lines,
         framing: Ok(()),
-        finish: Some(framer.finish()),
+        rest: framer.buffered().to_vec(),
     }
 }
 

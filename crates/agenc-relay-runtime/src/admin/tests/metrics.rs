@@ -1,7 +1,7 @@
 //! What the figures and the log say of the commands of operators.
 #![forbid(unsafe_code)]
 
-use agenc_relay_admin::AdminAuditPhase::{Observed, OutcomeFailure};
+use agenc_relay_admin::AdminAuditPhase::Observed;
 
 use super::support::{Relay, TestResult, soon};
 use super::tap::Step;
@@ -41,10 +41,9 @@ async fn a_command_is_carried_out_or_it_counts_as_refused() -> TestResult {
     let mut colleague = running.operator().await?;
     assert_eq!(running.observed.rate(REFUSED)?, 4);
 
-    // This is the last command of the relay.
-    let outcome = Step::Event(OutcomeFailure);
-    running.tap.refuse(outcome, AdminCoreFailure::Busy);
-    colleague.give("KILL BgYGBgYGBgYGBgYGBgYGBg :spam").await?;
+    // This is the last command of the relay, for the storage ends with it.
+    drop(relay);
+    colleague.give("AUDIT EXPORT 0 100").await?;
     let (result, observed) = running.ended().await?;
     assert!(result.is_err());
     assert_eq!(observed.rate(REFUSED)?, 5);
@@ -52,5 +51,19 @@ async fn a_command_is_carried_out_or_it_counts_as_refused() -> TestResult {
     let [info, warning] = ["info", "warning"];
     let expected = [info, warning, warning, warning, warning, info, warning];
     assert_eq!(severities, expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_command_that_is_asked_back_has_not_been_carried_out() -> TestResult {
+    let mut relay = Relay::new()?;
+    let running = relay.start()?;
+    let mut operator = running.operator().await?;
+    operator.ask("DIE :the end").await?;
+    assert!(operator.has_to_confirm());
+    operator.ask("RESTART :update").await?;
+    operator.confirm().await?;
+    let observed = running.stop().await?;
+    assert_eq!(observed.logged("admin_action", "severity").await, ["info"]);
     Ok(())
 }

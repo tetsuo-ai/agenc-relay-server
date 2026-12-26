@@ -9,6 +9,7 @@ mod channel_modes;
 mod chats;
 mod daemon;
 mod federation;
+mod measure;
 mod message_tags;
 mod operations;
 mod refusals;

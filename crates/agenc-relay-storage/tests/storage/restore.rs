@@ -159,8 +159,8 @@ fn a_restored_account_gets_the_next_revision_and_session_generation() -> Result<
     let account = |revision: u64, generation: u64| -> Result<Vec<u8>, Box<dyn Error>> {
         let mut account =
             AccountRecordBody::decode(&crate::domain_records::live_body(TableId::Account, 4)?)?;
-        account.revision = agenc_relay_types::Revision::new(revision)?;
-        account.session_generation = agenc_relay_types::Generation::new(generation)?;
+        account.revision = agenc_relay_types::Revision::new(revision);
+        account.session_generation = agenc_relay_types::Generation::new(generation);
         Ok(PersistentRecordValue::new(
             TableId::Account,
             1,
@@ -194,7 +194,7 @@ fn a_restored_channel_has_no_members_invitations_or_session_references()
 -> Result<(), Box<dyn Error>> {
     let mut channel =
         ChannelRecordBody::decode(&crate::domain_records::live_body(TableId::Channel, 4)?)?;
-    channel.revision = agenc_relay_types::Revision::new(4)?;
+    channel.revision = agenc_relay_types::Revision::new(4);
     channel.memberships = vec![DurableMembership {
         user_id: UserId::from_bytes([5; 16]),
         account_id: None,
@@ -246,13 +246,13 @@ fn a_restored_channel_has_no_members_invitations_or_session_references()
         ),
         Err(StorageError::StaleState)
     );
-    channel.revision = agenc_relay_types::Revision::new(u64::MAX)?;
+    channel.revision = agenc_relay_types::Revision::new(u64::MAX);
     assert_eq!(
         restored_record(TableId::Channel, &key, &row(&channel, u64::MAX)?),
         Err(StorageError::Overflow)
     );
 
-    channel.revision = agenc_relay_types::Revision::new(4)?;
+    channel.revision = agenc_relay_types::Revision::new(4);
     channel.persistence = PersistencePolicy::Ephemeral;
     channel.role_grants.clear();
     assert_eq!(

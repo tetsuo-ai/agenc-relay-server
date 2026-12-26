@@ -1,7 +1,12 @@
-//! FREQUEST execution: replay classification, conversion into a domain
-//! plan, and the single batch that carries the result.
+//! The requests of the edges. The coordinator finds out whether a request is new, carries it out,
+//! and stores its result in the same batch as its change. A repeated one gets its stored result
+//! again.
 
-use agenc_relay_domain::federation::{MutationContext, OperationKey, OriginKey, ReplayDecision};
+use std::collections::BTreeMap;
+
+use agenc_relay_domain::federation::{
+    MutationContext, OperationKey, OriginKey, ReplayDecision, SessionHideKind,
+};
 use agenc_relay_domain::{DomainError, MutationPlan};
 use agenc_relay_federation_wire::{
     DecodeBudget, FederationHash32, OperationDescriptor, ReplayKey, RequestHeader, ResultHeader,
@@ -10,30 +15,34 @@ use agenc_relay_federation_wire::{
 use agenc_relay_storage::federation_records::{
     COORDINATOR_RESULT_KIND, CoordinatorResultRecord, request_result_key,
 };
-use agenc_relay_storage::{PersistentRecordValue, ReadPlan, StoredKey, TableId};
-use agenc_relay_types::{PublicErrorCode, ServerId};
+use agenc_relay_storage::history_records::{
+    HISTORY_COORDINATOR_RESULT_KIND, HistoryCoordinatorResultRecord,
+};
+use agenc_relay_storage::{PersistentRecordValue, ReadPlan, ReadRecord, StoredKey, TableId};
+use agenc_relay_types::{PublicErrorCode, ServerId, UserId};
 
 use super::intake::QueuedRequest;
 use super::origin::{self, OriginChange};
-use super::{FederationCoordinator, PendingCommit, Violation, command, login, results, retention};
+use super::{
+    FederationCoordinator, PendingCommit, Violation, command, history, login, results, retention,
+};
 use crate::accounts::Question;
-use crate::bridge::StorageReadId;
+use crate::bridge::{StorageReadCompletionMessage, StorageReadId};
 use crate::federation::codec::operations::FederatedOperation;
 use crate::federation::codec::results::{ResultArm, SessionRegistered, failure_code};
 use crate::federation::{IngressCharge, LinkId};
-use crate::mutation_render::render_mutation;
+use crate::mutation_render::render_ended_sessions;
+use crate::registration::ended::last_words;
 use crate::registration::session::{Newcomer, plan_session};
 use crate::state_core::durable::RecordWrite;
 use crate::state_core::fanout::FanoutRequest;
-use crate::state_core::session::BoundSession;
 use crate::state_core::{StageRefused, StateCoreContext};
 
-/// The decode ceiling for one request object: the base object bound plus
-/// the nested value allowance of the generic codec.
+/// The most bytes and values of a request that are read.
 const REQUEST_DECODE_BYTES: usize = 262_144;
 const REQUEST_DECODE_VALUES: usize = 4_096;
 
-/// The identity of one fresh request being executed.
+/// A request that is being carried out.
 pub(super) struct FreshRequest {
     pub(super) key: OperationKey,
     pub(super) header: RequestHeader,
@@ -114,8 +123,8 @@ pub(super) const fn replay_key(key: &OperationKey) -> ReplayKey {
     }
 }
 
-/// An expired replay ends its origin without advancing or rewriting its
-/// committed sequence. The refusal follows the durable fence checkpoint.
+/// Answers a request whose result is gone. Its connection ends with that. The edge gets the
+/// answer when the end is stored.
 fn expire_request(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -151,16 +160,15 @@ fn expire_request(
     Ok(())
 }
 
-/// What the replay classifier decided for a request.
+/// What is to be done with a request.
 enum Classified {
     Fresh,
     Replay,
     Expired,
 }
 
-/// Classifies one request against the origin table; a conflict, request
-/// identity reuse, or gap fails the link. The edge then declares its
-/// origins again and repeats what has not been answered.
+/// Finds out whether a request is new. One that contradicts what is known ends the link. The edge
+/// then declares its connections again and repeats what has not been answered.
 fn classify(
     coordinator: &FederationCoordinator,
     key: &OperationKey,
@@ -201,8 +209,7 @@ pub(super) fn check_descriptor(
     }
 }
 
-/// Answers an exact duplicate with the durable result, read back from
-/// storage so the bytes are identical to the first answer.
+/// Reads the stored result of a repeated request. The edge gets the same bytes as before.
 fn replay(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -226,61 +233,49 @@ fn replay(
     Ok(())
 }
 
-/// Completes a replay once its durable result row is read back.
+/// Sends a stored result again, now that it is read back.
 pub(super) fn replay_completed(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
-    message: crate::bridge::StorageReadCompletionMessage,
+    message: StorageReadCompletionMessage,
 ) {
-    let Some(Replay {
-        link,
-        peer,
-        descriptor,
-        ..
-    }) = coordinator
-        .replay
-        .take_if(|replay| replay.read == message.read_id)
-    else {
+    let replay = &mut coordinator.replay;
+    let Some(replay) = replay.take_if(|replay| replay.read == message.read_id) else {
         return;
     };
-    let result = message.result.ok().and_then(|result| {
-        let record = result.records.into_iter().next()?;
-        let opened = context
-            .open_storage_plaintext(TableId::RequestResult, &record.key, &record.sealed_record)
-            .ok()?;
-        let value = PersistentRecordValue::decode(
-            TableId::RequestResult,
-            opened.expose_for_storage_codec(),
-        )
-        .ok()?;
-        Some(value)
-    });
-    match result {
-        Some(value)
-            if value.record_kind()
-                == agenc_relay_storage::history_records::HISTORY_COORDINATOR_RESULT_KIND =>
-        {
-            let replay =
-                agenc_relay_storage::history_records::HistoryCoordinatorResultRecord::decode(
-                    value.body(),
-                )
-                .map_err(|_| Violation::Codec)
-                .and_then(|record| {
-                    super::history::restore(coordinator, context, link, peer, descriptor, record)
-                });
-            if let Err(error) = replay {
-                coordinator.fail_link(context, link, peer, error);
-            }
-        }
-        Some(value) => match CoordinatorResultRecord::decode(value.body()) {
-            Ok(record) => {
-                let link = (link, peer);
-                results::send(coordinator, context, link, descriptor, record.result_object);
-            }
-            Err(_) => coordinator.fail_link(context, link, peer, Violation::Origin),
-        },
-        None => coordinator.fail_link(context, link, peer, Violation::Origin),
+    let (link, peer) = (replay.link, replay.peer);
+    let sent = message
+        .result
+        .map_err(|_| Violation::Ceiling)
+        .and_then(|page| send_again(coordinator, context, &replay, &page.records));
+    if let Err(violation) = sent {
+        coordinator.fail_link(context, link, peer, violation);
     }
+}
+
+fn send_again(
+    coordinator: &mut FederationCoordinator,
+    context: &mut StateCoreContext,
+    replay: &Replay,
+    rows: &[ReadRecord],
+) -> Result<(), Violation> {
+    let table = TableId::RequestResult;
+    let row = rows.first().ok_or(Violation::Codec)?;
+    let opened = context
+        .open_storage_plaintext(table, &row.key, &row.sealed_record)
+        .map_err(|_| Violation::Codec)?;
+    let value = PersistentRecordValue::decode(table, opened.expose_for_storage_codec())
+        .map_err(|_| Violation::Codec)?;
+    let (link, peer, descriptor) = (replay.link, replay.peer, replay.descriptor);
+    if value.record_kind() == HISTORY_COORDINATOR_RESULT_KIND {
+        let record =
+            HistoryCoordinatorResultRecord::decode(value.body()).map_err(|_| Violation::Codec)?;
+        return history::restore(coordinator, context, link, peer, descriptor, record);
+    }
+    let record = CoordinatorResultRecord::decode(value.body()).map_err(|_| Violation::Codec)?;
+    let result = record.result_object;
+    results::send(coordinator, context, (link, peer), descriptor, result);
+    Ok(())
 }
 
 fn run_operation(
@@ -345,7 +340,7 @@ fn run_operation(
                 coordinator.history.forget(origin);
             }
             let hosted = hosted.ok_or(DomainError::NotFound);
-            let ended = hosted.and_then(|bound| end_session(context, bound, &reason));
+            let ended = hosted.and_then(|bound| end_session(context, bound.user_id, &reason));
             close_session(coordinator, context, link, peer, fresh, ended)
         }
         FederatedOperation::Command(command) => {
@@ -354,7 +349,7 @@ fn run_operation(
     }
 }
 
-/// Commits a rendered page, or the failure the renderer reported.
+/// Answers a query with a page, or with the reason why there is none.
 pub(super) fn answer_page(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -442,17 +437,20 @@ struct EndedSession {
 
 fn end_session(
     context: &StateCoreContext,
-    bound: BoundSession,
-    reason: &str,
+    user: UserId,
+    words: &str,
 ) -> Result<EndedSession, DomainError> {
-    let command = crate::channels::quit(reason);
-    let plan = context.domain().plan_session_disconnected(bound.user_id)?;
-    let fanout = render_mutation(context, bound, None, &command, &plan)
+    let mutation = MutationContext {
+        last_words: BTreeMap::from([(user, last_words(words))]),
+        ..MutationContext::of_ends(SessionHideKind::ClientQuit)
+    };
+    let plan = context.domain().plan_session_disconnected(user)?;
+    let fanout = render_ended_sessions(context, &plan, &mutation)
         .map_err(|_| DomainError::InvariantViolation)?;
     Ok(EndedSession {
         plan,
         fanout,
-        mutation: MutationContext::of_command(context.domain(), bound.user_id, &command),
+        mutation,
     })
 }
 
@@ -486,7 +484,7 @@ fn close_session(
     )
 }
 
-/// Stages one mutation plan with its result, origin, and projection rows.
+/// Hands the storage a change together with the result of its request.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage(
     coordinator: &mut FederationCoordinator,
@@ -541,7 +539,7 @@ pub(super) fn stage(
     }
 }
 
-/// Answers a request that produced no plan with a durable `failed` result.
+/// Answers that a request has failed. The answer is stored first.
 pub(super) fn finish_failed(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -554,8 +552,7 @@ pub(super) fn finish_failed(
     finish_without_plan(coordinator, context, link, peer, fresh, arm, Vec::new())
 }
 
-/// Answers a request that produced no plan with a durable result carrying
-/// `arm` and `replies`, staged behind a checkpoint plan.
+/// Answers a request that changes nothing. The answer is stored first.
 pub(super) fn finish_without_plan(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
@@ -597,7 +594,7 @@ pub(super) fn finish_without_plan(
     Ok(())
 }
 
-/// Builds the complete `FederationResult` bytes for one request.
+/// The bytes of the result of a request.
 pub(super) fn encode_result(
     coordinator: &FederationCoordinator,
     fresh: &FreshRequest,

@@ -1,4 +1,5 @@
-//! Host control probes for `check-config` and process hardening.
+//! How the operating system protects the relay: what `arcd check-config` tells about it, and what
+//! the relay does itself when it starts.
 
 use std::fmt;
 use std::fs;
@@ -8,7 +9,7 @@ use rustix::process::{
     DumpableBehavior, Resource, Rlimit, getrlimit, set_dumpable_behavior, setrlimit,
 };
 
-/// The host controls `check-config` reports.
+/// The protections that `check-config` looks for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum HostControl {
     /// The process runs as a dedicated unprivileged account.
@@ -21,7 +22,7 @@ pub enum HostControl {
     PrivateTmp,
     /// A seccomp filter restricts system calls.
     SyscallFilter,
-    /// Address-family restrictions (not observable from inside the process).
+    /// Only some kinds of sockets are allowed. A process cannot see that from inside.
     AddressFamilies,
     /// `CAP_SYS_PTRACE` is outside the bounding set.
     PtraceDenied,
@@ -38,7 +39,7 @@ pub enum HostControl {
 }
 
 impl HostControl {
-    /// Every control in report order.
+    /// All of them, in the order in which they are printed.
     pub const ALL: [Self; 12] = [
         Self::UnprivilegedAccount,
         Self::NoNewPrivileges,
@@ -54,7 +55,7 @@ impl HostControl {
         Self::SecretLocking,
     ];
 
-    /// Returns the fixed report name.
+    /// The printed name.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -74,19 +75,19 @@ impl HostControl {
     }
 }
 
-/// The observed state of one control; unreadable input is never reported as present.
+/// Whether a protection is there.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum ControlState {
-    /// The control was observed in effect.
+    /// It is there.
     Present,
-    /// The control was observed absent.
+    /// It is not there.
     Absent,
-    /// The control could not be observed.
+    /// Nobody can tell.
     Unknown,
 }
 
 impl ControlState {
-    /// Returns the fixed report name.
+    /// The printed name.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -97,14 +98,14 @@ impl ControlState {
     }
 }
 
-/// The complete control report.
+/// Which protections are there.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostControlReport {
     states: [ControlState; 12],
 }
 
 impl HostControlReport {
-    /// Returns the state of one control.
+    /// Whether this one is there.
     #[must_use]
     pub fn state(&self, control: HostControl) -> ControlState {
         let position = HostControl::ALL
@@ -117,7 +118,7 @@ impl HostControlReport {
             .unwrap_or(ControlState::Unknown)
     }
 
-    /// Iterates every control with its state in report order.
+    /// All of them, in the order in which they are printed.
     pub fn iter(&self) -> impl Iterator<Item = (HostControl, ControlState)> + '_ {
         HostControl::ALL
             .iter()
@@ -125,7 +126,7 @@ impl HostControlReport {
             .zip(self.states.iter().copied())
     }
 
-    /// Returns the controls observed absent.
+    /// Those that are not there.
     #[must_use]
     pub fn absent(&self) -> Vec<HostControl> {
         self.iter()
@@ -149,7 +150,7 @@ impl fmt::Display for HostControlReport {
     }
 }
 
-/// A procfs source the probes read.
+/// A file in which the operating system tells something about this process or about itself.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostSource {
     /// `/proc/self/status`.
@@ -160,7 +161,7 @@ pub enum HostSource {
     FirstFreePort,
 }
 
-/// A resource limit the probes read.
+/// A limit of this process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostLimit {
     /// `RLIMIT_CORE`.
@@ -169,18 +170,18 @@ pub enum HostLimit {
     Memlock,
 }
 
-/// Host facts, injectable so fixtures drive every branch.
+/// What the operating system tells about this process. Tests have answers of their own.
 pub trait HostReader {
-    /// Reads one source, or `None` when unreadable.
+    /// The content of a file, unless it cannot be read.
     fn read(&self, source: HostSource) -> Option<String>;
-    /// The effective user id.
+    /// The effective user ID.
     fn euid(&self) -> u32;
-    /// A resource limit as `(current, maximum)` with `None` for unlimited, or
-    /// `None` when unreadable.
+    /// The current and the highest possible value of a limit, unless it cannot be read. An
+    /// inner `None` means that there is no limit.
     fn rlimit(&self, limit: HostLimit) -> Option<(Option<u64>, Option<u64>)>;
 }
 
-/// The live process as a host reader.
+/// Asks the operating system.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemHostReader;
 
@@ -208,13 +209,12 @@ impl HostReader for SystemHostReader {
     }
 }
 
-/// Capability bounding-set bits (Linux `capability.h`).
+// The bits of these capabilities (Linux `capability.h`).
 const CAP_NET_RAW: u32 = 13;
 const CAP_SYS_MODULE: u32 = 16;
 const CAP_SYS_PTRACE: u32 = 19;
 
-/// Probes every control; absent controls are reported, not claimed. The relay may map
-/// `address_space_bytes`.
+/// Looks for all protections of a relay that may map `address_space_bytes`.
 pub fn probe_host_controls(
     reader: &impl HostReader,
     address_space_bytes: u64,
@@ -340,10 +340,10 @@ fn memlock(limit: Option<(Option<u64>, Option<u64>)>, address_space_bytes: u64) 
     }
 }
 
-/// What process hardening achieved.
+/// What [`apply_process_hardening`] has achieved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HardeningOutcome {
-    /// The process is no longer dumpable.
+    /// Other processes cannot read the memory of this one. Only root still can.
     pub dumpable_disabled: bool,
     /// `RLIMIT_CORE` is zero.
     pub core_limit_zero: bool,
@@ -377,12 +377,16 @@ pub fn apply_process_hardening(address_space_bytes: u64) -> HardeningOutcome {
 /// Locks the memory of the process if it may lock all of it. With a lower limit it would get no
 /// more memory once that is reached, and end in the middle of its work.
 fn lock_memory(address_space_bytes: u64) -> bool {
-    let unlimited = Rlimit {
-        current: None,
-        maximum: None,
-    };
-    // Root may lift the limit, and so may everybody whose maximum is unlimited.
-    let _outcome = setrlimit(Resource::Memlock, unlimited);
+    // Root may lift the limit, and everybody else may use what the maximum allows.
+    for maximum in [None, getrlimit(Resource::Memlock).maximum] {
+        let limit = Rlimit {
+            current: maximum,
+            maximum,
+        };
+        if setrlimit(Resource::Memlock, limit).is_ok() {
+            break;
+        }
+    }
     let limit = SystemHostReader.rlimit(HostLimit::Memlock);
     let locked = memlock(limit, address_space_bytes) == ControlState::Present
         && mlockall(MlockAllFlags::CURRENT | MlockAllFlags::FUTURE).is_ok();

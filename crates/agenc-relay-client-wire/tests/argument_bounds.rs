@@ -1,5 +1,5 @@
-//! The public argument bounds are the values the client-input
-//! parser enforces: each is accepted at its exact value and refused one over.
+//! How long the parameters of a command may be, and how many there may be. A command with the most
+//! is accepted, and one with one more is refused.
 
 #![forbid(unsafe_code)]
 
@@ -10,10 +10,11 @@ use agenc_relay_client_wire::{
     MAX_COMPATIBILITY_PASS_BYTES, MAX_HISTORY_LIMIT, MAX_ISON_NICKNAMES, MAX_KICK_TARGETS,
     MAX_MESSAGE_BODY_BYTES, MAX_MESSAGE_TARGETS, MAX_MODE_CHANGES, MAX_MONITOR_NICKNAMES,
     MAX_NICKNAME_BYTES, MAX_PART_KICK_AWAY_BYTES, MAX_PING_PONG_BYTES, MAX_QUIT_REASON_BYTES,
-    MAX_REALNAME_BYTES, MAX_SERVER_NAME_BYTES, MAX_TOPIC_BYTES, MAX_USERHOST_NICKNAMES,
-    MAX_WHOWAS_COUNT, MIN_CHANNEL_KEY_BYTES, ParsedMessage, parse_message,
-    parse_registration_command, validate_post_registration_command,
+    MAX_SERVER_NAME_BYTES, MAX_TOPIC_BYTES, MAX_USERHOST_NICKNAMES, MAX_WHOWAS_COUNT,
+    MIN_CHANNEL_KEY_BYTES, ParsedMessage, parse_message, parse_registration_command,
+    validate_post_registration_command,
 };
+use agenc_relay_types::MAX_DISPLAY_NAME_BYTES;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -21,30 +22,26 @@ fn parsed(line: &str) -> Result<ParsedMessage, Box<dyn Error>> {
     parse_message(FramedLine::new(line)?)?.ok_or_else(|| "empty line".into())
 }
 
-/// Whether the registration grammar accepts the line under `policy`.
-fn registration_accepts(line: &str, policy: AccessTokenPolicy) -> Result<bool, Box<dyn Error>> {
+/// Whether a client can send the line to a relay that wants no access token.
+fn accepts(line: &str) -> Result<bool, Box<dyn Error>> {
+    let policy = AccessTokenPolicy::IgnoreCompatibilityPass;
     Ok(parse_registration_command(&parsed(line)?, policy).is_ok())
 }
 
-/// Whether the registered-command grammar accepts the line.
+/// Whether a registered client can send the line.
 fn registered_accepts(line: &str) -> Result<bool, Box<dyn Error>> {
     Ok(validate_post_registration_command(&parsed(line)?).is_ok())
 }
 
-/// Requires `at` to be accepted and `over` refused by `accepts`.
 fn boundary(
     name: &str,
     accepts: impl Fn(&str) -> Result<bool, Box<dyn Error>>,
     at: &str,
     over: &str,
 ) -> TestResult {
-    assert!(accepts(at)?, "{name}: the exact bound was refused");
-    assert!(!accepts(over)?, "{name}: one over the bound was accepted");
+    assert!(accepts(at)?, "{name}: the most is refused");
+    assert!(!accepts(over)?, "{name}: one more is accepted");
     Ok(())
-}
-
-fn compatibility(line: &str) -> Result<bool, Box<dyn Error>> {
-    registration_accepts(line, AccessTokenPolicy::IgnoreCompatibilityPass)
 }
 
 fn nicknames(count: usize, separator: &str) -> String {
@@ -62,47 +59,47 @@ fn channels(count: usize) -> String {
 }
 
 #[test]
-fn registration_argument_bounds_hold_at_the_exact_value() -> TestResult {
+fn a_command_that_registers_a_client_has_limits() -> TestResult {
     boundary(
         "PASS",
-        compatibility,
+        accepts,
         &format!("PASS {}", "p".repeat(MAX_COMPATIBILITY_PASS_BYTES)),
         &format!("PASS {}", "p".repeat(MAX_COMPATIBILITY_PASS_BYTES + 1)),
     )?;
     boundary(
         "QUIT",
-        compatibility,
+        accepts,
         &format!("QUIT :{}", "q".repeat(MAX_QUIT_REASON_BYTES)),
         &format!("QUIT :{}", "q".repeat(MAX_QUIT_REASON_BYTES + 1)),
     )?;
     boundary(
         "PING",
-        compatibility,
+        accepts,
         &format!("PING {}", "t".repeat(MAX_PING_PONG_BYTES)),
         &format!("PING {}", "t".repeat(MAX_PING_PONG_BYTES + 1)),
     )?;
     boundary(
         "PONG",
-        compatibility,
+        accepts,
         &format!("PONG :{}", "t".repeat(MAX_PING_PONG_BYTES)),
         &format!("PONG :{}", "t".repeat(MAX_PING_PONG_BYTES + 1)),
     )?;
     boundary(
         "USER real name",
-        compatibility,
-        &format!("USER u 0 * :{}", "r".repeat(MAX_REALNAME_BYTES)),
-        &format!("USER u 0 * :{}", "r".repeat(MAX_REALNAME_BYTES + 1)),
+        accepts,
+        &format!("USER u 0 * :{}", "r".repeat(MAX_DISPLAY_NAME_BYTES)),
+        &format!("USER u 0 * :{}", "r".repeat(MAX_DISPLAY_NAME_BYTES + 1)),
     )?;
     boundary(
         "NICK",
-        compatibility,
+        accepts,
         &format!("NICK {}", "n".repeat(MAX_NICKNAME_BYTES)),
         &format!("NICK {}", "n".repeat(MAX_NICKNAME_BYTES + 1)),
     )
 }
 
 #[test]
-fn channel_and_target_bounds_hold_at_the_exact_value() -> TestResult {
+fn the_names_and_keys_in_a_command_have_limits() -> TestResult {
     let channel = format!("#{}", "c".repeat(MAX_CHANNEL_BYTES - 1));
     boundary(
         "channel name",
@@ -118,7 +115,7 @@ fn channel_and_target_bounds_hold_at_the_exact_value() -> TestResult {
             &format!("{command} {}", channels(MAX_CHANNEL_TARGETS + 1)),
         )?;
     }
-    // Distinct keys of the shortest length: a csv list never repeats a value.
+    // They differ, because a list has nothing twice.
     let keys = |count: usize| {
         (0..count)
             .map(|index| format!("key{index:05}"))
@@ -180,7 +177,7 @@ fn channel_and_target_bounds_hold_at_the_exact_value() -> TestResult {
 }
 
 #[test]
-fn text_and_count_bounds_hold_at_the_exact_value() -> TestResult {
+fn the_texts_and_numbers_in_a_command_have_limits() -> TestResult {
     for (command, bound) in [
         ("PRIVMSG #c", MAX_MESSAGE_BODY_BYTES),
         ("NOTICE #c", MAX_MESSAGE_BODY_BYTES),
@@ -230,7 +227,7 @@ fn text_and_count_bounds_hold_at_the_exact_value() -> TestResult {
     )
 }
 
-/// A dotted DNS-shaped name of exactly `bytes` bytes. No label is as long as it may be.
+/// The name of a server with so many bytes. None of its parts is too long.
 fn server_name(bytes: usize) -> String {
     let mut name = String::new();
     while name.len() + 32 < bytes {

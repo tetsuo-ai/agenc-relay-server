@@ -96,7 +96,7 @@ fn header(kind: FederationResultKind) -> ResultHeader {
 }
 
 #[test]
-fn history_messages_reject_wrong_kind_body_and_expiry() -> TestResult {
+fn history_messages_reject_wrong_kind_body_and_expiry() {
     assert!(message(1, 1, 1, 2, b"hello").is_ok());
     assert!(message(1, 2, 1, 2, b"").is_ok());
     for (sequence, kind, received, expires, body) in [
@@ -109,7 +109,6 @@ fn history_messages_reject_wrong_kind_body_and_expiry() -> TestResult {
     ] {
         assert!(message(sequence, kind, received, expires, body).is_err());
     }
-    Ok(())
 }
 
 #[test]

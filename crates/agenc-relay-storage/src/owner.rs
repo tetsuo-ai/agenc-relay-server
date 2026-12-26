@@ -5,15 +5,11 @@ use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_cha
 use std::thread::{self, JoinHandle};
 
 use agenc_relay_crypto::SigningKey;
-use agenc_relay_types::TransactionId;
 
 use crate::{
     BackupDestination, BackupReceipt, CheckpointOutcome, CommitOutcome, ReadPlan, ReadResult,
     RecoveredStorageState, StorageError, StorageMutationBatch, StorageStatistics,
-    engine::{
-        StorageEngine, StorageLimitCell, StorageOpenConfig, StorageRuntimeLimits,
-        storage_limit_pair,
-    },
+    engine::{EngineControl, StorageEngine, StorageOpenConfig, StorageRuntimeLimits},
 };
 
 /// Requests that may wait for the storage owner. The relay has at most 16 reads at a time and one
@@ -52,81 +48,27 @@ enum StorageRequest {
     },
 }
 
-/// Sole StateCore-owned writer for the live storage-limit cell.
-pub struct StorageLimitWriter {
-    limits: StorageLimitCell,
+/// What the state owner does with the storage besides its requests.
+pub struct StorageControl {
+    engine: EngineControl,
     requests: SyncSender<StorageRequest>,
 }
 
-impl StorageLimitWriter {
+impl StorageControl {
     /// Reports whether the scan of a checkpoint has ended, so that
     /// [`StoragePort::try_checkpoint`] installs it in the time of a small batch.
-    pub fn checkpoint_ready(&self) -> Result<bool, StorageError> {
-        self.limits.checkpoint_ready()
+    #[must_use]
+    pub fn checkpoint_ready(&self) -> bool {
+        self.engine.is_checkpoint_ready()
     }
 
-    /// Installs an unaudited candidate after checking authoritative current-use floors.
-    pub fn activate(
-        &self,
-        candidate: StorageRuntimeLimits,
-    ) -> Result<StorageRuntimeLimits, StorageError> {
-        let previous = self.limits.activate(candidate)?;
-        if let Err(error) = self.notify_owner() {
-            self.limits.restore_unreserved(previous);
-            return Err(error);
-        }
-        Ok(previous)
-    }
-
-    /// Reserves an audited candidate for one exact outcome commit.
-    pub fn reserve(
-        &self,
-        token: TransactionId,
-        candidate: StorageRuntimeLimits,
-    ) -> Result<(), StorageError> {
-        self.limits.reserve(token, candidate)?;
-        if let Err(error) = self.notify_owner() {
-            let _rolled_back = self.limits.rollback(token);
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    /// Makes one audited reservation permanent after its exact outcome commit.
-    pub fn finalize(&self, token: TransactionId) -> Result<(), StorageError> {
-        self.limits.finalize(token)?;
-        self.notify_owner()
-    }
-
-    /// Replaces one audited reservation with another and wakes the owner once.
-    ///
-    /// The owner reads the limit cell when it wakes, so one notice carries both changes.
-    pub fn replace_reservation(
-        &self,
-        replaced: TransactionId,
-        token: TransactionId,
-        candidate: StorageRuntimeLimits,
-    ) -> Result<(), StorageError> {
-        self.limits.rollback(replaced)?;
-        self.limits.reserve(token, candidate)?;
-        if let Err(error) = self.notify_owner() {
-            let _rolled_back = self.limits.rollback(token);
-            return Err(error);
-        }
-        Ok(())
-    }
-
-    /// Restores the prior limits when an audited outcome did not commit.
-    pub fn rollback(&self, token: TransactionId) -> Result<(), StorageError> {
-        self.limits.rollback(token)?;
-        self.notify_owner()
-    }
-
-    fn notify_owner(&self) -> Result<(), StorageError> {
-        match self.requests.try_send(StorageRequest::LimitsChanged) {
-            Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
-            Err(TrySendError::Disconnected(_)) => Err(StorageError::Unavailable),
-        }
+    /// Changes the limits for every request that comes after this. They may be below what is
+    /// stored: then the storage refuses what would add to it.
+    pub fn set_limits(&self, limits: StorageRuntimeLimits) {
+        self.engine.set_limits(limits);
+        // The owner may have a checkpoint to start now. Without room for this request it has
+        // others, and looks at the limits with each of them.
+        let _woken = self.requests.try_send(StorageRequest::LimitsChanged);
     }
 }
 
@@ -244,7 +186,7 @@ pub struct StorageOwner {
     shutdown_sender: Option<SyncSender<StorageShutdownWork>>,
     shutdown_thread: Option<JoinHandle<Result<(), StorageError>>>,
     recovered: RecoveredStorageState,
-    limit_writer: Option<StorageLimitWriter>,
+    engine: EngineControl,
 }
 
 struct StorageShutdownWork {
@@ -353,8 +295,6 @@ impl StorageShutdown {
 impl StorageOwner {
     /// Starts the sole storage thread and completes full startup validation before returning.
     pub fn start(config: StorageOpenConfig) -> Result<Self, StorageError> {
-        let initial_limits = StorageRuntimeLimits::from_engine(config.limits)?;
-        let (limit_cell, limit_reader) = storage_limit_pair(initial_limits);
         let (requests, receiver) = sync_channel(STORAGE_REQUEST_QUEUE_CAPACITY);
         let (shutdown_sender, shutdown_receiver) = sync_channel(1);
         let shutdown_thread = thread::Builder::new()
@@ -364,18 +304,17 @@ impl StorageOwner {
                 Err(_) => Ok(()),
             })
             .map_err(|_| StorageError::Unavailable)?;
-        let limit_writer = StorageLimitWriter {
-            limits: limit_cell,
-            requests: requests.clone(),
-        };
         let (startup_sender, startup_receiver) = sync_channel(1);
         let Ok(thread) = thread::Builder::new()
             .name("arcd-storage-owner".to_owned())
             .spawn(move || {
-                let engine = recover_owner(config, limit_reader);
+                let engine = recover_owner(config);
                 match engine {
                     Ok((mut engine, recovered)) => {
-                        if startup_sender.send(Ok(recovered)).is_err() {
+                        if startup_sender
+                            .send(Ok((recovered, engine.control())))
+                            .is_err()
+                        {
                             return;
                         }
                         run_owner(&mut engine, &receiver);
@@ -391,13 +330,13 @@ impl StorageOwner {
             return Err(StorageError::Unavailable);
         };
         match startup_receiver.recv() {
-            Ok(Ok(recovered)) => Ok(Self {
+            Ok(Ok((recovered, engine))) => Ok(Self {
                 requests,
                 thread: Some(thread),
                 shutdown_sender: Some(shutdown_sender),
                 shutdown_thread: Some(shutdown_thread),
                 recovered,
-                limit_writer: Some(limit_writer),
+                engine,
             }),
             Ok(Err(error)) => {
                 let work = StorageShutdownWork { requests, thread };
@@ -432,9 +371,13 @@ impl StorageOwner {
         &self.recovered
     }
 
-    /// Transfers the sole live-limit writer to the StateCore composition.
-    pub fn take_limit_writer(&mut self) -> Result<StorageLimitWriter, StorageError> {
-        self.limit_writer.take().ok_or(StorageError::Unavailable)
+    /// Returns what the state owner needs besides the port.
+    #[must_use]
+    pub fn control(&self) -> StorageControl {
+        StorageControl {
+            engine: self.engine.clone(),
+            requests: self.requests.clone(),
+        }
     }
 
     /// Transfers the owner into a pollable shutdown value without blocking.
@@ -512,9 +455,8 @@ enum OwnerStep {
 
 fn recover_owner(
     config: StorageOpenConfig,
-    limits: crate::engine::StorageLimitReader,
 ) -> Result<(StorageEngine, RecoveredStorageState), StorageError> {
-    let engine = StorageEngine::open_with_runtime_limits(config, limits)?;
+    let engine = StorageEngine::open(config)?;
     let recovered = engine.startup_scan()?;
     Ok((engine, recovered))
 }
@@ -536,7 +478,6 @@ fn owner_step(
     requests: &Receiver<StorageRequest>,
     state: &mut OwnerState,
 ) -> OwnerStep {
-    engine.take_runtime_limit_change();
     if engine.backup_is_active() {
         return service_active_backup(engine, requests, state);
     }
@@ -544,7 +485,7 @@ fn owner_step(
         return service_active_checkpoint(engine, requests, state);
     }
     if let Some(request) = state.deferred.pop_front() {
-        return dispatch_or_start_backup(engine, request, state);
+        return dispatch_request(engine, request, state);
     }
     if engine.checkpoint_due() {
         engine.start_checkpoint();
@@ -553,7 +494,7 @@ fn owner_step(
     let Ok(request) = requests.recv() else {
         return OwnerStep::Stop;
     };
-    dispatch_or_start_backup(engine, request, state)
+    dispatch_request(engine, request, state)
 }
 
 /// The long-running job the owner is currently slicing.
@@ -662,39 +603,12 @@ fn install_checkpoint(
     }
 }
 
-fn dispatch_or_start_backup(
-    engine: &mut StorageEngine,
-    request: StorageRequest,
-    state: &mut OwnerState,
-) -> OwnerStep {
-    engine.refresh_runtime_limits();
-    let StorageRequest::Backup {
-        destination,
-        signing_key,
-        created_at,
-        backup_id,
-        completion,
-    } = request
-    else {
-        return dispatch_request(engine, request, state);
-    };
-    match engine.start_backup(destination, signing_key, created_at, backup_id) {
-        Ok(()) => {
-            state.backup_completion = Some(completion);
-        }
-        Err(error) => {
-            let _ = completion.send(Err(error));
-        }
-    }
-    OwnerStep::Continue
-}
-
 fn dispatch_request(
     engine: &mut StorageEngine,
     request: StorageRequest,
     state: &mut OwnerState,
 ) -> OwnerStep {
-    engine.refresh_runtime_limits();
+    engine.refresh_limits();
     match request {
         StorageRequest::Commit { batch, completion } => {
             let result = engine.commit(batch);
@@ -714,8 +628,19 @@ fn dispatch_request(
             let _ = completion.send(engine.statistics());
             OwnerStep::Continue
         }
-        StorageRequest::Backup { completion, .. } => {
-            let _ = completion.send(Err(StorageError::QueueFull));
+        StorageRequest::Backup {
+            destination,
+            signing_key,
+            created_at,
+            backup_id,
+            completion,
+        } => {
+            match engine.start_backup(destination, signing_key, created_at, backup_id) {
+                Ok(()) => state.backup_completion = Some(completion),
+                Err(error) => {
+                    let _ = completion.send(Err(error));
+                }
+            }
             OwnerStep::Continue
         }
         StorageRequest::Checkpoint { completion } => {

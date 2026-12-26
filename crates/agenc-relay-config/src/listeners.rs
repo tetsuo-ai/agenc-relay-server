@@ -1,4 +1,4 @@
-//! The `[listeners]` table and its `[[listeners.endpoint]]` union.
+//! The `[[listeners.endpoint]]` tables.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -33,25 +33,25 @@ pub(crate) const LISTENER_KEYS: &[&str] = &[
     "tls_private_key_file",
 ];
 
-/// The closed listener purpose set.
+/// Who connects to a listener, and how.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub enum ListenerPurpose {
-    /// Direct TLS client listener.
+    /// Clients over TLS.
     ClientTls,
-    /// WebSocket-over-TLS client listener.
+    /// Clients with WebSocket, such as browsers.
     ClientWss,
-    /// Onion client listener behind a Unix socket.
+    /// Tor, which forwards the clients of an onion service to a Unix socket.
     ClientOnion,
-    /// Federation link listener.
+    /// The edges of a network.
     Federation,
-    /// Local Unix-socket administration.
+    /// Operators on this machine, through a Unix socket.
     AdminLocal,
-    /// Remote administration over TLS. Both sides know the other's TLS key.
+    /// Operators on other machines, over TLS. Both sides know the TLS key of the other.
     AdminTls,
 }
 
 impl ListenerPurpose {
-    /// Every purpose in registry order.
+    /// All purposes.
     pub const ALL: [Self; 6] = [
         Self::ClientTls,
         Self::ClientWss,
@@ -74,7 +74,7 @@ impl ListenerPurpose {
         }
     }
 
-    /// Returns whether the purpose serves clients and shares the global client permit.
+    /// Whether clients connect here. They share the limit `client_connections`.
     #[must_use]
     pub const fn is_client(self) -> bool {
         matches!(self, Self::ClientTls | Self::ClientWss | Self::ClientOnion)
@@ -96,12 +96,12 @@ impl ListenerPurpose {
     }
 }
 
-/// A unique 1..32 ASCII listener name.
+/// The name of a listener.
 #[derive(Clone, Debug, Eq, PartialEq, Hash, PartialOrd, Ord)]
 pub struct ListenerName(String);
 
 impl ListenerName {
-    /// Parses the closed grammar.
+    /// Accepts 1 to 32 ASCII letters, digits, `.`, `_` and `-`.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         ascii_identifier(text, LISTENER_NAME_BYTES.0, LISTENER_NAME_BYTES.1)?;
         Ok(Self(text.to_owned()))
@@ -114,12 +114,12 @@ impl ListenerName {
     }
 }
 
-/// A listener bind address by purpose.
+/// Where a relay listens.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ListenerBind {
-    /// Literal unicast IP and port.
+    /// An address of this machine and a port.
     Socket(SocketAddr),
-    /// Absolute Unix socket path.
+    /// The path of a Unix socket.
     Unix(PathBuf),
 }
 
@@ -134,42 +134,42 @@ pub struct TlsFiles {
     pub private_key_file: PathBuf,
 }
 
-/// WebSocket origin policy.
+/// Which web pages may connect.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WssPolicy {
-    /// Exact HTTPS origins, 0..64.
+    /// The origins of the pages.
     pub allowed_origins: Vec<HttpsOrigin>,
-    /// Whether a missing Origin header is accepted (non-browser listener).
+    /// Whether a client may connect that names no origin. A browser always names one.
     pub allow_missing_origin: bool,
 }
 
-/// Local admin peer-credential policy.
+/// Which accounts of this machine may connect to the administration.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalAdminPolicy {
-    /// Allowed OS user IDs, 1..64.
+    /// Their user IDs.
     pub allowed_uids: Vec<u32>,
-    /// Allowed OS group IDs, 0..64.
+    /// Or their group IDs.
     pub allowed_gids: Vec<u32>,
 }
 
-/// One validated `[[listeners.endpoint]]` element.
+/// A `[[listeners.endpoint]]` table.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ListenerConfig {
-    /// Unique listener name.
+    /// The name that the operator has chosen.
     pub name: ListenerName,
-    /// Explicit enable flag.
+    /// Whether the relay opens it.
     pub enabled: bool,
-    /// Listener purpose.
+    /// Who connects here.
     pub purpose: ListenerPurpose,
-    /// Bind address or path.
+    /// Where the relay listens.
     pub bind: ListenerBind,
-    /// Per-listener connection ceiling (checked against limits in the union stage).
+    /// Most connections at the same time.
     pub max_connections: u64,
-    /// TLS files of a client or `admin_tls` listener.
+    /// The TLS files, if it has any of its own.
     pub tls: Option<TlsFiles>,
-    /// WebSocket policy for `client_wss`.
+    /// Which web pages may connect to a `client_wss` listener.
     pub wss: Option<WssPolicy>,
-    /// Peer-credential policy for `admin_local`.
+    /// Which accounts may connect to an `admin_local` listener.
     pub local_admin: Option<LocalAdminPolicy>,
 }
 

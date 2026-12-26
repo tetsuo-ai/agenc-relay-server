@@ -145,7 +145,7 @@ async fn a_client_that_the_relay_has_no_room_to_welcome_is_turned_away() -> Test
     let reader = ConnectionGeneration::new(1);
     let answer = context.prepare_query_snapshot(reader, 99_500, 1)?;
     let _answer = answer.finish(99_500, 1)?;
-    context.use_default_limits_for_test()?;
+    context.use_default_limits_for_test();
     context.set_motd_for_test(Some(&"x\n".repeat(600)));
     let sink = harness.register(2, "late").await?;
     assert_eq!(sink.closed(), Some(CloseReason::Overload));
@@ -203,8 +203,8 @@ async fn an_edge_names_the_account_of_the_session_that_it_was_sent() -> TestResu
                 session_id: SESSION,
                 user_id: USER,
                 home_server_id: harness.fixture.identity.server_id,
-                session_revision: Revision::new(1)?,
-                account: Some((agenc_relay_testkit::account_id(46), Generation::new(1)?)),
+                session_revision: Revision::new(1),
+                account: Some((agenc_relay_testkit::account_id(46), Generation::new(1))),
                 nickname: NicknameValue::parse("remote")?,
                 display_name: DisplayNameValue::prepare("Real")?,
                 public_cloak: cloak,
@@ -248,7 +248,7 @@ async fn a_login_without_its_account_ends_the_connection() -> TestResult {
     let login = AcceptedLogin {
         account_id: agenc_relay_testkit::account_id(9),
         device: None,
-        generation: Generation::new(1)?,
+        generation: Generation::new(1),
     };
     let state = harness.router.connections.values_mut().next();
     state.ok_or("no connection")?.login = Some(Login::Here(login));

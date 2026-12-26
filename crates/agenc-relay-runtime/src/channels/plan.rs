@@ -97,7 +97,7 @@ pub(crate) fn plan_session_command(
     context: &mut StateCoreContext,
     bound: BoundSession,
     command: CanonicalCommand,
-    typed: Option<TypedCommand<'_>>,
+    typed: TypedCommand<'_>,
     metered: Metered,
 ) -> Result<PlannedCommand, SessionCommandError> {
     let kind = command.kind();
@@ -124,7 +124,6 @@ pub(crate) fn plan_session_command(
     if is_metered && channel_creation_is_stopped(context, &requests) {
         return Err(SessionCommandError::busy());
     }
-    let typed = typed.ok_or(RuntimeError::InvalidValue)?;
     complete_external_plan(context, bound, typed, &requests, metered)
 }
 

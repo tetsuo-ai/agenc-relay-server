@@ -104,7 +104,6 @@ impl PeerState {
                 request,
                 work: Work::Login(Some(reply)),
             }) => Some(Turn::Login(link, Box::new(request), reply)),
-            _ if self.waiting.is_some() => None,
             _ => self.queued.pop_front().map(Turn::Request),
         }
     }
@@ -128,12 +127,16 @@ pub(super) fn receive(
 }
 
 /// Takes requests until one stages a batch or reads rows, or until those that
-/// are left wait for something.
+/// are left wait for something. Gathered changes are stored first, because
+/// they can be about the connection of a request.
 pub(super) fn drain_queued(
     coordinator: &mut FederationCoordinator,
     context: &mut StateCoreContext,
 ) {
-    while !coordinator.holds_traffic(context) && !awaits_rows(coordinator) {
+    while !coordinator.holds_traffic(context)
+        && !awaits_rows(coordinator)
+        && coordinator.gathered.is_empty()
+    {
         let Some((peer, turn)) = next_turn(coordinator) else {
             return;
         };

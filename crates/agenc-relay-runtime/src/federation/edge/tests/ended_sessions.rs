@@ -39,6 +39,49 @@ async fn the_others_on_an_edge_go_on_when_a_session_ends_with_its_account() -> T
     .await
 }
 
+/// Storage is busy with the end of the first one while the others go.
+#[tokio::test]
+async fn an_edge_hears_why_each_client_of_the_coordinator_has_gone() -> TestResult {
+    let farewells = [
+        ("rosa", None, "connection closed"),
+        ("sam", Some("QUIT :Gone fishing"), "Gone fishing"),
+        ("tom", Some("QUIT"), "Client Quit"),
+    ];
+    run_network(
+        |_| Ok(()),
+        async move |hub: Relay, edge: Relay| {
+            let mut stays = register_when_available(&edge.inbox, 1, "stays", None).await?;
+            stays.line("JOIN #room").await?;
+            let mut leaving = Vec::new();
+            for (number, (nickname, _, _)) in (2..).zip(farewells) {
+                let mut client = Client::open(hub.inbox.clone(), number).await?;
+                register(&mut client, nickname).await?;
+                client.line("JOIN #room").await?;
+                stays.wait_for(&format!(":{nickname}!")).await?;
+                leaving.push(client);
+            }
+            for (client, (_, goodbye, _)) in leaving.iter_mut().zip(farewells) {
+                if let Some(line) = goodbye {
+                    client.line(line).await?;
+                    client.wait_for(" ERROR ").await?;
+                }
+            }
+            for client in &leaving {
+                client.close(&hub.closes)?;
+            }
+            for (nickname, _, words) in farewells {
+                let lines = stays.wait_for(&format!(" QUIT :{words}")).await?;
+                let is_told = |line: &String| {
+                    line.starts_with(&format!(":{nickname}!")) && line.ends_with(words)
+                };
+                assert!(lines.iter().any(is_told), "{lines:?}");
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
 #[tokio::test]
 async fn a_connection_whose_session_has_ended_is_only_deleted() -> TestResult {
     run_edge_with_closes(|federation, inbox, closes| async move {

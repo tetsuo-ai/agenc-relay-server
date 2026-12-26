@@ -172,7 +172,6 @@ impl CodecIdentity {
                 storage_commit_sequence: COMMIT_SEQUENCE,
                 database_header_hash: self.header_hash,
                 state_meta_record_id: self.state_meta_record_id,
-                previous_guard_hash: StorageDigest::from_bytes([0; 32]),
             },
             &self.keys,
         )

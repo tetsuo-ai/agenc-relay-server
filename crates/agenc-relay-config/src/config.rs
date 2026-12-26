@@ -1,4 +1,4 @@
-//! The complete typed configuration tree and its ordered validation entry points.
+//! The whole configuration, and how it is read.
 
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,7 @@ use crate::privacy::{self, PrivacyConfig};
 use crate::server::{self, ServerConfig};
 use crate::storage::{self, StorageConfig};
 
-/// Required root keys: `config_version` and the ten tables.
+/// The keys of the document.
 pub(crate) const ROOT_KEYS: &[&str] = &[
     "accounts",
     "config_version",
@@ -36,20 +36,19 @@ pub(crate) const ROOT_KEYS: &[&str] = &[
     "storage",
 ];
 
-/// The only supported document version.
+/// The version of the document.
 pub const CONFIG_VERSION: u64 = 1;
 
-/// How deep one validation run goes.
+/// How much a check of the configuration looks at.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ValidationDepth {
-    /// Stages 1, 2, and 5 through 8: no host filesystem access beyond path syntax.
+    /// Only the document.
     Document,
-    /// Adds stage 3 (directory and file-type checks). Stage 4 secret opening is
-    /// performed separately by [`crate::SecretSet::load`].
+    /// Also the files and directories that it names. [`crate::SecretSet::load`] reads the keys.
     Host,
 }
 
-/// The validated configuration document.
+/// A configuration in which everything goes together.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Config {
     /// `[network]`.
@@ -75,30 +74,22 @@ pub struct Config {
 }
 
 impl Config {
-    /// Parses and validates one document in stage order.
+    /// Reads a document and checks it.
     ///
-    /// Structural failure (stages 1 and 2) returns before any later stage runs;
-    /// otherwise every stage runs and all issues are returned together.
+    /// The report names every mistake. The rules between several settings are only checked when
+    /// each single value is right.
     pub fn parse_text(
         text: &str,
         resolver: &PathResolver,
         depth: ValidationDepth,
     ) -> Result<Self, ConfigReport> {
         let mut sink = IssueSink::default();
-        let root = match parse_document(text) {
-            Ok(root) => root,
-            Err(error) => {
-                sink.push(ValidationStage::RootSchema, SchemaKey::new("", ""), error);
-                return Err(sink.into_report());
-            }
-        };
-        let config = parse_tables(&root, resolver, &mut sink);
-        let Some(config) = config else {
+        let config = sink
+            .field(SchemaKey::new("", ""), parse_document(text))
+            .and_then(|root| parse_tables(&root, resolver, &mut sink));
+        let Some(config) = config.filter(|_| sink.is_empty()) else {
             return Err(sink.into_report());
         };
-        if sink.has_structural_issue() {
-            return Err(sink.into_report());
-        }
         if depth == ValidationDepth::Host {
             paths::verify_host_paths(&config, &mut sink);
         }
@@ -162,7 +153,7 @@ impl Config {
         sink.into_result(())
     }
 
-    /// Returns the enabled listener purposes in registry order without duplicates.
+    /// What the enabled listeners are for, each purpose once.
     #[must_use]
     pub fn enabled_purposes(&self) -> Vec<ListenerPurpose> {
         ListenerPurpose::ALL
@@ -176,7 +167,7 @@ impl Config {
             .collect()
     }
 
-    /// Every secret file path with its schema key.
+    /// The files with secrets, and the settings that name them.
     pub(crate) fn secret_paths(&self) -> Vec<(SchemaKey, PathBuf)> {
         let mut paths = vec![
             (
@@ -265,7 +256,7 @@ impl Config {
         ]
     }
 
-    /// Public text files: MOTD and public info.
+    /// The files with texts for clients.
     pub(crate) fn public_text_paths(&self) -> Vec<(SchemaKey, PathBuf)> {
         let mut paths = Vec::new();
         push_optional(
@@ -315,7 +306,7 @@ fn push_optional(paths: &mut Vec<(SchemaKey, PathBuf)>, key: SchemaKey, path: Op
     }
 }
 
-/// Loads one protected configuration file and validates it to the given depth.
+/// Reads a configuration file and checks it.
 pub fn load_config(path: &Path, depth: ValidationDepth) -> Result<Config, ConfigReport> {
     let mut sink = IssueSink::default();
     let file = read_protected_text(path, MAX_CONFIG_BYTES)

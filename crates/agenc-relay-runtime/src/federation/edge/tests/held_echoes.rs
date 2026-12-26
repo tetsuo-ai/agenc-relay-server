@@ -57,8 +57,21 @@ impl Scene {
         &mut self,
         number: u8,
         event: &ProjectedEvent,
-        (user, connection): (UserId, ConnectionGeneration),
+        reader: (UserId, ConnectionGeneration),
     ) -> TestResult<Result<bool, Violation>> {
+        let mut lines = vec![note(&format!("line {number}"))?];
+        let outcome = self.read_lines(number, event, reader, &mut lines)?;
+        Ok(outcome.map(|()| !lines.is_empty()))
+    }
+
+    /// Reads an event that has these lines for the client, and leaves those that it gets at once.
+    fn read_lines(
+        &mut self,
+        number: u8,
+        event: &ProjectedEvent,
+        (user, connection): (UserId, ConnectionGeneration),
+        lines: &mut Vec<WireMessage>,
+    ) -> TestResult<Result<(), Violation>> {
         let header = EventHeader {
             network_id: NETWORK,
             target_server_id: EDGE,
@@ -68,22 +81,14 @@ impl Scene {
             event_id: EventId::from_bytes([number; 16]),
             event_kind: event.kind(),
         };
-        let text = format!("line {number}");
-        let mut lines = vec![WireMessage::new("amy!u@h", "NOTE", &[], Some(&text))?];
         let recipient = Recipient {
             user,
             generation: connection,
             capabilities: Some(&self.capabilities),
         };
         let context = self.fixture.context_mut()?;
-        let outcome = withhold(
-            &mut self.edge,
-            context,
-            (&header, event),
-            recipient,
-            &mut lines,
-        );
-        Ok(outcome.map(|()| !lines.is_empty()))
+        let edge = &mut self.edge;
+        Ok(withhold(edge, context, (&header, event), recipient, lines))
     }
 
     /// Reads the delivery of a message of amy for herself.
@@ -98,6 +103,21 @@ impl Scene {
     }
 }
 
+fn note(text: &str) -> TestResult<WireMessage> {
+    Ok(WireMessage::new("amy!u@h", "NOTE", &[], Some(text))?)
+}
+
+/// The account of amy has a new label.
+fn label_changed(label: &str) -> TestResult<ProjectedEvent> {
+    let mut source = source(AMY, "amy", 1)?;
+    source.account_label = Some(AccountLabelValue::parse(label)?);
+    Ok(ProjectedEvent::AccountLabelChanged(SessionEventView {
+        source,
+        home_projection: None,
+        channels: Vec::new(),
+    }))
+}
+
 fn delivered() -> TestResult<ProjectedEvent> {
     Ok(ProjectedEvent::MessageDelivered(
         agenc_relay_domain::federation::DeliveredMessageRecord {
@@ -107,7 +127,7 @@ fn delivered() -> TestResult<ProjectedEvent> {
                 ChannelInstanceId::from_bytes([9; 16]),
             ),
             sender: source(AMY, "amy", 1)?,
-            target_revision: Revision::new(1)?,
+            target_revision: Revision::new(1),
             received_unix_milliseconds: 1,
             tags: Vec::new(),
             body: "hello".to_owned(),
@@ -124,11 +144,11 @@ async fn only_the_echo_of_the_labelled_command_that_is_not_answered_yet_is_held(
         assert_eq!(scene.read(1, &delivered()?, others)?, Ok(true));
     }
     assert_eq!(scene.read_own(1)?, Ok(false));
-    assert_eq!(scene.pending()?.echoes.len(), 1);
+    assert_eq!(scene.pending()?.held.len(), 1);
 
     let mut without_label = Scene::waiting_for("PRIVMSG #room :hello")?;
     assert_eq!(without_label.read_own(1)?, Ok(true));
-    assert!(without_label.pending()?.echoes.is_empty());
+    assert!(without_label.pending()?.held.is_empty());
     // It reads the message only because it has written to itself.
     let mut without_echo = Scene::waiting_for(LABELLED)?;
     without_echo.capabilities = negotiated_capabilities(&["message-tags"])?;
@@ -145,15 +165,6 @@ async fn only_the_echo_of_the_labelled_command_that_is_not_answered_yet_is_held(
 /// Another session of the account can change the label while this one waits for its own answer.
 #[tokio::test]
 async fn a_label_that_the_client_did_not_set_is_told_at_once() -> TestResult {
-    let labelled = |label: &str| -> TestResult<ProjectedEvent> {
-        let mut source = source(AMY, "amy", 1)?;
-        source.account_label = Some(AccountLabelValue::parse(label)?);
-        Ok(ProjectedEvent::AccountLabelChanged(SessionEventView {
-            source,
-            home_projection: None,
-            channels: Vec::new(),
-        }))
-    };
     for (line, label, is_told_at_once) in [
         ("ACCT LABEL first", "first", false),
         ("ACCT LABEL first", "second", true),
@@ -161,8 +172,28 @@ async fn a_label_that_the_client_did_not_set_is_told_at_once() -> TestResult {
         ("WHO bob", "first", true),
     ] {
         let mut scene = Scene::waiting_for(line)?;
-        let told = scene.read(1, &labelled(label)?, (AMY, CONNECTION))?;
+        let told = scene.read(1, &label_changed(label)?, (AMY, CONNECTION))?;
         assert_eq!(told, Ok(is_told_at_once), "{line}, {label}");
+    }
+    Ok(())
+}
+
+/// They are missed only if the answer is lost, so a relay without memory goes on without them.
+#[tokio::test]
+async fn all_lines_that_the_answer_repeats_are_held_if_there_is_memory() -> TestResult {
+    let event = label_changed("first")?;
+    for (has_memory, expected) in [(true, vec![Some("one"), Some("two")]), (false, vec![])] {
+        let mut scene = Scene::waiting_for("ACCT LABEL first")?;
+        let context = scene.fixture.context_mut()?;
+        let exhausted = (!has_memory).then(|| exhaust_fixture_backing(context));
+        let mut lines = vec![note("one")?, note("two")?];
+        let outcome = scene.read_lines(1, &event, (AMY, CONNECTION), &mut lines)?;
+        assert_eq!(outcome, Ok(()));
+        assert!(lines.is_empty(), "the answer has them");
+        let held = &scene.pending()?.held;
+        let held: Vec<_> = held.iter().map(|held| held.line.trailing()).collect();
+        assert_eq!(held, expected);
+        drop(exhausted);
     }
     Ok(())
 }
@@ -175,10 +206,23 @@ async fn an_event_that_is_read_again_replaces_its_echo() -> TestResult {
     let holding = scene.charged()?;
     assert!(holding > before);
     assert_eq!(scene.read_own(1)?, Ok(false));
-    assert_eq!(scene.pending()?.echoes.len(), 1);
+    assert_eq!(scene.pending()?.held.len(), 1);
     assert_eq!(scene.charged()?, holding);
     scene.edge.pending.remove(&REQUEST);
     assert_eq!(scene.charged()?, before, "nothing is left of the echo");
+    Ok(())
+}
+
+/// Its request stays, because the coordinator counts the requests of a connection.
+#[tokio::test]
+async fn nothing_is_held_for_a_client_that_has_left() -> TestResult {
+    let mut scene = Scene::waiting_for(LABELLED)?;
+    let before = scene.charged()?;
+    assert_eq!(scene.read_own(1)?, Ok(false));
+    assert!(scene.charged()? > before);
+    request::abandon(&mut scene.edge, CONNECTION);
+    assert!(scene.edge.pending.contains_key(&REQUEST));
+    assert_eq!(scene.charged()?, before);
     Ok(())
 }
 
@@ -200,7 +244,7 @@ async fn an_echo_without_memory_ends_the_link() -> TestResult {
     let exhausted = exhaust_fixture_backing(scene.fixture.context_mut()?);
     let refused = scene.read_own(1)?;
     assert_eq!(refused, Err(Violation::Ceiling));
-    assert!(scene.pending()?.echoes.is_empty());
+    assert!(scene.pending()?.held.is_empty());
     drop(exhausted);
     Ok(())
 }

@@ -25,8 +25,8 @@ impl Scene {
 
     fn send(&mut self, line: &str, capabilities: &CapabilityState) -> TestResult {
         let message = parsed(line)?;
-        let command = agenc_relay_client_wire::validate_post_registration_command(&message)?;
-        let kind = RegisteredCommandKind::Public(command.kind());
+        let kind = agenc_relay_client_wire::validate_post_registration_command(&message)?;
+        let kind = RegisteredCommandKind::Public(kind);
         let context = self.fixture.context_mut()?;
         let routed = self
             .edge

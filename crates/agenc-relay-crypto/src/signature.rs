@@ -1,4 +1,4 @@
-//! Signatures under closed protocol domains.
+//! Signatures, each for one purpose only.
 //!
 //! The algorithm is `id-MLDSA65-Ed25519-SHA512` of RFC 10073: one ML-DSA-65 signature and one
 //! Ed25519 signature over the same message, and both have to verify. A signature therefore holds as
@@ -234,7 +234,7 @@ impl fmt::Debug for Signature {
     }
 }
 
-/// Signs the canonical content for exactly one purpose.
+/// Signs `content` for one purpose.
 pub fn sign(
     key: &SigningKey,
     domain: SignatureDomain,
@@ -243,7 +243,7 @@ pub fn sign(
     sign_in_context(key, domain.context(), content)
 }
 
-/// Verifies a signature that was made for exactly this purpose.
+/// Checks a signature of `content` that was made for this purpose.
 pub fn verify(
     key: &PublicKey,
     domain: SignatureDomain,

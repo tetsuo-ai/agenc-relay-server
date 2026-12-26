@@ -1,19 +1,20 @@
+//! The lines of a client in the frames of a WebSocket.
+
 use std::future::Future as _;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use agenc_relay_client_wire::websocket_transport::{
-    ClientFrameHeader, FrameHeaderError, client_header_bytes, decode_client_header,
-    server_frame_header,
+    ClientFrameHeader, client_header_bytes, decode_client_header, server_frame_header,
 };
 use agenc_relay_client_wire::{
-    MAX_WEBSOCKET_MESSAGE_BYTES, WebSocketEvent, WebSocketMessage, WebSocketOpcode,
-    WebSocketSubprotocol, WebSocketWire,
+    MAX_WEBSOCKET_MESSAGE_BYTES, WebSocketEvent, WebSocketOpcode, WebSocketSubprotocol,
+    WebSocketWire,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::{Instant, Sleep};
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::RuntimeError;
 use crate::budget::{
@@ -38,16 +39,15 @@ impl WssBuffers {
         protocol: WebSocketSubprotocol,
         budget: &MemoryBudget,
     ) -> Result<Self, RuntimeError> {
-        // Include both the reassembler's replacement and the emitted message,
-        // as well as close parsing's temporary payload and reason allocations.
         let charges = [
             MemoryCharge::allocation(RAW_FRAME_BYTES as u64)?,
             MemoryCharge::allocation(OUTPUT_FRAME_BYTES as u64)?,
+            // The message whose parts arrive, and the line that the reader has not taken yet.
             MemoryCharge::allocation(MAX_WEBSOCKET_MESSAGE_BYTES as u64)?,
             MemoryCharge::allocation(MAX_WEBSOCKET_MESSAGE_BYTES as u64)?,
+            // The payload of a control frame.
             MemoryCharge::allocation(125)?,
-            MemoryCharge::allocation(123)?,
-            MemoryCharge::allocation(std::mem::size_of::<Sleep>() as u64)?,
+            MemoryCharge::allocation(size_of::<Sleep>() as u64)?,
         ];
         let permits = budget.try_acquire_batch(BoundedMemoryCharges::new(&charges)?)?;
         let mut raw = Vec::new();
@@ -61,10 +61,7 @@ impl WssBuffers {
         output.resize(OUTPUT_FRAME_BYTES, 0);
         Ok(Self {
             wire: WebSocketWire::new(protocol).map_err(|_| RuntimeError::MemoryExhausted)?,
-            opcode: match protocol {
-                WebSocketSubprotocol::TextIrcv3 => WebSocketOpcode::Text,
-                WebSocketSubprotocol::BinaryIrcv3 => WebSocketOpcode::Binary,
-            },
+            opcode: protocol.opcode(),
             raw,
             output,
             permits,
@@ -72,27 +69,33 @@ impl WssBuffers {
     }
 }
 
-/// Converts one validated message to the existing CRLF reader contract and
-/// one rendered IRC line to one unmasked WebSocket message. All writes,
-/// including controls produced by reads, use one ordered socket writer.
+/// A stream whose reader gets each message of the client as a line with a line end, and whose writer
+/// writes one line at a time, which becomes a message.
+///
+/// The answers to pings and the last frame are also sent while somebody only reads. So whoever reads
+/// and whoever writes have to be in one task, and nothing can come into the middle of a frame.
 pub(crate) struct WssStream<T> {
     inner: T,
     wire: WebSocketWire,
     opcode: WebSocketOpcode,
+    /// The frame that is arriving. Nothing after it is read before it is complete.
     raw: Vec<u8>,
     filled: usize,
     header: Option<ClientFrameHeader>,
-    message: Option<WebSocketMessage>,
+    /// The line that the reader takes, and how much of it he has.
+    message: Option<Zeroizing<String>>,
     message_offset: usize,
+    /// The frame with a line, and how much of it is sent.
     output: Vec<u8>,
     output_len: usize,
     output_offset: usize,
+    /// The control frame that follows it, and how much of that is sent.
     control: [u8; 127],
     control_len: usize,
     control_offset: usize,
     control_timer: Pin<Box<Sleep>>,
     closing: bool,
-    // Last field: permits outlive the buffers and timer they cover.
+    /// The last field, because the memory has to be free before its reservation is.
     _permits: MemoryPermitBatch,
 }
 
@@ -119,8 +122,9 @@ impl<T> WssStream<T> {
         }
     }
 
+    /// Puts a control frame behind the frame that is being sent.
     fn control(&mut self, opcode: WebSocketOpcode, payload: &[u8]) -> io::Result<()> {
-        let (header, count) = server_frame_header(opcode, payload.len()).map_err(|_| invalid())?;
+        let (header, count) = server_frame_header(opcode, payload.len()).ok_or_else(invalid)?;
         let end = count.checked_add(payload.len()).ok_or_else(invalid)?;
         self.control
             .get_mut(..count)
@@ -146,46 +150,26 @@ impl<T> WssStream<T> {
 
     fn event(&mut self, event: WebSocketEvent) -> io::Result<()> {
         match event {
-            WebSocketEvent::Message(message) => {
-                self.message = Some(message);
+            WebSocketEvent::Message(line) => {
+                self.message = Some(line);
                 self.message_offset = 0;
             }
-            WebSocketEvent::Ping(mut payload) => {
-                let result = self.control(WebSocketOpcode::Pong, &payload);
-                payload.zeroize();
-                result?;
-            }
-            WebSocketEvent::Pong(mut payload) => payload.zeroize(),
-            WebSocketEvent::Close { code, mut reason } => {
-                let mut payload = [0_u8; 125];
-                let len = if let Some(code) = code {
-                    payload[..2].copy_from_slice(&code.to_be_bytes());
-                    let end = 2 + reason.len();
-                    payload
-                        .get_mut(2..end)
-                        .ok_or_else(invalid)?
-                        .copy_from_slice(reason.as_bytes());
-                    end
-                } else {
-                    0
-                };
-                reason.zeroize();
+            WebSocketEvent::Ping(payload) => self.control(WebSocketOpcode::Pong, &payload)?,
+            WebSocketEvent::Pong => {}
+            WebSocketEvent::Close(payload) => {
                 self.closing = true;
-                self.control(
-                    WebSocketOpcode::Close,
-                    payload.get(..len).ok_or_else(invalid)?,
-                )?;
-                payload.zeroize();
+                self.control(WebSocketOpcode::Close, &payload)?;
             }
         }
         Ok(())
     }
 
+    /// Gives the reader as much of the line as fits. Says whether there is a line.
     fn emit(&mut self, destination: &mut ReadBuf<'_>) -> io::Result<bool> {
         let Some(message) = self.message.as_ref() else {
             return Ok(false);
         };
-        let bytes = message.as_str().as_bytes();
+        let bytes = message.as_bytes();
         if self.message_offset < bytes.len() {
             let count = destination
                 .remaining()
@@ -215,6 +199,8 @@ impl<T> WssStream<T> {
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin> WssStream<T> {
+    /// Reads on in the header, or in the payload once the header is known. Says whether there was
+    /// anything.
     fn receive_bytes(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
         let target = self.header.map_or_else(
             || client_header_bytes(self.raw.get(..self.filled).unwrap_or_default()),
@@ -233,26 +219,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WssStream<T> {
         Poll::Ready(Ok(true))
     }
 
-    fn decode_header(&mut self) -> io::Result<()> {
-        if self.header.is_some() {
-            return Ok(());
-        }
-
-        match decode_client_header(self.raw.get(..self.filled).ok_or_else(invalid)?) {
-            Ok(header) => self.header = header,
-            Err(error) => {
-                self.close(match error {
-                    FrameHeaderError::Protocol => 1002,
-                    FrameHeaderError::TooLarge => 1009,
-                })?;
-                return Ok(());
+    /// Takes the frame as soon as it is complete.
+    fn decode_frame(&mut self) -> io::Result<()> {
+        if self.header.is_none() {
+            match decode_client_header(self.raw.get(..self.filled).ok_or_else(invalid)?) {
+                Ok(header) => self.header = header,
+                Err(error) => return self.close(error.code()),
             }
         }
-        Ok(())
-    }
-
-    fn decode_frame(&mut self) -> io::Result<()> {
-        self.decode_header()?;
         let Some(header) = self.header else {
             return Ok(());
         };
@@ -260,25 +234,21 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WssStream<T> {
         if self.filled < end {
             return Ok(());
         }
-        let frame = header
-            .frame(
-                self.raw
-                    .get(header.header_bytes()..end)
-                    .ok_or_else(invalid)?,
-            )
-            .map_err(|_| invalid())?;
-        let event = self.wire.accept(frame);
+        let payload = self.raw.get(header.header_bytes()..end);
+        let frame = header.frame(payload.ok_or_else(invalid)?);
+        let event = self.wire.accept(frame.map_err(|_| invalid())?);
         self.raw.get_mut(..end).ok_or_else(invalid)?.zeroize();
         self.filled = 0;
         self.header = None;
         match event {
-            Ok(Some(event)) => self.event(event)?,
-            Ok(None) => {}
-            Err(error) => self.close(error.code())?,
+            Ok(Some(event)) => self.event(event),
+            Ok(None) => Ok(()),
+            Err(error) => self.close(error.code()),
         }
-        Ok(())
     }
 
+    /// Sends what is there, the line before the control frame. A client has to take a control frame
+    /// within the time that it has for a line.
     fn drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if self.control_len > 0 && self.control_timer.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
@@ -336,6 +306,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for WssStream<T> {
         if destination.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
+        // A client with nothing but empty frames must not keep the thread.
         for _ in 0..64 {
             if this.control_len > 0 {
                 ready!(this.drain(cx))?;
@@ -374,7 +345,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WssStream<T> {
             return Poll::Ready(Err(invalid()));
         };
         let (header, count) =
-            server_frame_header(this.opcode, payload.len()).map_err(|_| invalid())?;
+            server_frame_header(this.opcode, payload.len()).ok_or_else(invalid)?;
         let end = count + payload.len();
         this.output
             .get_mut(..count)
@@ -396,10 +367,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WssStream<T> {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        // A frame that has begun is finished before the last one.
+        ready!(this.drain(cx))?;
         if !this.closing {
             this.close(1000)?;
+            ready!(this.drain(cx))?;
         }
-        ready!(this.drain(cx))?;
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }

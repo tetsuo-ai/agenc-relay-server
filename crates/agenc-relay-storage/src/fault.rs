@@ -3,6 +3,8 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
+use crate::disk_log::{DiskEvent, DiskLog};
 use crate::{FilesystemCapacity, StorageError, StorageError::DatabaseRejected};
 
 /// Closed logical storage boundary registry exercised by the fault tests.
@@ -17,67 +19,64 @@ pub enum StorageFaultSite {
     Allocation = 3,
     /// redb write-transaction creation.
     TransactionBegin = 4,
-    /// First durable flush inside one redb two-phase commit: the secondary header slot.
-    TransactionPhaseOne = 5,
-    /// Second durable flush inside one redb two-phase commit: the primary slot swap.
-    TransactionPhaseTwo = 6,
+    /// Flush that publishes a transaction.
+    TransactionFlush = 5,
     /// Every database file sync, inside a commit or not (creation, open, repair, shutdown).
-    DatabaseSync = 7,
+    DatabaseSync = 6,
     /// Guard temporary-file creation.
-    GuardTemporaryCreate = 8,
+    GuardTemporaryCreate = 7,
     /// Guard temporary-file write.
-    GuardWrite = 9,
+    GuardWrite = 8,
     /// Guard temporary-file sync.
-    GuardFileSync = 10,
+    GuardFileSync = 9,
     /// Guard atomic rename.
-    GuardRename = 11,
+    GuardRename = 10,
     /// Guard parent-directory sync.
-    GuardDirectorySync = 12,
+    GuardDirectorySync = 11,
     /// Reserved 192-bit nonce draw.
-    NonceDraw = 13,
+    NonceDraw = 12,
     /// The rows of a batch, from sealing them to the end of their commit.
-    Batch = 14,
+    Batch = 13,
     /// Bounded checkpoint snapshot slice.
-    CheckpointScan = 15,
+    CheckpointScan = 14,
     /// Checkpoint control transaction.
-    CheckpointInstall = 16,
+    CheckpointInstall = 15,
     /// Checkpoint manifest/ancestor pruning.
-    CheckpointPrune = 17,
+    CheckpointPrune = 16,
     /// Transaction that copies rows into the target of a restore.
-    ConstructionBatch = 18,
+    ConstructionBatch = 17,
     /// Transaction that ends a restore: the marker is replaced by the finished operation.
-    ConstructionCompletion = 19,
+    ConstructionCompletion = 18,
     /// Backup input record.
-    BackupRecord = 20,
+    BackupRecord = 19,
     /// Backup file sync.
-    BackupFileSync = 21,
+    BackupFileSync = 20,
     /// Backup no-replace rename.
-    BackupRename = 22,
+    BackupRename = 21,
     /// Backup parent-directory sync.
-    BackupDirectorySync = 23,
+    BackupDirectorySync = 22,
     /// Login-index rotation start.
-    LoginIndexRotationStart = 24,
+    LoginIndexRotationStart = 23,
     /// Login-index rotation finish.
-    LoginIndexRotationFinish = 25,
+    LoginIndexRotationFinish = 24,
     /// Exclusive writer-lock acquisition.
-    WriterLock = 26,
+    WriterLock = 25,
     /// Exact free-space sample/admission.
-    CapacityAdmission = 27,
+    CapacityAdmission = 26,
     /// Rename that installs the directory of a finished restore.
-    ConstructionDirectoryRename = 28,
+    ConstructionDirectoryRename = 27,
 }
 
 impl StorageFaultSite {
     /// Returns every site in numeric order.
     #[must_use]
-    pub const fn all() -> [Self; 28] {
+    pub const fn all() -> [Self; 27] {
         [
             Self::RecordRead,
             Self::RecordWrite,
             Self::Allocation,
             Self::TransactionBegin,
-            Self::TransactionPhaseOne,
-            Self::TransactionPhaseTwo,
+            Self::TransactionFlush,
             Self::DatabaseSync,
             Self::GuardTemporaryCreate,
             Self::GuardWrite,
@@ -145,6 +144,59 @@ impl StorageFaultCase {
     }
 }
 
+/// The faults of one case, of which several threads each take the next one.
+#[cfg(test)]
+struct Campaign {
+    case: StorageFaultCase,
+    begun: AtomicU64,
+    stops: AtomicU64,
+    is_over: AtomicBool,
+}
+
+/// Stops some work at every occurrence of every fault, and returns how often each one has occurred.
+/// `stop` lets the work begin anew and fail at the occurrence with this number, the first one is 1.
+/// It returns `false` if the work was over before.
+#[cfg(test)]
+pub(crate) fn stop_everywhere(
+    stop: impl Fn(StorageFaultCase, u64) -> Result<bool, StorageError> + Sync,
+) -> Result<Vec<(StorageFaultCase, u64)>, StorageError> {
+    /// Each of them has some ten files open, and a process may often have only 1,024.
+    const WORKERS: usize = 32;
+    let campaigns = StorageFaultCase::all()?.into_iter().map(|case| Campaign {
+        case,
+        begun: AtomicU64::new(0),
+        stops: AtomicU64::new(0),
+        is_over: AtomicBool::new(false),
+    });
+    let campaigns: Vec<_> = campaigns.collect();
+    let work = |first: usize| -> Result<(), StorageError> {
+        for campaign in campaigns.iter().cycle().skip(first).take(campaigns.len()) {
+            while !campaign.is_over.load(Ordering::Relaxed) {
+                let occurrence = campaign.begun.fetch_add(1, Ordering::Relaxed) + 1;
+                if stop(campaign.case, occurrence)? {
+                    campaign.stops.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    campaign.is_over.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+        Ok(())
+    };
+    let work = &work;
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..WORKERS)
+            .map(|first| scope.spawn(move || work(first)))
+            .collect();
+        workers
+            .into_iter()
+            .try_for_each(|worker| worker.join().map_err(|_panic| StorageError::StaleState)?)
+    })?;
+    let stops = campaigns.into_iter();
+    Ok(stops
+        .map(|campaign| (campaign.case, campaign.stops.into_inner()))
+        .collect())
+}
+
 /// The one fault that an injector raises.
 #[derive(Debug)]
 struct StorageFaultSchedule {
@@ -187,6 +239,8 @@ pub struct StorageFaultInjector {
     capacity_headroom: Option<Arc<AtomicU64>>,
     checkpoint_manifests: Option<u64>,
     checkpoint_scan_held: Option<Arc<AtomicBool>>,
+    #[cfg(test)]
+    disk_log: Option<DiskLog>,
 }
 
 impl StorageFaultInjector {
@@ -199,6 +253,8 @@ impl StorageFaultInjector {
             capacity_headroom: None,
             checkpoint_manifests: None,
             checkpoint_scan_held: None,
+            #[cfg(test)]
+            disk_log: None,
         }
     }
 
@@ -218,7 +274,26 @@ impl StorageFaultInjector {
             capacity_headroom: None,
             checkpoint_manifests: None,
             checkpoint_scan_held: None,
+            #[cfg(test)]
+            disk_log: None,
         })
+    }
+
+    /// Notes in `log` what is done to the files of the database, and fails nowhere.
+    #[cfg(test)]
+    pub(crate) fn recording(log: DiskLog) -> Self {
+        Self {
+            disk_log: Some(log),
+            ..Self::disabled()
+        }
+    }
+
+    /// Notes a change of the database file.
+    #[cfg(test)]
+    pub(crate) fn record(&self, event: impl FnOnce() -> DiskEvent) {
+        if let Some(log) = &self.disk_log {
+            log.push(event());
+        }
     }
 
     /// Lowers every durable operation's physical growth allowance to `bytes` of redb
@@ -328,6 +403,10 @@ impl StorageFaultInjector {
     /// Returns whether this handle can inject a fault.
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
+        #[cfg(test)]
+        if self.disk_log.is_some() {
+            return true;
+        }
         self.schedule.is_some()
     }
 
@@ -337,6 +416,10 @@ impl StorageFaultInjector {
         site: StorageFaultSite,
         boundary: StorageFaultBoundary,
     ) -> Result<(), StorageError> {
+        #[cfg(test)]
+        if let (Some(log), StorageFaultBoundary::After) = (&self.disk_log, boundary) {
+            log.passed(site);
+        }
         let Some(schedule) = &self.schedule else {
             return Ok(());
         };
@@ -380,19 +463,6 @@ impl StorageFaultInjector {
             .checked_add(relative_occurrence)
             .ok_or(StorageError::Overflow)?;
         Ok(())
-    }
-
-    /// Returns how often the selected boundary was passed so far.
-    #[cfg(test)]
-    pub(crate) fn observed(&self) -> Result<u64, StorageError> {
-        let schedule = self
-            .schedule
-            .as_ref()
-            .ok_or(StorageError::InvalidEncoding)?;
-        Ok(schedule
-            .lock()
-            .map_err(|_| StorageError::Unavailable)?
-            .observed)
     }
 
     /// Proves that the configured point fired; disabled handles succeed trivially.

@@ -40,7 +40,7 @@ fn role(direction: ModeDirection, mode: ChannelMode) -> TestResult<ProjectedMode
                 channel_id: CHANNEL,
                 user_id,
                 role: Role::Operator,
-                membership_revision: Revision::new(1)?,
+                membership_revision: Revision::new(1),
                 joined_at: UtcSecond::from_unix_seconds(1),
             },
             source: SourceView {

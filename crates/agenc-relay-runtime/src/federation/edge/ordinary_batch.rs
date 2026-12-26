@@ -17,7 +17,6 @@ use agenc_relay_types::EventId;
 const MAX_RECIPIENTS: usize = 16_384;
 
 pub(super) struct Pending {
-    pub(super) staged_after: u64,
     link: LinkId,
     /// The last event of the batch.
     cursor: (u64, EventId),
@@ -96,17 +95,13 @@ pub(super) fn try_stage(
     Ok(false)
 }
 
-/// Receipt ownership precedes every client completion or acknowledgment.
+/// The events are stored. Only now do the clients and the coordinator hear of them.
 pub(super) fn committed(
     edge: &mut EdgeFederation,
     context: &StateCoreContext,
     pending: &Pending,
 ) -> Vec<EdgeCompletion> {
     edge.replica.keep();
-    if pending.staged_after.checked_add(1) != Some(context.head().storage_commit_sequence) {
-        edge.fail_link(Violation::Consistency);
-        return Vec::new();
-    }
     edge.cursor = Some(pending.cursor);
     edge.counters.events_applied = edge
         .counters

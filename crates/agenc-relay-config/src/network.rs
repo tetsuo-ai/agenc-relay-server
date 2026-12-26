@@ -22,12 +22,12 @@ pub(crate) const NETWORK_KEYS: &[&str] = &[
     "role",
 ];
 
-/// The local node's federation role.
+/// What a node is in its network.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum NodeRole {
-    /// The single logical coordinator.
+    /// The one node that keeps the accounts and channels.
     Coordinator,
-    /// An edge that projects coordinator state.
+    /// A node that serves clients and gets everything else from the coordinator.
     Edge,
 }
 
@@ -42,34 +42,34 @@ impl NodeRole {
     }
 }
 
-/// A network display name: 1..32 ASCII `[A-Za-z0-9._-]`.
+/// The name of a network for people.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct DisplayLabel(String);
 
 impl DisplayLabel {
-    /// Parses the closed grammar.
+    /// Accepts 1 to 32 ASCII letters, digits, `.`, `_` and `-`.
     pub fn parse(text: &str) -> Result<Self, ConfigError> {
         ascii_identifier(text, DISPLAY_NAME_BYTES.0, DISPLAY_NAME_BYTES.1)?;
         Ok(Self(text.to_owned()))
     }
 
-    /// Borrows the label.
+    /// Borrows the name.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 }
 
-/// The validated `[network]` table.
+/// The table `[network]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NetworkConfig {
-    /// Permanent network identity.
+    /// The identity of the network.
     pub network_id: NetworkId,
-    /// Reloadable display name.
+    /// The name of the network for clients.
     pub display_name: DisplayLabel,
-    /// Local role.
+    /// What this node is.
     pub role: NodeRole,
-    /// Coordinator identity; equals the local server identity on a coordinator.
+    /// The identity of the coordinator. On a coordinator it is that of this node.
     pub coordinator_server_id: ServerId,
     /// Where clients reach the relay by a DNS name. The port is 6697 unless configured.
     pub dns: Option<DnsEndpoint>,

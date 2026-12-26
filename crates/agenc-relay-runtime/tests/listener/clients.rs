@@ -1,13 +1,14 @@
 //! What the relay and an admitted client see of each other.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use agenc_relay_conversations::login::CHANNEL_BINDING_LABEL;
 use agenc_relay_runtime::connection::{CONTROL_ITEM_SLOTS, DEFAULT_QUEUE_ITEMS};
 use agenc_relay_runtime::listener::{BoundAddress, ListenerSource};
 use agenc_relay_runtime::purpose::ListenerPurpose;
 use agenc_relay_runtime::state_core::inbox::{CloseReason, SourceAddressKey};
-use agenc_relay_transport::{CLIENT_ALPN, ClientTlsStream};
+use agenc_relay_transport::{CLIENT_ALPN, TlsStream};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::UnixStream;
 
@@ -29,7 +30,7 @@ async fn lines_reach_the_relay_and_its_answers_the_client() -> TestResult {
 
     let hello = frame(&harness.budget, "NOTICE", "hello")?;
     assert!(send(&harness.budget, &sink, &hello)?);
-    let _ = sink.close_after_flush(CloseReason::SessionEnded);
+    sink.close_after_flush(CloseReason::SessionEnded);
     assert_eq!(rest(&mut client).await?, ":server.test NOTICE :hello\r\n");
     assert_eq!(
         harness.event().await?,
@@ -40,8 +41,19 @@ async fn lines_reach_the_relay_and_its_answers_the_client() -> TestResult {
     Ok(())
 }
 
+/// A relay that is busy may take the connection much later than its TLS handshake has ended.
+#[tokio::test]
+async fn the_time_to_register_runs_from_the_end_of_the_tls_handshake() -> TestResult {
+    let mut harness = Harness::for_clients(1, Options::default())?;
+    let _client = harness.connect().await?;
+    let opened = harness.opened().await?;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(opened.sink.registration_elapsed_millis() >= 20);
+    Ok(())
+}
+
 /// The name of a TLS connection, as a device signs it when it logs in.
-fn name_of<S>(client: &ClientTlsStream<S>) -> TestResult<[u8; 32]>
+fn name_of<S>(client: &TlsStream<S>) -> TestResult<[u8; 32]>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {

@@ -215,7 +215,8 @@ fn the_first_operator_has_all_permissions() -> TestResult {
         NodeRole::Coordinator,
     )?)?)?;
     let operator = config.moderation.operators.first().ok_or("no operator")?;
-    assert!(operator.permissions.iter().eq(AdminPermission::ALL));
+    let has = |permission| operator.permissions.contains(permission);
+    assert!(AdminPermission::ALL.into_iter().all(has));
     Ok(())
 }
 

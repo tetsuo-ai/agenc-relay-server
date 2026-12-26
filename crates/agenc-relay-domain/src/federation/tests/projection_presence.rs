@@ -2,6 +2,7 @@
 //! monitor.
 #![forbid(unsafe_code)]
 
+use super::sessions::MAX_EVENT_WATCHERS;
 use super::*;
 use crate::{AccountCommand, MAX_MONITORED_NICKNAMES, PresenceCommand, PresencePolicy};
 use agenc_relay_types::FederationEventKind as K;
@@ -17,7 +18,7 @@ fn monitor(harness: &mut Harness, watcher: UserId, names: &[&str]) -> Result<(),
     let list = nicknames(names)?;
     let add = || CanonicalCommand::presence(PresenceCommand::MonitorAdd(list.clone()));
     let projection = harness.run(watcher, add, &MutationContext::default())?;
-    assert_eq!(projection.event_count(), 0);
+    assert_eq!(event_count(&projection), 0);
     Ok(())
 }
 
@@ -53,7 +54,7 @@ fn change(
 
 #[test]
 fn a_session_nobody_may_see_reaches_only_its_home_edge() -> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     for (n, home) in [(1, EDGE_A), (3, EDGE_B)] {
         let watcher = harness.open(n, home)?;
         monitor(&mut harness, watcher, &["user2"])?;
@@ -62,13 +63,13 @@ fn a_session_nobody_may_see_reaches_only_its_home_edge() -> Result<(), DomainErr
     let plan = harness.state.plan_session_opened(seed)?;
     let projection = harness.commit(plan, &MutationContext::default())?;
     assert_eq!(kinds(&events_for(&projection, EDGE_B)), [K::SessionVisible]);
-    assert_eq!(projection.event_count(), 1);
+    assert_eq!(event_count(&projection), 1);
     Ok(())
 }
 
 #[test]
 fn a_change_reaches_the_edges_of_the_watchers_it_concerns() -> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let alice = harness.open(1, EDGE_A)?;
     let bob = harness.open(2, EDGE_B)?;
     let outsider = harness.open(3, EDGE_A)?;
@@ -112,7 +113,7 @@ fn a_change_reaches_the_edges_of_the_watchers_it_concerns() -> Result<(), Domain
 /// channel with them, except that they left.
 #[test]
 fn an_edge_without_a_shared_channel_hears_of_a_contact_leaving() -> Result<(), DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let (alice, _) = harness.open_registered(1, EDGE_A, 41)?;
     let (bob, account) = harness.open_registered(2, EDGE_B, 42)?;
     monitor(&mut harness, alice, &["user2"])?;

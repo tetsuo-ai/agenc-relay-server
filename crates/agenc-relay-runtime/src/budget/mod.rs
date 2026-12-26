@@ -24,12 +24,12 @@ pub use permit::{MemoryPermit, MemoryPermitBatch};
 
 use crate::RuntimeError;
 use crate::admission::{OverloadClass, OverloadState};
+use crate::listener::MAX_CLIENT_CONNECTIONS;
 use crate::sync::{Arc, Mutex, lock};
 
-/// Maximum charges in one batch: twice the members-per-channel hard maximum
-/// of 65,535, covering one frame buffer and one queue
-/// backing charge per recipient.
-pub const MAX_MEMORY_CHARGES: usize = 131_072;
+/// Maximum charges in one batch: twice the hard maximum of client connections,
+/// covering one frame buffer and one queue backing charge per recipient.
+pub const MAX_MEMORY_CHARGES: usize = 2 * MAX_CLIENT_CONNECTIONS;
 
 /// One already checked charge against the process-wide budget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -319,7 +319,7 @@ mod tests {
         for _ in 0..MAX_MEMORY_CHARGES {
             count_bounded.try_push(MemoryCharge::fixed(1))?;
         }
-        assert_eq!(count_bounded.finish()?.total(), 131_072);
+        assert_eq!(count_bounded.finish()?.total(), 500_000);
         let full = count_bounded;
         assert_eq!(
             count_bounded.try_push(MemoryCharge::fixed(0)),

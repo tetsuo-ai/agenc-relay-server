@@ -38,7 +38,7 @@ use crate::observe::health::{Liveness, ReadinessGate};
 use crate::offline::test_places::Places;
 use crate::offline::{InitRole, PublicEndpoint, initialize_node, render_onboarding};
 use crate::purpose::ListenerPurpose;
-use crate::runtime_config::{ConfigRevision, RuntimeConfigSnapshot};
+use crate::runtime_config::RuntimeConfigSnapshot;
 use crate::state_core::StateCoreExit;
 use crate::state_core::admin::{AdminCorePort, admin_core_channel};
 use crate::state_core::durable::{PlanProjection, RecordWrite, project_batch};
@@ -200,27 +200,15 @@ impl<'a> Start<'a> {
 
     pub(in crate::daemon) fn snapshot(&self) -> TestResult<RuntimeConfigSnapshot> {
         let (parts, _listeners) = runtime_parts(self.config, &self.secrets)?;
-        Ok(RuntimeConfigSnapshot::from_parts(
-            ConfigRevision::INITIAL,
-            self.config.clone(),
-            parts,
-        ))
+        let config = self.config.clone();
+        Ok(RuntimeConfigSnapshot::from_parts(config, parts))
     }
 
     pub(in crate::daemon) fn build(
         &self,
         storage: LiveStorage,
     ) -> TestResult<Result<(LiveState, AdminStorage), StateFailure>> {
-        self.build_as(self.config, storage)
-    }
-
-    /// Builds the state owner with other values than the storage was opened with.
-    pub(in crate::daemon) fn build_as(
-        &self,
-        config: &Config,
-        storage: LiveStorage,
-    ) -> TestResult<Result<(LiveState, AdminStorage), StateFailure>> {
-        let secrets = &self.secrets;
+        let (config, secrets) = (self.config, &self.secrets);
         let readiness = Arc::new(ReadinessGate::new());
         let federation = FederationSetup::prepare(config, secrets, &storage.seed, readiness)?;
         Ok(LiveState::build(StateInputs {
@@ -352,7 +340,7 @@ pub(in crate::daemon) async fn run_built<T>(
     let (_closes, close_inbox) = connection_close_channel();
     let (lifecycle, lifecycle_receiver) = lifecycle_channel();
     let (admin, admin_inbox) = admin_core_channel();
-    live.state.install_admin_inbox(admin_inbox)?;
+    live.state.install_admin_inbox(admin_inbox);
     let Completions {
         storage,
         storage_reads,
@@ -390,9 +378,7 @@ pub(in crate::daemon) async fn run_built<T>(
     };
     let (exit, (result, stopped)) = tokio::join!(running, visited);
     let (storage_bridge, crypto_bridge) = live.state.into_bridges();
-    let (storage, crypto) = join_bridges(storage_bridge, crypto_bridge).await;
-    storage?;
-    crypto?;
+    join_bridges(storage_bridge, crypto_bridge).await;
     live.owner.shutdown()?;
     let result = result?;
     assert!(stopped);

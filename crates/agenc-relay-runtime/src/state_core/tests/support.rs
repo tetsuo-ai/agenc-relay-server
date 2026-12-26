@@ -1,7 +1,6 @@
 //! Shared observer, plan and fanout helpers for the state-core branch tests.
 #![forbid(unsafe_code)]
 
-use agenc_relay_crypto::StorageDigest;
 use agenc_relay_domain::{
     CanonicalCommand, ChannelNameValue, ChannelTarget, DomainError, MutationPlan, PlanDecision,
 };
@@ -26,7 +25,7 @@ pub(super) fn account_plan(context: &StateCoreContext, seed: u8) -> TestResult<M
     let account = agenc_relay_domain::AccountState::new(
         agenc_relay_testkit::account_id(seed),
         [seed; 32],
-        agenc_relay_testkit::generation(1)?,
+        agenc_relay_types::Generation::new(1),
         context.domain().revision(),
     );
     Ok(context.domain().plan_account_created(account)?)
@@ -69,7 +68,6 @@ pub(super) fn first_receipt(transaction_id: TransactionId) -> CommitReceipt {
         logical_database_bytes: 1_024,
         bulk_database_bytes: 0,
         backup_stream_bytes: 1_024,
-        rollback_guard_hash: StorageDigest::from_bytes([6; 32]),
         records: Vec::new(),
         range_deletions: Vec::new(),
     }

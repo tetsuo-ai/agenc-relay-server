@@ -61,7 +61,7 @@ async fn a_relay_that_stops_does_not_wait_for_the_answer() -> TestResult {
     let mut harness = Harness::for_clients(1, Options::default())?;
     let mut client = harness.connect().await?;
     let opened = harness.opened().await?;
-    harness.set.cancel_connections();
+    harness.set.control().cancel_connections();
     assert_eq!(
         harness.event().await?,
         Event::Closed(opened.generation, CloseReason::Shutdown)
@@ -87,7 +87,7 @@ async fn a_relay_that_stops_does_not_wait_for_a_handshake() -> TestResult {
     while admission.counts() == (0, 0) {
         tokio::task::yield_now().await;
     }
-    harness.set.stop_accepting();
+    harness.set.control().stop_accepting();
     assert_eq!(
         harness.event().await?,
         Event::Refused(ListenerPurpose::ClientTls, RefusalReason::Admission)
@@ -106,7 +106,7 @@ async fn a_relay_that_stops_does_not_wait_for_the_request_of_a_websocket() -> Te
     while harness.observer.handshakes.load(Ordering::SeqCst) == 0 {
         tokio::task::yield_now().await;
     }
-    harness.set.stop_accepting();
+    harness.set.control().stop_accepting();
     assert_eq!(
         harness.event().await?,
         Event::Refused(ListenerPurpose::ClientWss, RefusalReason::Admission)

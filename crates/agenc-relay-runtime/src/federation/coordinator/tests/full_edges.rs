@@ -25,8 +25,8 @@ fn fill(relay: &mut SteppedRelay, edge: ServerId) -> TestResult {
         id[..8].copy_from_slice(&u64::try_from(number)?.to_be_bytes());
         let account = AccountRecord {
             account_id: AccountId::from_random(AccountRandomId::from_bytes(id)),
-            account_session_generation: Generation::new(1)?,
-            account_revision: Revision::new(1)?,
+            account_session_generation: Generation::new(1),
+            account_revision: Revision::new(1),
         };
         projector.restore_key(edge, &ProjectionRecord::Account(account));
     }

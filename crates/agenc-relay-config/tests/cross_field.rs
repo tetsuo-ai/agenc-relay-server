@@ -999,6 +999,8 @@ fn limits_agree_with_each_other_and_with_the_memory_budget() {
             &format!("client_control_output_bytes = {control}"),
         )
     };
+    let handshakes =
+        |limit: u64| append_to_table(DUAL, "limits", &format!("tls_handshakes = {limit}"));
     check(
         ValidationStage::ResourceArithmetic,
         vec![
@@ -1058,6 +1060,14 @@ fn limits_agree_with_each_other_and_with_the_memory_budget() {
                 ),
             ),
             (
+                "four listeners with TLS for three handshakes",
+                handshakes(3),
+                one(
+                    SchemaKey::new("limits", "tls_handshakes"),
+                    "use at least the number of enabled listeners with TLS",
+                ),
+            ),
+            (
                 "a database that fits into no backup",
                 limit(
                     "backup_max_bytes = 107374182400",
@@ -1108,9 +1118,10 @@ fn limits_agree_with_each_other_and_with_the_memory_budget() {
             ),
         ],
     );
-    // The largest values that agree.
+    // The last values that agree.
     for text in [
         output(196_608),
+        handshakes(4),
         limit(
             "backup_max_bytes = 107374182400",
             "backup_max_bytes = 85899345920",
@@ -1168,10 +1179,9 @@ fn one_report_names_the_violations_of_all_stages() {
         ]
     );
     assert!(report.is_some_and(|report| {
-        !report.has_structural_issue()
-            && report
-                .issues()
-                .iter()
-                .all(|issue| matches!(issue.error, ConfigError::Conflict(_)))
+        report
+            .issues()
+            .iter()
+            .all(|issue| matches!(issue.error, ConfigError::Conflict(_)))
     }));
 }

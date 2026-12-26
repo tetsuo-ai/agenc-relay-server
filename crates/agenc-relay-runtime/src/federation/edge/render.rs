@@ -230,10 +230,7 @@ pub(super) fn render_event_strict(
         let Some(generation) = context.sessions().generation_for_user(*user_id) else {
             continue;
         };
-        let capabilities = context
-            .sessions()
-            .capabilities_for_user(*user_id)
-            .cloned_state();
+        let capabilities = context.sessions().capabilities_for_user(*user_id).cloned();
         let mut frames = frames_for(edge, event, *user_id, capabilities.as_ref(), label)?;
         let recipient = Recipient {
             user: *user_id,
@@ -244,16 +241,6 @@ pub(super) fn render_event_strict(
         fanout.append(context, generation, frames)?;
     }
     Ok(())
-}
-
-trait ClonedState {
-    fn cloned_state(self) -> Option<CapabilityState>;
-}
-
-impl ClonedState for Option<&CapabilityState> {
-    fn cloned_state(self) -> Option<CapabilityState> {
-        self.and_then(|state| state.try_clone().ok())
-    }
 }
 
 fn enabled(capabilities: Option<&CapabilityState>, name: &str) -> bool {

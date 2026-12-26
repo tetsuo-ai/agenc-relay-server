@@ -6,11 +6,11 @@
 //! admitted against its own allowance before it does any work:
 //!
 //! 1. Capture (`start_backup`): the single snapshot slot is taken, the table
-//!    inventory and meta membership are checked, the control record and the
-//!    guard are re-authenticated, the guard must name the control record,
-//!    and one redb read transaction is opened. That transaction is the cut:
-//!    accounting and the copy both read it and nothing else, so a writer
-//!    that advances after capture never changes what is backed up.
+//!    inventory and meta membership are checked, the control record is
+//!    re-authenticated, and one redb read transaction is opened. That
+//!    transaction is the cut: accounting and the copy both read it and
+//!    nothing else, so a writer that advances after capture never changes
+//!    what is backed up.
 //! 2. Accounting: every row of the cut is decrypted and checked exactly as
 //!    the post-write pass will check it, the logical and exact stream
 //!    counters are recomputed, and every reference is recorded in a scratch
@@ -39,9 +39,8 @@ use std::ops::Bound::{self, Excluded, Unbounded};
 use agenc_relay_crypto::SigningKey;
 use redb::{AllocationAllowance, TableDefinition};
 
-use super::{
-    StorageEngine, record_references, validate_recovered_domain_record, verify_hashed_key,
-};
+use super::StorageEngine;
+use super::scan::{record_references, validate_recovered_domain_record, verify_hashed_key};
 use crate::backup::{
     BACKUP_FIXED_STREAM_BYTES, BackupRecordVerification, BackupStreamVerifier, backup_record_charge,
 };
@@ -51,8 +50,8 @@ use crate::scratch::{ScratchAdmission, ScratchDatabase};
 use crate::{
     BackupDestination, BackupHeader, BackupOutput, BackupReceipt, BackupRecord, BackupStreamWriter,
     BackupTrustKey, MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, NonceReservationState,
-    RecordReference, RecoveryDisposition, RollbackGuard, StateMetaTbs, StorageError,
-    StorageFaultBoundary, StorageFaultSite, StoredKey, TableId, classify_recovery_state,
+    RecordReference, StateMetaTbs, StorageError, StorageFaultBoundary, StorageFaultSite, StoredKey,
+    TableId,
 };
 
 /// Records one accounting, resolution, copy or verification slice may cover.
@@ -145,9 +144,8 @@ impl StorageEngine {
     /// Captures one authenticated cut and takes the single snapshot slot.
     ///
     /// Nothing here is proportional to the database: the inventory and meta
-    /// membership checks, the re-authentication of the control record and guard,
-    /// the boundary classification and one read transaction. No file is
-    /// created.
+    /// membership checks, the re-authentication of the control record and one
+    /// read transaction. No file is created.
     pub(crate) fn start_backup(
         &mut self,
         destination: BackupDestination,
@@ -169,21 +167,9 @@ impl StorageEngine {
             &self.reservation.encode()?,
             &self.integrity_keys,
         )?;
-        let guard = RollbackGuard::decode_and_verify(&self.guard.encode()?, &self.integrity_keys)?;
-        let disposition = classify_recovery_state(
-            &self.header,
-            &self.state_meta,
-            self.state_meta_record_id,
-            &reservation,
-            &guard,
-        )?;
-        if disposition != RecoveryDisposition::Exact {
-            return Err(StorageError::StaleState);
-        }
         let header = BackupHeader::new(
             self.header,
             reservation,
-            guard,
             created_at,
             backup_id,
             signing_key.public_key().fingerprint(),
@@ -580,10 +566,10 @@ impl ScratchAdmission for UnreservedScratch {
 static UNRESERVED_SCRATCH: UnreservedScratch = UnreservedScratch;
 
 /// Reference scratch over the shared [`ScratchDatabase`]: every transaction
-/// is a bounded, two-phase publication under one allowance, created with
-/// regions a quarter of it. A refusal is the determinate `AllowanceRefused`
-/// with its phase and leaves the scratch exactly as it was; a real I/O
-/// failure discards the scratch with the job.
+/// is a bounded publication under one allowance, created with regions a
+/// quarter of it. A refusal is the determinate `AllowanceRefused` with its
+/// phase and leaves the scratch exactly as it was; a real I/O failure
+/// discards the scratch with the job.
 struct ReferenceScratch {
     database: ScratchDatabase<'static>,
     ordinal: u64,
@@ -647,8 +633,7 @@ impl ReferenceScratch {
     }
 
     /// One bounded transaction through the shared scratch: charged to the
-    /// allowance before it allocates, prepared into new pages, and published
-    /// two-phase.
+    /// allowance before it allocates, prepared into new pages, and published.
     fn publish_bounded<T>(
         &mut self,
         engine: &StorageEngine,
@@ -656,8 +641,7 @@ impl ReferenceScratch {
     ) -> Result<T, StorageError> {
         let faults = engine.state_directory.faults();
         faults.check(StorageFaultSite::Allocation, StorageFaultBoundary::Before)?;
-        let mut transaction = self.database.begin()?;
-        transaction.set_two_phase_commit(true);
+        let transaction = self.database.begin()?;
         let value = fill(&transaction)?;
         self.database.publish(transaction)?;
         faults.check(StorageFaultSite::Allocation, StorageFaultBoundary::After)?;

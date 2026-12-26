@@ -1,14 +1,10 @@
-//! The federation link owners: the coordinator's accept owner turns every
-//! socket the federation listener admitted into one authenticated link, and
-//! the edge's dial owner keeps exactly one link to its coordinator alive
-//! with full-jitter reconnects.
+//! Who makes the links. On a coordinator, the accept owner makes one of every connection that the
+//! listener for edges has taken in. On an edge, the dial owner keeps one link to the coordinator
+//! and connects again when it ends.
 //!
-//! Both owners run one link task per peer. A task completes the TLS
-//! handshake, which only a configured key passes, finds the peer entry of
-//! that key, runs the signed hello, hands `LinkEvent::Established` to the state owner,
-//! and then drives the framed link loop until it closes. The state owner
-//! sees exactly one `Closed` per `Established`. The log calls a link established
-//! only when the state owner says that the two relays work together.
+//! Before a link runs, the TLS handshake lets only a configured key pass, and the two relays greet
+//! each other. The state owner hears of the start and of the end of a link, once each. The log
+//! calls a link established only when the state owner says that the two relays work together.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,7 +14,7 @@ use std::time::Duration;
 use agenc_relay_config::{PeerEndpoint, SocksEndpoint};
 use agenc_relay_crypto::OsEntropy;
 use agenc_relay_federation_wire::{FEDERATION_EXPORTER_LABEL, exporter_context};
-use agenc_relay_transport::{FEDERATION_ALPN, certificate_key_sha256};
+use agenc_relay_transport::{FEDERATION_ALPN, TlsStream, certificate_key_sha256};
 use agenc_relay_types::{FederationRole, ServerId};
 use rustls::ClientConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -27,7 +23,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use super::dial::{DialError, DialPlan, DialedStream, dial, reconnect_delay};
-use super::hello::{HELLO_DEADLINE, HelloFailure, HelloOutcome, exchange_hello};
+use super::hello::{HelloFailure, HelloOutcome, exchange_hello};
 use super::link::{FrameReader, LinkContext, ingress_budget, link_queue, objects_for, run_link};
 use super::{
     AcceptedFederationSocket, FederationInbound, LinkCloseReason, LinkEvent, LinkId, LinkSession,
@@ -37,10 +33,10 @@ use crate::RuntimeError;
 use crate::budget::{BackingReservationPort, MemoryBudget};
 use crate::cancel::CancellationToken;
 use crate::observe::adapter::RuntimeObserver;
-use crate::tls::{TlsStream, close_with_notice};
+use crate::sync::lock;
+use crate::tls::{ACCEPT_TO_TLS_DEADLINE, close_with_notice};
 
-/// What every link task shares: the local identity, the static peer table,
-/// the state owner's inbound queue, and the link policy.
+/// What all links of the relay share.
 pub struct LinkOwnerShared {
     local: LocalIdentity,
     peers: BTreeMap<ServerId, PeerIdentity>,
@@ -53,7 +49,7 @@ pub struct LinkOwnerShared {
 }
 
 impl LinkOwnerShared {
-    /// Builds the shared link policy.
+    /// Collects what the links share.
     #[must_use]
     pub fn new(
         local: LocalIdentity,
@@ -127,7 +123,7 @@ pub struct FederationControl {
 }
 
 impl FederationControl {
-    /// Creates the control surface for one role and its configured peers.
+    /// Creates the control of a relay with this role and these peers.
     #[must_use]
     pub fn new(role: FederationRole, peers: impl IntoIterator<Item = ServerId>) -> Self {
         Self {
@@ -155,8 +151,8 @@ impl FederationControl {
         Ok(())
     }
 
-    /// `SQUIT`: closes the live link to one peer without touching its
-    /// identity. An edge also stops redialing until `CONNECT` or restart.
+    /// `SQUIT`: ends the link to a peer. An edge does not connect again until `CONNECT` or a
+    /// restart.
     pub fn squit(&self, peer: ServerId) -> Result<(), ControlRefusal> {
         if !self.state.peers.contains(&peer) {
             return Err(ControlRefusal::UnknownPeer);
@@ -218,13 +214,6 @@ impl FederationControl {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
 /// Why no link came about.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LinkSetupFailure {
@@ -257,8 +246,7 @@ impl LinkSetupFailure {
     }
 }
 
-/// Runs the coordinator's accept owner until cancelled: every admitted
-/// socket becomes at most one link task, bounded by the peer ceiling.
+/// Runs the accept owner until it is cancelled.
 pub async fn run_accept_owner(
     mut sockets: mpsc::Receiver<AcceptedFederationSocket>,
     shared: Arc<LinkOwnerShared>,
@@ -278,7 +266,7 @@ pub async fn run_accept_owner(
     Ok(())
 }
 
-/// Spawns one link task for an admitted socket once a peer slot is free.
+/// Gives a connection a task of its own, as soon as there is room for one more.
 async fn admit(
     socket: AcceptedFederationSocket,
     links: &mut JoinSet<()>,
@@ -310,13 +298,11 @@ async fn accept_link(
 ) -> Result<(), LinkSetupFailure> {
     let (stream, tls, mut slots) = socket.into_parts();
     let setup = async {
-        let stream = tokio::time::timeout(
-            HELLO_DEADLINE,
-            TlsStream::handshake(stream, tls, FEDERATION_ALPN, HELLO_DEADLINE),
-        )
-        .await
-        .map_err(|_| LinkSetupFailure::Tls)?
-        .map_err(|_| LinkSetupFailure::Tls)?;
+        let handshake = TlsStream::accept(stream, tls, FEDERATION_ALPN);
+        let stream = tokio::time::timeout(ACCEPT_TO_TLS_DEADLINE, handshake)
+            .await
+            .map_err(|_| LinkSetupFailure::Tls)?
+            .map_err(|_| LinkSetupFailure::Tls)?;
         slots.handshake_finished();
         let key = stream
             .peer_certificates()
@@ -343,9 +329,7 @@ async fn accept_link(
         () = token.cancelled() => return Ok(()),
         connection = setup => connection?,
     };
-    serve_link(connection, &shared, &control, token).await?;
-    drop(slots);
-    Ok(())
+    serve_link(connection, &shared, &control, token).await
 }
 
 /// Everything the edge's dial owner needs for its coordinator.
@@ -354,18 +338,17 @@ pub struct DialOwnerPlan {
     pub peer: PeerIdentity,
     /// The configured endpoints, tried in order per attempt.
     pub endpoints: Vec<PeerEndpoint>,
-    /// The mutual-TLS client configuration bound to the coordinator.
+    /// The TLS configuration, which accepts only the key of the coordinator.
     pub tls: Arc<ClientConfig>,
     /// The configured connect timeout.
     pub connect_timeout: Duration,
-    /// The reconnect ceiling from configuration.
+    /// The longest wait before the next attempt, and how long a link has to last to be a good one.
     pub reconnect_max: Duration,
     /// The local Tor proxy for onion endpoints.
     pub tor_proxy: Option<SocksEndpoint>,
 }
 
-/// Runs the edge's dial owner until cancelled: one live attempt at a time,
-/// full-jitter reconnects, and `CONNECT`/`SQUIT` control.
+/// Runs the dial owner until it is cancelled.
 pub async fn run_dial_owner(
     plan: DialOwnerPlan,
     shared: Arc<LinkOwnerShared>,
@@ -446,8 +429,9 @@ async fn connect<'a>(
         &shared.local.server_id(),
         &plan.peer.server_id(),
     );
-    let exporter = stream
-        .exporter(FEDERATION_EXPORTER_LABEL, &context)
+    let mut exporter = [0_u8; 32];
+    stream
+        .export_keying_material(&mut exporter, FEDERATION_EXPORTER_LABEL, &context)
         .map_err(|_| LinkSetupFailure::Tls)?;
     introduce(stream, exporter, &plan.peer, shared).await
 }

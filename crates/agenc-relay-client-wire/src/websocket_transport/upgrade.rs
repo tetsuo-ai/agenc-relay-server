@@ -1,38 +1,40 @@
+//! The HTTP request with which a client asks for a WebSocket, and the answer.
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
 use crate::WebSocketSubprotocol;
 
-/// Maximum backing capacity for the request line, headers, and delimiters.
+/// The longest request with all its line ends.
 pub const HTTP_UPGRADE_BYTES: usize = 2_048 + 16_384 + 4;
 const REQUEST_LINE_BYTES: usize = 2_048;
 const HEADER_LINE_BYTES: usize = 4_096;
 const HEADER_BYTES: usize = 16_384;
 const HEADER_FIELDS: usize = 64;
 
-/// Closed rejection without retaining peer-supplied text.
+/// Why the relay refuses a request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UpgradeError {
-    /// Invalid request or forbidden HTTP feature.
+    /// The request is no request for a WebSocket, or has something that it cannot have.
     Malformed,
-    /// Origin policy refused the request.
+    /// The configuration does not allow the origin.
     Origin,
-    /// Request target differs from `/arc`.
+    /// The path is not `/arc`.
     Endpoint,
-    /// The request method is not GET.
+    /// The method is not `GET`.
     Method,
-    /// The peer did not request WebSocket version 13.
+    /// The client does not want version 13.
     Version,
-    /// A header line, total block, or field count exceeds its limit.
+    /// A header field is too long, or there are too many.
     Headers,
-    /// The request line exceeds its limit.
+    /// The request line is too long.
     RequestLine,
-    /// The five-second upgrade deadline expired.
+    /// The request did not come in time.
     Timeout,
 }
 
 impl UpgradeError {
-    /// Fixed HTTP response, without peer values, cookies, or redirects.
+    /// The answer to the client. It has nothing from the request.
     #[must_use]
     pub const fn response(self) -> &'static [u8] {
         match self {
@@ -48,7 +50,7 @@ impl UpgradeError {
     }
 }
 
-/// Borrowed upgrade facts. The runtime evaluates Origin against its live policy.
+/// What a request says. The caller has to look at the origin.
 pub struct UpgradeRequest<'a> {
     key: &'a [u8; 24],
     origin: Option<&'a str>,
@@ -56,17 +58,19 @@ pub struct UpgradeRequest<'a> {
 }
 
 impl UpgradeRequest<'_> {
-    /// Validated standard-base64 nonce text used by the accept digest.
+    /// The key, from which the accept value is made.
     #[must_use]
     pub const fn key(&self) -> &[u8; 24] {
         self.key
     }
-    /// Exact Origin field after HTTP optional whitespace is removed.
+
+    /// The origin, if the request has one.
     #[must_use]
     pub const fn origin(&self) -> Option<&str> {
         self.origin
     }
-    /// First supported subprotocol in the client's preference order.
+
+    /// The first subprotocol in the list of the client that the relay knows.
     #[must_use]
     pub const fn subprotocol(&self) -> WebSocketSubprotocol {
         self.protocol
@@ -85,9 +89,8 @@ struct Fields<'a> {
     protocol: Option<WebSocketSubprotocol>,
 }
 
-/// Parses one bounded HTTP request. `None` means more bytes are needed.
-/// Request-line and field-line ceilings exclude CRLF; the total header
-/// budget includes each field's CRLF and the final empty line.
+/// Reads a request, or `None` if more bytes are needed. The limits of a line do not count its line
+/// end, but that of all header fields counts them and the empty line.
 pub fn parse_upgrade(input: &[u8]) -> Result<Option<UpgradeRequest<'_>>, UpgradeError> {
     let Some(end) = request_line(input)? else {
         return Ok(None);
@@ -235,7 +238,7 @@ impl<'a> Fields<'a> {
                 return Err(UpgradeError::Malformed);
             }
         }
-        // Extension offers and unrelated headers are discarded. No extension is negotiated.
+        // Other fields, among them the offers of extensions, change nothing.
         Ok(())
     }
 }
@@ -370,80 +373,24 @@ fn tokens(bytes: &[u8]) -> Result<impl Iterator<Item = &[u8]>, UpgradeError> {
     Ok(bytes.split(|byte| *byte == b',').map(trim))
 }
 
-/// Fixed-capacity successful upgrade response.
-pub struct UpgradeResponse {
-    bytes: [u8; 256],
-    len: usize,
-}
-impl UpgradeResponse {
-    /// Borrows only initialized response bytes.
-    #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        self.bytes.get(..self.len).unwrap_or_default()
-    }
-}
-
-/// Renders the RFC 6455 response using a digest from the crypto adapter.
-pub fn upgrade_response(
-    digest: &[u8; 20],
-    protocol: WebSocketSubprotocol,
-) -> Result<UpgradeResponse, UpgradeError> {
-    let mut encoded = [0_u8; 28];
-    STANDARD
-        .encode_slice(digest, &mut encoded)
-        .map_err(|_| UpgradeError::Malformed)?;
+/// The answer to a good request. `digest` is the SHA-1 value that RFC 6455 makes from the key.
+#[must_use]
+pub fn upgrade_response(digest: &[u8; 20], protocol: WebSocketSubprotocol) -> String {
+    let accept = STANDARD.encode(digest);
     let protocol = match protocol {
-        WebSocketSubprotocol::TextIrcv3 => b"text.ircv3.net".as_slice(),
-        WebSocketSubprotocol::BinaryIrcv3 => b"binary.ircv3.net".as_slice(),
+        WebSocketSubprotocol::TextIrcv3 => "text.ircv3.net",
+        WebSocketSubprotocol::BinaryIrcv3 => "binary.ircv3.net",
     };
-    let mut result = UpgradeResponse {
-        bytes: [0; 256],
-        len: 0,
-    };
-    for part in [b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ".as_slice(), &encoded,
-        b"\r\nSec-WebSocket-Protocol: ", protocol, b"\r\n\r\n"] {
-        let end = result.len.checked_add(part.len()).ok_or(UpgradeError::Malformed)?;
-        result.bytes.get_mut(result.len..end).ok_or(UpgradeError::Malformed)?.copy_from_slice(part);
-        result.len = end;
-    }
-    Ok(result)
+    format!(
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: {protocol}\r\n\r\n"
+    )
 }
 
 impl std::fmt::Display for UpgradeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("WebSocket HTTP upgrade refused")
+        formatter.write_str("the request for a WebSocket is refused")
     }
 }
+
 impl std::error::Error for UpgradeError {}
-
-#[cfg(test)]
-mod display_tests {
-    use super::UpgradeError;
-
-    #[test]
-    fn every_discriminant_renders_the_uniform_message() {
-        let variants = [
-            UpgradeError::Malformed,
-            UpgradeError::Origin,
-            UpgradeError::Endpoint,
-            UpgradeError::Method,
-            UpgradeError::Version,
-            UpgradeError::Headers,
-            UpgradeError::RequestLine,
-            UpgradeError::Timeout,
-        ];
-        // The upgrade failure message is deliberately uniform: a client that
-        // failed the handshake learns nothing about which check refused it.
-        let rendered: Vec<String> = variants.iter().map(ToString::to_string).collect();
-        assert!(rendered.iter().all(|text| !text.is_empty()));
-        let first = rendered.first();
-        assert!(
-            rendered.iter().all(|text| Some(text) == first),
-            "{rendered:?}"
-        );
-    }
-}
-
-#[cfg(test)]
-#[path = "tests/upgrade_reach.rs"]
-mod reach;

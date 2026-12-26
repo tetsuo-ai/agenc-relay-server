@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use agenc_relay_domain::MutationPlan;
+use agenc_relay_domain::{CanonicalCommand, MutationPlan};
 
 use super::abandoned_answers::{crowd, first_names, other_names};
 use super::declared_together::linked;
@@ -11,7 +11,7 @@ use super::history_tests::complete;
 use super::stepped_relay::SteppedRelay;
 use super::*;
 use crate::RuntimeError;
-use crate::channels::{Metered, RemoteChange, RemoteCommand, RemoteDecision, quit};
+use crate::channels::{Metered, RemoteChange, RemoteCommand, RemoteDecision};
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::session::BoundSession;
 
@@ -84,7 +84,7 @@ async fn an_edge_learns_that_a_command_could_not_be_decided() -> TestResult {
 async fn an_edge_learns_that_a_change_could_not_be_shown() -> TestResult {
     assert_failed_command(|context| {
         let plan = outdated(context)?;
-        let command = quit("");
+        let command = CanonicalCommand::part_all();
         let change = RemoteChange { plan, command };
         Ok(Ok(RemoteDecision::Change(Box::new(change))))
     })

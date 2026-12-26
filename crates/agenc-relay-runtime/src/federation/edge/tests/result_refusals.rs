@@ -7,7 +7,9 @@ use agenc_relay_federation_wire::FederationHash32;
 
 use super::scripted::run_with_quinn;
 use super::*;
+use crate::client_render::Unanswered;
 use crate::federation::edge::link_loss::answer_waiting;
+use crate::registration::session::NoSession;
 
 type Forge = fn(&mut ResultHeader, &mut OperationDescriptor);
 
@@ -160,9 +162,9 @@ async fn a_result_that_does_not_fit_ends_one_link_and_not_the_next_one() -> Test
     let result = wrong(&scene)?;
     assert!(scene.receive(result)?.is_err());
     let completions = answer_waiting(&mut scene.edge);
-    let is_lost =
-        |completion: &EdgeCompletion| matches!(completion, EdgeCompletion::RegistrationLost { .. });
-    assert_eq!(completions.iter().filter(|one| is_lost(one)).count(), 1);
+    let unknown = NoSession::Unanswered(Unanswered::LinkLost);
+    let is_lost = |completion: &&EdgeCompletion| matches!(completion, EdgeCompletion::RegistrationRefused { why, .. } if *why == unknown);
+    assert_eq!(completions.iter().filter(is_lost).count(), 1);
     assert!(scene.is_waiting(), "it is asked again over the next link");
     let result = wrong(&scene)?;
     let answers = scene.receive(result)?;

@@ -1,5 +1,5 @@
-//! Optional WSS transport owners. Public HTTP and frame codecs live in
-//! client-wire; this module owns admission, deadlines, and socket operations.
+//! Connections with a WebSocket: the request at the beginning, and the frames afterwards. What
+//! requests and frames look like is in `agenc-relay-client-wire`.
 
 mod stream;
 mod upgrade;

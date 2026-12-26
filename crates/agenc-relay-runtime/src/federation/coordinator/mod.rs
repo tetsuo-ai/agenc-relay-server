@@ -1,11 +1,8 @@
-//! The coordinator role of the federation profile.
+//! The coordinator's side of the links: which edges are linked, which connections they have
+//! declared, which of their requests have been answered, and which events they still need.
 //!
-//! One instance lives inside the coordinator's command router. It owns the
-//! authenticated edge links, the origin table, the retained request index,
-//! and the per-edge outbox position. Every durable effect it produces rides
-//! a StateCore batch: the request result, origin, outbox, projection, and
-//! peer rows commit with the domain mutation that caused them, and the
-//! coordinator only renders FRESULT and FEVENT lines after that commit.
+//! What a request changes is stored in one batch with its result and with the events about it. An
+//! edge gets a line about a change only after the batch is stored.
 
 mod calls;
 mod command;
@@ -68,7 +65,7 @@ use results::HeldResult;
 pub use startup::CoordinatorRestoreRefusal;
 pub(crate) use startup::RestoreContext;
 
-/// The fixed coordinator identity and per-edge outbox ceilings.
+/// Who the coordinator is, and how much it keeps for an edge.
 pub struct CoordinatorConfig {
     /// The permanent network identity.
     pub network_id: NetworkId,
@@ -78,9 +75,9 @@ pub struct CoordinatorConfig {
     pub server_name: String,
     /// The recovery epoch advertised in this coordinator's FHELLO.
     pub recovery_epoch: RecoveryEpoch,
-    /// The per-process query cursor key drawn from the CSPRNG at startup.
+    /// The key that makes the cursors of long answers. Every run has another one.
     pub query_cursor_key: [u8; 32],
-    /// The per-process nonce bound into every query cursor.
+    /// The random number of this run. It goes into every cursor.
     pub process_nonce: [u8; 16],
     /// Unacknowledged outbox bytes per edge before a snapshot is required.
     pub outbox_bytes_per_edge: u64,
@@ -107,7 +104,7 @@ struct PeerState {
     /// Whether rows of earlier projection generations may be left.
     has_old_rows: bool,
     outbox: OutboxState,
-    /// The connections of an edge without authority that have not ended yet.
+    /// The connections that have ended here and whose rows do not say so yet.
     ending_origins: VecDeque<OriginKey>,
     /// The sessions that have lost their connection and have not ended yet.
     ending_sessions: VecDeque<UserId>,
@@ -185,7 +182,7 @@ impl PeerState {
     }
 }
 
-/// What one staged batch must finish once it commits.
+/// What is left to do when a batch is stored.
 enum PendingCommit {
     History(Box<history::Prepared>),
     Request {
@@ -258,29 +255,26 @@ impl PendingCommit {
     }
 }
 
-/// The most backlogged link items held across one in-flight batch.
-const MAX_BACKLOG: usize = 1_024;
-
-/// Counters exposed through STATS FEDERATION.
+/// What the coordinator has done since its start.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CoordinatorCounters {
-    /// Fresh requests committed.
+    /// New requests whose results are stored.
     pub requests_committed: u64,
-    /// Exact duplicates answered from the durable result.
+    /// Repeated requests, which get their stored results again.
     pub requests_replayed: u64,
-    /// Requests refused before a plan was staged.
+    /// Requests that have failed.
     pub requests_failed: u64,
-    /// Events delivered over live links.
+    /// Events sent to edges, the repeated ones as well.
     pub events_sent: u64,
-    /// Protocol violations that closed a link.
+    /// Links that a violation has ended.
     pub violations: u64,
-    /// Sessions hidden by origin expiry cleanup.
+    /// Sessions that have ended because their connection or their edge was gone.
     pub sessions_expired: u64,
-    /// Live query cursors.
+    /// Answers that have a next page now.
     pub live_cursors: u64,
 }
 
-/// The coordinator's federation state machine.
+/// The state of the coordinator's side of all links.
 pub struct FederationCoordinator {
     config: CoordinatorConfig,
     keys: ChannelKeys,
@@ -299,10 +293,8 @@ pub struct FederationCoordinator {
     prefers_traffic: bool,
     /// The request received again whose stored result is being read back.
     replay: Option<request::Replay>,
-    /// Frames and objects that arrived while a batch was open, the
-    /// coordinator's own or another router's; they replay in order once it
-    /// settles. Peers pipeline their synchronization frames, so refusing
-    /// them would close every reconnecting link.
+    /// What has arrived and waits for the end of a batch. The state owner takes nothing from the
+    /// links while one is open, so this is one message at most, except in tests.
     backlog: VecDeque<FederationInbound>,
     /// The peer whose queue drained last; the next drain starts after it.
     drain_cursor: Option<ServerId>,
@@ -356,19 +348,13 @@ impl FederationCoordinator {
         }
     }
 
-    /// Returns the STATS counters.
+    /// Returns what the coordinator has counted.
     #[must_use]
     pub fn counters(&self) -> CoordinatorCounters {
         CoordinatorCounters {
             live_cursors: u64::try_from(self.queries.live_cursors()).unwrap_or(u64::MAX),
             ..self.counters
         }
-    }
-
-    /// Returns the configured Server ID.
-    #[must_use]
-    pub const fn server_id(&self) -> ServerId {
-        self.config.server_id
     }
 
     /// The six `STATS FEDERATION` values: configured, active, and
@@ -417,9 +403,9 @@ impl FederationCoordinator {
             .any(|state| state.awaited_key() == Some(job_id))
     }
 
-    /// Reports whether no federated operation straddles a reload.
+    /// Whether everything is done that an edge has begun. A stop waits for this.
     #[must_use]
-    pub fn reload_ready(&self) -> bool {
+    pub fn is_settled(&self) -> bool {
         self.pending.is_none()
             && !intake::awaits_rows(self)
             && self
@@ -449,10 +435,8 @@ impl FederationCoordinator {
         };
         if !is_traffic || (self.backlog.is_empty() && self.has_room(context, &message)) {
             self.handle(context, message);
-        } else if self.backlog.len() < MAX_BACKLOG {
-            self.backlog.push_back(message);
         } else {
-            self.fail_link(context, message.link, message.peer, Violation::SlowConsumer);
+            self.backlog.push_back(message);
         }
         None
     }
@@ -552,9 +536,9 @@ impl FederationCoordinator {
         self.continue_work(context);
     }
 
-    /// Runs one frame or object handler on a live link. A handler may
-    /// retire the link itself when a write finds the link task gone; a
-    /// failure after that is moot.
+    /// Handles a frame or an object, unless the link has ended. A violation ends the link. It
+    /// can also end meanwhile because nothing can be sent any more. A violation does not count
+    /// then.
     fn handle_traffic(
         &mut self,
         context: &mut StateCoreContext,
@@ -593,6 +577,19 @@ impl FederationCoordinator {
         session: LinkSession,
         handle: LinkHandle,
     ) {
+        let Some(state) = self.peers.get(&session.peer) else {
+            return;
+        };
+        let is_replaced = state
+            .incarnation
+            .is_some_and(|last| last != session.peer_incarnation);
+        // A new link can be reported before the end of the last one.
+        if let Some(last) = state.live.as_ref().map(|live| live.link) {
+            self.link_closed(context, last, session.peer);
+        }
+        if is_replaced {
+            grace::end(self, session.peer);
+        }
         let Some(state) = self.peers.get_mut(&session.peer) else {
             return;
         };
@@ -601,27 +598,11 @@ impl FederationCoordinator {
             handle.close(LinkCloseReason::Refused);
             return;
         }
-        // A new link can be reported before the end of the last one.
-        if let Some(last) = state.live.as_ref().map(|live| live.link) {
-            self.link_closed(context, last, session.peer);
-        }
-        let Some(state) = self.peers.get_mut(&session.peer) else {
-            return;
-        };
         state.live = Some(LiveLink {
             link: session.link,
             handle,
             incarnation: session.peer_incarnation,
         });
-        if self
-            .origins
-            .link_reestablished(session.peer, session.peer_incarnation)
-        {
-            // The edge is back before its grace passed, so its disconnect grace
-            // is cancelled: a link that reconnects but resyncs slowly must not
-            // be fenced as if it were gone. A later loss starts a fresh grace.
-            grace::cancel_grace(context, session.peer);
-        }
         self.links.insert(session.link, session.peer);
         if context
             .federation()
@@ -719,7 +700,7 @@ impl FederationCoordinator {
                 server_incarnation,
             } => {
                 self.require_self(coordinator_server_id)?;
-                origin::reset(self, context, peer, server_incarnation)
+                origin::reset(self, peer, server_incarnation)
             }
             FederationFrame::OriginEnd {
                 coordinator_server_id,
@@ -808,8 +789,8 @@ impl FederationCoordinator {
         }
     }
 
-    /// Stages rows that carry no domain mutation behind a checkpoint plan,
-    /// adding the current peer row of `peer_row` when requested.
+    /// Hands the storage rows that belong to no change of the chat. The row of the edge
+    /// `peer_row` goes with them as it is now.
     fn stage_rows(
         &mut self,
         context: &mut StateCoreContext,
@@ -835,7 +816,7 @@ impl FederationCoordinator {
         Ok(())
     }
 
-    /// Encodes the durable peer row reflecting the current in-memory state.
+    /// The row of an edge as it is now.
     fn peer_row(&self, peer: ServerId, revision: u64) -> Result<RecordWrite, RuntimeError> {
         let cursor = self
             .peers
@@ -915,7 +896,7 @@ impl FederationCoordinator {
             || self.history.owns(read_id)
     }
 
-    /// Consumes a completed storage read that belongs to the coordinator.
+    /// Goes on with what the storage has read for the coordinator.
     pub fn storage_read_completed(
         &mut self,
         context: &mut StateCoreContext,
@@ -931,7 +912,7 @@ impl FederationCoordinator {
         intake::drain_queued(self, context);
     }
 
-    /// Resumes the federated request whose crypto job completed.
+    /// Goes on with the request that has waited for this crypto job.
     pub fn crypto_completed(
         &mut self,
         context: &mut StateCoreContext,
@@ -1090,17 +1071,14 @@ impl FederationCoordinator {
         retention::continue_sweep(self, context);
     }
 
-    /// Whether link traffic waits because a batch is open, the coordinator's
-    /// own or one that somebody else staged. A frame handled now could not
-    /// stage its batch, and local write contention never fails a link.
+    /// Whether a batch is open, the coordinator's own or that of somebody else. What the links
+    /// bring waits then, because it may need a batch as well.
     fn holds_traffic(&self, context: &StateCoreContext) -> bool {
         self.pending.is_some() || context.is_storing()
     }
 
-    /// Drops the work behind a rejected batch. A request, an origin
-    /// acknowledgement or a snapshot whose rows did not persist loses its
-    /// link, so the edge sends it again from its committed state instead of
-    /// waiting for an answer the coordinator will never send.
+    /// The storage has refused a batch. If an edge waits for it and cannot be told, its link
+    /// ends, and the edge asks again over the next one.
     pub fn batch_rejected(&mut self, context: &mut StateCoreContext) {
         self.reject_pending_batch(context);
         self.resume_traffic(context);
@@ -1127,11 +1105,8 @@ impl FederationCoordinator {
         }
     }
 
-    /// The refusal path of one request batch: the serialized page
-    /// dies before its last query permit, then the request itself refuses.
-    ///
-    /// The storage may have no room for what a request changes. The edge is told so, because the
-    /// link serves other clients as well.
+    /// Answers a request whose batch the storage has refused. It may have no room for the change.
+    /// The edge is told so, because the link serves other clients as well.
     fn reject_request_batch(&mut self, context: &mut StateCoreContext, pending: PendingCommit) {
         let PendingCommit::Request {
             peer,
@@ -1148,6 +1123,7 @@ impl FederationCoordinator {
         else {
             return;
         };
+        // The reservation of a page goes after the page.
         drop(result);
         if let Some(receipt) = query {
             self.queries.reject_page(receipt, context.now());
@@ -1186,18 +1162,16 @@ impl FederationCoordinator {
         gathered::store(self, context);
     }
 
-    /// Retires a link whose batch was refused. Nothing of it was committed, so
-    /// the edge must keep what it sent and send exactly that again after RESET.
-    /// To the edge, a busy answer that nobody stored would look like a stored
-    /// failure that consumed the sequence, and its next request would be a gap.
+    /// Ends a link because the storage has not even taken an answer. The edge asks again over the
+    /// next one. An answer that is not stored would not do: the edge would go on with the next
+    /// number, for which this relay does not wait yet.
     fn retire_link(&mut self, context: &mut StateCoreContext, link: LinkId, peer: ServerId) {
         if self.link_is_live(link, peer) {
             self.fail_link(context, link, peer, Violation::Ceiling);
         }
     }
 
-    /// Queues one frame for the link; returns whether the link is still
-    /// live afterwards, so a caller can stop a sequence the write ended.
+    /// Queues a frame for the link. Returns whether the link still runs.
     fn send_frame(
         &mut self,
         context: &mut StateCoreContext,
@@ -1221,8 +1195,7 @@ impl FederationCoordinator {
         self.link_is_live(link, peer)
     }
 
-    /// Handles a refused outbound write: a violation fails the link, while a
-    /// queue whose task already ended retires the link without a violation.
+    /// Ends a link over which something could not be sent, or notes that it has ended.
     fn send_failed(
         &mut self,
         context: &mut StateCoreContext,
@@ -1237,12 +1210,12 @@ impl FederationCoordinator {
     }
 }
 
-/// Why an outbound write did not reach the link task.
+/// Why something could not be sent over a link.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SendFailure {
-    /// The frame or the queue violated a bound.
+    /// The link has to end for this.
     Violation(Violation),
-    /// The link task already ended; its `Closed` event follows.
+    /// The link has ended already.
     Closed,
 }
 

@@ -1,8 +1,8 @@
-//! Internal move-only secret storage.
+//! Secrets in memory.
 
 use zeroize::Zeroizing;
 
-/// Fixed-size secret storage with no formatting or cloning surface.
+/// A secret that is wiped from memory when it goes. It cannot be cloned or formatted.
 pub(crate) struct SecretBytes<const SIZE: usize>(Zeroizing<[u8; SIZE]>);
 
 impl<const SIZE: usize> SecretBytes<SIZE> {

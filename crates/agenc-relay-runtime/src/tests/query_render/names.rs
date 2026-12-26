@@ -27,7 +27,7 @@ fn wide_names_member(
         home_server_id: ServerId::from_bytes([240; 16]),
         account_id: None,
         device: None,
-        account_session_generation: Generation::new(0)?,
+        account_session_generation: Generation::new(0),
         nickname: NicknameValue::parse(&nickname)?,
         display_name: DisplayNameValue::prepare(&nickname)?,
         public_cloak: PublicCloak::parse(
@@ -43,7 +43,7 @@ fn wide_names_member(
 
 #[test]
 fn a_names_numeric_never_exceeds_512_members() -> Result<(), Box<dyn Error>> {
-    let mut state = DomainState::new()?;
+    let mut state = DomainState::new();
     let owner = open_session(&mut state, 0, "NamesOwner", None)?;
     let channel = ChannelNameValue::parse("#wide-names")?;
     join_new(&mut state, owner, &channel, 80)?;

@@ -1,66 +1,85 @@
-//! Socket-independent RFC 6455 semantics for IRC-over-WebSocket messages.
+//! The messages of a client that comes with a WebSocket (RFC 6455). Each of them is one line.
 
 use std::error::Error;
 use std::fmt;
 
-use zeroize::Zeroize as _;
+use zeroize::{Zeroize as _, Zeroizing};
 
 use crate::{FramedLine, FramingError, MAX_WEBSOCKET_MESSAGE_BYTES};
 
-/// Negotiated IRCv3 WebSocket subprotocol.
+/// The longest payload of a control frame.
+pub(crate) const MAX_CONTROL_BYTES: usize = 125;
+
+/// The subprotocol that a client has chosen. The lines are UTF-8 in both.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WebSocketSubprotocol {
-    /// UTF-8 IRC carried in text messages.
+    /// Lines come in text messages.
     TextIrcv3,
-    /// UTF-8 IRC carried in binary messages.
+    /// Lines come in binary messages.
     BinaryIrcv3,
 }
 
-/// RFC 6455 frame opcode supplied by the network adapter.
+impl WebSocketSubprotocol {
+    /// The opcode of a message with a line.
+    #[must_use]
+    pub const fn opcode(self) -> WebSocketOpcode {
+        match self {
+            Self::TextIrcv3 => WebSocketOpcode::Text,
+            Self::BinaryIrcv3 => WebSocketOpcode::Binary,
+        }
+    }
+}
+
+/// What a frame is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WebSocketOpcode {
-    /// Continuation of an active data message.
+    /// The next part of a message.
     Continuation,
-    /// Text data.
+    /// A text message or its first part.
     Text,
-    /// Binary data.
+    /// A binary message or its first part.
     Binary,
-    /// Connection close.
+    /// The end of the connection.
     Close,
-    /// Ping control frame.
+    /// A question whether the other side is there.
     Ping,
-    /// Pong control frame.
+    /// The answer to a ping.
     Pong,
 }
 
-/// One client frame after header decoding but before mask removal.
+/// One frame of a client.
 pub struct ClientWebSocketFrame<'a> {
-    /// Whether this is the final fragment.
+    /// Whether the message ends with this frame.
     pub fin: bool,
-    /// Decoded frame opcode.
+    /// What the frame is.
     pub opcode: WebSocketOpcode,
-    /// The masking key of the client.
+    /// The mask of the client.
     pub mask: [u8; 4],
-    /// Still-masked payload bytes.
+    /// The payload, still masked.
     pub payload: &'a [u8],
 }
 
-/// A complete bounded WebSocket event for the caller.
+impl ClientWebSocketFrame<'_> {
+    fn unmasked(&self) -> impl Iterator<Item = u8> {
+        let mask = self.mask.iter().cycle();
+        self.payload
+            .iter()
+            .zip(mask)
+            .map(|(byte, mask)| byte ^ mask)
+    }
+}
+
+/// What a client says with a message or with a control frame.
 #[derive(Eq, PartialEq)]
 pub enum WebSocketEvent {
-    /// One complete UTF-8 IRC protocol line without CR or LF.
-    Message(WebSocketMessage),
-    /// Ping payload to reflect in a Pong.
+    /// A line, without a line end.
+    Message(Zeroizing<String>),
+    /// A ping. The pong has to have the same payload.
     Ping(Vec<u8>),
-    /// A received Pong payload.
-    Pong(Vec<u8>),
-    /// Peer-initiated close with an optional code and UTF-8 reason.
-    Close {
-        /// Present close status code.
-        code: Option<u16>,
-        /// Validated close reason.
-        reason: String,
-    },
+    /// A pong.
+    Pong,
+    /// The client ends the connection. The answer has the same payload.
+    Close(Vec<u8>),
 }
 
 impl fmt::Debug for WebSocketEvent {
@@ -68,8 +87,8 @@ impl fmt::Debug for WebSocketEvent {
         let name = match self {
             Self::Message(_) => "Message",
             Self::Ping(_) => "Ping",
-            Self::Pong(_) => "Pong",
-            Self::Close { .. } => "Close",
+            Self::Pong => "Pong",
+            Self::Close(_) => "Close",
         };
         formatter
             .debug_tuple("WebSocketEvent")
@@ -78,361 +97,168 @@ impl fmt::Debug for WebSocketEvent {
     }
 }
 
-/// A complete WebSocket IRC message that clears its storage on drop.
-#[derive(Eq, PartialEq)]
-pub struct WebSocketMessage(String);
-
-impl WebSocketMessage {
-    /// Borrows the validated IRC message without a CRLF delimiter.
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for WebSocketMessage {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("WebSocketMessage([REDACTED])")
-    }
-}
-
-impl Drop for WebSocketMessage {
-    fn drop(&mut self) {
-        self.0.zeroize();
-    }
-}
-
-/// WebSocket close decision produced by semantic validation.
+/// Why the relay closes a WebSocket.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct WebSocketClose {
-    code: u16,
-    reason: &'static str,
+pub enum WebSocketClose {
+    /// A frame is wrong or out of turn, or a line has a character that no line can have.
+    Protocol,
+    /// A text is not UTF-8.
+    InvalidUtf8,
+    /// A message or its tags are too long.
+    TooLarge,
+    /// The system has no memory.
+    Internal,
 }
 
 impl WebSocketClose {
-    /// Returns the RFC 6455 close status code.
+    /// The code that the client gets.
     #[must_use]
     pub const fn code(self) -> u16 {
-        self.code
-    }
-
-    /// Returns a fixed public close reason that contains no client bytes.
-    #[must_use]
-    pub const fn reason(self) -> &'static str {
-        self.reason
-    }
-
-    const fn protocol() -> Self {
-        Self {
-            code: 1002,
-            reason: "WebSocket protocol error",
-        }
-    }
-
-    const fn invalid_utf8() -> Self {
-        Self {
-            code: 1007,
-            reason: "WebSocket payload is not valid UTF-8",
-        }
-    }
-
-    const fn too_large() -> Self {
-        Self {
-            code: 1009,
-            reason: "WebSocket message is too large",
-        }
-    }
-
-    const fn internal() -> Self {
-        Self {
-            code: 1011,
-            reason: "WebSocket processing failed",
+        match self {
+            Self::Protocol => 1002,
+            Self::InvalidUtf8 => 1007,
+            Self::TooLarge => 1009,
+            Self::Internal => 1011,
         }
     }
 }
 
 impl fmt::Display for WebSocketClose {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{} (close {})", self.reason, self.code)
+        write!(formatter, "the WebSocket is closed with {}", self.code())
     }
 }
 
 impl Error for WebSocketClose {}
 
-/// Bounded data-message reassembler and control-frame validator.
+/// Puts the messages of one client together.
 pub struct WebSocketWire {
     subprotocol: WebSocketSubprotocol,
-    fragmented_opcode: Option<WebSocketOpcode>,
+    /// The parts of a message that have arrived.
     message: Vec<u8>,
-    closed: bool,
+    is_in_message: bool,
+    is_closed: bool,
 }
 
 impl WebSocketWire {
-    /// Creates an adapter for an already negotiated exact subprotocol.
+    /// Reserves the memory for the longest message.
     pub fn new(subprotocol: WebSocketSubprotocol) -> Result<Self, WebSocketClose> {
         let mut message = Vec::new();
         message
             .try_reserve_exact(MAX_WEBSOCKET_MESSAGE_BYTES)
-            .map_err(|_| WebSocketClose::internal())?;
+            .map_err(|_| WebSocketClose::Internal)?;
         Ok(Self {
             subprotocol,
-            fragmented_opcode: None,
             message,
-            closed: false,
+            is_in_message: false,
+            is_closed: false,
         })
     }
 
-    /// Accepts one client frame and emits at most one complete event.
+    /// Takes one frame, and says what the client means as soon as it is complete.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the client breaks the rules, and for everything that follows the end.
     pub fn accept(
         &mut self,
         frame: ClientWebSocketFrame<'_>,
     ) -> Result<Option<WebSocketEvent>, WebSocketClose> {
-        if self.closed {
-            return Err(WebSocketClose::protocol());
+        let event = if self.is_closed {
+            Err(WebSocketClose::Protocol)
+        } else {
+            self.take(&frame)
+        };
+        if matches!(event, Err(_) | Ok(Some(WebSocketEvent::Close(_)))) {
+            self.is_closed = true;
+            self.clear();
         }
-        let mask = frame.mask;
-        if is_control(frame.opcode) {
-            return self.accept_control(frame, mask).map(Some);
-        }
-        self.accept_data(frame, mask)
+        event
     }
 
-    fn accept_data(
+    fn take(
         &mut self,
-        frame: ClientWebSocketFrame<'_>,
-        mask: [u8; 4],
+        frame: &ClientWebSocketFrame<'_>,
     ) -> Result<Option<WebSocketEvent>, WebSocketClose> {
-        match frame.opcode {
-            WebSocketOpcode::Continuation => self.continue_message(frame.fin, frame.payload, mask),
-            WebSocketOpcode::Text | WebSocketOpcode::Binary => {
-                if self.fragmented_opcode.is_some() || !self.matches_subprotocol(frame.opcode) {
-                    return self.fail(WebSocketClose::protocol());
-                }
-                if frame.fin {
-                    let payload =
-                        match unmask_bounded(frame.payload, mask, MAX_WEBSOCKET_MESSAGE_BYTES) {
-                            Ok(payload) => payload,
-                            Err(error) => return self.fail(error),
-                        };
-                    return match validate_message(payload) {
-                        Ok(message) => Ok(Some(WebSocketEvent::Message(message))),
-                        Err(error) => self.fail(error),
-                    };
-                }
-                self.fragmented_opcode = Some(frame.opcode);
-                self.append_fragment(frame.payload, mask)?;
-                Ok(None)
-            }
-            WebSocketOpcode::Close | WebSocketOpcode::Ping | WebSocketOpcode::Pong => {
-                self.fail(WebSocketClose::protocol())
-            }
+        let is_control = matches!(
+            frame.opcode,
+            WebSocketOpcode::Close | WebSocketOpcode::Ping | WebSocketOpcode::Pong
+        );
+        if is_control {
+            return control_event(frame).map(Some);
         }
-    }
-
-    fn continue_message(
-        &mut self,
-        final_fragment: bool,
-        payload: &[u8],
-        mask: [u8; 4],
-    ) -> Result<Option<WebSocketEvent>, WebSocketClose> {
-        if self.fragmented_opcode.is_none() {
-            return self.fail(WebSocketClose::protocol());
+        let expected = if self.is_in_message {
+            WebSocketOpcode::Continuation
+        } else {
+            self.subprotocol.opcode()
+        };
+        if frame.opcode != expected {
+            return Err(WebSocketClose::Protocol);
         }
-        self.append_fragment(payload, mask)?;
-        if !final_fragment {
+        if self.message.len() + frame.payload.len() > MAX_WEBSOCKET_MESSAGE_BYTES {
+            return Err(WebSocketClose::TooLarge);
+        }
+        self.message.extend(frame.unmasked());
+        self.is_in_message = !frame.fin;
+        if self.is_in_message {
             return Ok(None);
         }
-        let mut replacement = Vec::new();
-        if replacement
-            .try_reserve_exact(MAX_WEBSOCKET_MESSAGE_BYTES)
-            .is_err()
-        {
-            return self.fail(WebSocketClose::internal());
-        }
-        let payload = std::mem::replace(&mut self.message, replacement);
-        self.fragmented_opcode = None;
-        match validate_message(payload) {
-            Ok(message) => Ok(Some(WebSocketEvent::Message(message))),
-            Err(error) => self.fail(error),
-        }
+        let line = read_line(&self.message)?;
+        self.clear();
+        Ok(Some(WebSocketEvent::Message(line)))
     }
 
-    fn append_fragment(&mut self, payload: &[u8], mask: [u8; 4]) -> Result<(), WebSocketClose> {
-        let combined = self
-            .message
-            .len()
-            .checked_add(payload.len())
-            .ok_or_else(WebSocketClose::too_large)?;
-        if combined > MAX_WEBSOCKET_MESSAGE_BYTES {
-            return self.fail(WebSocketClose::too_large());
-        }
-        for (position, byte) in payload.iter().enumerate() {
-            let mask_byte = mask
-                .get(position % mask.len())
-                .copied()
-                .ok_or_else(WebSocketClose::protocol)?;
-            self.message.push(*byte ^ mask_byte);
-        }
-        Ok(())
-    }
-
-    fn accept_control(
-        &mut self,
-        frame: ClientWebSocketFrame<'_>,
-        mask: [u8; 4],
-    ) -> Result<WebSocketEvent, WebSocketClose> {
-        if !frame.fin || frame.payload.len() > 125 {
-            return self.fail(WebSocketClose::protocol());
-        }
-        let payload = match unmask_bounded(frame.payload, mask, 125) {
-            Ok(payload) => payload,
-            Err(error) => return self.fail(error),
-        };
-        match frame.opcode {
-            WebSocketOpcode::Ping => Ok(WebSocketEvent::Ping(payload)),
-            WebSocketOpcode::Pong => Ok(WebSocketEvent::Pong(payload)),
-            WebSocketOpcode::Close => match parse_close(payload) {
-                Ok(event) => {
-                    self.clear_message();
-                    self.closed = true;
-                    Ok(event)
-                }
-                Err(error) => self.fail(error),
-            },
-            WebSocketOpcode::Continuation | WebSocketOpcode::Text | WebSocketOpcode::Binary => {
-                self.fail(WebSocketClose::protocol())
-            }
-        }
-    }
-
-    fn matches_subprotocol(&self, opcode: WebSocketOpcode) -> bool {
-        matches!(
-            (self.subprotocol, opcode),
-            (WebSocketSubprotocol::TextIrcv3, WebSocketOpcode::Text)
-                | (WebSocketSubprotocol::BinaryIrcv3, WebSocketOpcode::Binary)
-        )
-    }
-
-    fn fail<T>(&mut self, error: WebSocketClose) -> Result<T, WebSocketClose> {
-        self.clear_message();
-        self.closed = true;
-        Err(error)
-    }
-
-    fn clear_message(&mut self) {
-        self.message.fill(0);
+    fn clear(&mut self) {
+        self.message.as_mut_slice().zeroize();
         self.message.clear();
-        self.fragmented_opcode = None;
     }
 }
 
 impl Drop for WebSocketWire {
     fn drop(&mut self) {
-        self.clear_message();
+        self.clear();
     }
 }
 
-fn is_control(opcode: WebSocketOpcode) -> bool {
-    matches!(
-        opcode,
-        WebSocketOpcode::Close | WebSocketOpcode::Ping | WebSocketOpcode::Pong
-    )
-}
-
-fn unmask_bounded(
-    payload: &[u8],
-    mask: [u8; 4],
-    maximum: usize,
-) -> Result<Vec<u8>, WebSocketClose> {
-    if payload.len() > maximum {
-        return Err(WebSocketClose::too_large());
+/// What a control frame says. It is always whole, and it can come between the parts of a message.
+fn control_event(frame: &ClientWebSocketFrame<'_>) -> Result<WebSocketEvent, WebSocketClose> {
+    if !frame.fin || frame.payload.len() > MAX_CONTROL_BYTES {
+        return Err(WebSocketClose::Protocol);
     }
-    let mut output = Vec::new();
-    output
-        .try_reserve_exact(payload.len())
-        .map_err(|_| WebSocketClose::internal())?;
-    for (position, byte) in payload.iter().enumerate() {
-        let mask_byte = mask
-            .get(position % mask.len())
-            .copied()
-            .ok_or_else(WebSocketClose::protocol)?;
-        output.push(*byte ^ mask_byte);
-    }
-    Ok(output)
-}
-
-fn validate_message(payload: Vec<u8>) -> Result<WebSocketMessage, WebSocketClose> {
-    let mut message = match String::from_utf8(payload) {
-        Ok(message) => message,
-        Err(error) => {
-            let mut bytes = error.into_bytes();
-            bytes.zeroize();
-            return Err(WebSocketClose::invalid_utf8());
-        }
-    };
-    if let Err(error) = FramedLine::new(&message) {
-        message.zeroize();
-        return Err(map_framing_error(error));
-    }
-    Ok(WebSocketMessage(message))
-}
-
-const fn map_framing_error(error: FramingError) -> WebSocketClose {
-    match error {
-        FramingError::LineTooLong | FramingError::ClientTagsTooLong => WebSocketClose::too_large(),
-        FramingError::BareLineFeed
-        | FramingError::BareCarriageReturn
-        | FramingError::EmbeddedNul
-        | FramingError::InvalidUtf8
-        | FramingError::UnexpectedEof
-        | FramingError::TimedOut
-        | FramingError::BrokenObject => WebSocketClose::protocol(),
-        FramingError::AllocationFailed => WebSocketClose::internal(),
+    let payload: Vec<u8> = frame.unmasked().collect();
+    match frame.opcode {
+        WebSocketOpcode::Ping => Ok(WebSocketEvent::Ping(payload)),
+        WebSocketOpcode::Pong => Ok(WebSocketEvent::Pong),
+        _ => check_close(&payload).map(|()| WebSocketEvent::Close(payload)),
     }
 }
 
-fn parse_close(mut payload: Vec<u8>) -> Result<WebSocketEvent, WebSocketClose> {
+/// A close has no payload, or a code and a reason.
+fn check_close(payload: &[u8]) -> Result<(), WebSocketClose> {
     if payload.is_empty() {
-        return Ok(WebSocketEvent::Close {
-            code: None,
-            reason: String::new(),
-        });
+        return Ok(());
     }
-    if payload.len() == 1 {
-        payload.zeroize();
-        return Err(WebSocketClose::protocol());
+    let (code, reason) = payload
+        .split_first_chunk()
+        .ok_or(WebSocketClose::Protocol)?;
+    if !matches!(u16::from_be_bytes(*code), 1000..=1003 | 1007..=1014 | 3000..=4999) {
+        return Err(WebSocketClose::Protocol);
     }
-    let high = payload
-        .first()
-        .copied()
-        .ok_or_else(WebSocketClose::protocol)?;
-    let low = payload
-        .get(1)
-        .copied()
-        .ok_or_else(WebSocketClose::protocol)?;
-    let code = u16::from_be_bytes([high, low]);
-    if !valid_close_code(code) {
-        payload.zeroize();
-        return Err(WebSocketClose::protocol());
+    match std::str::from_utf8(reason) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(WebSocketClose::InvalidUtf8),
     }
-    let reason_bytes = payload.get(2..).ok_or_else(WebSocketClose::protocol)?;
-    let Ok(reason_text) = std::str::from_utf8(reason_bytes) else {
-        payload.zeroize();
-        return Err(WebSocketClose::invalid_utf8());
-    };
-    let mut reason = String::new();
-    if reason.try_reserve_exact(reason_text.len()).is_err() {
-        payload.zeroize();
-        return Err(WebSocketClose::internal());
-    }
-    reason.push_str(reason_text);
-    payload.zeroize();
-    Ok(WebSocketEvent::Close {
-        code: Some(code),
-        reason,
-    })
 }
 
-const fn valid_close_code(code: u16) -> bool {
-    matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999)
+fn read_line(message: &[u8]) -> Result<Zeroizing<String>, WebSocketClose> {
+    let text = std::str::from_utf8(message).map_err(|_| WebSocketClose::InvalidUtf8)?;
+    let framed = FramedLine::new(text).map_err(|error| match error {
+        FramingError::LineTooLong | FramingError::ClientTagsTooLong => WebSocketClose::TooLarge,
+        _ => WebSocketClose::Protocol,
+    })?;
+    let mut line = Zeroizing::new(String::new());
+    line.try_reserve_exact(text.len())
+        .map_err(|_| WebSocketClose::Internal)?;
+    line.push_str(framed.as_str());
+    Ok(line)
 }

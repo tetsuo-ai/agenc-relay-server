@@ -1,63 +1,23 @@
 //! Accounts, sessions and channels that storage knows, so that a restart finds them again.
 #![forbid(unsafe_code)]
 
-use agenc_relay_auth::OpaqueRecord;
-use agenc_relay_crypto::LoginIndexDigest;
 use agenc_relay_domain::{
     AccountState, CanonicalCommand, DisplayNameValue, DomainError, MutationPlan, NicknameValue,
     PlanDecision, SessionSeed,
 };
-use agenc_relay_storage::{
-    LIVE_RECORD_KIND, LoginIndexStoredKey, LoginIndexValue, LoginIndexValueKind,
-    PersistentRecordValue, RecordReference,
-};
-use agenc_relay_types::OpaqueCredentialId;
 
 use super::*;
 use crate::state_core::durable::RecordWrite;
-
-/// An encoded group element: the base point of Ristretto.
-const GROUP_ELEMENT: [u8; 32] = [
-    0xe2, 0xf2, 0xae, 0x0a, 0x6a, 0xbc, 0x4e, 0x71, 0xa8, 0x84, 0xa9, 0x61, 0xc5, 0x00, 0x51, 0x5f,
-    0x58, 0xe3, 0x0b, 0x6a, 0xa5, 0x82, 0xdd, 0x8d, 0xb6, 0xa6, 0x59, 0x45, 0xe0, 0x8d, 0x2d, 0x76,
-];
-
-/// A password that nobody knows.
-fn password() -> Vec<u8> {
-    let mut record = vec![9; OpaqueRecord::BYTES];
-    record.splice(..GROUP_ELEMENT.len(), GROUP_ELEMENT);
-    record
-}
 
 impl StateCoreFixture {
     /// Stores an account with a login and a password.
     pub(crate) async fn store_account(&mut self, seed: u8) -> TestResult<(AccountId, Generation)> {
         let account = agenc_relay_testkit::account_id(seed);
-        let generation = agenc_relay_testkit::generation(1)?;
+        let generation = agenc_relay_types::Generation::new(1);
         let domain = self.context_mut()?.domain();
         let state = AccountState::new(account, [seed; 32], generation, domain.revision());
         let plan = domain.plan_account_created(state)?;
-
-        let login = LoginIndexStoredKey::new(1, LoginIndexDigest::from_storage_key([seed; 32]))?;
-        let owner = LoginIndexValueKind::Live {
-            account_id: account,
-            opaque_credential_id: OpaqueCredentialId::from_bytes([seed; 32]),
-        };
-        let owner = LoginIndexValue::new(&login, owner)?.encode()?;
-        let key = KeyDeriver::account_key(account)?;
-        let password = PersistentRecordValue::new(
-            TableId::OpaqueRecord,
-            LIVE_RECORD_KIND,
-            plan.resulting_revision().get(),
-            generation.get(),
-            None,
-            vec![RecordReference::new(TableId::Account, key.clone())?],
-            password(),
-        )?;
-        let rows = vec![
-            RecordWrite::put(TableId::LoginIndex, login.encode()?, owner)?,
-            RecordWrite::put(TableId::OpaqueRecord, key, password.encode()?)?,
-        ];
+        let rows = login_rows(account, plan.resulting_revision(), generation, seed)?;
         self.store(plan, rows).await?;
         Ok((account, generation))
     }
@@ -76,7 +36,7 @@ impl StateCoreFixture {
             user_id: UserId::from_bytes([seed.wrapping_add(64); 16]),
             account_id: account.map(|(account, _)| account),
         };
-        let guest = agenc_relay_testkit::generation(0)?;
+        let guest = agenc_relay_types::Generation::new(0);
         let plan = domain.plan_session_opened(SessionSeed {
             session_id: user.session_id,
             user_id: user.user_id,

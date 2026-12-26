@@ -1,6 +1,10 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
+//! The lines between relays, and objects that are cut into fragments for them. The first byte
+//! selects: the rest is a line, or an object to cut and put together, which is also read as the tag
+//! of a fragment.
+
 use agenc_relay_federation_wire::{
     AssemblyProgress, FederationCommandTag, FederationFragment, FederationFrame, FederationLine,
     FragmentAssembler, FragmentDescriptorKey, federation_object_id, split_fragments,

@@ -162,7 +162,7 @@ impl Scene {
     fn end_session(&mut self, client: u8) -> TestResult {
         let hidden = ProjectedEvent::SessionHidden {
             source: session(client)?.source_view(),
-            last_revision: Revision::new(10)?,
+            last_revision: Revision::new(10),
             kind: SessionHideKind::ClientQuit,
             channels: Vec::new(),
             reason: "Client Quit".to_owned(),

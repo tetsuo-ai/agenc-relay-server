@@ -1,6 +1,4 @@
-//! The existing idle and absolute cursor limits release quiet query owners.
-
-#![forbid(unsafe_code)]
+//! Drops the rest of an answer whose next page nobody asks for in time.
 
 use super::*;
 use crate::state_core::timers::{TimedId, TimerEntry, TimerKind};
@@ -58,7 +56,7 @@ impl Queries {
         if let Some(next) = next
             && self.reserve_expiry(context, next).is_err()
         {
-            // No retained backing may survive without its expiry owner.
+            // Without a timer nobody would ever drop them.
             self.cursors = QueryCursorTable::new();
             self.retained.clear();
         }

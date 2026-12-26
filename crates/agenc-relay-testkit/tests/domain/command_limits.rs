@@ -112,7 +112,6 @@ fn each_command_knows_its_kind() {
     let presence = |command| CanonicalCommand::presence(command).unwrap();
     for (command, kind) in [
         ("NICK Bob".make(), DomainCommandKind::Nick),
-        ("QUIT".make(), DomainCommandKind::Quit),
         ("JOIN #a".make(), DomainCommandKind::Join),
         ("PART #a".make(), DomainCommandKind::Part),
         (CanonicalCommand::part_all(), DomainCommandKind::Join),

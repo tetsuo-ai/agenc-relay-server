@@ -140,13 +140,13 @@ fn register_channel(f: &mut Fixture, owners: &[AccountId]) -> Result<(), DomainE
 
 #[test]
 fn an_account_is_created_once_with_its_root_key_and_without_devices() -> Result<(), DomainError> {
-    let mut state = DomainState::new()?;
+    let mut state = DomainState::new();
     let new = || {
         Ok::<_, DomainError>(AccountState::new(
             account_id(9),
             [7; 32],
-            Generation::new(1)?,
-            Revision::new(1)?,
+            Generation::new(1),
+            Revision::new(1),
         ))
     };
     let plan = state.plan_account_created(new()?)?;
@@ -274,7 +274,7 @@ fn each_wrong_part_of_a_new_session_is_refused() -> Result<(), DomainError> {
         (
             "generation",
             &|seed| {
-                seed.account_session_generation = Generation::new(1)?;
+                seed.account_session_generation = Generation::new(1);
                 Ok(())
             },
             DomainError::InvalidArgument,
@@ -341,7 +341,7 @@ fn each_wrong_part_of_a_new_session_is_refused() -> Result<(), DomainError> {
         (
             "newer generation",
             &|seed| {
-                seed.account_session_generation = Generation::new(2)?;
+                seed.account_session_generation = Generation::new(2);
                 Ok(())
             },
             DomainError::StaleGeneration,
@@ -349,7 +349,7 @@ fn each_wrong_part_of_a_new_session_is_refused() -> Result<(), DomainError> {
         (
             "no generation",
             &|seed| {
-                seed.account_session_generation = Generation::new(0)?;
+                seed.account_session_generation = Generation::new(0);
                 Ok(())
             },
             DomainError::StaleGeneration,
@@ -453,19 +453,23 @@ fn only_sessions_without_a_device_count_towards_the_limit() -> Result<(), Domain
     open(&mut f.state, device_seed(42, owner_account, 16)?)?;
     close(&mut f.state, second)?;
     open(&mut f.state, third()?)?;
-    assert_eq!(f.state.operational_usage()?.sessions_per_account, 2);
+    let fourth = session_seed(43, Some(owner_account), 1)?;
+    assert_eq!(
+        f.state.plan_session_opened(fourth).err(),
+        Some(DomainError::LimitExceeded)
+    );
     Ok(())
 }
 
 #[test]
 fn an_account_can_have_every_allowed_session_at_once() -> Result<(), DomainError> {
-    let mut state = DomainState::new()?;
+    let mut state = DomainState::new();
     let owner = account_id(1);
     let plan = state.plan_account_created(AccountState::new(
         owner,
         [1; 32],
-        Generation::new(1)?,
-        Revision::new(1)?,
+        Generation::new(1),
+        Revision::new(1),
     ))?;
     apply(&mut state, plan)?;
     install(&mut state, owner, 1, 1..=16)?;
@@ -577,7 +581,7 @@ fn an_unreachable_server_does_not_keep_a_session_alive() -> Result<(), DomainErr
         assert!(!f.state.sessions.contains_key(&first));
         let deletion = f
             .state
-            .plan_account_deleted(f.member_account, Generation::new(1)?)?;
+            .plan_account_deleted(f.member_account, Generation::new(1))?;
         apply(&mut f.state, deletion)?;
         for user_id in [second, new, f.member.user_id] {
             assert!(!f.state.sessions.contains_key(&user_id));
@@ -679,7 +683,7 @@ fn a_device_with_another_login_key_loses_its_session() -> Result<(), DomainError
 fn a_new_root_key_empties_the_list_of_devices_and_keeps_its_number() -> Result<(), DomainError> {
     let (mut f, first, second) = fixture_with_devices()?;
     let account_id = f.member_account;
-    let generation = Generation::new(1)?;
+    let generation = Generation::new(1);
     // The fixture gives every account the root key [1; 32].
     assert!(
         f.state
@@ -688,7 +692,7 @@ fn a_new_root_key_empties_the_list_of_devices_and_keeps_its_number() -> Result<(
     );
     assert_eq!(
         f.state
-            .plan_root_replaced(account_id, Generation::new(2)?, [2; 32])
+            .plan_root_replaced(account_id, Generation::new(2), [2; 32])
             .err(),
         Some(DomainError::StaleGeneration)
     );
@@ -743,10 +747,10 @@ fn a_new_root_key_empties_the_list_of_devices_and_keeps_its_number() -> Result<(
 fn a_new_password_closes_every_session_of_the_account() -> Result<(), DomainError> {
     let (mut f, first, second) = fixture_with_devices()?;
     let account_id = f.member_account;
-    let generation = Generation::new(1)?;
+    let generation = Generation::new(1);
     assert_eq!(
         f.state
-            .plan_account_credential_replaced(account_id, Generation::new(2)?)
+            .plan_account_credential_replaced(account_id, Generation::new(2))
             .err(),
         Some(DomainError::StaleGeneration)
     );
@@ -760,7 +764,7 @@ fn a_new_password_closes_every_session_of_the_account() -> Result<(), DomainErro
     let (plan, next) = f
         .state
         .plan_account_credential_replaced(account_id, generation)?;
-    assert_eq!(next, Generation::new(2)?);
+    assert_eq!(next, Generation::new(2));
     let mut closed = vec![f.member.user_id, first, second];
     closed.sort();
     let mut expected: Vec<DomainEvent> = closed
@@ -792,7 +796,7 @@ fn a_new_password_closes_every_session_of_the_account() -> Result<(), DomainErro
     close(&mut f.state, user_id)?;
     let (plan, _) = f
         .state
-        .plan_account_credential_replaced(account_id, Generation::new(2)?)?;
+        .plan_account_credential_replaced(account_id, Generation::new(2))?;
     assert_eq!(
         plan.events(),
         [DomainEvent::AccountCredentialReplaced(account_id)].as_slice()
@@ -804,7 +808,7 @@ fn a_new_password_closes_every_session_of_the_account() -> Result<(), DomainErro
 fn a_deleted_account_is_gone_with_everything_that_named_it() -> Result<(), DomainError> {
     let (mut f, first, second) = fixture_with_devices()?;
     let account_id = f.member_account;
-    let generation = Generation::new(1)?;
+    let generation = Generation::new(1);
     let kept = NicknameValue::parse("kept")?;
     let commands = [
         AccountCommand::NickReserve(kept.clone()),
@@ -817,7 +821,7 @@ fn a_deleted_account_is_gone_with_everything_that_named_it() -> Result<(), Domai
     register_channel(&mut f, &[owner_account, account_id])?;
     assert_eq!(
         f.state
-            .plan_account_deleted(account_id, Generation::new(2)?)
+            .plan_account_deleted(account_id, Generation::new(2))
             .err(),
         Some(DomainError::StaleGeneration)
     );
@@ -862,7 +866,7 @@ fn an_account_without_sessions_can_be_deleted() -> Result<(), DomainError> {
     close(&mut f.state, f.member.user_id)?;
     let plan = f
         .state
-        .plan_account_deleted(f.member_account, Generation::new(1)?)?;
+        .plan_account_deleted(f.member_account, Generation::new(1))?;
     assert_eq!(
         plan.events(),
         [DomainEvent::AccountDeleted(f.member_account)].as_slice()
@@ -875,7 +879,7 @@ fn an_account_without_sessions_can_be_deleted() -> Result<(), DomainError> {
 fn the_only_owner_of_a_registered_channel_cannot_be_deleted() -> Result<(), DomainError> {
     let mut f = fixture()?;
     let (owner_account, member_account) = (f.owner_account, f.member_account);
-    let generation = Generation::new(1)?;
+    let generation = Generation::new(1);
     register_channel(&mut f, &[owner_account])?;
     assert_eq!(
         f.state

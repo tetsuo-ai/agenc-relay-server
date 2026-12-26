@@ -10,6 +10,7 @@ use agenc_relay_crypto::{
     Sha256Stream, SigningKey, StorageMasterKey,
 };
 use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
+use rustix::io::Errno;
 use zeroize::Zeroizing;
 
 use crate::config::Config;
@@ -17,12 +18,12 @@ use crate::error::{ConfigError, ConfigReport, FileFault, IssueSink, SchemaKey, V
 use crate::listeners::ListenerName;
 use crate::paths::{check_owner, is_unsafe_component, protected_ancestors};
 
-/// Exact secret file mode.
+/// The mode of a file with a secret.
 pub const SECRET_FILE_MODE: u32 = 0o600;
-/// Largest private key document that comes with a certificate from an authority.
+/// The largest private key that comes with a certificate from an authority.
 pub const MAX_TLS_PRIVATE_KEY_BYTES: usize = 16_384;
 
-/// A required secret file length.
+/// How long a file with a secret is.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SecretLength {
     /// Exactly this many bytes.
@@ -50,7 +51,7 @@ impl SecretLength {
     }
 }
 
-/// Opens one secret file under the secret file rules and reads it exactly once.
+/// Reads a file with a secret. Only the relay may be able to use it, and only under this name.
 pub fn open_secret_file(
     path: &Path,
     length: SecretLength,
@@ -58,8 +59,8 @@ pub fn open_secret_file(
     open_secret_file_with_hook(path, length, || {})
 }
 
-/// The same as [`open_secret_file`] with a hook between the metadata check and the
-/// open, so tests can prove a swapped file is rejected.
+/// The same as [`open_secret_file`]. With the hook a test changes the file after it was checked and
+/// before it is opened.
 pub fn open_secret_file_with_hook(
     path: &Path,
     length: SecretLength,
@@ -108,13 +109,13 @@ fn check_metadata(metadata: &fs::Metadata, length: SecretLength) -> Result<(), F
 }
 
 fn read_once(file: impl Read, length: SecretLength) -> Result<Zeroizing<Vec<u8>>, ConfigError> {
-    let maximum = length.maximum();
+    // One byte more shows that the file is too long.
+    let limit = length.maximum().saturating_add(1);
     let mut bytes = Zeroizing::new(Vec::new());
     bytes
-        .try_reserve_exact(maximum.saturating_add(1))
-        .map_err(|_| FileFault::Refused)?;
-    let limit = u64::try_from(maximum.saturating_add(1)).map_err(|_| ConfigError::Overflow)?;
-    file.take(limit)
+        .try_reserve_exact(limit)
+        .map_err(|_| FileFault::Failed(Errno::NOMEM.raw_os_error()))?;
+    file.take(u64::try_from(limit).unwrap_or(u64::MAX))
         .read_to_end(&mut bytes)
         .map_err(|error| FileFault::from_io(&error))?;
     length.check(bytes.len())?;

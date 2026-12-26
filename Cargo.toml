@@ -58,7 +58,6 @@ getrandom = { version = "=0.4.4", default-features = false, features = ["std"] }
 hkdf = { version = "=0.13.0", default-features = false }
 hmac = { version = "=0.13.0", default-features = false, features = ["zeroize"] }
 hpke = { version = "=0.15.3", default-features = false, features = ["alloc", "chacha", "hkdfsha2", "mlkem", "x25519"] }
-loom = { version = "=0.7.2", default-features = false }
 ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
 mls-rs = { version = "=0.58.2", default-features = false, features = ["std", "by_ref_proposal", "private_message", "psk"] }
 mls-rs-core = { version = "=0.27.0", default-features = false }

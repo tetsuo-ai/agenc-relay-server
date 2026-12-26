@@ -14,9 +14,7 @@ use crate::bridge::{MAX_STORAGE_READS, StorageReadCompletionMessage, StorageRead
 use crate::client_render::{Unanswered, requester_nickname};
 use crate::connection::sink::{ConnectionGeneration, QuerySnapshotPermit};
 use crate::observe::metrics::ResultClass;
-use crate::registration::long_answers::{
-    ABSOLUTE_MILLIS, IDLE_MILLIS, below_half, check_queue_later,
-};
+use crate::registration::long_answers::{ABSOLUTE_MILLIS, IDLE_MILLIS, check_queue_later};
 use crate::state_core::history::{HISTORY_PAGE_MESSAGES, HistorySnapshot};
 use crate::state_core::session::BoundSession;
 use crate::state_core::timers::{TimedId, TimerKind};
@@ -162,10 +160,7 @@ impl RegisteredCommandExecutor {
             snapshot,
             positions,
             offset: 0,
-            capabilities: origin
-                .capabilities
-                .try_clone()
-                .map_err(|_| RuntimeError::MemoryExhausted)?,
+            capabilities: origin.capabilities.clone(),
             request: message,
             sequence,
             deadline,
@@ -250,7 +245,7 @@ impl RegisteredCommandExecutor {
         if context.now() >= idle_deadline {
             return self.end_history(context, client, Err(RuntimeError::InvalidValue));
         }
-        if !below_half(sink.queue_snapshot()) {
+        if !sink.is_below_half() {
             return check_queue_later(context, client);
         }
         pending.idle_deadline = None;

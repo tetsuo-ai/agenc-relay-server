@@ -423,8 +423,7 @@ impl EdgeReplica {
         event: &ProjectedEvent,
         coordinator_state_generation: u64,
     ) -> Result<ApplyOutcome, ReplicaError> {
-        let generation =
-            Revision::new(coordinator_state_generation).map_err(|_| ReplicaError::Revision)?;
+        let generation = Revision::new(coordinator_state_generation);
         let mut outcome = ApplyOutcome::default();
         match event {
             ProjectedEvent::SessionVisible(view) => self.apply_session_view(

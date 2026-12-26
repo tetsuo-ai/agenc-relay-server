@@ -48,7 +48,7 @@ async fn receive(edge: &mut Edge, answer: &FederationFrame) -> TestResult<Snapsh
 }
 
 /// The edge says that it has stored a snapshot.
-async fn say_ready(edge: &Edge, identity: SnapshotIdentity) -> TestResult {
+pub(super) async fn say_ready(edge: &Edge, identity: SnapshotIdentity) -> TestResult {
     edge.frame(FederationFrame::SnapshotReady {
         coordinator_server_id: COORDINATOR,
         identity,
@@ -131,6 +131,7 @@ async fn an_edge_gets_another_snapshot_if_the_coordinator_has_forgotten_the_one_
                 let context = relay.core.context_mut()?;
                 relay.coordinator.batch_rejected(context);
                 edge.expect_closed().await?;
+                edge.close().await?;
             }
         }
         Box::pin(comes_back(&mut relay, &mut edge, snapshot))
@@ -157,7 +158,7 @@ async fn an_edge_gets_another_snapshot_if_it_was_ended_meanwhile() -> TestResult
 }
 
 /// Plans a session on an edge.
-fn session(
+pub(super) fn session(
     context: &mut StateCoreContext,
     edge: ServerId,
     number: u16,
@@ -225,27 +226,36 @@ async fn an_edge_goes_on_when_the_coordinator_has_stored_every_entry_as_well() -
     Ok(())
 }
 
-/// The coordinator knows that the edge has the snapshot, but has not stored all of it yet. Then
-/// more happens than it keeps for an edge.
+/// The coordinator knows that the edge has the snapshot, but the edge has not heard of that. Then
+/// more happens than the coordinator keeps for an edge.
 #[tokio::test]
 async fn an_edge_gets_another_snapshot_if_too_much_has_happened_since() -> TestResult {
-    let (mut relay, mut edge, snapshot) = with_many_entries().await?;
-    say_ready(&edge, snapshot).await?;
-    relay.take_in()?;
-    relay.store().await?;
-    relay.core.context_mut()?.set_others_wait_for_test(true);
-    relay.coordinator.config.outbox_objects_per_edge = 0;
-    relay.store().await?;
+    for is_all_stored in [false, true] {
+        let (mut relay, mut edge, snapshot) = with_many_entries().await?;
+        say_ready(&edge, snapshot).await?;
+        relay.take_in()?;
+        relay.store().await?;
+        if is_all_stored {
+            relay.settle().await?;
+        } else {
+            relay.core.context_mut()?.set_others_wait_for_test(true);
+            relay.store().await?;
+        }
+        let state = relay.coordinator.peers.get(&edge.server_id);
+        assert_eq!(state.ok_or("peer")?.snapshot.is_none(), is_all_stored);
 
-    let context = relay.core.context_mut()?;
-    let plan = session(context, edge.server_id, 301)?;
-    let staged = context.stage_durable(plan, FanoutRequest::empty(), None);
-    assert!(staged.is_ok());
-    relay.store().await?;
-    edge.expect_closed().await?;
+        relay.coordinator.config.outbox_objects_per_edge = 0;
+        let context = relay.core.context_mut()?;
+        outbox::sync_budgets(&relay.coordinator, context);
+        let plan = session(context, edge.server_id, 301)?;
+        let staged = context.stage_durable(plan, FanoutRequest::empty(), None);
+        assert!(staged.is_ok());
+        relay.store().await?;
+        edge.expect_closed().await?;
 
-    relay.core.context_mut()?.set_others_wait_for_test(false);
-    relay.coordinator.config.outbox_objects_per_edge = 1_024;
-    relay.serve(another(&mut edge, snapshot)).await?;
+        relay.core.context_mut()?.set_others_wait_for_test(false);
+        relay.coordinator.config.outbox_objects_per_edge = 1_024;
+        relay.serve(another(&mut edge, snapshot)).await?;
+    }
     Ok(())
 }

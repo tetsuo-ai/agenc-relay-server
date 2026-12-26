@@ -225,7 +225,6 @@ The default "required" means that the setting has to be in the file, "none" that
 | Word | A new value counts |
 | --- | --- |
 | reload | after a [reload](#what-a-reload-changes) or a restart |
-| lower | after a reload if it is lower, after a restart if it is higher |
 | restart | after a restart. A reload is refused |
 
 ### `[network]`
@@ -263,11 +262,11 @@ The default "required" means that the setting has to be in the file, "none" that
 | `runtime_dir` | directory | required | restart | for the sockets |
 | `memory_budget_bytes` | 536870912..1099511627776 | 6442450944 | restart | memory, see below |
 | `tokio_worker_threads` | 2..128 | 4 | restart | threads for connections |
-| `crypto_worker_threads` | 1..128 | 4 | restart | threads for logins and channel keys |
-| `quiesce_seconds` | 1..30 | 5 | lower | shutdown: nothing new is accepted |
-| `drain_seconds` | 1..60 | 20 | lower | shutdown: what has begun is finished |
-| `flush_seconds` | 1..30 | 10 | lower | shutdown: clients have half of it to read the last lines |
-| `stop_seconds` | 1..30 | 5 | lower | shutdown: everything ends |
+| `crypto_worker_threads` | 1..128 | 4 | restart | threads for logins, channel keys and encrypted chats |
+| `quiesce_seconds` | 1..30 | 5 | reload | shutdown: nothing new is accepted |
+| `drain_seconds` | 1..60 | 20 | reload | shutdown: what has begun is finished |
+| `flush_seconds` | 1..30 | 10 | reload | shutdown: clients have half of it to read the last lines |
+| `stop_seconds` | 1..30 | 5 | reload | shutdown: everything ends |
 | `require_locked_secrets` | `true`, `false` | `false` | restart | start only with locked memory |
 
 - The relay divides `memory_budget_bytes` when it starts. An eighth, but at least 256 MiB, is for
@@ -275,7 +274,9 @@ The default "required" means that the setting has to be in the file, "none" that
   for the storage, and 72 MiB for each of the `crypto_worker_threads`. The rest is the pool for
   connections, requests and answers: 4.9 GiB with the defaults.
 - The shutdown has four phases. Each may take so many seconds, and ends early when nothing is left
-  to do.
+  to do. A relay that is no edge closes the sessions of all its clients within `flush_seconds`. With
+  tens of thousands of clients that can take longer than ten seconds, so raise it there. Else the
+  relay ends with the exit code 1, and the next start closes the rest.
 - The relay locks its memory, so that no key gets into the swap space. If the operating system does
   not allow that, the relay writes `event=hardening_warning` into the log. With
   `require_locked_secrets = true` it does not start.
@@ -290,7 +291,7 @@ One table for each listener, 1 to 16.
 | `enabled` | `true`, `false` | required | restart | whether the relay opens it |
 | `purpose` | see below | required | restart | who connects here |
 | `bind` | see below | required | restart | where the relay listens |
-| `max_connections` | 1 or more | required | lower | connections at the same time; more wait |
+| `max_connections` | 1 or more | required | reload | connections at the same time; more wait |
 | `tls_private_key_file` | file | required | restart | the TLS key |
 | `tls_certificate_file` | file | none | reload | the chain from an authority |
 | `allowed_origins` | 0..64 origins | empty | reload | web pages that may connect |
@@ -318,7 +319,7 @@ One table for each listener, 1 to 16.
   takes a renewed certificate together with its new key, if `tls_private_key_file` still names the
   same file. It refuses to add or to remove the certificate.
 - An origin is `https://<host>` or `https://<host>:<port>`, in lowercase and exactly as the browser
-  sends it: `https://chat.example:443` is not the same as `https://chat.example`.
+  sends it. A browser leaves out the port 443, so `https://chat.example:443` is a mistake.
 
 ### `[federation]`
 
@@ -364,7 +365,7 @@ an edge names addresses, those of its coordinator, because the edges make the co
 | `backup_dir` | directory | required | restart | where the relay writes backups |
 | `backup_signing_private_key_file` | file | required | restart | signs backups |
 | `backup_trust_manifest_file` | file | required | restart | the public keys for backups |
-| `database_max_bytes` | 1073741824..1099511627776 | 85899345920 | lower | most stored data |
+| `database_max_bytes` | 1073741824..1099511627776 | 85899345920 | reload | most stored data |
 | `backup_max_bytes` | 1073741824..1099511627776 | 107374182400 | reload | the largest backup |
 | `disk_reserve_bytes` | 67108864..1099511627776 | 1073741824 | restart | space that stays free |
 | `disk_reserve_percent` | 1..25 | 5 | restart | the same in percent of the file system |
@@ -392,7 +393,7 @@ an edge names addresses, those of its coordinator, because the edges make the co
 | `default_public_presence` | `true`, `false` | `false` | reload | for new accounts, see below |
 | `default_allow_guest_dm` | `true`, `false` | `false` | reload | for new accounts, see below |
 | `default_direct_messages` | `allow`, `contacts`, `deny` | `allow` | reload | for new accounts |
-| `max_contacts` | 1..1000 | 1000 | lower | contacts of an account |
+| `max_contacts` | 1..1000 | 1000 | reload | contacts of an account |
 
 - With `open` everybody can create an account, with `invite` only who has an invitation, and with
   `closed` nobody. If the relay has an onion address and no `dns_name`, the default is `closed`.
@@ -442,7 +443,7 @@ but the three with "restart".
 | `base_outbox_objects_per_edge` | 1024..262144 | 65536 | unconfirmed events; restart |
 | `parsed_arena_bytes` | 32768..131072 | 32768 | waiting input of a connection |
 | `channel_key_jobs` | 1..64 | 4 | checks of channel keys at the same time |
-| `opaque_jobs` | 1..128 | 8 | password logins at the same time |
+| `opaque_jobs` | 1..128 | 8 | checks for logins and new accounts at the same time |
 | `query_snapshot_rows` | 512..100000 | 10000 | rows of one long answer |
 | `query_snapshots_per_session` | 1..16 | 4 | long answers for one session |
 | `query_snapshot_rows_global` | 512..1000000 | 100000 | rows of all long answers |
@@ -457,9 +458,8 @@ but the three with "restart".
   unconfirmed than the `base_outbox_` limits allow, the link ends, and the edge gets the whole state
   anew.
 - For the clients of one edge there is a fixed limit of 1,000,000 sessions, channels, memberships,
-  invitations and accounts together. Beyond it nobody can connect to this edge: a new client reads
-  `ERROR :Registration rejected`. The clients that it has cannot join another channel, and nobody
-  can invite them; the answer is `SERVER_BUSY`.
+  invitations and accounts together. Beyond it nobody can connect to this edge, and the clients that
+  it has cannot join another channel or be invited; the answer is `SERVER_BUSY`.
 
 ### `[limits.rate.<name>]`
 
@@ -473,7 +473,6 @@ and a connection is closed. A rate can be anything up to its maximum. A reload c
 | --- | --- | --- | --- |
 | `new_direct` | 1 per 1 s, burst 8 | 16 per 1 s, burst 64 | connections of an address block |
 | `new_onion` | 8 per 1 s, burst 32 | 64 per 1 s, burst 256 | connections through Tor |
-| `tls_handshake` | 4 per 1 s, burst 16 | 32 per 1 s, burst 128 | the same, for TLS handshakes |
 | `preauth_command` | 1 per 1 s, burst 24 | 10 per 1 s, burst 50 | lines before registration |
 | `registered_command` | 4 per 1 s, burst 20 | 40 per 1 s, burst 200 | commands of a session |
 | `guest_message` | 1 per 2 s, burst 4 | 5 per 1 s, burst 20 | messages of a guest |
@@ -495,11 +494,11 @@ and a connection is closed. A rate can be anything up to its maximum. A reload c
 
 | Setting | Value | Default | Change | What it is |
 | --- | --- | --- | --- | --- |
-| `log_retention_hours` | 1..720 | 24 | lower | hours until a log file is deleted |
+| `log_retention_hours` | 1..720 | 24 | reload | hours until a log file is deleted |
 | `history_enabled` | `true`, `false` | `false` | restart | whether channels can keep messages |
 | `history_default` | `1h`, `24h`, `7d` | `24h` | restart | how long, if the owner does not say |
 | `secret_lookup_floor_milliseconds` | 1..50 | 5 | restart | see below |
-| `whowas_records` | 1..10000 | 10000 | restart | old nicknames, kept 15 minutes for `WHOWAS` |
+| `whowas_records` | 1..10000 | 10000 | reload | old nicknames, kept 15 minutes for `WHOWAS` |
 | `motd_file` | file | none | reload | the message of the day |
 | `public_info_file` | file | none | reload | the answer to `INFO` and `ADMIN` |
 
@@ -569,6 +568,9 @@ These rules concern more than one setting. The relay does not start unless they 
   two do not overlap with each other. Neither of them is `data_dir`.
 - The four phases of a shutdown have at most 120 seconds together.
 - `crypto_worker_threads` is at most `channel_key_jobs + opaque_jobs`.
+- `tls_handshakes` is at least the number of enabled listeners with TLS, which are all except
+  `admin_local`. Each of them keeps a place for its next client, and with fewer places one listener
+  could hold back the others.
 - `client_output_bytes` is at least `client_control_output_bytes + response_batch_bytes`. With less,
   a large answer would disconnect its client.
 - `invites_per_channel` and `invites_per_principal` are at most `invites_global`.
@@ -589,17 +591,16 @@ all files in it again. It takes over all changes, or none. `REHASH` has one of t
 | `The new configuration is in effect` | all changes count |
 | `The configuration has not changed` | there was nothing to do |
 | `RESTART_REQUIRED` | something has changed that needs a restart |
-| `INVALID_CONFIG` | the file has a mistake, or a new limit is below what is in use |
-| `STORAGE_UNAVAILABLE` | the disk is [nearly full](operator-guide.md#the-disk-and-the-database) |
-| `BUSY` | another reload is under way |
+| `INVALID_CONFIG` | the file has a mistake, or a new limit is below what is stored |
 
 In front of the word there is a line for each setting that needs a restart, and for each mistake.
 
 - A secret with other bytes or a trust manifest with other keys or times needs a restart too, even
   if the file keeps its name. The only exception is the key that belongs to the certificate of an
   authority.
-- A setting with "lower" that was lowered cannot go back without a restart.
-- Only `database_max_bytes`, `backup_max_bytes` and the limits for open invitations and long answers
-  cannot be set below what is in use.
-- SIGHUP gives no answer, only [a line in the log](operator-guide.md#change-the-configuration). If a
-  limit of `[limits]` is higher than before, SIGHUP changes nothing at all: use `REHASH` for that.
+- Only `database_max_bytes` and `backup_max_bytes` cannot be set below what there is.
+- If the system does not let the relay open enough files for the new `max_connections` of all
+  listeners, that is a mistake too.
+- SIGHUP gives no answer, only [a line in the log](operator-guide.md#change-the-configuration). It
+  also works while the disk is [nearly full](operator-guide.md#the-disk-and-the-database). `REHASH`
+  is then refused with `STORAGE_UNAVAILABLE`, because the relay cannot record it.

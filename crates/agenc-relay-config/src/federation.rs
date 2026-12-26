@@ -1,4 +1,4 @@
-//! The `[federation]` table and its `[[federation.peer]]` records.
+//! The table `[federation]` and its `[[federation.peer]]` tables.
 
 use std::path::PathBuf;
 
@@ -33,40 +33,40 @@ pub(crate) const FEDERATION_PEER_KEYS: &[&str] = &[
     "tls_spki_sha256",
 ];
 
-/// One static federation peer record.
+/// Another relay of the network.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeerConfig {
-    /// Unique peer identity, never the local identity.
+    /// Its identity.
     pub server_id: ServerId,
-    /// Unique exact server name.
+    /// Its name.
     pub server_name: ServerName,
-    /// The peer's role, the inverse of the local role.
+    /// Its role, which is not that of this node.
     pub role: NodeRole,
-    /// Dial endpoints: 1..8 on an edge's coordinator record, empty otherwise.
+    /// Where an edge finds its coordinator. A coordinator waits for its edges and names none.
     pub endpoints: Vec<PeerEndpoint>,
     /// SHA-256 of the TLS key that the peer presents.
     pub tls_spki_sha256: [u8; 32],
     /// Fingerprint of the key with which the peer signs.
     pub signing_key_fingerprint: [u8; 32],
-    /// Explicit enable flag.
+    /// Whether a link is allowed.
     pub enabled: bool,
 }
 
-/// The validated `[federation]` table.
+/// The table `[federation]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FederationConfig {
-    /// Whether federation is active; false is core-only.
+    /// Whether this relay is in a network.
     pub enabled: bool,
     /// File with the 64-byte key with which this node signs, required when enabled.
     pub signing_private_key_file: Option<PathBuf>,
     /// File with the 32-byte seed of the TLS key that this node presents to its peers, whether
     /// it listens or dials. Required when enabled.
     pub tls_private_key_file: Option<PathBuf>,
-    /// Local Tor SOCKS proxy, required when any peer endpoint is an onion endpoint.
+    /// The SOCKS port or socket of Tor, needed for a peer with an onion address.
     pub tor_socks_endpoint: Option<SocksEndpoint>,
-    /// Connect timeout, 1..30 seconds.
+    /// How long an attempt to connect may take.
     pub connect_timeout_seconds: u64,
-    /// Static peer records.
+    /// The coordinator of an edge, or the edges of a coordinator.
     pub peers: Vec<PeerConfig>,
 }
 

@@ -9,19 +9,16 @@ use agenc_relay_types::{
 use super::*;
 
 fn binding(page: u32, counter: u64) -> QueryCursorBinding {
-    let generation = Generation::new(1).map_or_else(|_| Generation::new(1).ok(), Some);
     QueryCursorBinding {
         network_id: NetworkId::from_bytes([1; 32]),
         coordinator_server_id: ServerId::from_bytes([2; 16]),
         process_nonce: [3; 16],
         session_id: SessionId::from_bytes([4; 16]),
         user_id: UserId::from_bytes([5; 16]),
-        account: generation.map(|generation| {
-            (
-                AccountId::from_random(AccountRandomId::from_bytes([6; 16])),
-                generation,
-            )
-        }),
+        account: Some((
+            AccountId::from_random(AccountRandomId::from_bytes([6; 16])),
+            Generation::new(1),
+        )),
         command: b"LIST".to_vec(),
         state_generation: 9,
         snapshot_token: [7; 32],
@@ -49,10 +46,10 @@ fn counter_draws_are_unique_and_exhaustion_stops_admission() {
     let mut counter = CursorCounter::default();
     assert_eq!(counter.draw(), Some(0));
     assert_eq!(counter.draw(), Some(1));
-    assert_eq!(counter.peek(), 2);
+    assert_eq!(counter, CursorCounter(2));
     let mut exhausted = CursorCounter(u64::MAX);
     assert_eq!(exhausted.draw(), None);
-    assert_eq!(exhausted.peek(), u64::MAX);
+    assert_eq!(exhausted, CursorCounter(u64::MAX));
 }
 
 #[test]
@@ -159,7 +156,9 @@ fn cursor_table_installs_checks_replaces_and_releases() -> Result<(), CursorReje
     assert_eq!(table.len(), 2);
     table.replace(&[2; 32], None, tick(60_000))?;
     assert_eq!(table.len(), 1);
-    assert_eq!(table.release_session(SessionId::from_bytes([4; 16])), 1);
+    table.release_session(SessionId::from_bytes([5; 16]));
+    assert_eq!(table.len(), 1, "it belongs to another session");
+    table.release_session(SessionId::from_bytes([4; 16]));
     assert!(table.is_empty());
     Ok(())
 }
@@ -191,8 +190,9 @@ fn absolute_lifetime_expires_despite_activity_and_expire_sweeps() -> Result<(), 
         table.check(&cursor, &request(), tick(599_999)).map(|_| ()),
         Ok(())
     );
-    assert_eq!(table.expire(tick(599_999)), 0);
-    assert_eq!(table.expire(tick(600_000)), 1);
+    table.expire(tick(599_999));
+    assert_eq!(table.len(), 1);
+    table.expire(tick(600_000));
     assert!(table.is_empty());
     Ok(())
 }

@@ -1,16 +1,13 @@
-//! Tokens that tell tasks to end.
-//!
-//! Cancelling a token cancels every descendant; a child never cancels its parent. The tree is
-//! finite: each parent admits at most [`MAX_CHILD_TOKENS`] live children.
+//! Tokens that tell tasks to end. A token that is cancelled also cancels its children and their
+//! children, but never its parent.
 
 use tokio::sync::watch;
 
 use crate::RuntimeError;
 use crate::sync::{Arc, Mutex, Weak, lock};
 
-/// Maximum live children under one token: the hard client-connection
-/// maximum of 250,000 rounded up to cover the fixed
-/// task tree.
+/// How many children a token can have at a time. The connections of all clients are children of the
+/// same one.
 pub const MAX_CHILD_TOKENS: usize = 262_144;
 
 struct Inner {
@@ -18,17 +15,14 @@ struct Inner {
     children: Mutex<Vec<Weak<Inner>>>,
 }
 
-/// One node of the owned cancellation tree.
-///
-/// Cloning a token yields another handle to the same node; dropping every
-/// handle lets the parent forget the node lazily.
+/// Tells the tasks that have it, or one of its children, to end. A clone is the same token.
 #[derive(Clone)]
 pub struct CancellationToken {
     inner: Arc<Inner>,
 }
 
 impl CancellationToken {
-    /// Creates the root token owned by the supervisor.
+    /// A token without a parent.
     #[must_use]
     pub fn root() -> Self {
         Self {
@@ -39,14 +33,14 @@ impl CancellationToken {
         }
     }
 
-    /// Creates a child that starts cancelled when this token already is.
-    ///
-    /// The children list is pruned of dropped nodes only when it reaches the
-    /// ceiling, so steady churn stays amortized while the bound holds.
+    /// A child of this token. It is cancelled from the beginning if this token already is.
     pub fn child(&self) -> Result<Self, RuntimeError> {
         let mut children = lock(&self.inner.children);
-        if children.len() >= MAX_CHILD_TOKENS {
+        if children.len() == children.capacity() || children.len() >= MAX_CHILD_TOKENS {
             children.retain(|weak| weak.strong_count() > 0);
+            // With room for as many again, this is not done for every child.
+            let living = children.len();
+            children.reserve(living);
         }
         if children.len() >= MAX_CHILD_TOKENS {
             return Err(RuntimeError::LimitExceeded);
@@ -59,7 +53,7 @@ impl CancellationToken {
         Ok(Self { inner: child })
     }
 
-    /// Cancels this token and every live descendant, depth first.
+    /// Cancels this token and everything below it.
     pub fn cancel(&self) {
         let mut pending = vec![Arc::clone(&self.inner)];
         while let Some(node) = pending.pop() {
@@ -69,14 +63,13 @@ impl CancellationToken {
         }
     }
 
-    /// Returns whether this token or any ancestor has been cancelled.
+    /// Whether this token or one above it was cancelled.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         *self.inner.flag.borrow()
     }
 
-    /// Resolves once this token is cancelled; resolves immediately when it
-    /// already is.
+    /// Ends when this token is cancelled.
     pub async fn cancelled(&self) {
         let mut receiver = self.inner.flag.subscribe();
         while !*receiver.borrow_and_update() {
@@ -86,7 +79,7 @@ impl CancellationToken {
         }
     }
 
-    /// Counts children that still have a live handle, pruning the rest.
+    /// How many children are still in use.
     #[must_use]
     pub fn live_children(&self) -> usize {
         let mut children = lock(&self.inner.children);
@@ -135,8 +128,22 @@ mod tests {
         Ok(())
     }
 
+    /// Every connection is a child of the same token.
     #[test]
-    fn the_child_ceiling_holds_until_dropped_children_are_pruned() -> Result<(), RuntimeError> {
+    fn a_token_does_not_keep_the_children_that_are_gone() -> Result<(), RuntimeError> {
+        let root = CancellationToken::root();
+        let first = root.child()?;
+        for _ in 0..10_000 {
+            root.child()?;
+        }
+        assert!(lock(&root.inner.children).capacity() < 10);
+        root.cancel();
+        assert!(first.is_cancelled());
+        Ok(())
+    }
+
+    #[test]
+    fn a_token_has_room_again_when_its_children_are_gone() -> Result<(), RuntimeError> {
         let root = CancellationToken::root();
         let mut held = Vec::with_capacity(MAX_CHILD_TOKENS);
         for _ in 0..MAX_CHILD_TOKENS {

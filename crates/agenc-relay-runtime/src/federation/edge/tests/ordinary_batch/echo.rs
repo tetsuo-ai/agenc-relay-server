@@ -46,7 +46,7 @@ fn delivery(author: UserId) -> TestResult<ProjectedEvent> {
             NicknameValue::parse("sender")?,
         ),
         sender: source(author, "recipient", 1)?,
-        target_revision: Revision::new(1)?,
+        target_revision: Revision::new(1),
         received_unix_milliseconds: 1_000,
         tags: Vec::new(),
         body: "hello".to_owned(),

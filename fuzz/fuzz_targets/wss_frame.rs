@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![no_main]
 
+//! The frames of a WebSocket. The input is a stream of them, read as text and as binary messages.
+
 use agenc_relay_client_wire::websocket_transport::decode_client_header;
 use agenc_relay_client_wire::{MAX_WEBSOCKET_MESSAGE_BYTES, WebSocketSubprotocol, WebSocketWire};
 use libfuzzer_sys::fuzz_target;

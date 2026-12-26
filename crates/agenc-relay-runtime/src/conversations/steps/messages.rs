@@ -1,5 +1,6 @@
 //! Messages, and what a device reads of a log.
 
+use agenc_relay_config::RateKey;
 use agenc_relay_conversations::Encoded as _;
 use agenc_relay_conversations::identity::Device;
 use agenc_relay_conversations::limits::MAX_OBJECT_BYTES;
@@ -10,7 +11,7 @@ use agenc_relay_storage::{ReadPlan, TableId};
 
 use super::{Next, Reading, Rows, done, read, require_time};
 use crate::RuntimeError;
-use crate::admission::buckets::{AdmissionRefused, BucketDemand, BucketKey, BucketKind};
+use crate::admission::buckets::{AdmissionRefused, BucketDemand, BucketKey};
 use crate::conversations::ConversationService;
 use crate::conversations::budgets::busy;
 use crate::conversations::change::Refused;
@@ -42,9 +43,9 @@ impl ConversationService {
             .get(id)
             .is_some_and(|one| one.channel().is_some());
         let account = BucketKey::Account(caller.principal.account);
-        let mut buckets = vec![(BucketKind::AccountMessage, account)];
+        let mut buckets = vec![(RateKey::AccountMessage, account)];
         if is_channel {
-            buckets.push((BucketKind::ChannelMessage, BucketKey::Conversation(id)));
+            buckets.push((RateKey::ChannelMessage, BucketKey::Conversation(id)));
         }
         charge_message(context, &buckets)?;
         let accepted = View::of(context).send(&caller, request, update)?;
@@ -88,22 +89,21 @@ impl ConversationService {
     }
 }
 
-/// Counts a message towards the limits of the base chat, all or none.
+/// Counts a message towards the limits of the plain chat, all or none.
 fn charge_message(
     context: &mut StateCoreContext,
-    buckets: &[(BucketKind, BucketKey)],
+    buckets: &[(RateKey, BucketKey)],
 ) -> Result<(), Refused> {
     let now = context.now();
     let demands = buckets
         .iter()
         .map(|(kind, key)| BucketDemand::new(*kind, *key, 1));
-    let demands: Result<Vec<_>, _> = demands.collect();
-    let demands = demands.map_err(|_| RuntimeError::InvalidValue)?;
+    let demands: Vec<_> = demands.collect();
     let table = context.buckets_mut();
     let Err(refused) = table.charge_all_or_nothing(now, &demands) else {
         return Ok(());
     };
-    if matches!(refused, AdmissionRefused::Insufficient(_)) {
+    if refused == AdmissionRefused::Insufficient {
         let waits = buckets
             .iter()
             .map(|(kind, key)| table.wait(now, *kind, *key));

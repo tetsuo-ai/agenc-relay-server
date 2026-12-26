@@ -3,7 +3,7 @@
 use agenc_relay_domain::{EntropyPurpose, ExternalInputRequest, ExternalInputs};
 
 use super::super::plan::{crypto_requests, push_entropy, satisfy_external, satisfy_one};
-use super::support::{SECRET, locked_channel, plan, typed};
+use super::support::{SECRET, locked_channel, plan};
 use super::*;
 use crate::test_support::{StateCoreFixture, TestResult, bound, seed_account, seed_session};
 
@@ -104,23 +104,11 @@ async fn a_join_with_a_key_waits_for_one_comparison() -> TestResult {
     let account = seed_account(context, 51, 1)?;
     let joiner = bound(seed_session(context, 52, "Joiner", Some(account))?);
     let line = format!("JOIN #locked {SECRET}");
-    let (planned, message) = plan(context, joiner, &line)?;
+    let (planned, _) = plan(context, joiner, &line)?;
     let PlannedCommand::Crypto(plan) = planned else {
         return Err("the key is not compared".into());
     };
     assert_eq!(plan.requests.len(), 1);
-
-    let (kind, _) = typed(&line)?;
-    let command = TypedCommand {
-        kind,
-        message: &message,
-    };
-    let command = command.convert(context)?;
-    let without_text = plan_session_command(context, joiner, command, None, Metered::No);
-    assert!(matches!(
-        without_text,
-        Err(SessionCommandError::Internal(RuntimeError::InvalidValue))
-    ));
     Ok(())
 }
 

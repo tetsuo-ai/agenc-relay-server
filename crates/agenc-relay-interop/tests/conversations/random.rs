@@ -81,7 +81,10 @@ impl Life {
             13 => self.lose_state(who),
             14 => self.come_too_late(who),
             15 => self.keep_to_oneself(who),
-            16 => self.sleep(who),
+            16 => {
+                self.sleep(who);
+                Ok(())
+            }
             _ => self.pass_time(),
         }?;
         for device in self.town.members(self.id) {
@@ -266,13 +269,12 @@ impl Life {
     }
 
     /// Everybody wakes up, or somebody falls asleep. The creator is always awake.
-    fn sleep(&mut self, who: usize) -> TestResult {
+    fn sleep(&mut self, who: usize) {
         if self.dice.roll(3) == 0 {
             self.asleep.clear();
         } else if who > 0 {
             self.asleep.insert(who);
         }
-        Ok(())
     }
 
     /// The relay deletes what everybody has read, or even more, or a long time passes.

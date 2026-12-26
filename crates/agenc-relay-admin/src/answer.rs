@@ -13,7 +13,7 @@ pub enum AdminRefusal {
     Privileges,
     /// The token is wrong, too old, already used, or was given out for another command.
     Confirmation,
-    /// Another command of this kind is running, or a queue is full.
+    /// The relay has too much else to do, or it is about to stop.
     Busy,
     /// The user, account, channel or relay does not exist or does not allow the action.
     InvalidTarget,

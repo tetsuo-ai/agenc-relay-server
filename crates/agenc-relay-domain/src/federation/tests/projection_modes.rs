@@ -20,7 +20,7 @@ fn ops() -> Result<Ops, DomainError> {
 
 /// The fixture, in which `alice` has an account when `registered`.
 fn ops_with(registered: bool) -> Result<Ops, DomainError> {
-    let mut harness = Harness::new()?;
+    let mut harness = Harness::new();
     let alice = if registered {
         harness.open_registered(1, EDGE_A, 41)?.0
     } else {

@@ -7,8 +7,8 @@ mod passwords;
 mod support;
 mod upkeep;
 
+use agenc_relay_config::{RateKey, RateTable};
 use agenc_relay_types::AccountRandomId;
 
 use self::support::Step;
 use super::*;
-use crate::admission::{BucketKind, RateLimits};

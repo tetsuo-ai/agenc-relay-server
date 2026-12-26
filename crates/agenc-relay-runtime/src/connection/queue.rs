@@ -39,9 +39,9 @@ pub(crate) use overflow::{OVERFLOW_CELL_CHARGE, OverflowCell};
 use super::objects::{Objects, ServiceObject};
 use super::sink::{
     BoundedSharedClientFrames, ClientQueueDemand, ClientQueueReservation, ClientQueueSnapshot,
-    ClientSink, ConnectionGeneration, FlushAcknowledgement, MAX_DEMAND_FRAMES, QuerySnapshotPermit,
-    QueueAllocationError, QueueReservationLedger, QueueTransfer, SharedClientFrame,
-    SinkReserveError, TentativeClientQueueReservation, frame_storage_charge,
+    ClientSink, ConnectionGeneration, MAX_DEMAND_FRAMES, QuerySnapshotPermit, QueueAllocationError,
+    QueueReservationLedger, QueueTransfer, SharedClientFrame, SinkReserveError,
+    TentativeClientQueueReservation, frame_storage_charge,
 };
 use crate::RuntimeError;
 use crate::budget::{MEMORY_QUANTUM_BYTES, MemoryPermit};
@@ -299,19 +299,6 @@ impl EntryRing {
         let slot = self.slots.get(self.head % QUEUE_ENTRY_SLOTS)?;
         slot.as_ref().map(Entry::sequence)
     }
-
-    fn largest_query_rows(&self) -> u64 {
-        self.slots
-            .iter()
-            .flatten()
-            .filter_map(|entry| match entry {
-                Entry::Response(response) => response.query_snapshot.as_ref(),
-                Entry::Control(..) => None,
-            })
-            .map(QuerySnapshotPermit::rows)
-            .max()
-            .unwrap_or(0)
-    }
 }
 
 /// Where an admitted demand will be committed.
@@ -336,10 +323,8 @@ struct QueueState {
     query_snapshots: u64,
     query_rows: u64,
     query_bytes: u64,
-    largest_query_rows: u64,
     closed: Option<CloseReason>,
     close_started: Option<tokio::time::Instant>,
-    flush_acknowledgement: Option<FlushAcknowledgement>,
 }
 
 impl QueueState {
@@ -351,23 +336,12 @@ impl QueueState {
         self.query_snapshots = self.query_snapshots.saturating_add(1);
         self.query_rows = self.query_rows.saturating_add(rows);
         self.query_bytes = self.query_bytes.saturating_add(bytes);
-        self.largest_query_rows = self.largest_query_rows.max(rows);
     }
 
     fn release_query_snapshot(&mut self, snapshot: &QuerySnapshotPermit) {
         self.query_snapshots = self.query_snapshots.saturating_sub(1);
         self.query_rows = self.query_rows.saturating_sub(snapshot.rows());
         self.query_bytes = self.query_bytes.saturating_sub(snapshot.bytes());
-        if snapshot.rows() == self.largest_query_rows {
-            let beyond = self
-                .overflow
-                .responses()
-                .filter_map(|response| response.query_snapshot.as_ref())
-                .map(QuerySnapshotPermit::rows)
-                .max()
-                .unwrap_or(0);
-            self.largest_query_rows = self.entries.largest_query_rows().max(beyond);
-        }
     }
 
     fn take_sequence(&mut self) -> u64 {
@@ -388,7 +362,6 @@ impl QueueState {
         self.query_snapshots = 0;
         self.query_rows = 0;
         self.query_bytes = 0;
-        self.largest_query_rows = 0;
     }
 
     /// Enqueues one control frame when the control reserve has room.
@@ -540,10 +513,8 @@ impl WriterQueue {
 
     /// Creates an empty queue. It owns no backing allocation until a
     /// charged multi-frame demand commits.
-    pub fn new(
-        generation: ConnectionGeneration,
-        limits: QueueLimits,
-    ) -> Result<Arc<Self>, RuntimeError> {
+    #[must_use]
+    pub fn new(generation: ConnectionGeneration, limits: QueueLimits) -> Arc<Self> {
         Self::new_with_runtime_config(generation, limits, None)
     }
 
@@ -551,7 +522,7 @@ impl WriterQueue {
         generation: ConnectionGeneration,
         limits: QueueLimits,
         runtime_config: RuntimeConfigHandle,
-    ) -> Result<Arc<Self>, RuntimeError> {
+    ) -> Arc<Self> {
         Self::new_with_runtime_config(generation, limits, Some(runtime_config))
     }
 
@@ -559,8 +530,8 @@ impl WriterQueue {
         generation: ConnectionGeneration,
         limits: QueueLimits,
         runtime_config: Option<RuntimeConfigHandle>,
-    ) -> Result<Arc<Self>, RuntimeError> {
-        Ok(Arc::new(Self {
+    ) -> Arc<Self> {
+        Arc::new(Self {
             registration_started: std::sync::OnceLock::new(),
             channel_binding: std::sync::OnceLock::new(),
             generation,
@@ -580,15 +551,13 @@ impl WriterQueue {
                     query_snapshots: 0,
                     query_rows: 0,
                     query_bytes: 0,
-                    largest_query_rows: 0,
                     closed: None,
                     close_started: None,
-                    flush_acknowledgement: None,
                 }),
                 notify: Notify::new(),
             }),
             objects: Arc::new(Objects::new()),
-        }))
+        })
     }
 
     /// Returns the current byte, item, and response ceilings.
@@ -632,16 +601,6 @@ impl WriterQueue {
         drop(state);
         self.shared.notify.notify_one();
         Ok(())
-    }
-
-    /// Completes the pending orderly-shutdown acknowledgement when the
-    /// writer has ended, whether or not its final transport flush worked.
-    pub fn acknowledge_flush(&self) {
-        let acknowledgement = lock(&self.shared.state)
-            .flush_acknowledgement
-            .get_or_insert_with(FlushAcknowledgement::pending)
-            .clone();
-        acknowledgement.acknowledge();
     }
 
     /// Returns whether the queue is closed.
@@ -800,6 +759,13 @@ impl ClientSink for WriterQueue {
         lock(&self.shared.state).close_notice = Some(notice);
     }
 
+    fn is_below_half(&self) -> bool {
+        let limits = self.current_limits();
+        let state = lock(&self.shared.state);
+        state.normal_items < limits.normal_items().div_ceil(2)
+            && state.normal_bytes < limits.normal_bytes().div_ceil(2)
+    }
+
     /// Destroys the whole queue. If the cause is that too much waits, the
     /// client is told so: on the first close the armed `ERROR` line stays in
     /// the reserved control slot for the writer to deliver before it closes
@@ -825,12 +791,8 @@ impl ClientSink for WriterQueue {
         self.shared.notify.notify_one();
     }
 
-    fn close_after_flush(&self, reason: CloseReason) -> FlushAcknowledgement {
+    fn close_after_flush(&self, reason: CloseReason) {
         let mut state = lock(&self.shared.state);
-        let acknowledgement = state
-            .flush_acknowledgement
-            .get_or_insert_with(FlushAcknowledgement::pending)
-            .clone();
         if state.closed.is_none() {
             state.closed = Some(reason);
             state.close_started = Some(tokio::time::Instant::now());
@@ -838,20 +800,17 @@ impl ClientSink for WriterQueue {
         drop(state);
         self.objects.end();
         self.shared.notify.notify_one();
-        acknowledgement
     }
 
     fn queue_snapshot(&self) -> ClientQueueSnapshot {
         let limits = self.current_limits();
         let state = lock(&self.shared.state);
-        ClientQueueSnapshot::with_query_usage(
-            u64::try_from(state.normal_bytes + state.control_bytes).unwrap_or(u64::MAX),
-            u64::try_from(limits.total_bytes()).unwrap_or(u64::MAX),
+        let queued = u64::try_from(state.normal_bytes + state.control_bytes).unwrap_or(u64::MAX);
+        let capacity = u64::try_from(limits.total_bytes()).unwrap_or(u64::MAX);
+        ClientQueueSnapshot::new(queued, capacity).with_queries(
             state.query_snapshots,
             state.query_rows,
             state.query_bytes,
-            state.largest_query_rows,
-            state.query_snapshots,
         )
     }
 
@@ -908,11 +867,7 @@ mod tests {
         MemoryBudget::new(64 * 1_048_576)
     }
 
-    fn queue(
-        _budget: &MemoryBudget,
-        generation: u64,
-        limits: QueueLimits,
-    ) -> Result<Arc<WriterQueue>, RuntimeError> {
+    fn queue(generation: u64, limits: QueueLimits) -> Arc<WriterQueue> {
         WriterQueue::new(ConnectionGeneration::new(generation), limits)
     }
 
@@ -977,8 +932,7 @@ mod tests {
     #[test]
     fn tls_registration_start_is_immutable_and_tcp_elapsed_stays_zero() -> Result<(), RuntimeError>
     {
-        let budget = budget();
-        let queue = queue(&budget, 1, QueueLimits::DEFAULT)?;
+        let queue = queue(1, QueueLimits::DEFAULT);
         assert_eq!(queue.registration_elapsed_millis(), 0);
         let now = std::time::Instant::now();
         queue.set_registration_started(
@@ -992,18 +946,17 @@ mod tests {
     }
 
     #[test]
-    fn the_sink_names_the_tls_connection_and_never_renames_it() -> Result<(), RuntimeError> {
-        let queue = queue(&budget(), 1, QueueLimits::DEFAULT)?;
+    fn the_sink_names_the_tls_connection_and_never_renames_it() {
+        let queue = queue(1, QueueLimits::DEFAULT);
         let sink: &dyn ClientSink = queue.as_ref();
         assert_eq!(sink.channel_binding(), None, "there is no TLS");
         queue.set_channel_binding([7; 32]);
         queue.set_channel_binding([8; 32]);
         assert_eq!(sink.channel_binding(), Some([7; 32]));
-        Ok(())
     }
 
     #[test]
-    fn limits_enforce_the_appendix_c_orderings() -> Result<(), RuntimeError> {
+    fn limits_enforce_the_appendix_c_orderings() {
         let limits = QueueLimits::DEFAULT;
         assert_eq!(limits.total_bytes(), 1_048_576);
         assert_eq!(limits.control_bytes(), 65_536);
@@ -1031,27 +984,25 @@ mod tests {
         assert!(
             QueueLimits::new(MAX_OUTPUT_BYTES, MAX_CONTROL_OUTPUT_BYTES, MAX_QUEUE_ITEMS).is_ok()
         );
-        Ok(())
     }
 
     #[test]
-    fn an_idle_queue_holds_no_backing_charge() -> Result<(), RuntimeError> {
+    fn an_idle_queue_holds_no_backing_charge() {
         let budget = budget();
         let limits = QueueLimits::DEFAULT;
-        let queue = queue(&budget, 1, limits)?;
+        let queue = queue(1, limits);
         assert_eq!(budget.available(), budget.capacity());
         assert_eq!(queue.generation(), ConnectionGeneration::new(1));
         assert_eq!(queue.limits(), limits);
         assert_eq!(queue.normal_bytes(), 0);
         assert!(!queue.is_closed());
-        Ok(())
     }
 
     #[test]
     fn whole_demand_reservation_rolls_back_or_commits_in_order() -> Result<(), RuntimeError> {
         let budget = budget();
         let limits = QueueLimits::new(400, 100, 12)?;
-        let queue = queue(&budget, 1, limits)?;
+        let queue = queue(1, limits);
         let first = frame(&budget, "first")?;
         let second = frame(&budget, "second")?;
         let len = first.as_bytes().len() + second.as_bytes().len();
@@ -1087,7 +1038,7 @@ mod tests {
     fn a_ring_entry_returns_only_after_its_final_frame() -> Result<(), RuntimeError> {
         let budget = budget();
         let limits = QueueLimits::new(400, 100, 12)?;
-        let queue = queue(&budget, 1, limits)?;
+        let queue = queue(1, limits);
         let first = frame(&budget, "first")?;
         let last = frame(&budget, "last")?;
         reserve_and_commit(&budget, &queue, vec![first, last])?;
@@ -1110,7 +1061,7 @@ mod tests {
     fn queue_snapshot_contains_only_bounded_occupancy_and_capacity() -> Result<(), RuntimeError> {
         let budget = budget();
         let limits = QueueLimits::new(400, 100, 12)?;
-        let queue = queue(&budget, 1, limits)?;
+        let queue = queue(1, limits);
         let output = frame(&budget, "snapshot")?;
         let output_bytes =
             u64::try_from(output.as_bytes().len()).map_err(|_| RuntimeError::Overflow)?;
@@ -1129,7 +1080,7 @@ mod tests {
     fn query_snapshot_lease_drains_only_with_its_final_frame() -> Result<(), RuntimeError> {
         let budget = budget();
         let limits = QueueLimits::new(400, 100, 12)?;
-        let queue = queue(&budget, 1, limits)?;
+        let queue = queue(1, limits);
         let first = frame(&budget, "first query row")?;
         let last = frame(&budget, "last query row")?;
         let demand = ClientQueueDemand::new(vec![first.as_bytes().len(), last.as_bytes().len()])?;
@@ -1158,8 +1109,6 @@ mod tests {
         assert_eq!(live.query_snapshots(), 1);
         assert_eq!(live.query_rows(), 17);
         assert_eq!(live.query_bytes(), snapshot_charge.bytes());
-        assert_eq!(live.largest_query_rows(), 17);
-        assert_eq!(live.max_query_snapshots_per_session(), 1);
 
         let _first = queue.pop();
         assert_eq!(queue.queue_snapshot().query_snapshots(), 1);
@@ -1168,15 +1117,13 @@ mod tests {
         assert_eq!(drained.query_snapshots(), 0);
         assert_eq!(drained.query_rows(), 0);
         assert_eq!(drained.query_bytes(), 0);
-        assert_eq!(drained.largest_query_rows(), 0);
         Ok(())
     }
 
     #[test]
     fn full_and_closed_sinks_refuse_whole_demands() -> Result<(), RuntimeError> {
-        let budget = budget();
         let limits = QueueLimits::new(200, 100, 10)?;
-        let queue = queue(&budget, 1, limits)?;
+        let queue = queue(1, limits);
         let over = ClientQueueDemand::new(vec![101])?;
         assert_eq!(queue.try_reserve(over).err(), Some(SinkReserveError::Full));
         let many = ClientQueueDemand::new(vec![1; 3])?;
@@ -1202,7 +1149,7 @@ mod tests {
             queue.pop(),
             QueuePop::Closed(CloseReason::SlowConsumer)
         ));
-        let _flushed = queue.close_after_flush(CloseReason::Shutdown);
+        queue.close_after_flush(CloseReason::Shutdown);
         assert_eq!(
             queue.closed_reason(),
             Some(CloseReason::SlowConsumer),
@@ -1215,8 +1162,8 @@ mod tests {
     fn prepare_and_commit_fence_the_generation_and_release_on_close() -> Result<(), RuntimeError> {
         let budget = budget();
         let limits = QueueLimits::new(400, 100, 12)?;
-        let earlier = queue(&budget, 1, limits)?;
-        let later = queue(&budget, 2, limits)?;
+        let earlier = queue(1, limits);
+        let later = queue(2, limits);
         let text = frame(&budget, "hello")?;
         let demand = || ClientQueueDemand::new(vec![text.as_bytes().len()]);
 
@@ -1257,7 +1204,7 @@ mod tests {
         let tentative = later
             .try_reserve(demand()?)
             .map_err(|_| RuntimeError::LimitExceeded)?;
-        let _flushed = later.close_after_flush(CloseReason::SessionEnded);
+        later.close_after_flush(CloseReason::SessionEnded);
         assert_eq!(
             later.prepare(tentative, None).err(),
             Some(QueueAllocationError::Closed)
@@ -1268,15 +1215,12 @@ mod tests {
     #[test]
     fn reasoned_after_flush_keeps_accepted_frames_and_first_reason() -> Result<(), RuntimeError> {
         let budget = budget();
-        let queue = queue(&budget, 1, QueueLimits::new(400, 100, 12)?)?;
+        let queue = queue(1, QueueLimits::new(400, 100, 12)?);
         let accepted = frame(&budget, "credential changed")?;
         reserve_and_commit(&budget, &queue, vec![accepted.clone()])?;
 
-        let acknowledgement = queue.close_after_flush(CloseReason::SessionEnded);
-        assert!(!acknowledgement.is_acknowledged());
-        let repeated = queue.close_after_flush(CloseReason::Shutdown);
-        repeated.acknowledge();
-        assert!(acknowledgement.is_acknowledged());
+        queue.close_after_flush(CloseReason::SessionEnded);
+        queue.close_after_flush(CloseReason::Shutdown);
         assert_eq!(queue.closed_reason(), Some(CloseReason::SessionEnded));
         let QueuePop::Frame(frame) = queue.pop() else {
             return Err(RuntimeError::InvalidValue);
@@ -1293,7 +1237,7 @@ mod tests {
     fn control_frames_have_a_reserve_of_their_own() -> Result<(), RuntimeError> {
         let budget = budget();
         let limits = QueueLimits::new(1_200, 400, 12)?;
-        let queue = queue(&budget, 1, limits)?;
+        let queue = queue(1, limits);
         let big = frame(&budget, &"x".repeat(150))?;
         let big_len = big.as_bytes().len();
         assert!(big_len > 150 && big_len < 200);
@@ -1325,7 +1269,7 @@ mod tests {
         assert_eq!(queue.control_bytes(), 0);
         assert_eq!(queue.normal_bytes(), 0);
 
-        let slots = self::queue(&budget, 2, limits)?;
+        let slots = self::queue(2, limits);
         let small = frame(&budget, "s")?;
         for _ in 0..CONTROL_ITEM_SLOTS {
             slots
@@ -1337,7 +1281,7 @@ mod tests {
             Some(SinkReserveError::Full),
             "the control reserve is slot bounded"
         );
-        let _flushed = slots.close_after_flush(CloseReason::Shutdown);
+        slots.close_after_flush(CloseReason::Shutdown);
         assert_eq!(
             slots.push_control(small).err(),
             Some(SinkReserveError::Closed)
@@ -1353,7 +1297,7 @@ mod tests {
     #[tokio::test]
     async fn the_writer_wakes_on_commit_and_on_close() -> Result<(), RuntimeError> {
         let budget = budget();
-        let queue = queue(&budget, 1, QueueLimits::new(400, 100, 12)?)?;
+        let queue = queue(1, QueueLimits::new(400, 100, 12)?);
         let text = frame(&budget, "wake")?;
         let waiter = tokio::spawn({
             let queue = Arc::clone(&queue);
@@ -1375,7 +1319,7 @@ mod tests {
             async move { matches!(next(&queue).await, QueuePop::Closed(CloseReason::Shutdown)) }
         });
         tokio::task::yield_now().await;
-        let _flushed = queue.close_after_flush(CloseReason::Shutdown);
+        queue.close_after_flush(CloseReason::Shutdown);
         assert!(closer.await.map_err(|_| RuntimeError::Cancelled)?);
         Ok(())
     }

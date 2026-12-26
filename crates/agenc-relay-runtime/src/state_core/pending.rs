@@ -212,6 +212,12 @@ impl PendingBatch {
         }
     }
 
+    /// What changes in the conversations.
+    #[cfg(test)]
+    pub(super) const fn conversations(&self) -> &Update {
+        &self.staged.conversations
+    }
+
     /// The plan, and the name rows that change if it is stored.
     pub(super) fn finish(self) -> (StagedPlan, Vec<IndexUpdate>) {
         let updates = self.submitted.map(|submitted| submitted.updates);

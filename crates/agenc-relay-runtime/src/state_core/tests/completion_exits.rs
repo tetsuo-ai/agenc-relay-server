@@ -137,21 +137,6 @@ fn a_rejected_batch_observes_its_command_by_the_storage_error_class() -> TestRes
 }
 
 #[test]
-fn an_admin_receipt_nobody_waits_for_is_an_unexpected_completion() -> TestResult {
-    let mut fixture = StateCoreFixture::new(vec![9; 4096])?;
-    let state = fixture.state_mut()?;
-    let exit = state.step_admin_completion(StorageCompletionMessage {
-        transaction_id: FOREIGN,
-        outcome: CommitOutcome::Indeterminate,
-    });
-    assert!(matches!(
-        exit_cause(exit),
-        Some(IndeterminateCause::UnexpectedCompletion)
-    ));
-    Ok(())
-}
-
-#[test]
 fn an_admin_receipt_for_a_foreign_transaction_is_a_mismatch() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![9; 4096])?;
     let state = fixture.state_mut()?;

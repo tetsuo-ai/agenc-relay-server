@@ -9,8 +9,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use agenc_relay_config::RateTable;
+
 use super::*;
-use crate::admission::{RateLimits, TransportAdmission};
+use crate::admission::TransportAdmission;
 use crate::budget::{
     BoundedMemoryCharges, MemoryBudget, MemoryBudgetPort as _, MemoryCharge, MemoryPermitBatch,
 };
@@ -106,8 +108,8 @@ impl ClientSink for LadderSink {
         self.inner.close_at_once(reason);
     }
 
-    fn close_after_flush(&self, reason: CloseReason) -> crate::connection::FlushAcknowledgement {
-        self.inner.close_after_flush(reason)
+    fn close_after_flush(&self, reason: CloseReason) {
+        self.inner.close_after_flush(reason);
     }
 
     fn queue_snapshot(&self) -> crate::connection::ClientQueueSnapshot {
@@ -276,13 +278,13 @@ fn charge_to(budget: &Arc<MemoryBudget>, percent: u64) -> TestResult<MemoryPermi
 
 /// Builds an accept-time authority over the same pool, so the ladder's accept
 /// rung is measured against the very bytes the command rungs see.
-fn transport(budget: &Arc<MemoryBudget>) -> TestResult<TransportAdmission> {
-    Ok(TransportAdmission::new(
-        RateLimits::defaults(),
+fn transport(budget: &Arc<MemoryBudget>) -> TransportAdmission {
+    TransportAdmission::new(
+        RateTable::defaults(),
         16,
         Arc::clone(budget),
         Box::new(agenc_relay_testkit::DeterministicMonotonicClock::at(0)),
-    )?)
+    )
 }
 
 fn accepts(admission: &TransportAdmission) -> bool {
@@ -303,7 +305,7 @@ async fn the_eighty_and_ninety_percent_classes_refuse_only_their_own_work() -> T
                 .map(|generation| LadderSink::new(generation, &budget, &order))
                 .collect();
             let mut ladder = Ladder::new(inbox, sinks);
-            let gate = transport(&budget)?;
+            let gate = transport(&budget);
 
             // Below every threshold: a guest registers and creates a channel.
             ladder.open(1).await?;
@@ -490,9 +492,8 @@ async fn the_ninety_five_percent_class_sheds_the_largest_queues_down_to_the_reco
 async fn a_change_of_the_class_is_logged_once_whoever_notices_it() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let budget = Arc::clone(&fixture.context_mut()?.budget);
-    let gate = transport(&budget)?;
     let (observer, observed) = observer();
-    gate.install_observer(Arc::clone(&observer));
+    let gate = transport(&budget).with_observer(Arc::clone(&observer));
     fixture.state_mut()?.install_observer(observer);
 
     let full = charge_to(&budget, 90)?;

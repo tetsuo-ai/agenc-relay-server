@@ -5,13 +5,14 @@
 //! coordinator, counts the rest.
 
 use agenc_relay_client_wire::ParsedMessage;
+use agenc_relay_config::{RateKey, RateTable};
 use agenc_relay_domain::{
     CanonicalCommand, CanonicalCommandView, DomainError, MessageKind, RateBucket, RateCharge,
 };
 
 use super::plan::SessionCommandError;
 use crate::RuntimeError;
-use crate::admission::{BucketDemand, BucketKey, BucketKind, RateLimits, domain_bucket};
+use crate::admission::{BucketDemand, BucketKey, domain_bucket};
 use crate::connection::sink::ConnectionGeneration;
 use crate::state_core::StateCoreContext;
 use crate::state_core::session::BoundSession;
@@ -69,7 +70,7 @@ fn charge_attempts(
     keys: &[BucketKey],
     wanted: u16,
 ) -> Result<u16, RuntimeError> {
-    let (now, kind) = (context.now(), BucketKind::ChannelKeyAttempt);
+    let (now, kind) = (context.now(), RateKey::ChannelKeyAttempt);
     let buckets = context.buckets_mut();
     let mut count = u64::from(wanted);
     for key in keys {
@@ -78,11 +79,9 @@ fn charge_attempts(
     if count == 0 {
         return Ok(0);
     }
-    let demands: Result<Vec<_>, _> = keys
-        .iter()
-        .map(|key| BucketDemand::new(kind, *key, count))
-        .collect();
-    if buckets.charge_all_or_nothing(now, &demands?).is_err() {
+    let demands = keys.iter().map(|key| BucketDemand::new(kind, *key, count));
+    let demands: Vec<_> = demands.collect();
+    if buckets.charge_all_or_nothing(now, &demands).is_err() {
         return Ok(0);
     }
     u16::try_from(count).map_err(|_| RuntimeError::Overflow)
@@ -95,7 +94,7 @@ pub(super) fn charge_command(
     command: &CanonicalCommand,
 ) -> Result<(), SessionCommandError> {
     let charges = context.domain().command_charges(bound.user_id, command);
-    let demands = command_demands(&charges, *context.buckets_mut().limits())?;
+    let demands = command_demands(&charges, context.buckets_mut().rates());
     let now = context.now();
     let charged = context.buckets_mut().charge_all_or_nothing(now, &demands);
     charged.map_err(|_| SessionCommandError::Public {
@@ -104,16 +103,13 @@ pub(super) fn charge_command(
     })
 }
 
-fn command_demands(
-    charges: &[RateCharge],
-    limits: RateLimits,
-) -> Result<Vec<BucketDemand>, RuntimeError> {
+fn command_demands(charges: &[RateCharge], rates: RateTable) -> Vec<BucketDemand> {
     let counted_already =
         |charge: &&RateCharge| matches!(charge.bucket(), RateBucket::RegisteredCommand(_));
     let demand = |charge: &RateCharge| {
         let (kind, key) = domain_bucket(charge.bucket());
         // A LIST of many channels takes what a client can have saved, not more.
-        let tokens = charge.tokens().min(limits.rate(kind).burst());
+        let tokens = charge.tokens().min(rates.get(kind).burst);
         BucketDemand::new(kind, key, tokens)
     };
     let charges = charges.iter().filter(|charge| !counted_already(charge));

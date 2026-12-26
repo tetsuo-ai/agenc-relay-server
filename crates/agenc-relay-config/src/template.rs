@@ -204,7 +204,7 @@ memory_budget_bytes = 6442450944
 tokio_worker_threads = 4
 # 1..128, at most channel_key_jobs + opaque_jobs.
 crypto_worker_threads = 4
-# The phases of a shutdown, together at most 120 seconds. Reloadable downwards.
+# The phases of a shutdown, together at most 120 seconds. Reloadable.
 quiesce_seconds = 5
 drain_seconds = 20
 flush_seconds = 10
@@ -314,7 +314,7 @@ login_index_key_file = {login_index}
 backup_dir = {backups}
 backup_signing_private_key_file = {backup_signing}
 backup_trust_manifest_file = {backup_trust}
-# 1073741824..1099511627776 bytes, at most backup_max_bytes. Reloadable downwards.
+# 1073741824..1099511627776 bytes, at most backup_max_bytes. Reloadable.
 database_max_bytes = 85899345920
 # 1073741824..1099511627776 bytes. Reloadable.
 backup_max_bytes = 107374182400
@@ -365,7 +365,7 @@ default_public_presence = false
 default_allow_guest_dm = false
 # allow, contacts or deny.
 default_direct_messages = "allow"
-# 1..1000. Reloadable downwards.
+# 1..1000. Reloadable.
 max_contacts = 1000
 "#,
     );
@@ -388,8 +388,7 @@ fn limits() -> String {
     let mut text = "\
 [limits]
 # Every key is optional, and all are reloadable but federation_output_bytes and the two that begin
-# with base_outbox. SIGHUP does not raise a limit, only REHASH does. These are the defaults and the
-# ranges.
+# with base_outbox. These are the defaults and the ranges.
 "
     .to_owned();
     for row in &LIMIT_ROWS {
@@ -404,14 +403,14 @@ fn limits() -> String {
 
 const PRIVACY: &str = "\
 [privacy]
-# 1..720 hours. Reloadable downwards.
+# 1..720 hours. Reloadable.
 log_retention_hours = 24
 history_enabled = false
 # 1h, 24h or 7d.
 history_default = \"24h\"
 # 1..50 milliseconds.
 secret_lookup_floor_milliseconds = 5
-# 1..10000.
+# 1..10000. Reloadable.
 whowas_records = 10000
 ";
 

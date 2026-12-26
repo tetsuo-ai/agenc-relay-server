@@ -3,12 +3,13 @@
 
 use std::collections::BTreeSet;
 
+use agenc_relay_config::RateKey;
 use agenc_relay_conversations::EncodingError;
 use agenc_relay_conversations::client::Edit;
 use agenc_relay_conversations::identity::ConversationId;
 use agenc_relay_conversations::limits::{
     ACCOUNT_UNITS, GUEST_UNITS, MAX_ACCOUNT_CONVERSATIONS, MAX_LISTED, MAX_ONE_TIME_PACKAGES,
-    ONE_TIME_CLAIMS_PER_HOUR,
+    MEMBER_COMMITS, ONE_TIME_CLAIMS_PER_HOUR,
 };
 use agenc_relay_conversations::link::LinkSecret;
 use agenc_relay_conversations::policy::Role;
@@ -27,7 +28,7 @@ use agenc_relay_types::AccountId;
 use super::desk::{Desk, TestResult};
 use super::people::{Member, direct, name_as, open_channel, policy};
 use super::*;
-use crate::admission::{BucketKey, BucketKind};
+use crate::admission::BucketKey;
 use crate::conversations::budgets::Budget;
 use crate::conversations::state::KeepLimits;
 use crate::test_support::{FIXTURE_NETWORK, TEST_CONVERSATION_LIMITS, plan_live};
@@ -211,7 +212,7 @@ async fn a_session_without_an_account_has_a_small_budget_of_its_own() -> TestRes
 }
 
 #[tokio::test]
-async fn messages_count_towards_the_limits_of_the_base_chat() -> TestResult {
+async fn messages_count_towards_the_limits_of_the_plain_chat() -> TestResult {
     let mut desk = Desk::new()?;
     let mut people = Vec::new();
     for seed in 1..=5 {
@@ -243,7 +244,7 @@ async fn messages_count_towards_the_limits_of_the_base_chat() -> TestResult {
     let answer = say(&mut desk, &mut people[4].phones[0], id).await?;
     assert_eq!(answer, Err(busy(100)));
     let account = BucketKey::Account(people[4].account());
-    assert_eq!(left(&mut desk, BucketKind::AccountMessage, account)?, 10);
+    assert_eq!(left(&mut desk, RateKey::AccountMessage, account)?, 10);
 
     // Every second there is room for two more of an account and ten more of a channel.
     desk.wait(1)?;
@@ -253,7 +254,7 @@ async fn messages_count_towards_the_limits_of_the_base_chat() -> TestResult {
     }
     assert_eq!(say(&mut desk, phone, id).await?, Err(busy(500)));
     let channel = BucketKey::Conversation(id);
-    assert_eq!(left(&mut desk, BucketKind::ChannelMessage, channel)?, 8);
+    assert_eq!(left(&mut desk, RateKey::ChannelMessage, channel)?, 8);
 
     // Those of a direct conversation count only for the account.
     let talk = direct(&people[0], &people[1]);
@@ -262,14 +263,14 @@ async fn messages_count_towards_the_limits_of_the_base_chat() -> TestResult {
     desk.wait(100)?;
     assert!(say(&mut desk, phone, id).await?.is_ok());
     let account = BucketKey::Account(people[0].account());
-    assert_eq!(left(&mut desk, BucketKind::AccountMessage, account)?, 9);
+    assert_eq!(left(&mut desk, RateKey::AccountMessage, account)?, 9);
     let channel = BucketKey::Conversation(id);
-    assert_eq!(left(&mut desk, BucketKind::ChannelMessage, channel)?, 40);
+    assert_eq!(left(&mut desk, RateKey::ChannelMessage, channel)?, 40);
     Ok(())
 }
 
-/// How many messages the base chat still takes.
-fn left(desk: &mut Desk, kind: BucketKind, key: BucketKey) -> TestResult<u64> {
+/// How many messages the plain chat still takes.
+fn left(desk: &mut Desk, kind: RateKey, key: BucketKey) -> TestResult<u64> {
     let context = desk.context()?;
     let now = context.now();
     Ok(context.buckets_mut().available(now, kind, key))
@@ -386,6 +387,90 @@ async fn one_time_key_packages_are_handed_out_only_so_often() -> TestResult {
     desk.wait(1)?;
     assert!(!is_last_resort(&mut desk).await?);
     assert!(is_last_resort(&mut desk).await?);
+    Ok(())
+}
+
+/// Each channel lacks another phone of Bob, so that the claims are for different packages.
+#[tokio::test]
+async fn claims_at_the_same_time_get_no_more_than_one_after_the_other() -> TestResult {
+    let mut desk = Desk::new()?;
+    let mut bob = desk.add_member(2, 2).await?;
+    let account = bob.account();
+    let mut last_resorts = Vec::new();
+    let mut claims = Vec::new();
+    for (seed, phone) in (3..).zip(&mut bob.phones) {
+        let packages = phone.packages(1, true, desk.now());
+        desk.ask_as(phone, &packages).await??;
+        last_resorts.push(packages.last_resort);
+        let mut admin = desk.add_member(seed, 1).await?;
+        let name = format!("#talk-{seed}");
+        let channel = policy(open_channel(&name, &[admin.principal()]));
+        let conversation = desk.create(&mut admin.phones[0], &channel).await?;
+        desk.join(phone, conversation).await?;
+        let claim = ClaimPackages {
+            conversation,
+            account,
+        };
+        claims.push((admin, claim));
+    }
+    let now = desk.context()?.now();
+    let budget = Budget::Claims(account);
+    let budgets = &mut desk.service.budgets;
+    budgets.charge(now, budget, ONE_TIME_CLAIMS_PER_HOUR - 1);
+
+    for (admin, claim) in claims {
+        desk.post_as(&admin.phones[0], claim)?;
+    }
+    desk.settle().await?;
+    let answers = desk.take_answers();
+    let is_last_resort = answers.iter().map(|(_, answer)| {
+        let claimed = ClaimPackages::decode_answer(answer)??;
+        TestResult::Ok(last_resorts.contains(&claimed.packages[0].package.0))
+    });
+    let is_last_resort: Vec<_> = is_last_resort.collect::<Result<_, _>>()?;
+    assert_eq!(is_last_resort, [false, true]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_what_is_stored_counts() -> TestResult {
+    let mut desk = Desk::new()?;
+    let mut ann = desk.add_member(1, 1).await?;
+    let mut bob = desk.add_member(2, 1).await?;
+    let eve = desk.add_member(3, 1).await?;
+    let channel = policy(open_channel("#talk", &[ann.principal()]));
+    let id = desk.create(&mut ann.phones[0], &channel).await?;
+    let phone = &mut bob.phones[0];
+    desk.join(phone, id).await?;
+    desk.wait(100)?;
+    let user = desk.user_of(phone)?;
+    let commit: Request = phone.commit(id, Edit::default(), desk.now())?.into();
+    let commits = Budget::Commits(phone.device().principal.account, id);
+    let claim: Request = ClaimPackages {
+        conversation: id,
+        account: eve.account(),
+    }
+    .into();
+    let claims = Budget::Claims(eve.account());
+    for (request, budget, most) in [
+        (commit, commits, MEMBER_COMMITS),
+        (claim, claims, ONE_TIME_CLAIMS_PER_HOUR),
+    ] {
+        for is_stored in [false, true] {
+            desk.post(user, &request.encode()?)?;
+            while !desk.is_storing()? {
+                assert!(desk.step().await?, "{budget:?}");
+            }
+            if is_stored {
+                desk.commit().await?;
+            } else {
+                desk.reject(StorageError::QueueFull)?;
+            }
+            let now = desk.context()?.now();
+            let is_full = desk.service.budgets.check(now, budget, most).is_ok();
+            assert_eq!(is_full, !is_stored, "{budget:?}");
+        }
+    }
     Ok(())
 }
 

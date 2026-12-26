@@ -7,20 +7,20 @@
 //! | Bit | Meaning |
 //! | --- | --- |
 //! | 1 | it refuses: the nickname, the access token, the login, the registration |
-//! | 2 | it answers after the next line |
+//! | 2 | it answers after the next line, if it may: about the login and the registration |
 //! | 4 | 40 seconds pass before the line |
 //! | 8 | in the first line: clients need an access token |
 //!
-//! `0NICK alice` is a nickname that is reserved at once. A line with nothing after the first
+//! `0NICK alice` is a nickname that the client can have. A line with nothing after the first
 //! character lets time pass.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 use agenc_relay_client_wire::{
     AccessTokenPolicy, CapabilityProfile, CapabilitySpec, FramedLine, LOGIN_ATTEMPTS, LoginAnswer,
     MAX_LOGIN_MESSAGE_BYTES, PAYLOAD_CHUNK_CHARACTERS, ParsedMessage, RegistrationAction,
-    RegistrationError, RegistrationEvent, RegistrationOutcome, RegistrationPhase,
-    RegistrationState, SaslAction, parse_message, split_capability_lines,
+    RegistrationEvent, RegistrationOutcome, RegistrationState, SaslAction, parse_message,
+    split_capability_lines,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -59,7 +59,6 @@ fuzz_target!(|data: &[u8]| {
             connection.step(relay, characters.as_str());
         }
     }
-    connection.close();
 });
 
 /// How the relay around the state machine behaves.
@@ -81,36 +80,6 @@ impl From<char> for Relay {
     }
 }
 
-/// The nickname that the relay holds for the connection.
-#[derive(Default)]
-struct Reservation {
-    held: Option<u64>,
-    /// What every reservation has replaced.
-    replaced: BTreeMap<u64, u64>,
-}
-
-impl Reservation {
-    fn take(&mut self, generation: u64, previous: Option<u64>) {
-        assert_eq!(self.held, previous);
-        self.held = Some(generation);
-        if let Some(previous) = previous {
-            self.replaced.insert(generation, previous);
-        }
-    }
-
-    fn cancel(&mut self, generation: u64) {
-        if self.held == Some(generation) {
-            self.held = self.replaced.remove(&generation);
-        }
-    }
-
-    fn release(&mut self, generation: u64) {
-        if self.held == Some(generation) {
-            self.held = None;
-        }
-    }
-}
-
 struct Connection {
     state: RegistrationState,
     offer: CapabilityProfile,
@@ -118,7 +87,8 @@ struct Connection {
     late: Vec<RegistrationEvent>,
     /// The lines that wait while the relay registers the client.
     waiting: VecDeque<ParsedMessage>,
-    reservation: Reservation,
+    /// The nickname that the relay keeps for the client.
+    nickname: Option<String>,
     is_registered: bool,
     is_welcome: bool,
     is_closed: bool,
@@ -137,12 +107,12 @@ impl Connection {
             .collect::<Result<_, _>>()
             .and_then(CapabilityProfile::new);
         Some(Self {
-            state: RegistrationState::new(0, policy).ok()?,
+            state: RegistrationState::new(0, policy),
             offer: offer.ok()?,
             now: 0,
             late: Vec::new(),
             waiting: VecDeque::new(),
-            reservation: Reservation::default(),
+            nickname: None,
             is_registered: false,
             is_welcome: false,
             is_closed: false,
@@ -155,7 +125,7 @@ impl Connection {
             self.now += PAUSE_MILLIS;
         }
         let actions = self.state.tick(self.now, Some(PING_TOKEN));
-        self.apply(actions, relay);
+        self.apply(actions.unwrap_or_default(), relay);
         if let Ok(line) = FramedLine::new(line)
             && let Ok(Some(message)) = parse_message(line)
         {
@@ -175,7 +145,7 @@ impl Connection {
             && let Some(message) = self.waiting.pop_front()
         {
             let actions = self.state.message(message, self.now, &self.offer);
-            self.apply(actions, relay);
+            self.apply(actions.unwrap_or_default(), relay);
         }
     }
 
@@ -184,8 +154,8 @@ impl Connection {
         self.apply(actions, relay);
     }
 
-    fn apply(&mut self, actions: Result<Vec<RegistrationAction>, RegistrationError>, relay: Relay) {
-        for action in actions.unwrap_or_default() {
+    fn apply(&mut self, actions: Vec<RegistrationAction>, relay: Relay) {
+        for action in actions {
             assert!(!self.is_closed, "{action:?} after the end");
             match self.perform(action, relay) {
                 Some(event) if relay.is_late => self.late.push(event),
@@ -195,35 +165,29 @@ impl Connection {
         }
     }
 
-    /// Does what the state machine asks for. Returns the answer to it.
+    /// Does what the state machine asks for. Returns the answer to it, if that may come late.
     fn perform(&mut self, action: RegistrationAction, relay: Relay) -> Option<RegistrationEvent> {
+        let accepted = !relay.refuses;
         match action {
-            RegistrationAction::ReserveNickname { generation, .. } => {
-                return Some(self.reserve(generation, None, relay));
+            RegistrationAction::ReserveNickname(nickname) => {
+                if accepted {
+                    self.nickname = Some(nickname.clone());
+                }
+                let reserved = RegistrationEvent::NicknameReserved { nickname, accepted };
+                self.answer(reserved, relay);
             }
-            RegistrationAction::ReplaceNickname {
-                generation,
-                previous_generation,
-                ..
-            } => return Some(self.reserve(generation, Some(previous_generation), relay)),
-            RegistrationAction::CancelNicknameReservation { generation } => {
-                self.reservation.cancel(generation);
-            }
-            RegistrationAction::ReleaseNickname { generation } => {
-                self.reservation.release(generation);
-            }
-            RegistrationAction::CheckAccessToken { generation, token } => {
-                assert_eq!(token.expose().len(), 32);
-                return Some(RegistrationEvent::AccessTokenChecked {
-                    generation,
-                    accepted: !relay.refuses,
-                });
+            RegistrationAction::ReleaseNickname => self.nickname = None,
+            RegistrationAction::CheckAccessToken(_) => {
+                self.answer(RegistrationEvent::AccessTokenChecked { accepted }, relay);
             }
             RegistrationAction::CommitRegistration {
                 generation,
-                nickname_reservation_generation: nickname,
+                nickname,
                 ..
-            } => return Some(self.commit(generation, nickname, relay)),
+            } => {
+                assert_eq!(self.nickname, Some(nickname));
+                return Some(self.commit(generation, relay));
+            }
             RegistrationAction::Login(action) => return login(action, relay),
             RegistrationAction::WelcomeBurst => {
                 assert!(self.is_registered && !self.is_welcome);
@@ -235,10 +199,7 @@ impl Connection {
                 check_token_lines(&tokens);
             }
             RegistrationAction::CapabilityList { tokens, .. } => check_token_lines(&tokens),
-            RegistrationAction::Close(_) => {
-                assert_eq!(self.reservation.held, None);
-                self.is_closed = true;
-            }
+            RegistrationAction::Close(_) => self.is_closed = true,
             RegistrationAction::CapabilityRequest(_)
             | RegistrationAction::NicknameInUse(_)
             | RegistrationAction::NicknameErroneous(_)
@@ -250,27 +211,9 @@ impl Connection {
         None
     }
 
-    fn reserve(
-        &mut self,
-        generation: u64,
-        previous: Option<u64>,
-        relay: Relay,
-    ) -> RegistrationEvent {
-        if !relay.refuses {
-            self.reservation.take(generation, previous);
-        }
-        RegistrationEvent::NicknameReserved {
-            generation,
-            accepted: !relay.refuses,
-        }
-    }
-
-    /// Registers the client under the nickname that is reserved for it.
-    fn commit(&mut self, generation: u64, nickname: u64, relay: Relay) -> RegistrationEvent {
-        assert_eq!(self.reservation.held, Some(nickname));
+    fn commit(&mut self, generation: u64, relay: Relay) -> RegistrationEvent {
         let outcome = match (relay.refuses, relay.is_late) {
             (false, _) => {
-                self.reservation.held = None;
                 self.is_registered = true;
                 RegistrationOutcome::Registered
             }
@@ -284,30 +227,18 @@ impl Connection {
     }
 
     fn check_capabilities(&self) {
-        let enabled = self.state.enabled_capabilities();
+        let capabilities = self.state.capability_state();
+        let enabled = capabilities.enabled_names();
         for (index, name) in enabled.iter().enumerate() {
             assert!(self.offer.contains(name));
             assert!(!enabled[..index].contains(name));
         }
         for (name, needed) in DEPENDENCIES {
             assert!(
-                !self.state.capability_state().enabled(name)
-                    || needed
-                        .iter()
-                        .all(|other| self.state.capability_state().enabled(other))
+                !capabilities.enabled(name)
+                    || needed.iter().all(|other| capabilities.enabled(other))
             );
         }
-    }
-
-    fn close(mut self) {
-        let relay = Relay {
-            refuses: true,
-            is_late: true,
-            pauses: false,
-        };
-        self.answer(RegistrationEvent::TransportClosed, relay);
-        assert_eq!(self.reservation.held, None);
-        assert_eq!(self.state.phase(), RegistrationPhase::Closed);
     }
 }
 

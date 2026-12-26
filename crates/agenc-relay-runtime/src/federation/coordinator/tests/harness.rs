@@ -10,16 +10,16 @@ use std::future::Future;
 use agenc_relay_domain::federation::ProjectedEvent;
 use agenc_relay_federation_wire::{
     AssembledObject, AssemblyProgress, CanonicalEncode, DecodeBudget, EventHeader, FederationFrame,
-    FragmentAssembler, OperationDescriptor, OriginDescriptor, OriginRecord, OriginSession,
-    ReplayKey, RequestHeader, ResultHeader, SchemaObject, decode_event_arm, federation_object_id,
-    split_fragments,
+    FragmentAssembler, OperationDescriptor, OriginAccount, OriginDescriptor, OriginRecord,
+    OriginSession, ReplayKey, RequestHeader, ResultHeader, SchemaObject, decode_event_arm,
+    federation_object_id, split_fragments,
 };
 use agenc_relay_storage::federation_records::{
     FederationPeerRecord, PEER_RECORD_KIND, PeerPhase, peer_key,
 };
 use agenc_relay_storage::{InitialStorageRecord, PersistentRecordValue, TableId};
 use agenc_relay_types::{
-    FederationEventKind, FederationResultKind, FederationRole, LoginMechanism, NetworkId,
+    FederationEventKind, FederationResultKind, LoginMechanism, NetworkId,
     ORIGIN_DISCONNECT_GRACE_SECONDS, OriginId, PublicErrorCode, RecoveryEpoch, RequestId, ServerId,
     ServerIncarnation, SessionId, UserId,
 };
@@ -34,7 +34,10 @@ use crate::federation::codec::operations::{ClientCommand, FederatedOperation};
 use crate::federation::codec::results::{ResultArm, ResultObject, reply_line, result_budget};
 use crate::federation::link::{LinkQueue, carrier_of, link_queue, parse_frame};
 use crate::state_core::admin::AdminCorePort;
-use crate::state_core::inbox::{LifecyclePhase, connection_close_channel, lifecycle_channel};
+use crate::state_core::inbox::{
+    ConnectionClosePort, LifecyclePhase, StateCoreMessage, connection_close_channel,
+    lifecycle_channel,
+};
 use crate::state_core::{AdminCoreFailure, StateCoreExit};
 use crate::test_support::{
     AccountClient, StateCoreFixture, presence_event, remote_session_seed, text_of, varied_entropy,
@@ -71,7 +74,7 @@ const COORDINATOR_NAME: &str = "server.example";
 const RELAY: &str = "edge.example";
 
 fn peer_identity(server_id: ServerId, name: &str) -> PeerIdentity {
-    PeerIdentity::new(server_id, name, FederationRole::Edge, [9; 32], [8; 32])
+    PeerIdentity::new(server_id, name, [9; 32], [8; 32])
 }
 
 /// One scripted edge.
@@ -246,6 +249,7 @@ struct Origin {
     first_unanswered: u64,
     object_id: [u8; 32],
     session: Option<(SessionId, UserId)>,
+    account: Option<OriginAccount>,
 }
 
 impl Origin {
@@ -257,6 +261,7 @@ impl Origin {
             first_unanswered: 0,
             object_id: [0; 32],
             session: None,
+            account: None,
         }
     }
 
@@ -278,7 +283,7 @@ impl Origin {
                 session_id,
                 user_id,
             }),
-            account: None,
+            account: self.account,
         }
     }
 
@@ -290,6 +295,17 @@ impl Origin {
             origin_generation: self.generation,
             operation_sequence: self.sequence,
         }
+    }
+
+    /// The ID of the request with this number. No other request of a test has it.
+    fn request_id(&self, sequence: u64) -> RequestId {
+        let mut id = [0_u8; 16];
+        id[..8].copy_from_slice(&sequence.to_be_bytes());
+        id[8..].copy_from_slice(&self.generation.to_be_bytes());
+        // Test sequences stay far below 2^48, so the two high bytes are free to
+        // keep request identities distinct across origins.
+        id[..2].copy_from_slice(&self.id.as_bytes()[..2]);
+        RequestId::from_bytes(id)
     }
 }
 
@@ -430,15 +446,17 @@ async fn request(
     origin: &mut Origin,
     operation: &FederatedOperation,
 ) -> TestResult<Vec<u8>> {
-    let request_id = RequestId::from_bytes({
-        let mut id = [0_u8; 16];
-        id[..8].copy_from_slice(&origin.sequence.to_be_bytes());
-        id[8..].copy_from_slice(&origin.generation.to_be_bytes());
-        // Test sequences stay far below 2^56, so the high byte is free to
-        // keep request identities distinct across origins.
-        id[0] = origin.id.as_bytes()[0];
-        id
-    });
+    let request_id = origin.request_id(origin.sequence);
+    request_as(edge, origin, request_id, operation).await
+}
+
+/// Sends the next request of a connection with this ID.
+async fn request_as(
+    edge: &mut Edge,
+    origin: &Origin,
+    request_id: RequestId,
+    operation: &FederatedOperation,
+) -> TestResult<Vec<u8>> {
     let header = RequestHeader {
         network_id: NETWORK,
         replay_key: origin.replay_key(edge),
@@ -529,6 +547,14 @@ async fn next_event(edge: &mut Edge) -> TestResult<(EventHeader, ProjectedEvent)
     decode_event(edge, descriptor.delivery_sequence, &object).await
 }
 
+/// The ends through which a test reaches a running coordinator.
+struct Ends {
+    links: mpsc::Sender<FederationInbound>,
+    operator: AdminCorePort,
+    clients: mpsc::Sender<StateCoreMessage>,
+    closes: ConnectionClosePort,
+}
+
 async fn run_coordinator<Driver, Output>(
     edges: &[PeerIdentity],
     driver: impl FnOnce(mpsc::Sender<FederationInbound>) -> Driver,
@@ -536,40 +562,10 @@ async fn run_coordinator<Driver, Output>(
 where
     Driver: Future<Output = TestResult<Output>>,
 {
-    let mut fixture =
-        StateCoreFixture::with_federation_coordinator(varied_entropy(), edges.to_vec())?;
-    let mut parts = fixture.take_run_parts()?;
-    let (inbox, inbox_receiver) = mpsc::channel(8);
-    let (federation, federation_receiver) = mpsc::channel(64);
-    parts.state.install_federation_inbox(federation_receiver)?;
-    let (_close_port, close_inbox) = connection_close_channel();
-    let (lifecycle, lifecycle_receiver) = lifecycle_channel();
-    let token = CancellationToken::root();
-    let driven = async move {
-        let output = driver(federation).await;
-        let _stopped = lifecycle.request(LifecyclePhase::Stop).await;
-        drop(inbox);
-        output
-    };
-    let run = Box::pin(parts.state.run(
-        inbox_receiver,
-        close_inbox,
-        lifecycle_receiver,
-        parts.storage,
-        parts.storage_reads,
-        parts.checkpoints,
-        parts.crypto,
-        token,
-    ));
-    let (exit, output) = tokio::join!(run, driven);
-    if !matches!(exit, StateCoreExit::Stopped) {
-        return Err(format!("coordinator exited with {exit:?}").into());
-    }
-    output
+    run_coordinator_with_clients(edges, |ends| driver(ends.links)).await
 }
 
-/// Like `run_coordinator`, with the private admin port installed so the
-/// driver can issue `PEER QUARANTINE` and read `STATS FEDERATION`.
+/// Like `run_coordinator`, for a test that also gives orders as an operator.
 async fn run_coordinator_with_admin<Driver, Output>(
     edges: &[PeerIdentity],
     driver: impl FnOnce(mpsc::Sender<FederationInbound>, AdminCorePort) -> Driver,
@@ -577,31 +573,47 @@ async fn run_coordinator_with_admin<Driver, Output>(
 where
     Driver: Future<Output = TestResult<Output>>,
 {
+    run_coordinator_with_clients(edges, |ends| driver(ends.links, ends.operator)).await
+}
+
+/// Like `run_coordinator`, for a test that also has clients at the coordinator itself.
+async fn run_coordinator_with_clients<Driver, Output>(
+    edges: &[PeerIdentity],
+    driver: impl FnOnce(Ends) -> Driver,
+) -> TestResult<Output>
+where
+    Driver: Future<Output = TestResult<Output>>,
+{
     let mut fixture =
         StateCoreFixture::with_federation_coordinator(varied_entropy(), edges.to_vec())?;
-    let port = fixture.install_admin_port()?;
+    let operator = fixture.install_admin_port()?;
     let mut parts = fixture.take_run_parts()?;
-    let (inbox, inbox_receiver) = mpsc::channel(8);
-    let (federation, federation_receiver) = mpsc::channel(64);
-    parts.state.install_federation_inbox(federation_receiver)?;
-    let (_close_port, close_inbox) = connection_close_channel();
-    let (lifecycle, lifecycle_receiver) = lifecycle_channel();
-    let token = CancellationToken::root();
+    let (clients, inbox) = mpsc::channel(8);
+    let (links, link_inbox) = mpsc::channel(64);
+    parts.state.install_federation_inbox(link_inbox);
+    let (closes, close_inbox) = connection_close_channel();
+    let (lifecycle, lifecycle_inbox) = lifecycle_channel();
+    let ends = Ends {
+        links,
+        operator,
+        clients: clients.clone(),
+        closes,
+    };
     let driven = async move {
-        let output = driver(federation, port).await;
+        let output = driver(ends).await;
         let _stopped = lifecycle.request(LifecyclePhase::Stop).await;
-        drop(inbox);
+        drop(clients);
         output
     };
     let run = Box::pin(parts.state.run(
-        inbox_receiver,
+        inbox,
         close_inbox,
-        lifecycle_receiver,
+        lifecycle_inbox,
         parts.storage,
         parts.storage_reads,
         parts.checkpoints,
         parts.crypto,
-        token,
+        CancellationToken::root(),
     ));
     let (exit, output) = tokio::join!(run, driven);
     if !matches!(exit, StateCoreExit::Stopped) {
@@ -684,7 +696,7 @@ fn session_open(nickname: &str) -> FederatedOperation {
 }
 
 #[tokio::test]
-async fn resync_del_hides_a_session_registered_before_origin_update() -> TestResult {
+async fn the_deletion_of_a_connection_ends_a_session_that_it_never_named() -> TestResult {
     let identity = peer_identity(ServerId::from_bytes([40; 16]), "edge.example");
     run_coordinator(&[identity], |inbox| async move {
         let mut edge = Edge::new(inbox, 40);
@@ -783,7 +795,7 @@ async fn a_new_session_is_shown_before_its_request_is_answered() -> TestResult {
 }
 
 #[tokio::test]
-async fn resync_coordinator_sends_ready_after_the_origin_reset_commits() -> TestResult {
+async fn an_edge_without_connections_becomes_ready() -> TestResult {
     let peer = ServerId::from_bytes([40; 16]);
     run_coordinator(&[peer_identity(peer, "edge.example")], |inbox| async move {
         let mut edge = Edge::new(inbox, 40);
@@ -866,7 +878,7 @@ async fn sequence_gap_closes_the_link() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_connection_speaks_only_for_its_own_session() -> TestResult {
+async fn a_line_of_an_unknown_session_is_refused_and_the_link_goes_on() -> TestResult {
     let identity = peer_identity(ServerId::from_bytes([43; 16]), "edge.example");
     run_coordinator(&[identity], |inbox| async move {
         let mut edge = Edge::new(inbox, 43);
@@ -1215,137 +1227,7 @@ fn standalone_coordinator(peer: ServerId) -> FederationCoordinator {
 }
 
 #[tokio::test]
-async fn resync_overflow_stops_further_outbox_reservations() -> TestResult {
-    let peer = ServerId::from_bytes([50; 16]);
-    let mut fixture = StateCoreFixture::with_federation_coordinator(
-        varied_entropy(),
-        vec![peer_identity(peer, "edge.example")],
-    )?;
-    let context = fixture.context_mut()?;
-    let mut coordinator = standalone_coordinator(peer);
-    coordinator.config.outbox_objects_per_edge = 0;
-    let (handle, _queue) = link_queue(1 << 20);
-    coordinator.inbound(
-        context,
-        established(1, peer, ServerIncarnation::from_bytes([51; 16]), handle),
-    );
-    outbox::deliver(
-        &mut coordinator,
-        context,
-        vec![crate::state_core::projector::OutboundEvent {
-            target: peer,
-            projection_generation: 1,
-            delivery_sequence: 0,
-            event_id: agenc_relay_types::EventId::from_bytes([61; 16]),
-            object_id: FederationHash32::from_bytes([62; 32]),
-            encoded: vec![1; 128],
-        }],
-    );
-    let opened = remote_session_seed(context, peer, "guest")?;
-    let plan = context.domain().plan_session_opened(opened)?;
-    let projected = context.federation().ok_or("projector")?.project(
-        context.domain(),
-        &plan,
-        &agenc_relay_domain::federation::MutationContext::default(),
-        &mut agenc_relay_testkit::ScriptedEntropy::new(varied_entropy())?,
-        1,
-        &crate::state_core::durable::DurableIndex::new(),
-    )?;
-    let (_, pending) = projected.ok_or("projection")?;
-    assert_eq!(
-        pending.event_count(),
-        0,
-        "a snapshot-required edge must not keep growing its durable outbox"
-    );
-    coordinator.continue_background(context);
-    assert!(
-        coordinator.pending.is_some(),
-        "snapshot-required status needs a durable continuation"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn resync_outbox_limit_fences_in_the_mutation_batch_before_append() -> TestResult {
-    let peer = ServerId::from_bytes([50; 16]);
-    let mut fixture = StateCoreFixture::with_federation_coordinator(
-        varied_entropy(),
-        vec![peer_identity(peer, "edge.example")],
-    )?;
-    let context = fixture.context_mut()?;
-    let mut coordinator = standalone_coordinator(peer);
-    coordinator.config.outbox_objects_per_edge = 0;
-    let (handle, _queue) = link_queue(1 << 20);
-    coordinator.inbound(
-        context,
-        established(1, peer, ServerIncarnation::from_bytes([51; 16]), handle),
-    );
-    let opened = remote_session_seed(context, peer, "guest")?;
-    let plan = context.domain().plan_session_opened(opened)?;
-    let (writes, pending) = context
-        .federation()
-        .ok_or("projector")?
-        .project(
-            context.domain(),
-            &plan,
-            &agenc_relay_domain::federation::MutationContext::default(),
-            &mut agenc_relay_testkit::ScriptedEntropy::new(varied_entropy())?,
-            1,
-            &crate::state_core::durable::DurableIndex::new(),
-        )?
-        .ok_or("projection")?;
-    assert_eq!(
-        pending.event_count(),
-        0,
-        "the overflowing event must never be appended"
-    );
-    assert!(writes.iter().any(|write| matches!(write,
-        crate::state_core::durable::RecordWrite::Put { table: TableId::FederationPeer, plaintext, .. }
-        if agenc_relay_storage::PersistentRecordValue::decode(TableId::FederationPeer, plaintext)
-            .ok().and_then(|value| FederationPeerRecord::decode(value.body()).ok())
-            .is_some_and(|record| record.snapshot_required))), "the mutation must durably fence its target generation");
-    let events = context
-        .federation_mut()
-        .ok_or("projector")?
-        .committed(pending);
-    outbox::deliver(&mut coordinator, context, events);
-    assert!(
-        coordinator
-            .peers
-            .get(&peer)
-            .is_some_and(|state| state.live.is_none())
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn resync_startup_restores_the_outbox_ceiling() -> TestResult {
-    let peer = ServerId::from_bytes([50; 16]);
-    let records = vec![
-        restored_peer_record(
-            peer,
-            ServerIncarnation::from_bytes([51; 16]),
-            PeerPhase::Ready,
-        )?,
-        resync_outbox_record(peer)?,
-    ];
-    let mut fixture =
-        StateCoreFixture::with_registration_router_and_records(varied_entropy(), records)?;
-    let mut coordinator = standalone_coordinator(peer);
-    coordinator.config.outbox_objects_per_edge = 0;
-    fixture.restore_coordinator(&mut coordinator)?;
-    assert!(
-        coordinator
-            .peers
-            .get(&peer)
-            .is_some_and(|state| state.outbox.snapshot_required),
-        "restart must not erase retained outbox pressure"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn resync_expired_request_fences_without_rewinding_the_origin() -> TestResult {
+async fn a_request_whose_result_is_gone_ends_its_connection_where_it_was() -> TestResult {
     let peer = ServerId::from_bytes([50; 16]);
     let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
@@ -1487,7 +1369,7 @@ async fn an_undecodable_outbox_row_refuses_the_start() -> TestResult {
     Ok(())
 }
 
-fn resync_outbox_record(peer: ServerId) -> TestResult<InitialStorageRecord> {
+fn outbox_record(peer: ServerId) -> TestResult<InitialStorageRecord> {
     use agenc_relay_storage::federation_records::{
         OUTBOX_EVENT_KIND, OutboxEventRecord, outbox_key,
     };
@@ -1528,72 +1410,13 @@ fn resync_outbox_record(peer: ServerId) -> TestResult<InitialStorageRecord> {
     )?)
 }
 
-/// The account service keeps its per-request results in the same table and
-/// under the same record kind as coordinator results, keyed by the client's
-/// 16-byte request id. They are not the federation's to judge.
 #[tokio::test]
-async fn resync_reload_leaves_account_service_results_to_their_owner() -> TestResult {
+async fn a_start_counts_on_behind_the_last_event_that_is_stored() -> TestResult {
     let peer = ServerId::from_bytes([50; 16]);
     let incarnation = ServerIncarnation::from_bytes([51; 16]);
     let records = vec![
         restored_peer_record(peer, incarnation, PeerPhase::Ready)?,
-        account_service_result_record()?,
-    ];
-    let mut fixture =
-        StateCoreFixture::with_registration_router_and_records(varied_entropy(), records)?;
-    let mut coordinator = standalone_coordinator(peer);
-    fixture.restore_coordinator(&mut coordinator)?;
-    assert!(coordinator.retained.is_empty());
-    let (handle, _queue) = link_queue(1 << 20);
-    coordinator.inbound(
-        fixture.context_mut()?,
-        established(1, peer, incarnation, handle),
-    );
-    assert!(
-        coordinator
-            .peers
-            .get(&peer)
-            .is_some_and(|state| state.live.is_some()),
-        "the restored peer must link again"
-    );
-    Ok(())
-}
-
-/// Bytes shaped like the account service's request result: the coordinator's
-/// record kind over a body that is not a coordinator result, under the
-/// 16-byte client request id.
-fn account_service_result_record() -> TestResult<InitialStorageRecord> {
-    let body = agenc_relay_storage::ProtocolRecordBody::new(
-        TableId::RequestResult,
-        agenc_relay_storage::federation_records::COORDINATOR_RESULT_KIND,
-        1,
-        vec![7; 48],
-    )?;
-    let value = PersistentRecordValue::new(
-        TableId::RequestResult,
-        agenc_relay_storage::federation_records::COORDINATOR_RESULT_KIND,
-        1,
-        0,
-        None,
-        Vec::new(),
-        body.encode()?,
-    )?
-    .encode()?;
-    Ok(InitialStorageRecord::new(
-        TableId::RequestResult,
-        agenc_relay_storage::StoredKey::new(vec![41; 16])?,
-        1,
-        value,
-    )?)
-}
-
-#[tokio::test]
-async fn resync_restart_recovers_the_delivery_head_from_committed_outbox_rows() -> TestResult {
-    let peer = ServerId::from_bytes([50; 16]);
-    let incarnation = ServerIncarnation::from_bytes([51; 16]);
-    let records = vec![
-        restored_peer_record(peer, incarnation, PeerPhase::Ready)?,
-        resync_outbox_record(peer)?,
+        outbox_record(peer)?,
     ];
     let mut fixture =
         StateCoreFixture::with_registration_router_and_records(varied_entropy(), records)?;
@@ -1608,29 +1431,6 @@ async fn resync_restart_recovers_the_delivery_head_from_committed_outbox_rows() 
         delivery.next_delivery_sequence, 1,
         "never reuse a committed outbox key"
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn resync_refused_request_retires_the_link_without_consuming_its_sequence() -> TestResult {
-    let peer = ServerId::from_bytes([50; 16]);
-    let incarnation = ServerIncarnation::from_bytes([51; 16]);
-    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
-    let context = fixture.context_mut()?;
-    let mut coordinator = standalone_coordinator(peer);
-    let (handle, _queue) = link_queue(1 << 20);
-    coordinator.inbound(context, established(1, peer, incarnation, handle));
-    coordinator.pending = Some(staged_request(peer, incarnation));
-    coordinator.batch_rejected(context);
-    assert!(
-        coordinator
-            .peers
-            .get(&peer)
-            .is_some_and(|state| state.live.is_none()),
-        "the edge must retain and resend the exact refused request"
-    );
-    assert!(coordinator.retained.is_empty());
-    assert!(!context.is_storing());
     Ok(())
 }
 
@@ -1687,7 +1487,7 @@ fn declared(
     let declaration = agenc_relay_domain::federation::OriginDeclaration {
         origin: key,
         generation: 0,
-        principal: agenc_relay_domain::federation::OriginPrincipal::UNREGISTERED,
+        session: None,
         object_id: *federation_object_id(&bytes).as_bytes(),
     };
     if let Some(entry) = coordinator.origins.proposed_addition(&declaration)? {
@@ -1769,98 +1569,21 @@ fn pop_timer(
         .find(|entry| entry.kind != TimerKind::ConversationSweep)
 }
 
-/// Pops the grace timer of `peer`, which must be a fresh full interval:
-/// `deadline` is that interval measured from now, and the scheduled one was
-/// measured a moment earlier, so it lands in the last millisecond before it.
-fn pop_grace_timer(
-    context: &mut crate::state_core::StateCoreContext,
-    peer: ServerId,
-    deadline: agenc_relay_types::MonotonicTick,
-) -> TestResult<crate::state_core::timers::TimerEntry> {
-    use crate::state_core::timers::{TimedId, TimerKind};
-    let entry = pop_timer(context, deadline).ok_or("no grace timer was scheduled")?;
-    assert_eq!(entry.kind, TimerKind::FederationGrace);
-    assert_eq!(entry.id, TimedId::Peer(peer));
-    let earliest = deadline
-        .get()
-        .checked_sub(GRACE_SCHEDULING_TOLERANCE_MILLIS)
-        .ok_or("grace deadline underflow")?;
-    assert!(
-        entry.deadline <= deadline && entry.deadline.get() >= earliest,
-        "the grace interval must be fresh: {:?} outside {earliest}..={:?}",
-        entry.deadline,
-        deadline
-    );
-    Ok(entry)
-}
-
-/// The clock may advance between scheduling a grace timer and recomputing
-/// its deadline in a test; a fresh interval stays within this much of it.
-const GRACE_SCHEDULING_TOLERANCE_MILLIS: u64 = 250;
-
-#[tokio::test]
-async fn synchronous_grace_expiry_hides_every_hosted_session() -> TestResult {
-    let peer = ServerId::from_bytes([50; 16]);
-    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
-    let context = fixture.context_mut()?;
-    let mut coordinator = standalone_coordinator(peer);
-    let (handle, _queue) = link_queue(1 << 20);
-    let incarnation = ServerIncarnation::from_bytes([51; 16]);
-    coordinator.inbound(context, established(1, peer, incarnation, handle));
-    synchronized_peer_fixture(&mut coordinator, peer, incarnation)?;
-    // A session hosted by the edge exists in the live domain.
-    let user_id = host_session(&mut fixture, peer, "kate").await?;
-    let context = fixture.context_mut()?;
-    coordinator.inbound(context, closed(1, peer));
+/// Lets the time pass in which the edge has to be back.
+fn let_grace_pass(
+    coordinator: &mut FederationCoordinator,
+    context: &mut StateCoreContext,
+) -> TestResult {
     let deadline = grace_deadline(context)?;
-    let entry = pop_grace_timer(context, peer, deadline)?;
-    let handled = coordinator.timer_fired(context, entry);
-    assert!(handled);
-    assert_eq!(coordinator.counters().sessions_expired, 0);
-    assert!(
-        context.is_storing(),
-        "the authority fence is staged before cleanup"
-    );
-    assert!(
-        context.domain().session(user_id).is_some(),
-        "the session hides only after commit"
-    );
+    let timer = pop_timer(context, deadline).ok_or("nobody waits for the edge")?;
+    assert!(coordinator.timer_fired(context, timer));
     Ok(())
 }
 
-#[tokio::test]
-async fn a_link_that_returns_before_its_grace_passes_is_not_fenced() -> TestResult {
-    let peer = ServerId::from_bytes([50; 16]);
-    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
-    let context = fixture.context_mut()?;
-    let mut coordinator = standalone_coordinator(peer);
-    let incarnation = ServerIncarnation::from_bytes([51; 16]);
-    let (handle, _queue) = link_queue(1 << 20);
-    coordinator.inbound(context, established(1, peer, incarnation, handle));
-    synchronized_peer_fixture(&mut coordinator, peer, incarnation)?;
-    let user_id = host_session(&mut fixture, peer, "kate").await?;
-    let context = fixture.context_mut()?;
-    // The link drops: a disconnect grace interval starts.
-    coordinator.inbound(context, closed(1, peer));
-    let deadline = grace_deadline(context)?;
-    let entry = pop_grace_timer(context, peer, deadline)?;
-    // The same incarnation reconnects before the grace passes. A link that is
-    // back but resyncs slowly must not be fenced as if it were gone.
-    let (handle_again, _queue_again) = link_queue(1 << 20);
-    coordinator.inbound(context, established(2, peer, incarnation, handle_again));
-    // The stale grace, fired now, finds no pending interval and fences nothing.
-    let handled = coordinator.timer_fired(context, entry);
-    assert!(handled);
-    assert!(
-        !context.is_storing(),
-        "a reconnected edge must not stage an authority fence from its previous link's grace"
-    );
-    assert_eq!(coordinator.counters().sessions_expired, 0);
-    assert!(
-        context.domain().session(user_id).is_some(),
-        "the hosted session survives the returned link"
-    );
-    Ok(())
+/// Whether the coordinator has noticed that the edge has no link any more.
+fn is_away(coordinator: &FederationCoordinator, peer: ServerId) -> TestResult<bool> {
+    let state = coordinator.peers.get(&peer).ok_or("peer")?;
+    Ok(state.live.is_none() && state.phase == PeerPhase::Suspended)
 }
 
 #[tokio::test]
@@ -1889,13 +1612,10 @@ async fn a_closed_queue_retires_the_link_without_a_violation() -> TestResult {
         },
     );
     assert_eq!(coordinator.counters().violations, 0);
-    // The refused FRESUME OK retired the link at once: grace is running.
-    let deadline = grace_deadline(context)?;
-    let _entry = pop_grace_timer(context, peer, deadline)?;
-    // The owner's own Closed event then finds nothing live.
+    // The coordinator does not wait for the report of the link itself.
+    assert!(is_away(&coordinator, peer)?);
     coordinator.inbound(context, closed(1, peer));
     assert_eq!(coordinator.counters().violations, 0);
-    assert!(pop_timer(context, deadline).is_none());
     Ok(())
 }
 
@@ -1929,8 +1649,7 @@ async fn a_closed_queue_under_a_snapshot_announcement_is_not_a_violation() -> Te
     coordinator.batch_applied(context);
     assert_eq!(coordinator.counters().violations, 0);
     assert!(!context.is_storing(), "no row is written for a dead link");
-    let deadline = grace_deadline(context)?;
-    let _entry = pop_grace_timer(context, peer, deadline)?;
+    assert!(is_away(&coordinator, peer)?);
     Ok(())
 }
 
@@ -2012,20 +1731,18 @@ async fn a_refused_record_of_ready_retires_the_link_instead_of_waiting_for_expir
         state.snapshot.is_none(),
         "the unfinished generation is dropped"
     );
-    assert!(state.live.is_none(), "the link is retired");
+    assert!(is_away(&coordinator, peer)?, "the link is retired");
     let closed = tokio::time::timeout(std::time::Duration::from_secs(5), queue.recv())
         .await
         .map_err(|_| "the link writer received no close request")?;
     assert!(closed.is_none(), "the close request ends the queue");
-    // Grace runs for the peer and the snapshot expiry no longer waits.
-    let deadline = grace_deadline(context)?;
-    let _entry = pop_grace_timer(context, peer, deadline)?;
     let mut due = std::iter::from_fn(|| {
         let end = agenc_relay_types::MonotonicTick::from_ticks(u64::MAX / 2);
         pop_timer(context, end)
     });
+    let expiry = crate::state_core::timers::TimerKind::FederationSnapshotExpiry;
     assert!(
-        !due.any(|entry| entry.id == crate::state_core::timers::TimedId::Peer(peer)),
+        !due.any(|entry| entry.kind == expiry),
         "the snapshot expiry timer is cancelled with its generation"
     );
     Ok(())
@@ -2328,7 +2045,7 @@ async fn a_link_that_ends_or_is_replaced_takes_its_queued_requests_along() -> Te
 }
 
 #[tokio::test]
-async fn a_new_incarnation_hides_the_sessions_of_the_previous_one() -> TestResult {
+async fn an_incarnation_that_is_replaced_loses_its_authority_before_its_sessions() -> TestResult {
     let peer = ServerId::from_bytes([50; 16]);
     let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
@@ -2341,21 +2058,14 @@ async fn a_new_incarnation_hides_the_sessions_of_the_previous_one() -> TestResul
     let user_id = host_session(&mut fixture, peer, "kate").await?;
     let context = fixture.context_mut()?;
     coordinator.inbound(context, closed(1, peer));
-    let deadline = grace_deadline(context)?;
-    // The edge returns restarted, well inside the grace interval.
     let (again, _queue_again) = link_queue(1 << 20);
     coordinator.inbound(context, established(2, peer, second, again));
+    assert!(context.is_storing());
     assert_eq!(coordinator.counters().sessions_expired, 0);
-    coordinator.inbound(context, reset_frame(2, peer, second));
-    assert_eq!(coordinator.counters().sessions_expired, 0);
-    assert!(
-        context.is_storing(),
-        "the authority fence is staged before cleanup"
-    );
     assert!(context.domain().session(user_id).is_some());
-    assert!(
-        pop_timer(context, deadline).is_none(),
-        "the returning link cancelled the grace timer"
+    assert_eq!(
+        coordinator.peers.get(&peer).ok_or("peer")?.incarnation,
+        Some(first)
     );
     Ok(())
 }
@@ -2395,55 +2105,6 @@ fn restored_peer_record(
         1,
         value,
     )?)
-}
-
-/// Boots a coordinator over storage holding one peer row from a previous
-/// process while a session that peer hosted is still live.
-async fn boot_restored(
-    peer: ServerId,
-    phase: PeerPhase,
-) -> TestResult<(StateCoreFixture, FederationCoordinator)> {
-    let incarnation = ServerIncarnation::from_bytes([51; 16]);
-    let record = restored_peer_record(peer, incarnation, phase)?;
-    let mut fixture =
-        StateCoreFixture::with_registration_router_and_records(varied_entropy(), vec![record])?;
-    let mut coordinator = standalone_coordinator(peer);
-    host_session(&mut fixture, peer, "kate").await?;
-    fixture.restore_coordinator(&mut coordinator)?;
-    Ok((fixture, coordinator))
-}
-
-#[tokio::test]
-async fn a_restart_starts_a_fresh_grace_interval_for_a_restored_peer() -> TestResult {
-    let peer = ServerId::from_bytes([50; 16]);
-    let (mut fixture, mut coordinator) = boot_restored(peer, PeerPhase::Ready).await?;
-    let context = fixture.context_mut()?;
-    assert_eq!(coordinator.counters().sessions_expired, 0);
-    let deadline = grace_deadline(context)?;
-    let entry = pop_grace_timer(context, peer, deadline)?;
-    assert!(coordinator.timer_fired(context, entry));
-    assert_eq!(coordinator.counters().sessions_expired, 0);
-    assert!(
-        context.is_storing(),
-        "the authority fence is staged before cleanup"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_restart_resumes_an_interrupted_expiry_cleanup() -> TestResult {
-    let peer = ServerId::from_bytes([50; 16]);
-    let (mut fixture, mut coordinator) = boot_restored(peer, PeerPhase::Expired).await?;
-    let context = fixture.context_mut()?;
-    let deadline = grace_deadline(context)?;
-    assert!(
-        pop_timer(context, deadline).is_none(),
-        "an expired incarnation gets no second grace interval"
-    );
-    fixture.commit_staged_batch().await?;
-    coordinator.batch_applied(fixture.context_mut()?);
-    assert_eq!(coordinator.counters().sessions_expired, 1);
-    Ok(())
 }
 
 /// Joins one channel from the origin and returns the channel's identity.
@@ -2581,7 +2242,7 @@ fn a_refused_cut_page_stays_queued_at_its_position() -> TestResult {
     let account = agenc_relay_domain::AccountState::new(
         agenc_relay_testkit::account_id(9),
         [9; 32],
-        agenc_relay_testkit::generation(1)?,
+        agenc_relay_types::Generation::new(1),
         context.domain().revision(),
     );
     let plan = context.domain().plan_account_created(account)?;
@@ -2763,7 +2424,9 @@ async fn unknown_cursor_triggers_a_verified_snapshot_and_active_swap() -> TestRe
             return Err("expected FSNAPSHOT ACTIVE".into());
         };
         assert_eq!(active, identity);
-        // A re-sent READY is answered with the byte-identical ACTIVE.
+        // If the link breaks before the edge has heard that, it asks again over the next one.
+        edge_a.close().await?;
+        edge_a.establish().await?;
         edge_a
             .frame(FederationFrame::SnapshotReady {
                 coordinator_server_id: COORDINATOR,
@@ -2854,7 +2517,7 @@ fn synchronized_peer_fixture(
 }
 
 #[tokio::test]
-async fn resync_expiry_stages_the_authority_fence_before_any_hide() -> TestResult {
+async fn the_sessions_of_an_edge_are_hidden_when_its_end_is_stored() -> TestResult {
     let peer = ServerId::from_bytes([50; 16]);
     let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
@@ -2866,9 +2529,7 @@ async fn resync_expiry_stages_the_authority_fence_before_any_hide() -> TestResul
     let user = host_session(&mut fixture, peer, "kate").await?;
     let context = fixture.context_mut()?;
     coordinator.inbound(context, closed(1, peer));
-    let deadline = grace_deadline(context)?;
-    let timer = pop_grace_timer(context, peer, deadline)?;
-    assert!(coordinator.timer_fired(context, timer));
+    let_grace_pass(&mut coordinator, context)?;
     assert_eq!(
         coordinator.counters().sessions_expired,
         0,
@@ -2909,43 +2570,12 @@ async fn resync_expiry_stages_the_authority_fence_before_any_hide() -> TestResul
 }
 
 #[tokio::test]
-async fn resync_a_new_incarnation_fences_before_cleaning_the_previous_one() -> TestResult {
-    let peer = ServerId::from_bytes([50; 16]);
-    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
-    let context = fixture.context_mut()?;
-    let mut coordinator = standalone_coordinator(peer);
-    let first = ServerIncarnation::from_bytes([51; 16]);
-    let second = ServerIncarnation::from_bytes([52; 16]);
-    let (handle, _queue) = link_queue(1 << 20);
-    coordinator.inbound(context, established(1, peer, first, handle));
-    synchronized_peer_fixture(&mut coordinator, peer, first)?;
-    host_session(&mut fixture, peer, "kate").await?;
-    let context = fixture.context_mut()?;
-    coordinator.inbound(context, closed(1, peer));
-    let (handle, _queue) = link_queue(1 << 20);
-    coordinator.inbound(context, established(2, peer, second, handle));
-    coordinator.inbound(context, reset_frame(2, peer, second));
-    assert_eq!(
-        coordinator.counters().sessions_expired,
-        0,
-        "replacement first stages a peer fence"
-    );
-    assert_eq!(
-        coordinator.peers.get(&peer).ok_or("peer")?.incarnation,
-        Some(first),
-        "new authority waits for the prior incarnation's cleanup"
-    );
-    assert!(context.is_storing());
-    Ok(())
-}
-
-#[tokio::test]
 async fn a_replacement_incarnation_is_admitted_after_cleanup_and_snapshot() -> TestResult {
     let peer = ServerId::from_bytes([50; 16]);
     let first = ServerIncarnation::from_bytes([51; 16]);
     let second = ServerIncarnation::from_bytes([52; 16]);
     let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
-    let user = resync_persist_session(&mut fixture, peer, 1, 9, "kate").await?;
+    let user = persist_session(&mut fixture, peer, 1, 9, "kate").await?;
     let mut coordinator = standalone_coordinator(peer);
     let context = fixture.context_mut()?;
     let (handle, _queue) = link_queue(1 << 20);
@@ -2954,7 +2584,6 @@ async fn a_replacement_incarnation_is_admitted_after_cleanup_and_snapshot() -> T
     coordinator.inbound(context, closed(1, peer));
     let (handle, _queue_again) = link_queue(1 << 20);
     coordinator.inbound(context, established(2, peer, second, handle));
-    coordinator.inbound(context, reset_frame(2, peer, second));
     assert!(context.domain().session(user).is_some());
     assert_eq!(
         coordinator.peers.get(&peer).ok_or("peer")?.incarnation,
@@ -2990,10 +2619,7 @@ async fn a_replacement_incarnation_is_admitted_after_cleanup_and_snapshot() -> T
             .durable_session(user)
             .is_none()
     );
-    assert_eq!(
-        resync_read_peer(&mut fixture, peer).await?.phase,
-        PeerPhase::Clean
-    );
+    assert_eq!(read_peer(&mut fixture, peer).await?.phase, PeerPhase::Clean);
 
     let (handle, _queue_after_cleanup) = link_queue(1 << 20);
     coordinator.inbound(fixture.context_mut()?, established(4, peer, second, handle));
@@ -3003,10 +2629,7 @@ async fn a_replacement_incarnation_is_admitted_after_cleanup_and_snapshot() -> T
         PeerPhase::Clean,
         "snapshot activation preserves the completed authority cleanup"
     );
-    assert_eq!(
-        resync_read_peer(&mut fixture, peer).await?.phase,
-        PeerPhase::Clean
-    );
+    assert_eq!(read_peer(&mut fixture, peer).await?.phase, PeerPhase::Clean);
     let violations = coordinator.counters().violations;
     coordinator.inbound(fixture.context_mut()?, reset_frame(4, peer, second));
     coordinator.inbound(fixture.context_mut()?, end_frame(4, peer, second));
@@ -3021,7 +2644,7 @@ async fn a_replacement_incarnation_is_admitted_after_cleanup_and_snapshot() -> T
     ));
     fixture.commit_staged_batch().await?;
     coordinator.batch_applied(fixture.context_mut()?);
-    let record = resync_read_peer(&mut fixture, peer).await?;
+    let record = read_peer(&mut fixture, peer).await?;
     assert_eq!(record.phase, PeerPhase::Ready);
     assert_eq!(record.server_incarnation, *second.as_bytes());
     assert!(coordinator.link_is_live(LinkId::new(4), peer));
@@ -3089,7 +2712,7 @@ async fn snapshot_activation_keeps_same_incarnation_origins_suspended() -> TestR
         "projection activation cannot complete origin replay"
     );
     assert_eq!(
-        resync_read_peer(&mut fixture, peer).await?.phase,
+        read_peer(&mut fixture, peer).await?.phase,
         PeerPhase::Suspended
     );
     assert!(coordinator.link_is_live(LinkId::new(4), peer));
@@ -3126,7 +2749,7 @@ async fn after_a_restart_an_edge_still_has_to_end_before_another_incarnation_sta
 }
 
 #[tokio::test]
-async fn resync_an_empty_expiry_cleanup_commits_the_clean_phase() -> TestResult {
+async fn an_edge_without_connections_ends_as_well() -> TestResult {
     let peer = ServerId::from_bytes([50; 16]);
     let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let mut coordinator = standalone_coordinator(peer);
@@ -3136,9 +2759,7 @@ async fn resync_an_empty_expiry_cleanup_commits_the_clean_phase() -> TestResult 
     coordinator.inbound(context, established(1, peer, incarnation, handle));
     synchronized_peer_fixture(&mut coordinator, peer, incarnation)?;
     coordinator.inbound(context, closed(1, peer));
-    let deadline = grace_deadline(context)?;
-    let timer = pop_grace_timer(context, peer, deadline)?;
-    coordinator.timer_fired(context, timer);
+    let_grace_pass(&mut coordinator, context)?;
     for _ in 0..4 {
         if !fixture.context_mut()?.is_storing() {
             break;
@@ -3177,7 +2798,7 @@ fn may_write_to(context: &StateCoreContext, user: UserId, target: &str) -> TestR
 }
 
 #[tokio::test]
-async fn resync_suspended_sessions_cannot_send_or_be_new_direct_message_targets() -> TestResult {
+async fn nobody_writes_to_or_for_a_session_whose_edge_is_away() -> TestResult {
     let peer = ServerId::from_bytes([50; 16]);
     let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
@@ -3206,7 +2827,7 @@ async fn resync_suspended_sessions_cannot_send_or_be_new_direct_message_targets(
     Ok(())
 }
 
-async fn resync_persist_session(
+async fn persist_session(
     fixture: &mut StateCoreFixture,
     peer: ServerId,
     session_byte: u8,
@@ -3236,7 +2857,7 @@ async fn resync_persist_session(
     Ok(user)
 }
 
-async fn resync_read_peer(
+async fn read_peer(
     fixture: &mut StateCoreFixture,
     peer: ServerId,
 ) -> TestResult<FederationPeerRecord> {
@@ -3309,8 +2930,6 @@ fn fresh_request(
     Ok((fresh, edge))
 }
 
-mod startup_rows;
-
 mod misaddressed_requests;
 mod old_generations;
 mod quarantine;
@@ -3359,7 +2978,7 @@ async fn a_receipt_that_retires_its_link_still_replays_the_backlog() -> TestResu
             .plan_account_created(agenc_relay_domain::AccountState::new(
                 agenc_relay_testkit::account_id(9),
                 [9; 32],
-                agenc_relay_testkit::generation(1)?,
+                agenc_relay_types::Generation::new(1),
                 context.domain().revision(),
             ))?;
         context

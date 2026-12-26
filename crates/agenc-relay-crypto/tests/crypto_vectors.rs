@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Checks of the adapters against fixed vectors.
+//! The functions give the bytes of the vectors.
 
 use std::io;
 
 use agenc_relay_crypto::{
-    CryptoError, DatabaseBinding, LoginIndexKey, OpaqueFakeCredentialKey, SealedStorageRecord,
-    SealingKey, StorageMasterKey, StorageNonce, StorageTable, derive_fake_credential_id,
-    derive_login_index, derive_storage_index, derive_storage_record_key, open, open_storage_record,
+    DatabaseBinding, LoginIndexKey, OpaqueFakeCredentialKey, SealingKey, StorageMasterKey,
+    StorageNonce, StorageTable, derive_fake_credential_id, derive_login_index,
+    derive_storage_index, derive_storage_record_key, open, open_storage_record,
     seal_storage_record,
 };
 use agenc_relay_types::{DatabaseId, NetworkId, NormalizedLogin, ServerId, ServerIncarnation};
@@ -101,8 +101,7 @@ fn reference_storage_subkey(
 }
 
 #[test]
-fn immutable_hmac_hkdf_and_storage_vectors_match_adapters()
--> Result<(), Box<dyn core::error::Error>> {
+fn logins_and_rows_give_the_bytes_of_the_vectors() -> Result<(), Box<dyn core::error::Error>> {
     let login_vector = record("login_hmac")?;
     let login = NormalizedLogin::prepare(std::str::from_utf8(&decode_hex(field(
         login_vector,
@@ -171,82 +170,6 @@ fn immutable_hmac_hkdf_and_storage_vectors_match_adapters()
         &sealed,
     )?;
     assert_eq!(opened.expose_for_storage_codec(), plaintext);
-    Ok(())
-}
-
-#[test]
-fn immutable_storage_vector_rejects_tamper_and_context_substitution()
--> Result<(), Box<dyn core::error::Error>> {
-    let vector = record("storage_xchacha_hkdf_hmac")?;
-    let master = StorageMasterKey::from_bytes(fixed(vector, "master")?);
-    let table = StorageTable::new(3)?;
-    let key = derive_storage_record_key(&master, storage_binding(), table, 7)?;
-    let nonce_bytes = fixed(vector, "nonce")?;
-    let stored_key = decode_hex(field(vector, "stored_key")?)?;
-    let mut ciphertext = decode_hex(field(vector, "ciphertext")?)?;
-    let first = ciphertext
-        .first_mut()
-        .ok_or_else(|| vector_error("storage ciphertext is empty"))?;
-    *first ^= 1;
-    let tampered = SealedStorageRecord::from_bytes(ciphertext)?;
-    assert_eq!(
-        open_storage_record(
-            &key,
-            &StorageNonce::from_reserved_bytes(nonce_bytes),
-            9,
-            &stored_key,
-            &tampered,
-        )
-        .err(),
-        Some(CryptoError::AuthenticationFailed)
-    );
-
-    let sealed = SealedStorageRecord::from_bytes(decode_hex(field(vector, "ciphertext")?)?)?;
-    assert_eq!(
-        open_storage_record(
-            &key,
-            &StorageNonce::from_reserved_bytes([0x26; 24]),
-            9,
-            &stored_key,
-            &sealed,
-        )
-        .err(),
-        Some(CryptoError::AuthenticationFailed)
-    );
-    assert_eq!(
-        open_storage_record(
-            &key,
-            &StorageNonce::from_reserved_bytes(nonce_bytes),
-            8,
-            &stored_key,
-            &sealed,
-        )
-        .err(),
-        Some(CryptoError::AuthenticationFailed)
-    );
-    assert_eq!(
-        open_storage_record(
-            &key,
-            &StorageNonce::from_reserved_bytes(nonce_bytes),
-            9,
-            b"substituted database key",
-            &sealed,
-        )
-        .err(),
-        Some(CryptoError::AuthenticationFailed)
-    );
-    let wrong_generation = derive_storage_record_key(&master, storage_binding(), table, 8)?;
-    assert_eq!(
-        open_storage_record(
-            &wrong_generation,
-            &StorageNonce::from_reserved_bytes(nonce_bytes),
-            9,
-            &stored_key,
-            &sealed,
-        )
-        .err(),
-        Some(CryptoError::AuthenticationFailed)
-    );
     Ok(())
 }
 

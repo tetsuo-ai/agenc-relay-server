@@ -1,4 +1,4 @@
-//! The `[moderation]` table and its `[[moderation.operator]]` records.
+//! The table `[moderation]` and its `[[moderation.operator]]` tables.
 
 use std::path::PathBuf;
 
@@ -30,35 +30,35 @@ pub(crate) const OPERATOR_KEYS: &[&str] = &[
     "tls_spki_sha256",
 ];
 
-/// One operator record.
+/// Somebody who can give commands to the relay.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OperatorConfig {
-    /// Immutable unique operator identity.
+    /// The identity under which the audit log names the operator.
     pub operator_id: OperatorId,
     /// Fingerprint of the key with which the operator signs.
     pub signing_key_fingerprint: [u8; 32],
     /// SHA-256 of the TLS key that the operator presents, needed for remote administration.
     pub tls_spki_sha256: Option<[u8; 32]>,
-    /// Local admin UID mappings, 0..16 unique.
+    /// The user IDs with which the operator connects to the local socket.
     pub local_uids: Vec<u32>,
-    /// Local admin GID mappings, 0..16 unique.
+    /// Or the group IDs.
     pub local_gids: Vec<u32>,
-    /// Nonempty permission subset.
+    /// What the operator may do.
     pub permissions: AdminPermissionSet,
-    /// Reloadable enable flag.
+    /// Whether the operator can give commands at present.
     pub enabled: bool,
 }
 
-/// The validated `[moderation]` table.
+/// The table `[moderation]`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModerationConfig {
     /// File with the 64-byte key that signs the audit log.
     pub audit_signing_private_key_file: PathBuf,
     /// The public keys that may have signed the audit log.
     pub audit_trust_manifest_file: PathBuf,
-    /// Audit retention, 30..365 days.
+    /// Days until an event of the audit log is deleted.
     pub audit_retention_days: u64,
-    /// Operator records, 1..64.
+    /// The operators.
     pub operators: Vec<OperatorConfig>,
 }
 

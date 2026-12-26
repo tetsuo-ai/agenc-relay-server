@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use agenc_relay_crypto::SigningKey;
 use agenc_relay_storage::{
-    BackupDestination, CheckpointOutcome, StateDirectory, StorageFaultInjector, StorageLimitWriter,
+    BackupDestination, CheckpointOutcome, StateDirectory, StorageControl, StorageFaultInjector,
     StorageOwner, TableId,
 };
 
@@ -20,9 +20,9 @@ const MANIFESTS: u64 = 300;
 /// Batches that are stored beside the scan.
 const BESIDE: u64 = 20;
 
-fn wait_for_the_end_of_the_scan(limits: &StorageLimitWriter) -> Result<(), Box<dyn Error>> {
+fn wait_for_the_end_of_the_scan(control: &StorageControl) -> Result<(), Box<dyn Error>> {
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !limits.checkpoint_ready()? {
+    while !control.checkpoint_ready() {
         if Instant::now() > deadline {
             return Err("the scan does not end".into());
         }
@@ -37,25 +37,25 @@ fn a_due_checkpoint_starts_by_itself_and_holds_no_batch_up() -> Result<(), Box<d
     let faults = StorageFaultInjector::disabled()
         .with_checkpoint_after(MANIFESTS)
         .with_held_checkpoint_scan();
-    let mut owner = StorageOwner::start(live_open_config(StateDirectory::open_with_faults(
+    let owner = StorageOwner::start(live_open_config(StateDirectory::open_with_faults(
         source.directory.path(),
         faults.clone(),
     )?))?;
-    let limits = owner.take_limit_writer()?;
+    let control = owner.control();
     let mut driver = AccountDriver::new(owner.port(), &source);
     for _ in 0..MANIFESTS + BESIDE {
         driver.commit_certainly(1)?;
     }
-    assert!(!limits.checkpoint_ready()?);
+    assert!(!control.checkpoint_ready());
     faults.release_checkpoint_scan();
-    wait_for_the_end_of_the_scan(&limits)?;
+    wait_for_the_end_of_the_scan(&control)?;
 
     let CheckpointOutcome::Installed(receipt) = owner.port().try_checkpoint()?.wait()? else {
         return Err("the checkpoint was not installed".into());
     };
     assert_eq!(receipt.cut_manifest_sequence, MANIFESTS);
     assert_eq!(receipt.installation_manifest_sequence, MANIFESTS + BESIDE);
-    assert!(!limits.checkpoint_ready()?);
+    assert!(!control.checkpoint_ready());
 
     // A backup leaves out the manifests that the checkpoint has replaced.
     let directory = TestDirectory::create()?;

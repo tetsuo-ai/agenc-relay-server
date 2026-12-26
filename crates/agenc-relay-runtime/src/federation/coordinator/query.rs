@@ -41,7 +41,7 @@ pub(super) use admission::names_query_fixture;
 #[path = "tests/account_settings.rs"]
 mod account_settings;
 
-/// The process-local query cursor state.
+/// The answers whose next pages can be asked for.
 pub(super) struct Queries {
     scope: CursorScope,
     key: QueryCursorKey,
@@ -81,7 +81,7 @@ pub(super) struct Page {
     pub(super) receipt: Option<QueryReceipt>,
 }
 
-/// The fixed origin of every cursor this process computes.
+/// The relay and the network that every cursor belongs to.
 pub(super) struct CursorScope {
     pub(super) coordinator: ServerId,
     pub(super) network_id: NetworkId,
@@ -103,14 +103,14 @@ impl Queries {
 
     /// Drops every expired cursor and its retained lines.
     pub(super) fn expire(&mut self, now: MonotonicTick) {
-        let _dropped = self.cursors.expire(now);
+        self.cursors.expire(now);
         self.retained
             .retain(|cursor, _| self.cursors.contains(cursor));
     }
 
     /// Drops what is left of the answers to a session.
     pub(super) fn forget(&mut self, session: SessionId) {
-        let _dropped = self.cursors.release_session(session);
+        self.cursors.release_session(session);
         self.retained
             .retain(|cursor, _| self.cursors.contains(cursor));
     }
@@ -290,7 +290,7 @@ impl Queries {
         })
     }
 
-    /// Computes the cursor as the keyed authenticator of the binding TBS.
+    /// Makes a cursor from all that it belongs to. Nobody else can make one without the key.
     fn cursor_of(&self, binding: &QueryCursorBinding) -> Result<[u8; 32], DomainError> {
         let tbs = encode_binding(binding)?;
         authenticate_query_cursor(&self.key, &tbs)
@@ -299,7 +299,7 @@ impl Queries {
     }
 }
 
-/// The exact `QueryCursorBindingTBS` TLS encoding.
+/// The bytes that a cursor is made from.
 fn encode_binding(binding: &QueryCursorBinding) -> Result<Vec<u8>, DomainError> {
     let account_text = binding.account.map(|(account, _)| account.to_text());
     let account_bytes = account_text.as_deref().map_or(&[][..], str::as_bytes);
@@ -372,7 +372,7 @@ fn replies(lines: &[WireMessage], relay: &str) -> Result<Vec<SchemaObject>, Doma
     Ok(replies)
 }
 
-/// Takes as many lines as fit under the reply count, encoded result, and rendered line ceilings.
+/// Takes the lines of the next page.
 fn take_page(retained: &mut Retained) -> Result<Vec<WireMessage>, DomainError> {
     let count = page_count(&retained.sizes).map_err(refusal)?;
     retained.sizes.drain(..count);

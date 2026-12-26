@@ -8,9 +8,8 @@ use crate::state_core::timers::{TimerHeap, TimerKind};
 /// 26 people in 20 channels, and one of them who asks for the names of all.
 pub(in crate::federation::coordinator) fn fixture() -> TestResult<(StateCoreFixture, Question)> {
     let mut fixture = StateCoreFixture::new(vec![7; 256])?;
-    let config = test_support::golden_snapshot("directory-lifetime", None)?;
-    let _reload = fixture.install_reload_port(RuntimeConfigHandle::new(config))?;
     let context = fixture.context_mut()?;
+    context.use_default_limits_for_test();
     let names = (0..20)
         .map(|index| format!("#quota{index}"))
         .collect::<Vec<_>>();

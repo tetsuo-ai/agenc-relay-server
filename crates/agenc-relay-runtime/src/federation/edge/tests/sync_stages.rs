@@ -7,8 +7,7 @@ use agenc_relay_domain::{DisplayNameValue, NicknameValue};
 use agenc_relay_federation_wire::CanonicalEncode;
 use agenc_relay_storage::federation_records::{ProjectionGenerationState, ProjectionMarkerRecord};
 use agenc_relay_types::{
-    EventId, FederationRole, NetworkId, RecoveryEpoch, Revision, ServerId, ServerIncarnation,
-    SessionId, UserId,
+    EventId, NetworkId, RecoveryEpoch, Revision, ServerId, ServerIncarnation, SessionId, UserId,
 };
 
 use super::*;
@@ -39,13 +38,7 @@ fn edge() -> EdgeFederation {
         server_id: EDGE,
         server_name: "edge.example".to_owned(),
         incarnation: EDGE_INCARNATION,
-        coordinator: PeerIdentity::new(
-            HUB,
-            "coordinator.example",
-            FederationRole::Coordinator,
-            [6; 32],
-            [7; 32],
-        ),
+        coordinator: PeerIdentity::new(HUB, "coordinator.example", [6; 32], [7; 32]),
     })
 }
 
@@ -91,7 +84,7 @@ fn session(seed: u8) -> TestResult<SessionRecord> {
         session_id: SessionId::from_bytes([seed; 16]),
         user_id: UserId::from_bytes([seed; 16]),
         home_server_id: EDGE,
-        session_revision: Revision::new(1)?,
+        session_revision: Revision::new(1),
         account: None,
         nickname: NicknameValue::parse(&format!("member{seed}"))?,
         display_name: DisplayNameValue::prepare("Real Name")?,
@@ -143,32 +136,6 @@ fn ready(entries: Vec<ProjectionRecord>) -> SnapshotInstall {
         written,
         ..installing(entries)
     }
-}
-
-#[test]
-fn a_stopping_edge_holds_the_safe_point_only_for_a_staged_batch() {
-    let mut edge = edge();
-    assert!(!holds_safe_point(&edge));
-    edge.snapshot = Some(installing(Vec::new()));
-    assert!(
-        holds_safe_point(&edge),
-        "a running edge finishes its install"
-    );
-    edge.stopping = true;
-    assert!(
-        !holds_safe_point(&edge),
-        "the coordinator is not waited for"
-    );
-    abandon_for_shutdown(&mut edge);
-    assert!(edge.snapshot.is_none());
-    abandon_for_shutdown(&mut edge);
-    edge.snapshot = Some(SnapshotInstall {
-        staged_end: Some(0),
-        ..installing(Vec::new())
-    });
-    assert!(holds_safe_point(&edge), "a staged batch must settle");
-    abandon_for_shutdown(&mut edge);
-    assert!(edge.snapshot.is_some());
 }
 
 #[tokio::test]
@@ -401,7 +368,7 @@ async fn a_settled_install_batch_is_the_last_one_of_a_stopping_edge() -> TestRes
         staged_end: Some(1),
         ..installing(sessions(&[20, 21])?)
     });
-    edge.stopping = true;
+    context.quiesce_for_test();
     installed(&mut edge);
     continue_install(&mut edge, context);
     assert!(
@@ -456,7 +423,7 @@ async fn an_install_batch_waits_while_another_router_has_a_batch_open() -> TestR
                 .reject_fixture_batch_before_submission(
                     agenc_relay_storage::StorageError::QueueFull,
                 )?;
-            edge.batch_rejected(fixture.context_mut()?);
+            edge.batch_rejected();
         } else {
             fixture.commit_staged_batch().await?;
             assert!(edge.batch_applied(fixture.context_mut()?).is_empty());
@@ -536,6 +503,21 @@ async fn active_is_refused_before_ready_for_another_cut_or_over_an_open_batch() 
         Some(PendingCommit::SnapshotActivated)
     ));
     assert!(context.is_storing());
+    Ok(())
+}
+
+/// The snapshot itself is stored, and the next start takes it up again.
+#[tokio::test]
+async fn an_edge_that_stops_does_not_begin_with_a_new_snapshot() -> TestResult {
+    let mut fixture = StateCoreFixture::new(vec![1; 256])?;
+    let context = fixture.context_mut()?;
+    let mut edge = edge();
+    edge.snapshot = Some(ready(Vec::new()));
+    context.quiesce_for_test();
+    assert_eq!(snapshot_active(&mut edge, context, identity(2)), Ok(()));
+    assert!(edge.commit.is_none());
+    assert!(!context.is_storing());
+    assert!(edge.snapshot.is_some());
     Ok(())
 }
 

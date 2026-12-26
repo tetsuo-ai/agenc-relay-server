@@ -23,7 +23,6 @@ fn edge() -> EdgeFederation {
         coordinator: crate::federation::PeerIdentity::new(
             agenc_relay_types::ServerId::from_bytes([4; 16]),
             "hub.example",
-            agenc_relay_types::FederationRole::Coordinator,
             [5; 32],
             [6; 32],
         ),
@@ -44,13 +43,15 @@ fn open_sink(context: &mut StateCoreContext, sequence: usize) -> TestResult<Arc<
     Ok(sink)
 }
 
+const SENDER: &str = "sender!u-aaaaaaaaaa@h-bbbbbbbbbbbbbbbb.invalid";
+
 fn message(body: &str) -> TestResult<WireMessage> {
-    Ok(WireMessage::new(
-        "sender!public@cloak",
-        "PRIVMSG",
-        &["#wide"],
-        Some(body),
-    )?)
+    Ok(WireMessage::new(SENDER, "PRIVMSG", &["#wide"], Some(body))?)
+}
+
+/// The line of [`message`].
+fn heard(body: &str) -> String {
+    format!(":{SENDER} PRIVMSG #wide :{body}")
 }
 
 #[tokio::test]
@@ -74,10 +75,7 @@ async fn a_shared_event_reaches_the_full_channel_recipient_ceiling() -> TestResu
     let report = reserved.commit();
     assert_eq!(report.committed_sinks, MAX_FANOUT_TARGETS);
     for sink in sinks {
-        assert_eq!(
-            sink.lines(),
-            [":sender!public@cloak PRIVMSG #wide :one event"]
-        );
+        assert_eq!(sink.lines(), [heard("one event")]);
     }
     Ok(())
 }
@@ -104,22 +102,8 @@ async fn shared_frames_preserve_repeated_events_and_each_recipients_order() -> T
     let request = collected.finish()?;
     let budget = MemoryBudget::new(1_024 * 1_024);
     fanout::reserve(&request, &budget)?.commit();
-    assert_eq!(
-        first.lines(),
-        [
-            ":sender!public@cloak PRIVMSG #wide :A",
-            ":sender!public@cloak PRIVMSG #wide :B",
-            ":sender!public@cloak PRIVMSG #wide :A",
-        ]
-    );
-    assert_eq!(
-        second.lines(),
-        [
-            ":sender!public@cloak PRIVMSG #wide :B",
-            ":sender!public@cloak PRIVMSG #wide :A",
-            ":sender!public@cloak PRIVMSG #wide :A",
-        ]
-    );
+    assert_eq!(first.lines(), ["A", "B", "A"].map(heard));
+    assert_eq!(second.lines(), ["B", "A", "A"].map(heard));
     Ok(())
 }
 
@@ -138,14 +122,9 @@ async fn shared_frames_keep_recipient_specific_tags_separate() -> TestResult {
     assert_eq!(request.frame_count(), 2);
     let budget = MemoryBudget::new(1_024 * 1_024);
     fanout::reserve(&request, &budget)?.commit();
-    assert_eq!(
-        tagged.lines(),
-        ["@account=public-label :sender!public@cloak PRIVMSG #wide :one event"]
-    );
-    assert_eq!(
-        untagged.lines(),
-        [":sender!public@cloak PRIVMSG #wide :one event"]
-    );
+    let line = heard("one event");
+    assert_eq!(tagged.lines(), [format!("@account=public-label {line}")]);
+    assert_eq!(untagged.lines(), [line]);
     Ok(())
 }
 

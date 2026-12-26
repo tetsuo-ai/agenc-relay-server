@@ -2,26 +2,26 @@
 //! when it asks for more.
 #![forbid(unsafe_code)]
 
+use agenc_relay_config::{RateKey, RateSpec, RateTable};
+
 use super::stage::{Cast, Exchange, Seats, play_with};
 use super::{ACCOUNTS, PLAIN, TestResult, assert_same};
-use crate::admission::{BucketKind, BucketRate, RateLimits};
+use crate::test_support::generous_rates;
 
 /// Rates of which only one runs out in a test: after `burst`, for an hour.
-fn only(kind: BucketKind, burst: u64) -> TestResult<RateLimits> {
-    let mut limits = RateLimits::generous();
-    limits.set(kind, BucketRate::new(1, 3_600, burst)?)?;
-    Ok(limits)
+fn only(kind: RateKey, burst: u64) -> RateTable {
+    generous_rates().with(kind, RateSpec::new(1, 3_600, burst))
 }
 
 /// Plays the script everywhere. It has to go like on a single node, where `accepted` of the lines
 /// do what they say and `refused` are answered with a refusal.
 async fn assert_same_rates(
-    limits: RateLimits,
+    rates: RateTable,
     cast: &'static Cast,
     script: &'static [&'static str],
     [accepted, refused]: [(&str, usize); 2],
 ) -> TestResult {
-    let play = |seats| Box::pin(play_with(limits, seats, cast, script));
+    let play = |seats| Box::pin(play_with(rates, seats, cast, script));
     let (node, coordinator, edge, amy_on_edge, bob_on_edge) = tokio::try_join!(
         play(Seats::Node),
         play(Seats::Coordinator),
@@ -56,7 +56,7 @@ async fn a_guest_sends_as_many_messages_from_every_relay() -> TestResult {
         "amy: PRIVMSG bob :hi\nPRIVMSG #marks :hi\nPRIVMSG bob,eve :hi\nNOTICE bob :hi",
     ];
     let heard = [(" PRIVMSG bob :hi", 4), (" 263 amy PRIVMSG ", 3)];
-    assert_same_rates(only(BucketKind::GuestMessage, 4)?, &PLAIN, script, heard).await
+    assert_same_rates(only(RateKey::GuestMessage, 4), &PLAIN, script, heard).await
 }
 
 #[tokio::test]
@@ -67,8 +67,8 @@ async fn a_user_with_an_account_sends_as_many_messages_from_every_relay() -> Tes
         "bob: PRIVMSG amy :hi",
     ];
     let heard = [(" PRIVMSG bob :hi", 6), ("FAIL PRIVMSG SERVER_BUSY", 1)];
-    let limits = only(BucketKind::AccountMessage, 3)?;
-    assert_same_rates(limits, &ACCOUNTS, script, heard).await
+    let rates = only(RateKey::AccountMessage, 3);
+    assert_same_rates(rates, &ACCOUNTS, script, heard).await
 }
 
 #[tokio::test]
@@ -82,8 +82,8 @@ async fn the_messages_of_a_channel_count_together_on_all_relays() -> TestResult 
         "amy: PRIVMSG #marks :hi",
     ];
     let heard = [(" PRIVMSG #busy :hi", 4), (" PRIVMSG :", 3)];
-    let limits = only(BucketKind::ChannelMessage, 4)?;
-    assert_same_rates(limits, &PLAIN, script, heard).await
+    let rates = only(RateKey::ChannelMessage, 4);
+    assert_same_rates(rates, &PLAIN, script, heard).await
 }
 
 #[tokio::test]
@@ -95,8 +95,8 @@ async fn a_client_asks_as_many_expensive_questions_on_every_relay() -> TestResul
         "bob: WHOIS amy",
     ];
     let heard = [(" 318 amy bob :", 1), (" 263 amy ", 3)];
-    let limits = only(BucketKind::ExpensiveQuery, 2)?;
-    assert_same_rates(limits, &PLAIN, script, heard).await
+    let rates = only(RateKey::ExpensiveQuery, 2);
+    assert_same_rates(rates, &PLAIN, script, heard).await
 }
 
 #[tokio::test]
@@ -109,8 +109,8 @@ async fn a_guest_tries_as_many_channel_keys_on_every_relay() -> TestResult {
         "amy: JOIN #locked the-key-of-it\nJOIN #locked\nJOIN #locked,#also the-key-of-it",
     ];
     let heard = [(" 366 amy #", 4), (" 437 amy #", 3)];
-    let limits = only(BucketKind::ChannelKeyAttempt, 3)?;
-    assert_same_rates(limits, &PLAIN, script, heard).await
+    let rates = only(RateKey::ChannelKeyAttempt, 3);
+    assert_same_rates(rates, &PLAIN, script, heard).await
 }
 
 #[tokio::test]
@@ -121,8 +121,8 @@ async fn a_user_with_an_account_tries_as_many_channel_keys_on_every_relay() -> T
         "bob: JOIN #d,#e wrong-key-4,wrong-key-5",
     ];
     let heard = [(" 475 amy #locked :", 1), ("FAIL JOIN SERVER_BUSY #", 1)];
-    let limits = only(BucketKind::ChannelKeyAttempt, 2)?;
-    assert_same_rates(limits, &ACCOUNTS, script, heard).await
+    let rates = only(RateKey::ChannelKeyAttempt, 2);
+    assert_same_rates(rates, &ACCOUNTS, script, heard).await
 }
 
 /// All connections of a test come from one address.
@@ -133,9 +133,9 @@ async fn the_guests_of_one_address_have_their_attempts_together() -> TestResult 
         "amy: JOIN #locked wrong-key-1\nJOIN #locked wrong-key-2",
         "bob: JOIN #one,#two wrong-key-3,wrong-key-4",
     ];
-    let limits = only(BucketKind::ChannelKeyAttempt, 3)?;
+    let rates = only(RateKey::ChannelKeyAttempt, 3);
     for seats in [Seats::Node, Seats::Coordinator, Seats::Edge] {
-        let exchanges = Box::pin(play_with(limits, seats, &PLAIN, script)).await?;
+        let exchanges = Box::pin(play_with(rates, seats, &PLAIN, script)).await?;
         assert_eq!(count(&exchanges, " 366 bob #one "), 1);
         assert_eq!(count(&exchanges, " 437 bob #two "), 1);
     }
@@ -150,6 +150,6 @@ async fn a_client_sends_as_many_commands_to_every_relay() -> TestResult {
         "bob: AWAY :4",
     ];
     let heard = [(" 306 ", 4), (" 263 amy ", 5)];
-    let limits = only(BucketKind::RegisteredCommand, 10)?;
-    assert_same_rates(limits, &PLAIN, script, heard).await
+    let rates = only(RateKey::RegisteredCommand, 10);
+    assert_same_rates(rates, &PLAIN, script, heard).await
 }

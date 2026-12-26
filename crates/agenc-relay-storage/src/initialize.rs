@@ -76,8 +76,6 @@ pub struct StorageInitializationConfig {
 pub enum StorageInitializationOutcome {
     /// Database and first committed guard are durable.
     Complete {
-        /// Hash of the installed initial guard.
-        rollback_guard_hash: StorageDigest,
         /// Exact initial logical database charge.
         logical_database_bytes: u64,
         /// Exact initial signed-backup stream length.
@@ -153,7 +151,7 @@ fn initialize(
         .state_directory
         .admit_transaction(limits.fixed_reserve_bytes, limits.reserve_percent)?;
     // One allowance spans the initializing transaction, the first guard and the close.
-    let mut allowance = OperationAllowance::new(config.state_directory.block_size(), 1)?
+    let mut allowance = OperationAllowance::new(config.state_directory.block_size())?
         .capped(config.state_directory.faults().growth_cap());
     let file = config.state_directory.create_database_file()?;
     if file.metadata().map_err(crate::filesystem_rejected)?.len() != 0 {
@@ -341,7 +339,6 @@ fn initialize(
             storage_commit_sequence: 0,
             database_header_hash: header.complete_hash()?,
             state_meta_record_id,
-            previous_guard_hash: zero,
         },
         &integrity_keys,
     )?;
@@ -399,7 +396,6 @@ fn initialize(
         let _closed = store.persist_for_close(allowance.allowance());
     }
     Ok(StorageInitializationOutcome::Complete {
-        rollback_guard_hash: guard.complete_hash()?,
         logical_database_bytes: logical_bytes,
         backup_stream_bytes: backup_bytes,
     })

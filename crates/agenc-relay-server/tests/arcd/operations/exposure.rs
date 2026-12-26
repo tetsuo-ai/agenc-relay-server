@@ -61,10 +61,9 @@ fn no_node_logs_what_its_clients_say() -> TestResult {
     })
 }
 
-/// A second SIGTERM while a node drains neither hastens nor breaks its stop,
-/// and a node that must lock its secrets in memory starts.
+/// A second SIGTERM while a node drains neither hastens nor breaks its stop.
 #[test]
-fn a_node_stops_once_and_starts_with_locked_secrets() -> TestResult {
+fn a_node_stops_once() -> TestResult {
     run_network(|network, nodes| {
         let mut client = user(&network.edge_b, "guest", "batch")?;
         let edge = nodes.daemon(Member::EdgeB);
@@ -72,10 +71,6 @@ fn a_node_stops_once_and_starts_with_locked_secrets() -> TestResult {
         client.read_until(|line| line.contains(" ERROR :"))?;
         edge.terminate()?;
         assert!(edge.wait()?.success());
-        network.edge_b.replace_in_config(
-            "require_locked_secrets = false",
-            "require_locked_secrets = true",
-        )?;
         nodes.start_member(network, Member::EdgeB)
     })
 }

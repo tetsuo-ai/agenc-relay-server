@@ -5,12 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::BulkWrite;
+use crate::fault::stop_everywhere;
 
 /// The account that is written after the restart. The work does not write it.
 const AFTER_RESTART: u8 = 200;
-
-/// Threads that share the occurrences of one fault.
-const WORKERS: u64 = 4;
 
 /// One step of the work that is interrupted.
 #[derive(Clone, Copy, Debug)]
@@ -27,19 +25,25 @@ enum Step {
     Install,
     /// Counts all but one of the reserved nonces as drawn, as thousands of commits would do.
     UseUpBlock,
+    /// Counts all but one of the steps to the next guard as taken.
+    AwaitGuard,
 }
 
 /// Nonces are reserved by the first commit after the start, by a later commit and by a
 /// checkpoint; the other steps draw what an earlier one has reserved. The first checkpoint is
-/// installed beside a commit that it does not cover.
-const WORK: [Step; 12] = [
+/// installed beside a commit that it does not cover. A commit, a checkpoint and a reservation of
+/// nonces replace the guard.
+const WORK: [Step; 15] = [
     Step::Insert(1),
     Step::Bulk,
     Step::Insert(2),
     Step::Scan,
+    Step::AwaitGuard,
     Step::Insert(3),
+    Step::AwaitGuard,
     Step::Install,
     Step::UseUpBlock,
+    Step::AwaitGuard,
     Step::InsertWithBulk(4),
     Step::UseUpBlock,
     Step::Scan,
@@ -49,15 +53,15 @@ const WORK: [Step; 12] = [
 
 /// What a reader finds in the database.
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Contents {
+pub(super) struct Contents {
     commits: u64,
     manifests: u64,
-    checkpoint: u64,
+    pub(super) checkpoint: u64,
     rows: BTreeMap<(u16, Vec<u8>), Vec<u8>>,
 }
 
 /// Reads the state, and checks that the authenticated total of the bulk rows is their size.
-fn contents(engine: &StorageEngine) -> Result<Contents, StorageError> {
+pub(super) fn contents(engine: &StorageEngine) -> Result<Contents, StorageError> {
     let mut rows = BTreeMap::new();
     let mut bulk_database_bytes = 0;
     for table in TableId::ALL {
@@ -121,7 +125,7 @@ fn batch(engine: &StorageEngine, step: Step) -> Result<StorageMutationBatch, Sto
                 BulkWrite::delete_range(table, key(3)?, key(9)?, 1)?,
             ],
         ),
-        Step::Scan | Step::Install | Step::UseUpBlock => {
+        Step::Scan | Step::Install | Step::UseUpBlock | Step::AwaitGuard => {
             return Err(StorageError::InvalidEncoding);
         }
     };
@@ -178,6 +182,10 @@ fn run(engine: &mut StorageEngine, step: Step) -> Result<(), EngineCommitFailure
                 .map_err(rejected)?;
             Ok(())
         }
+        Step::AwaitGuard => {
+            engine.steps_since_guard = STEPS_PER_GUARD - 1;
+            Ok(())
+        }
     }
 }
 
@@ -194,14 +202,13 @@ fn assert_distinct_nonces(engine: &StorageEngine) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Stops the work at the next occurrence of a fault and opens the database again. Returns
-/// `false` if the work ended before that occurrence.
+/// Stops the work at one occurrence of a fault and opens the database again. Returns `false` if the
+/// work ended before that occurrence.
 fn stop_and_reopen(
     case: StorageFaultCase,
-    occurrences: &AtomicU64,
+    occurrence: u64,
     expected: &[Contents],
 ) -> Result<bool, StorageError> {
-    let occurrence = occurrences.fetch_add(1, Ordering::Relaxed) + 1;
     let faults = StorageFaultInjector::new(case, u64::MAX)?;
     let mut fixture = EngineFixture::create_with_faults(faults.clone())?;
     faults.arm_after_current(occurrence)?;
@@ -217,7 +224,8 @@ fn stop_and_reopen(
         let context = format!("{case:?} occurrence {occurrence} in {step:?}");
         let drawn = engine.nonces_drawn;
         let determinate = matches!(failure, EngineCommitFailure::Rejected(_));
-        if determinate {
+        // After a failed read only the next opening reads again what is not in memory.
+        if determinate && !engine.store.has_failed() {
             assert_eq!(&contents(engine)?, before, "{context}");
         }
 
@@ -253,28 +261,8 @@ fn a_stop_at_any_boundary_leaves_the_state_before_or_after_a_step_and_no_nonce_t
         expected.push(contents(engine)?);
     }
 
-    let campaigns = StorageFaultCase::all()?
-        .into_iter()
-        .map(|case| (case, AtomicU64::new(0)))
-        .collect::<Vec<_>>();
-    std::thread::scope(|scope| {
-        let mut workers = Vec::new();
-        for (case, occurrences) in &campaigns {
-            for _worker in 0..WORKERS {
-                let expected = &expected;
-                workers.push(scope.spawn(move || {
-                    while stop_and_reopen(*case, occurrences, expected)? {}
-                    Ok::<_, StorageError>(())
-                }));
-            }
-        }
-        workers
-            .into_iter()
-            .try_for_each(|worker| worker.join().map_err(|_panic| StorageError::StaleState)?)
-    })?;
-    for (case, occurrences) in campaigns {
-        // The last run of each worker finds no more occurrence to stop at.
-        let stops = occurrences.into_inner() - WORKERS;
+    let stops = stop_everywhere(|case, occurrence| stop_and_reopen(case, occurrence, &expected))?;
+    for (case, stops) in stops {
         let reached = !matches!(
             case.site,
             StorageFaultSite::ConstructionBatch

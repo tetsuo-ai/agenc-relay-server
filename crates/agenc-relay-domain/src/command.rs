@@ -67,8 +67,6 @@ pub type DepartureReason = BoundedUtf8<0, 256>;
 pub enum DomainCommandKind {
     /// Change the mutable routing nickname.
     Nick,
-    /// Close one logical session.
-    Quit,
     /// Join one or more channels or part all channels.
     Join,
     /// Leave one or more channels.
@@ -488,8 +486,6 @@ pub struct CanonicalCommand(CanonicalCommandData);
 pub(crate) enum CanonicalCommandData {
     /// Change the routing nickname.
     Nick(NicknameValue),
-    /// Remove the complete session and its memberships.
-    Quit(Option<DepartureReason>),
     /// Join a bounded number of channels.
     Join(Vec<ChannelTarget>),
     /// Leave a bounded number of channels.
@@ -538,8 +534,6 @@ pub(crate) enum CanonicalCommandData {
 pub enum CanonicalCommandView<'a> {
     /// Change the routing nickname.
     Nick(&'a NicknameValue),
-    /// Close the session with an optional reason.
-    Quit(Option<&'a DepartureReason>),
     /// Join canonical channel targets.
     Join(&'a [ChannelTarget]),
     /// Leave canonical channels with an optional reason.
@@ -589,12 +583,6 @@ impl CanonicalCommand {
     #[must_use]
     pub const fn nick(nickname: NicknameValue) -> Self {
         Self(CanonicalCommandData::Nick(nickname))
-    }
-
-    /// Creates one session close.
-    #[must_use]
-    pub const fn quit(reason: Option<DepartureReason>) -> Self {
-        Self(CanonicalCommandData::Quit(reason))
     }
 
     /// Creates a JOIN with no duplicate canonical names.
@@ -819,7 +807,6 @@ impl CanonicalCommand {
     pub fn kind(&self) -> DomainCommandKind {
         match &self.0 {
             CanonicalCommandData::Nick(_) => DomainCommandKind::Nick,
-            CanonicalCommandData::Quit(_) => DomainCommandKind::Quit,
             CanonicalCommandData::Join(_) | CanonicalCommandData::PartAll => {
                 DomainCommandKind::Join
             }
@@ -854,7 +841,6 @@ impl CanonicalCommand {
     pub fn view(&self) -> CanonicalCommandView<'_> {
         match &self.0 {
             CanonicalCommandData::Nick(nickname) => CanonicalCommandView::Nick(nickname),
-            CanonicalCommandData::Quit(reason) => CanonicalCommandView::Quit(reason.as_ref()),
             CanonicalCommandData::Join(targets) => CanonicalCommandView::Join(targets),
             CanonicalCommandData::Part(channels, reason) => {
                 CanonicalCommandView::Part(channels, reason.as_ref())

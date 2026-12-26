@@ -3,9 +3,11 @@
 
 use std::time::Duration;
 
+use agenc_relay_config::RateKey;
+
 use super::support::{Harness, Role, TestResult, saw};
 use super::*;
-use crate::admission::{BucketKey, BucketKind};
+use crate::admission::BucketKey;
 use crate::test_support::FrameSink;
 
 #[tokio::test]
@@ -76,7 +78,7 @@ fn lines_left(harness: &mut Harness) -> TestResult<u64> {
     let context = harness.fixture.context_mut()?;
     let (now, key) = (context.now(), BucketKey::Session(user));
     let buckets = context.buckets_mut();
-    Ok(buckets.available(now, BucketKind::RegisteredCommand, key))
+    Ok(buckets.available(now, RateKey::RegisteredCommand, key))
 }
 
 #[tokio::test]

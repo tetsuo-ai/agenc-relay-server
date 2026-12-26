@@ -177,7 +177,7 @@ fn optional_fields_and_phases_cover_every_shape() -> TestResult {
 }
 
 #[test]
-fn encoders_reject_out_of_bound_values() -> TestResult {
+fn encoders_reject_out_of_bound_values() {
     let mut origin_record = origin();
     origin_record.origin_object.clear();
     assert_eq!(
@@ -207,7 +207,6 @@ fn encoders_reject_out_of_bound_values() -> TestResult {
     assert_eq!(projection.encode().err(), Some(StorageError::LimitExceeded));
     projection.entry_object.clear();
     assert_eq!(projection.encode().err(), Some(StorageError::LimitExceeded));
-    Ok(())
 }
 
 /// Byte offsets inside the wrapped bodies used by the corruption cases:

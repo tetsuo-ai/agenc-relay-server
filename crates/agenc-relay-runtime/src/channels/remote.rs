@@ -144,7 +144,7 @@ impl RemoteCommand {
             admit_history(context, self.bound, &self.capabilities, command)?;
             return Ok(RemoteOutcome::History(channel, query));
         }
-        match plan_session_command(context, self.bound, command, Some(typed), self.metered)? {
+        match plan_session_command(context, self.bound, command, typed, self.metered)? {
             PlannedCommand::Ready(PlanDecision::Query(plan)) => Ok(RemoteOutcome::Query(plan)),
             PlannedCommand::Ready(decision) => {
                 let command = typed.convert(context)?;

@@ -4,8 +4,8 @@ use agenc_relay_domain::{
     AccountCommand, CanonicalCommand, DisplayNameValue, DomainError, DomainEvent, DurableWrite,
     PresenceCommand, SessionSeed,
 };
-use agenc_relay_testkit::{bytes, generation};
-use agenc_relay_types::{ServerId, SessionId, UserId};
+use agenc_relay_testkit::bytes;
+use agenc_relay_types::{Generation, ServerId, SessionId, UserId};
 
 use crate::commands::nick;
 use crate::world::{NOW, World, reasons};
@@ -26,7 +26,7 @@ fn a_nickname_is_free_again_after_its_session_quits() {
     );
     assert_eq!(world.state.resolve_nickname(&nick("Alice")), None);
 
-    world.run(laptop, "QUIT");
+    world.disconnect(laptop);
     let replacement = world.guest("AliceLaptop");
     assert_eq!(
         world.state.resolve_nickname(&nick("AliceLaptop")),
@@ -74,7 +74,7 @@ fn a_public_cloak_can_be_used_again_after_its_session_closes() {
         home_server_id: ServerId::from_bytes(bytes(102)),
         account_id: None,
         device: None,
-        account_session_generation: generation(0).unwrap(),
+        account_session_generation: Generation::new(0),
         nickname: nick("Second"),
         display_name: DisplayNameValue::prepare("Second").unwrap(),
         public_cloak,
@@ -86,7 +86,7 @@ fn a_public_cloak_can_be_used_again_after_its_session_closes() {
         Some(DomainError::BadState)
     );
 
-    world.run(first, "QUIT");
+    world.disconnect(first);
     let plan = world.state.plan_session_opened(seed(&world)).unwrap();
     let second = UserId::from_bytes(bytes(101));
     assert_eq!(

@@ -1,61 +1,36 @@
 #![forbid(unsafe_code)]
 
-//! A limit change wakes the owner through the same queue that carries its other requests.
-//! Replacing a reservation wakes it once.
+//! How new limits reach the thread that owns the database.
 
 use super::*;
 use crate::engine::tests::EngineFixture;
 
-const FIRST: TransactionId = TransactionId::from_bytes([1; 16]);
-const SECOND: TransactionId = TransactionId::from_bytes([2; 16]);
+/// The limit of the database that the thread works with.
+fn limit_of(engine: &StorageEngine) -> Result<Option<u64>, StorageError> {
+    Ok(engine.statistics()?.values().get(3).copied())
+}
 
-/// A writer holding one reservation over a live engine's published sizes, with the owner's
-/// side of the request queue left undrained.
-fn undrained_writer() -> Result<
-    (
-        EngineFixture,
-        StorageLimitWriter,
-        Receiver<StorageRequest>,
-        StorageRuntimeLimits,
-    ),
-    StorageError,
-> {
+#[test]
+fn new_limits_wake_the_owner_and_count_from_its_next_request() -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let engine = fixture.engine_mut()?;
-    let statistics = engine.statistics()?;
-    let values = statistics.values();
-    let limits = StorageRuntimeLimits::new(values[3], values[5], 10_000)?;
-    let (cell, reader) = storage_limit_pair(limits);
-    engine.replace_runtime_limit_reader(reader);
-    let (requests, receiver) = sync_channel(STORAGE_REQUEST_QUEUE_CAPACITY);
-    let writer = StorageLimitWriter {
-        limits: cell,
+    let present = limit_of(engine)?.unwrap_or_default();
+    let limits = |bytes| StorageRuntimeLimits::new(bytes, bytes, 10_000);
+    let (requests, receiver) = sync_channel(1);
+    let control = StorageControl {
+        engine: engine.control(),
         requests,
     };
-    writer.reserve(FIRST, limits)?;
-    assert!(matches!(
-        receiver.try_recv(),
-        Ok(StorageRequest::LimitsChanged)
-    ));
-    Ok((fixture, writer, receiver, limits))
-}
-
-#[test]
-fn replacing_a_reservation_wakes_the_owner_once() -> Result<(), StorageError> {
-    let (_fixture, writer, receiver, limits) = undrained_writer()?;
-    writer.replace_reservation(FIRST, SECOND, limits)?;
-    assert!(matches!(
-        receiver.try_recv(),
-        Ok(StorageRequest::LimitsChanged)
-    ));
-    assert!(receiver.try_recv().is_err());
-    writer.rollback(SECOND)
-}
-
-#[test]
-fn replacing_an_unknown_reservation_is_refused_and_queues_nothing() -> Result<(), StorageError> {
-    let (_fixture, writer, receiver, limits) = undrained_writer()?;
-    assert!(writer.replace_reservation(SECOND, FIRST, limits).is_err());
-    assert!(receiver.try_recv().is_err());
+    let mut state = OwnerState::new();
+    let larger = [present + 1, present + 2];
+    for bytes in larger {
+        // The second time, the notice finds no room. The request that waits brings the limits too.
+        control.set_limits(limits(bytes)?);
+        assert_eq!(limit_of(engine)?, Some(present));
+    }
+    let step = owner_step(engine, &receiver, &mut state);
+    assert_eq!(step, OwnerStep::Continue);
+    assert_eq!(limit_of(engine)?, larger.last().copied());
+    assert!(receiver.try_recv().is_err(), "one notice is enough");
     Ok(())
 }

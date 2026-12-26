@@ -3,11 +3,11 @@
 
 use agenc_relay_auth::{AccountAnswer, LoginAction};
 use agenc_relay_client_wire::split_payload;
+use agenc_relay_config::RateKey;
 use agenc_relay_types::LoginMechanism;
 
 use super::support::{Harness, Node, PASSWORD, Role, TestResult, saw};
 use super::*;
-use crate::admission::BucketKind;
 use crate::test_support::{AccountClient, AccountOwner, FinishedWork, TestDevice, observer};
 
 /// As long as the messages of a login with a password.
@@ -287,7 +287,8 @@ async fn only_so_many_accounts_come_from_one_place() -> TestResult {
             answers.push(node.send(number, &MESSAGE).await?.codes);
         }
     }
-    let paid = usize::try_from(BucketKind::AccountCreation.hard_rate().burst())?;
+    let rates = node.context()?.buckets_mut().rates();
+    let paid = usize::try_from(rates.get(RateKey::AccountCreation).burst)?;
     let (paid, refused) = answers.split_at_checked(paid).ok_or("too few attempts")?;
     assert!(paid.iter().all(|codes| *codes == ["904"]), "{paid:?}");
     assert!(!refused.is_empty());

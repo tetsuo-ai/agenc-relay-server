@@ -262,26 +262,6 @@ async fn a_fenced_peer_is_refused_a_new_link() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_full_backlog_retires_the_link_as_a_slow_consumer() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
-    let context = fixture.context_mut()?;
-    let mut coordinator = standalone_coordinator(PEER);
-    let (handle, queue) = link_queue(1 << 20);
-    coordinator.inbound(context, established(1, PEER, INCARNATION, handle));
-    coordinator.pending = Some(PendingCommit::OutboxRequired { peer: PEER });
-    for _ in 0..MAX_BACKLOG {
-        coordinator.inbound(context, frame(1, PEER, ack_to(COORDINATOR)));
-    }
-    assert_eq!(coordinator.backlog.len(), MAX_BACKLOG);
-    assert!(live(&coordinator)?);
-    coordinator.inbound(context, frame(1, PEER, ack_to(COORDINATOR)));
-    assert_eq!(coordinator.backlog.len(), MAX_BACKLOG);
-    assert_eq!(coordinator.counters().violations, 1);
-    assert!(!live(&coordinator)?);
-    expect_close(&queue, LinkCloseReason::Violation(Violation::SlowConsumer)).await
-}
-
-#[tokio::test]
 async fn a_closed_link_takes_its_backlogged_frames_with_it() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;

@@ -29,10 +29,10 @@ jobs:
       - name: Install tools
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends tor
+          sudo apt-get install --yes --no-install-recommends tor
           rustup show active-toolchain || rustup toolchain install
           cargo install --locked cargo-nextest --version 0.9.145
           cargo install --locked cargo-deny --version 0.20.2
           cargo install --locked cargo-audit --version 0.22.2
       - name: Run the checks
-        run: scripts/check format lint generated tests docs dependencies deploy
+        run: scripts/check format lint generated tests release docs dependencies deploy

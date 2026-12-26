@@ -6,13 +6,12 @@ use agenc_relay_storage::StorageOwner;
 use tokio::sync::mpsc;
 
 use super::links::FederationSetup;
-use super::prepare::{crypto_workers, operational_limits};
-use super::recovery::{LiveStorage, accounting_ceilings};
+use super::prepare::crypto_workers;
+use super::recovery::LiveStorage;
 use super::router::router;
 use super::{DaemonError, ReconstructionSurface};
 use crate::RuntimeError;
 use crate::admin::{AdminBackups, AuditAuthority};
-use crate::admission::RateLimits;
 use crate::bridge::crypto::{CryptoBridge, CryptoJobOutput};
 use crate::bridge::storage::StorageBridge;
 use crate::bridge::{
@@ -28,7 +27,7 @@ use crate::registration::RegistrationRouter;
 use crate::runtime_config::RuntimeConfigSnapshot;
 use crate::state_core::history::HistoryState;
 use crate::state_core::projector::FederationProjector;
-use crate::state_core::{StateCore, StateCoreClocks, StateCoreConfig, StateCoreInputs};
+use crate::state_core::{StateCore, StateCoreClocks, StateCoreConfig, StateCoreInputs, whowas};
 use crate::sync::Arc;
 
 /// The state owner before it runs, and what its workers send to it.
@@ -96,7 +95,7 @@ impl LiveState {
             ),
         };
         let state = StateCore::new(StateCoreInputs {
-            config: state_config(config, runtime_config, runtime_config.rates()),
+            config: state_config(config, runtime_config),
             reconstruction: storage.reconstruction,
             keys: storage.keys,
             bridge: parts.storage_bridge,
@@ -109,7 +108,7 @@ impl LiveState {
             },
             entropy: Box::new(OsEntropy),
             router: Box::new(parts.router),
-            storage_limit_writer: storage.limit_writer,
+            storage_control: storage.control,
             history: Some(parts.history),
             projector: parts.projector,
             observer: Some(observer),
@@ -174,8 +173,9 @@ impl Parts {
             };
             router.restore_coordinator(&port, &storage.keys, context)?;
         }
-        let limits = operational_limits(config)?;
-        reconstruction.domain.set_operational_limits(limits);
+        reconstruction
+            .domain
+            .set_operational_limits(runtime_config.operational_limits());
         let (crypto_bridge, crypto) = CryptoBridge::start(crypto_workers(config)?)?;
         let (storage_bridge, completed, storage_reads, checkpoints) = StorageBridge::start(port)?;
         Ok(Self {
@@ -203,15 +203,13 @@ fn coordinator_projector(
         .then(|| FederationProjector::new(config.network.network_id, config.server.server_id))
 }
 
-fn state_config(
-    config: &Config,
-    runtime_config: &RuntimeConfigSnapshot,
-    rate_limits: RateLimits,
-) -> StateCoreConfig {
+fn state_config(config: &Config, runtime_config: &RuntimeConfigSnapshot) -> StateCoreConfig {
     StateCoreConfig {
         server_prefix: config.server.name.as_str().to_owned(),
-        rate_limits,
-        ceilings: accounting_ceilings(config),
+        rate_limits: runtime_config.rates(),
+        ceilings: runtime_config.storage_ceilings(),
+        resource_limits: runtime_config.runtime_resource_limits(),
+        whowas_records: whowas::records_of(config),
         conversation_limits: KeepLimits::from(config),
         motd: runtime_config.motd_arc(),
         public_info: runtime_config.public_info_arc(),

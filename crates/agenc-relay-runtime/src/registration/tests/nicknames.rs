@@ -31,6 +31,26 @@ async fn a_nickname_is_kept_for_the_first_connection_that_asks() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_client_keeps_its_nickname_when_it_cannot_have_another() -> TestResult {
+    let mut harness = Harness::new(Role::Plain)?;
+    let sink = harness.open(1, true)?;
+    let _owner = harness.register(2, "taken").await?;
+    let other = harness.open(3, true)?;
+    harness.line(1, "NICK first")?;
+    harness.line(1, "NICK taken")?;
+    let refusal = " 433 first taken :Nickname is already in use";
+    assert!(saw(&sink, refusal), "{:?}", sink.lines());
+    harness.line(3, "NICK first")?;
+    let refusal = " 433 * first :Nickname is already in use";
+    assert!(saw(&other, refusal), "{:?}", other.lines());
+
+    harness.line(1, "USER first 0 * :Real")?;
+    harness.settle().await?;
+    assert!(saw(&sink, " 001 first "), "{:?}", sink.lines());
+    Ok(())
+}
+
+#[tokio::test]
 async fn the_nickname_of_a_session_cannot_be_kept() -> TestResult {
     let mut harness = Harness::new(Role::Plain)?;
     let _owner = harness.register(1, "taken").await?;
@@ -65,21 +85,6 @@ async fn a_client_whose_nickname_is_taken_in_the_last_moment_chooses_another() -
     harness.line(1, "NICK free")?;
     harness.settle().await?;
     assert!(saw(&sink, " 001 free "), "{:?}", sink.lines());
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_nickname_is_released_only_under_its_own_number() -> TestResult {
-    let mut harness = Harness::new(Role::Plain)?;
-    let _sink = harness.open(1, true)?;
-    harness.line(1, "NICK keeper")?;
-    let lease = harness.state(1)?.lease.as_ref().ok_or("no nickname")?;
-    let generation = lease.generation;
-    for (generation, kept) in [(generation + 9, 1), (generation, 0)] {
-        harness.drive(1, vec![RegistrationAction::ReleaseNickname { generation }])?;
-        assert_eq!(harness.router.leases.len(), kept);
-        assert_eq!(harness.state(1)?.lease.is_some(), kept == 1);
-    }
     Ok(())
 }
 

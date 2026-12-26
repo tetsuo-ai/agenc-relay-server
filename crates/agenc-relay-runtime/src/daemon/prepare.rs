@@ -11,7 +11,7 @@ use agenc_relay_admin::{OperatorRecord, OperatorRegistry};
 use agenc_relay_auth::OpaqueServer;
 use agenc_relay_config::{
     Config, DirectMessageDefault, FileFault, LimitKey, ListenerBind, ListenerConfig, ListenerName,
-    NodeRole, RATE_ROWS, SecretSet, TlsPrivateKey, TrustedKey, load_audit_trust_manifest,
+    NodeRole, SecretSet, TlsPrivateKey, TrustedKey, load_audit_trust_manifest,
     load_backup_trust_manifest, load_public_text, memory_pool, read_protected_bytes,
 };
 use agenc_relay_crypto::{CryptoWorkerConfig, Sha256Stream};
@@ -27,7 +27,6 @@ use rustls::ServerConfig;
 use super::open_files::allow_open_files;
 use super::{DaemonError, harden_process};
 use crate::RuntimeError;
-use crate::admission::{BucketKind, BucketRate, RateLimits};
 use crate::budget::MemoryBudget;
 use crate::clock::SystemWallClock;
 use crate::connection::{
@@ -138,7 +137,6 @@ pub(super) fn runtime_parts(
         display_name: Arc::from(config.network.display_name.as_str()),
         operators: operator_registry(config)?,
         account_policy: account_policy(config),
-        rates: configured_rates(config)?,
         operational_limits: operational_limits(config)?,
         connection_limits: connection_limits(config)?,
         storage_limits: StorageRuntimeLimits::new(
@@ -344,7 +342,7 @@ pub(super) const fn account_policy(config: &Config) -> AccountRuntimePolicy {
 pub(crate) fn memory_budget(config: &Config) -> Result<Arc<MemoryBudget>, DaemonError> {
     let server = &config.server;
     let pool = memory_pool(server.memory_budget_bytes, server.crypto_worker_threads)
-        .map_err(|_| RuntimeError::InvalidValue)?;
+        .ok_or(RuntimeError::InvalidValue)?;
     Ok(Arc::new(MemoryBudget::new(pool)))
 }
 
@@ -355,22 +353,6 @@ pub(super) fn crypto_workers(config: &Config) -> Result<CryptoWorkerConfig, Daem
         usize_value(config.server.crypto_worker_threads)?,
     )
     .map_err(|_| DaemonError::Runtime(RuntimeError::InvalidValue))
-}
-
-pub(super) fn configured_rates(config: &Config) -> Result<RateLimits, DaemonError> {
-    let mut limits = RateLimits::defaults();
-    for kind in BucketKind::ALL {
-        let row = RATE_ROWS
-            .iter()
-            .find(|row| row.name == kind.config_name())
-            .ok_or(RuntimeError::InvalidValue)?;
-        let spec = config.limits.rates.get(row.key);
-        limits.set(
-            kind,
-            BucketRate::new(spec.refill_tokens, spec.refill_seconds, spec.burst)?,
-        )?;
-    }
-    Ok(limits)
 }
 
 pub(super) fn connection_limits(config: &Config) -> Result<ConnectionLimits, DaemonError> {

@@ -213,7 +213,7 @@ where
     let mut parts = fixture.take_run_parts()?;
     let (inbox, inbox_receiver) = mpsc::channel::<StateCoreMessage>(8);
     let (federation, federation_receiver) = mpsc::channel(1_024);
-    parts.state.install_federation_inbox(federation_receiver)?;
+    parts.state.install_federation_inbox(federation_receiver);
     let (_close_port, close_inbox) = connection_close_channel();
     let (lifecycle, lifecycle_receiver) = lifecycle_channel();
     let (storage_sender, storage_receiver) = mpsc::channel(8);

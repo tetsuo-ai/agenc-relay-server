@@ -243,8 +243,10 @@ also rates for connections, logins, new accounts and the keys of channels.
 A command over the limit is not carried out. The answer is `SERVER_BUSY`, or `263` without
 `standard-replies` ([10.1](#101-errors-and-notes)). Only a `JOIN` with more keys than the client can
 try now is carried out for the other channels ([8.2](#82-channels)). A login over the limit fails
-with `904`. A client should hold its lines back by itself. `QUIT` and the `PONG` to the last `PING`
-of the relay do not count.
+with `904`. `QUIT` and the `PONG` to the last `PING` of the relay do not count.
+
+A client should hold its lines back by itself, and stay a little below the rates: on the way, lines
+can come closer together than they were sent.
 
 ### 4.5 Too much at once
 
@@ -349,6 +351,8 @@ If the relay cannot take the client, it ends the connection instead:
   was removed. An account can have 8 sessions without a device (`sessions_per_account`).
 - `263 USER`, or `FAIL * REGISTRATION_REQUIRED` with `standard-replies`, and then the same `ERROR`
   if it is short of memory and takes no guests for now.
+- `263 USER`, or `FAIL USER SERVER_BUSY`, and then the same `ERROR` if it cannot take anybody now,
+  for example because its disk is full.
 - `263 USER`, or `FAIL USER NETWORK_UNAVAILABLE`, and then the same `ERROR` if it does not reach the
   coordinator.
 - A `NOTICE`, or `FAIL USER UNAVAILABLE`, and then the same `ERROR` if the link to the coordinator
@@ -576,6 +580,10 @@ the same. A public label is what an account calls itself. Several accounts can h
 and only the ID says for certain which account it is. No chat command shows the ID of somebody else.
 People tell it to each other, or a client with a device looks it up with
 [`find_account`](encrypted-conversations.md#114-operations).
+
+The relay brings a real name into the normal form of RFC 8266, where every space is the ordinary
+one and none stands at an end or beside another. It refuses characters that nobody can see, such as
+the one that joins two emoji, and everything that is newer than Unicode 6.3, with it many emoji.
 
 ### 7.2 Masks
 
@@ -877,7 +885,10 @@ The codes `NOT_ALLOWED` and `ORIGIN_EXPIRED` are only for the link between relay
   the coordinator. Nothing was done; try later.
 - `UNAVAILABLE`, or `NOTICE <nickname> :<command>: The outcome of the command is not known`: the
   link broke while the command was on its way. The client looks whether it was carried out, for
-  example with `NAMES`, and does not simply repeat it.
+  example with `NAMES`, and does not simply repeat it. If it was, the client still reads the lines
+  that others read as well, such as its own `JOIN`: before this answer, or without a label when the
+  link is back. The rest of the answer is lost, such as the names of the members, and the client
+  asks for it.
 
 If the connection to the relay breaks, the same is true for the last commands. The client connects
 again, and waits longer after each failure, for a time with a random part. It logs in, joins its
@@ -1091,7 +1102,7 @@ S: :chat.example CAP * ACK :batch labeled-response message-tags message-ids serv
 C: NICK alice
 C: USER alice 0 * :Alice Example
 C: CAP END
-S: :chat.example 001 alice :Welcome to AgenC
+S: :chat.example 001 alice :Welcome to Example
 S: :chat.example 002 alice :Your host is chat.example
 S: :chat.example 003 alice :The start time is not published by this server
 S: :chat.example 004 alice chat.example arcd i Iabehiklmnopqstv

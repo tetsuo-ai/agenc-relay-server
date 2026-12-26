@@ -1,8 +1,6 @@
-//! Coordinator query-cursor bindings, one-slot continuation, and expiry.
+//! The cursors of long answers: what each belongs to, and how long it can be used.
 //!
-//! The runtime computes the HMAC and draws the process key and nonce; this
-//! module owns the binding tuple, the live table, and every expiry rule so
-//! they can be model-tested with a controlled clock.
+//! The runtime makes the bytes of a cursor.
 
 use std::error::Error;
 use std::fmt;
@@ -16,53 +14,52 @@ use agenc_relay_types::{
 
 const MILLIS_PER_SECOND: u64 = 1_000;
 
-/// The complete `QueryCursorBindingTBS` tuple.
+/// All that a cursor belongs to. Its bytes are made from this.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct QueryCursorBinding {
     /// The network identity.
     pub network_id: NetworkId,
     /// The coordinator identity.
     pub coordinator_server_id: ServerId,
-    /// The process nonce drawn at startup.
+    /// The random number of this run of the coordinator.
     pub process_nonce: [u8; 16],
-    /// The bound session.
+    /// The session that has asked.
     pub session_id: SessionId,
-    /// The bound user.
+    /// Its user.
     pub user_id: UserId,
-    /// The bound account and generation, or none for a guest.
+    /// Its account, with the generation, or none for a guest.
     pub account: Option<(AccountId, Generation)>,
     /// The line of the query as the client sent it.
     pub command: Vec<u8>,
-    /// The state generation the snapshot was cut at.
+    /// The revision of the state that the answer shows.
     pub state_generation: u64,
-    /// The snapshot token.
+    /// The random number of the answer.
     pub snapshot_token: [u8; 32],
-    /// The page sequence the cursor continues to.
+    /// The number of the page that the cursor leads to.
     pub next_page_sequence: u32,
-    /// The process-unique counter value.
+    /// The number of the cursor. No other one of this run has it.
     pub cursor_counter: u64,
 }
 
-/// The continuation-independent part of a binding that a continuation must
-/// repeat exactly.
+/// Who asks for a next page, and with which command. Both have to be the same as at first.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContinuationRequest<Line = Vec<u8>> {
-    /// The requesting session.
+    /// The session that asks.
     pub session_id: SessionId,
-    /// The requesting user.
+    /// The user of the session.
     pub user_id: UserId,
-    /// The requesting account and generation, or none for a guest.
+    /// The account of the session, with its generation, or none for a guest.
     pub account: Option<(AccountId, Generation)>,
     /// The line of the query.
     pub command: Line,
 }
 
-/// Why a presented cursor is answered with `QUERY_EXPIRED`.
+/// Why a cursor is answered with `QUERY_EXPIRED`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CursorRejection {
     /// No live cursor has these bytes.
     Unknown,
-    /// The idle or absolute lifetime passed.
+    /// It has not been used for too long, or the answer is too old.
     Expired,
     /// The cursor is bound to another session, account, or query.
     WrongBinding,
@@ -81,38 +78,32 @@ impl fmt::Display for CursorRejection {
 
 impl Error for CursorRejection {}
 
-/// The monotonic process-unique counter behind every cursor.
+/// Numbers the cursors of a run.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct CursorCounter(u64);
 
 impl CursorCounter {
-    /// Uses the current value and advances, or reports exhaustion.
+    /// Gives the next number, or `None` if there is no other one.
     pub fn draw(&mut self) -> Option<u64> {
         let value = self.0;
         self.0 = self.0.checked_add(1)?;
         Some(value)
     }
-
-    /// Returns the next value without advancing.
-    #[must_use]
-    pub const fn peek(self) -> u64 {
-        self.0
-    }
 }
 
-/// One live snapshot with its single replace-in-place cursor slot.
+/// A cursor that can still be used.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LiveCursor {
-    /// The bound tuple.
+    /// What it belongs to.
     pub binding: QueryCursorBinding,
-    /// When the snapshot was created.
+    /// When the answer was made.
     pub created_at: MonotonicTick,
-    /// When the last page was installed.
+    /// When the last page of it was given.
     pub last_used_at: MonotonicTick,
 }
 
 impl LiveCursor {
-    /// Reports whether the idle or absolute lifetime has passed at `now`.
+    /// Whether it has not been used for too long at `now`, or the answer is too old.
     #[must_use]
     pub fn expired(&self, now: MonotonicTick) -> bool {
         let idle = now.get().saturating_sub(self.last_used_at.get());
@@ -129,7 +120,7 @@ impl LiveCursor {
     }
 }
 
-/// The live table of cursors keyed by their HMAC bytes.
+/// The cursors that can still be used, by their bytes.
 #[derive(Default)]
 pub struct QueryCursorTable {
     cursors: BTreeMap<[u8; 32], LiveCursor>,
@@ -142,22 +133,20 @@ impl QueryCursorTable {
         Self::default()
     }
 
-    /// Returns the number of live cursors.
+    /// The number of cursors.
     #[must_use]
     pub fn len(&self) -> usize {
         self.cursors.len()
     }
 
-    /// Reports whether no cursor is live.
+    /// Whether there is no cursor.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.cursors.is_empty()
     }
 
-    /// Installs a freshly computed cursor for a new snapshot.
-    ///
-    /// A collision with a live cursor is a fatal cryptographic-process
-    /// failure and is returned as an error rather than retried.
+    /// Adds the first cursor of a new answer. Two cursors are never the same, unless something is
+    /// badly wrong with their key.
     pub fn install_new(
         &mut self,
         cursor: [u8; 32],
@@ -178,13 +167,13 @@ impl QueryCursorTable {
         Ok(())
     }
 
-    /// Reports whether a cursor is live, regardless of expiry.
+    /// Whether there is this cursor, even if its time is over.
     #[must_use]
     pub fn contains(&self, cursor: &[u8; 32]) -> bool {
         self.cursors.contains_key(cursor)
     }
 
-    /// Validates a presented cursor for one continuation without consuming it.
+    /// Finds the cursor that a request for a next page names, if it can be used for it.
     pub fn check(
         &self,
         cursor: &[u8; 32],
@@ -201,10 +190,8 @@ impl QueryCursorTable {
         Ok(live)
     }
 
-    /// Consumes the presented cursor and installs its precomputed successor
-    /// in the same slot, keeping the original creation instant.
-    ///
-    /// `successor` is `None` on a final page, which releases the slot.
+    /// Uses a cursor up. Its successor belongs to the same answer and is as old as that. After the
+    /// last page there is none.
     pub fn replace(
         &mut self,
         cursor: &[u8; 32],
@@ -232,23 +219,19 @@ impl QueryCursorTable {
         Ok(())
     }
 
-    /// Removes every cursor bound to one session.
-    pub fn release_session(&mut self, session_id: SessionId) -> usize {
-        let before = self.cursors.len();
+    /// Removes the cursors of a session.
+    pub fn release_session(&mut self, session_id: SessionId) {
         self.cursors
             .retain(|_, live| live.binding.session_id != session_id);
-        before.saturating_sub(self.cursors.len())
     }
 
-    /// Removes every expired cursor.
-    pub fn expire(&mut self, now: MonotonicTick) -> usize {
-        let before = self.cursors.len();
+    /// Removes the cursors whose time is over.
+    pub fn expire(&mut self, now: MonotonicTick) {
         self.cursors.retain(|_, live| !live.expired(now));
-        before.saturating_sub(self.cursors.len())
     }
 }
 
-/// A computed cursor collided with a live one.
+/// A new cursor is the same as one that can still be used.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CursorCollision;
 

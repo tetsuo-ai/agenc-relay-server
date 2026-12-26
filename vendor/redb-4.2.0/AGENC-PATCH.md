@@ -10,7 +10,6 @@ One change adds a write transaction that cannot run out of disk space halfway:
 - `PreparedTransaction` is the frozen result; its `publish` cannot allocate.
 - `Database::reclaim_bounded` and `Database::persist_allocator_state_bounded` do the deferred cleanup and the close
   under the same accounting.
-- `BoundedWriteTransaction::set_two_phase_commit` passes the setting through.
 - `Builder::set_region_size` is public. A bounded database needs regions of at most half its allowance, because every
   file extension is charged at its full length.
 
@@ -21,9 +20,11 @@ database, so a damaged page can make it panic, read without end or return wrong 
   `StorageError::Corrupted`. Only pages that fit are cached.
 - `TableDefinition::with_self_checked_rows` is for a table whose rows show by themselves whether they are damaged. A
   leaf page of it that does not fit is still used, as long as its rows can be told apart. So the damage costs only the
-  rows that it hits.
+  rows that it hits. The table can then have more or fewer rows than its header says.
 - A subtree that a multimap table has just made has the checksum `DEFERRED` instead of 0, like all other pages of a
   running transaction, whose checksums come with the commit.
+- An opening that needs no repair compares the checksums of all system tables. Upstream reads the lists of freed pages
+  only for the first commit, which would fail again after every opening.
 
 `Database::has_failed` says whether an operation on the file has failed, because the database is of no use then until it
 is opened again.
