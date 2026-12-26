@@ -4,6 +4,8 @@ use std::io::{self, Write as _};
 
 use agenc_relay_runtime::offline::{OfflineError, Outcome};
 
+use crate::PROGRAM;
+
 /// The command was refused or failed.
 const FAILED: u8 = 1;
 /// A part of what the command makes is there, or nobody can tell.
@@ -37,6 +39,11 @@ impl From<OfflineError> for Failure {
         };
         Self::with_code(code, error.to_string())
     }
+}
+
+/// Writes a line to the standard error output. If that fails, the exit code has to say enough.
+pub(crate) fn warn(message: &str) {
+    let _written = writeln!(io::stderr(), "{PROGRAM}: {message}");
 }
 
 /// Writes to the standard output. Somebody may store it, so a full disk is a failure.

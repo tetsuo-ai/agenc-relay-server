@@ -11,10 +11,10 @@ use agenc_relay_conversations::service::{
 use agenc_relay_storage::TableId;
 use agenc_relay_testkit::chats::{Heard, Phone};
 
-use super::desk::{Desk, TestResult};
+use super::desk::{Desk, Stuck, TestResult};
 use super::people::{Member, direct, open_channel, policy};
 use super::*;
-use crate::conversations::rows::{DataKind, last_resort_key};
+use crate::conversations::rows::{DataKind, DeviceKey, last_resort_key};
 use crate::conversations::state::KeepLimits;
 use crate::conversations::update::device_key;
 use crate::state_core::durable::RecordWrite;
@@ -503,7 +503,7 @@ fn entries(desk: &mut Desk, ids: &[ConversationId]) -> TestResult<Vec<u64>> {
 async fn others_get_old_beside_a_conversation_that_storage_does_not_change() -> TestResult {
     let mut desk = Desk::new()?;
     let (_ann, ids) = three_channels(&mut desk).await?;
-    desk.stuck = Some(ids[1]);
+    desk.stuck = Some(Stuck::Conversation(ids[1]));
     desk.wait(32 * DAY)?;
     for _ in 0..60 {
         pass_a_minute(&mut desk).await?;
@@ -517,18 +517,22 @@ async fn others_get_old_beside_a_conversation_that_storage_does_not_change() -> 
 
 #[tokio::test]
 async fn others_make_room_beside_a_conversation_that_storage_does_not_change() -> TestResult {
-    let mut desk = Desk::new()?;
-    let (_ann, ids) = three_channels(&mut desk).await?;
-    let total = desk.context()?.conversations().bytes() - 600_000;
-    desk.set_limits(KeepLimits {
-        total,
-        ..TEST_CONVERSATION_LIMITS
-    })?;
-    desk.stuck = Some(ids[0]);
-    pass_a_minute(&mut desk).await?;
-    assert_eq!(entries(&mut desk, &ids)?[0], ENTRIES[0]);
-    assert!(desk.context()?.conversations().bytes() <= total);
-    desk.check(false)
+    // It takes several batches, or one if storage would take it.
+    for excess in [600_000, 100_000] {
+        let mut desk = Desk::new()?;
+        let (_ann, ids) = three_channels(&mut desk).await?;
+        let total = desk.context()?.conversations().bytes() - excess;
+        desk.set_limits(KeepLimits {
+            total,
+            ..TEST_CONVERSATION_LIMITS
+        })?;
+        desk.stuck = Some(Stuck::Conversation(ids[0]));
+        pass_a_minute(&mut desk).await?;
+        assert_eq!(entries(&mut desk, &ids)?[0], ENTRIES[0]);
+        assert!(desk.context()?.conversations().bytes() <= total);
+        desk.check(false)?;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -541,7 +545,7 @@ async fn others_end_beside_a_conversation_that_storage_does_not_change() -> Test
     while desk.context()?.conversations().get(ids[0]).is_some() {
         assert!(desk.step().await?);
     }
-    desk.stuck = Some(ids[0]);
+    desk.stuck = Some(Stuck::Conversation(ids[0]));
     for id in &ids[1..] {
         desk.ask_as(phone, &close(*id)).await??;
     }
@@ -550,6 +554,72 @@ async fn others_end_beside_a_conversation_that_storage_does_not_change() -> Test
     desk.stuck = None;
     pass_a_minute(&mut desk).await?;
     assert_eq!(rows(&desk)?, (0, 0));
+    desk.check(false)
+}
+
+/// Every message makes it too large again.
+#[tokio::test]
+async fn others_get_shorter_beside_a_busy_conversation_that_storage_does_not_change() -> TestResult
+{
+    let mut desk = Desk::new()?;
+    let (mut ann, ids) = three_channels(&mut desk).await?;
+    desk.stuck = Some(Stuck::Conversation(ids[0]));
+    let conversation = 1_000_000;
+    desk.set_limits(KeepLimits {
+        conversation,
+        ..TEST_CONVERSATION_LIMITS
+    })?;
+    for _ in 0..10 {
+        say(&mut desk, &mut ann.phones[0], ids[0]).await?;
+        desk.wait(1)?;
+    }
+    let known = desk.context()?.conversations();
+    let is_large = ids.iter().map(|id| {
+        let log = known.get(*id).and_then(|one| one.log());
+        log.is_some_and(|log| log.bytes() > conversation)
+    });
+    assert_eq!(is_large.collect::<Vec<_>>(), [true, false, false]);
+    desk.check(false)
+}
+
+/// Ann writes something into each of her channels and reads it. Returns how many batches the relay
+/// needs to delete all of that.
+async fn batches_for(
+    desk: &mut Desk,
+    ann: &mut Member,
+    ids: &[ConversationId],
+) -> TestResult<usize> {
+    for id in ids {
+        let last = say(desk, &mut ann.phones[0], *id).await?;
+        acknowledge(desk, &ann.phones[0], *id, last).await?;
+    }
+    desk.service.timer_fired(desk.fixture.context_mut()?);
+    let mut batches = 0;
+    while desk.step().await? {
+        batches += usize::from(desk.is_storing()?);
+    }
+    Ok(batches)
+}
+
+#[tokio::test]
+async fn one_batch_changes_several_conversations() -> TestResult {
+    let mut desk = Desk::new()?;
+    let mut ann = desk.add_member(1, 1).await?;
+    let mut ids = Vec::new();
+    for name in ["#one", "#two", "#three"] {
+        let channel = policy(open_channel(name, &[ann.principal()]));
+        ids.push(desk.create(&mut ann.phones[0], &channel).await?);
+    }
+    desk.sweep_all().await?;
+    assert_eq!(batches_for(&mut desk, &mut ann, &ids).await?, 1);
+
+    // After a refusal they come one by one, but only until the next sweep.
+    desk.stuck = Some(Stuck::Conversation(ids[0]));
+    assert_eq!(batches_for(&mut desk, &mut ann, &ids).await?, 1);
+    pass_a_minute(&mut desk).await?;
+    desk.stuck = None;
+    assert_eq!(batches_for(&mut desk, &mut ann, &ids).await?, 1);
+    assert_eq!(rows(&desk)?, (0, 3));
     desk.check(false)
 }
 
@@ -733,5 +803,29 @@ async fn key_packages_get_old() -> TestResult {
     assert_eq!(count(&desk)?, [0, 0]);
     let known = desk.context()?.conversations();
     assert_eq!(known.packages_of(account).count(), 0);
+    desk.check(false)
+}
+
+/// The devices that have key packages.
+fn with_packages(desk: &mut Desk) -> TestResult<Vec<DeviceKey>> {
+    let devices = desk.context()?.conversations().packages_after(None);
+    Ok(devices.map(|(device, _)| device).collect())
+}
+
+#[tokio::test]
+async fn others_lose_old_key_packages_beside_a_device_that_storage_does_not_change() -> TestResult {
+    let mut desk = Desk::new()?;
+    for seed in 1..=3 {
+        desk.add_member(seed, 1).await?;
+    }
+    let devices = with_packages(&mut desk)?;
+    desk.wait(KEY_PACKAGE_SECONDS)?;
+    for (stuck, left) in [(Some(devices[1]), vec![devices[1]]), (None, Vec::new())] {
+        desk.stuck = stuck.map(Stuck::Packages);
+        for _ in 0..60 {
+            pass_a_minute(&mut desk).await?;
+        }
+        assert_eq!(with_packages(&mut desk)?, left);
+    }
     desk.check(false)
 }

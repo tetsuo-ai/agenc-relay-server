@@ -101,6 +101,7 @@ async fn everything_that_can_change_changes_in_one_step() -> TestResult {
 
     let mut config = golden_config()?;
     config.privacy.whowas_records = 7;
+    config.conversations.total_max_bytes = 2_000_000;
     let limits = config.limits.values;
     config.limits.values = limits
         .with(LimitKey::ResponseBatchBytes, 65_536)
@@ -120,6 +121,8 @@ async fn everything_that_can_change_changes_in_one_step() -> TestResult {
     assert_eq!(context.motd.as_deref(), Some("Welcome"));
     assert_eq!(context.public_info.as_deref(), Some("Ask the operator"));
     assert_eq!(context.whowas.limit, 7);
+    let conversations = context.conversations();
+    assert!(conversations.has_room(2_000_000) && !conversations.has_room(2_000_001));
     assert_eq!(context.resource_limits.response_batch_bytes(), 65_536);
     let limits = context.domain.operational_limits().values();
     assert_eq!(limits.invites_per_channel, 11);
@@ -146,6 +149,10 @@ async fn everything_that_can_change_changes_in_one_step() -> TestResult {
         context.crypto.submit(job)?;
     }
     assert_eq!(context.crypto.admitted(), 1);
+    let storage = fixture.storage_port()?.try_statistics()?.wait()?;
+    let [_, _, _, database_max_bytes, _, backup_max_bytes, ..] = storage.values();
+    assert_eq!(database_max_bytes, 3 * GIBIBYTE);
+    assert_eq!(backup_max_bytes, 5 * GIBIBYTE);
     assert!(news.has_changed()?);
     assert_eq!(news.borrow_and_update().motd(), Some("Welcome"));
     assert_eq!(handle.load().motd(), Some("Welcome"));

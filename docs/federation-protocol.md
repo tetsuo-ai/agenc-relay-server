@@ -629,7 +629,7 @@ struct { opaque reply_code<1..64>; } Failed;
 | Code | Meaning |
 | --- | --- |
 | `BAD_STATE` | the nickname of a `session_open` is in use |
-| `NOT_ALLOWED` | the session has ended, or the login does not count any more |
+| `NOT_ALLOWED` | the session has ended, the login does not count any more, or the account has too many sessions |
 | `ORIGIN_EXPIRED` | the result was deleted already |
 | `QUERY_EXPIRED` | the question for the next page came too late |
 | `SERVER_BUSY` | the coordinator cannot do it now, for example because it has no room |

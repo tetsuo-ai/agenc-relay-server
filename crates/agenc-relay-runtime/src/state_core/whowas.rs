@@ -314,33 +314,6 @@ mod tests {
     }
 
     #[test]
-    fn whowas_authority_fence_hides_retained_public_cloak() -> TestResult {
-        let mut fixture = StateCoreFixture::new(Vec::new())?;
-        let context = fixture.context_mut()?;
-        let owner = seed_session(context, 4, "Before", None)?;
-        rename(context, owner, "After")?;
-        let name = NicknameValue::parse("Before")?;
-        assert_eq!(
-            context
-                .whowas
-                .visible(context.domain(), owner.user_id, &name, context.now())
-                .count(),
-            1
-        );
-        context.fence_federation_peer(agenc_relay_types::ServerId::from_bytes(
-            agenc_relay_testkit::bytes(240),
-        ));
-        assert_eq!(
-            context
-                .whowas
-                .visible(context.domain(), owner.user_id, &name, context.now())
-                .count(),
-            0
-        );
-        Ok(())
-    }
-
-    #[test]
     fn whowas_deadline_wakes_the_actor_and_releases_all_history_memory() -> TestResult {
         let mut fixture = StateCoreFixture::new(Vec::new())?;
         let state = fixture.state_mut()?;

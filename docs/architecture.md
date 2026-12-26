@@ -675,8 +675,9 @@ Two amounts of space stay free. The *reserve* belongs to the operator: the large
 `storage.disk_reserve_bytes` and `storage.disk_reserve_percent` of the file system. The *growth* of
 256 MiB is the most that one commit can need. The storage starts a commit only if both are free.
 Deleting needs a commit too, so a relay with a full disk cannot free itself. The database file
-hardly ever gets smaller, but free pages inside it are used again. A backup needs the reserve and
-its own length on its file system.
+hardly ever gets smaller, but free pages inside it are used again. A backup needs its own length
+as well, so that a relay whose backups are on the same file system can still store something
+afterwards.
 
 ## 7. Accounts, channels and history
 
@@ -732,10 +733,11 @@ The coordinator keeps the messages of a channel only if all of this is true: the
 history (`privacy.history_enabled`), the channel is registered and in the public list, and its owner
 has turned it on for 1 hour, 24 hours or 7 days. The text is in the table `history`, an index of it
 in memory (`runtime/src/state_core/history/mod.rs`). A question is answered page by page, and the
-right to read is checked again before each page. If the place for history is full, new messages to
-these channels are refused. The relay never drops a kept message before its time, also when the
-channel has ended. The rows of the messages need no row of the channel, and with the last message
-nothing of the channel is left.
+right to read is checked again before each page. The relay answers 256 questions at a time, for its
+own clients and those of the edges together, and refuses others as busy. If the place for history is
+full, new messages to these channels are refused. The relay never drops a kept message before its
+time, also when the channel has ended. The rows of the messages need no row of the channel, and with
+the last message nothing of the channel is left.
 
 ## 8. The service for encrypted conversations
 
@@ -834,9 +836,12 @@ cannot be told apart, the storage refuses every read and every batch that comes 
 table `conversation_state`, which a start reads, such a page stops the next start, and
 `arcd check-config` finds it before.
 
-If the storage refuses a batch of the upkeep, the next ones change only one conversation each. One
-whose batch is refused as well waits for the next minute. So the damaged page of one conversation
-does not stop the upkeep of the others.
+If the storage refuses a batch of the upkeep, the next ones change only one conversation each, or
+delete the key packages of only one device. A conversation whose batch is refused as well waits for
+the next minute, a device for the next hour. So a damaged page does not stop the upkeep of the
+others. If the storage refuses messages, the next one to each of their conversations has a batch of
+its own, until one is stored. So nobody has to wait for a conversation to which the storage adds
+nothing.
 
 ## 9. Edges
 
@@ -944,7 +949,8 @@ with the last one (`runtime/src/admission/transport.rs`).
 
 A full bucket is like one that was never used. Once a minute the relay forgets all that are full
 again, and with them whom they counted for. So it knows a network without connections only as long
-as one of its rates needs to recover, and a login name that somebody has tried as well.
+as one of its rates needs to recover, and a login name that somebody has tried as well. Their
+memory comes back too, half of it each minute.
 
 ### 10.3 Queues and slow clients
 

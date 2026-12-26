@@ -7,6 +7,8 @@ ECDSA P-256, valid until the end of 2099.
 - `chain.pem`: the certificate of `relay.example`, then the one of the
   intermediate authority that issued it.
 - `key.pem`: the private key of `relay.example`. It exists only here.
+- `renewed.pem` and `renewed-key.pem`: another certificate of `relay.example`,
+  which it has signed itself, and its key.
 
 The files were made once with OpenSSL 3.5:
 
@@ -25,6 +27,7 @@ request -addext basicConstraints=critical,CA:FALSE \
   -addext subjectAltName=DNS:relay.example -subj "/CN=relay.example" \
   -CA intermediate.pem -CAkey intermediate.key -keyout key.pem -out leaf.pem
 cat leaf.pem intermediate.pem > chain.pem
+request -subj "/CN=relay.example" -keyout renewed-key.pem -out renewed.pem
 ```
 
 The keys of the two authorities are not part of the test data.

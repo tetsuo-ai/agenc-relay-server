@@ -5,7 +5,8 @@
 
 use super::*;
 use crate::{
-    AccountCommand, AccountLabelValue, AwayText, ChannelCommand, MutationPlan, PresenceCommand,
+    AccountCommand, AccountLabelValue, AwayText, ChannelCommand, HistoryPolicy, ModeChange,
+    ModeOperation, MutationPlan, PresenceCommand, VisibilityMode,
 };
 use agenc_relay_types::{AccountDevice, DeviceList};
 
@@ -26,9 +27,14 @@ enum Step {
     Part,
     Kick,
     Invite,
+    Expire,
     Nick,
+    RealName,
     Away,
     Topic,
+    Modes,
+    History,
+    Say,
     Label,
     Reserve,
     Release,
@@ -42,7 +48,7 @@ enum Step {
 
 /// How often each step is chosen. Most steps build something up, so that
 /// accounts have several sessions and channels when something ends them.
-const WEIGHTS: [(Step, usize); 21] = [
+const WEIGHTS: [(Step, usize); 26] = [
     (Step::Guest, 4),
     (Step::Password, 4),
     (Step::Device, 8),
@@ -52,9 +58,14 @@ const WEIGHTS: [(Step, usize); 21] = [
     (Step::Part, 1),
     (Step::Kick, 4),
     (Step::Invite, 4),
+    (Step::Expire, 1),
     (Step::Nick, 1),
+    (Step::RealName, 1),
     (Step::Away, 1),
     (Step::Topic, 2),
+    (Step::Modes, 12),
+    (Step::History, 2),
+    (Step::Say, 4),
     (Step::Label, 1),
     (Step::Reserve, 2),
     (Step::Release, 1),
@@ -84,6 +95,35 @@ impl Random {
             .checked_rem(count)
             .ok_or(DomainError::NotFound)?;
         Ok(items[usize::try_from(index).map_err(|_| DomainError::Overflow)?])
+    }
+}
+
+/// One of all changes of modes. Those of a role are for `target`.
+fn mode(number: u64, target: &NicknameValue) -> ModeChange {
+    let is_on = number & 1 == 1;
+    let operation = if is_on {
+        ModeOperation::Add
+    } else {
+        ModeOperation::Remove
+    };
+    let visibility = |mode| ModeChange::Visibility { operation, mode };
+    let role = |role| ModeChange::Role {
+        operation,
+        target: target.clone(),
+        role,
+    };
+    match (number >> 1) % 12 {
+        0 => visibility(VisibilityMode::Unlisted),
+        1 => visibility(VisibilityMode::Secret),
+        2 => ModeChange::InviteOnly(is_on),
+        3 => ModeChange::Moderated(is_on),
+        4 => ModeChange::TopicProtected(is_on),
+        5 => ModeChange::MemberLimit(is_on.then_some(3)),
+        6 => role(Role::Voice),
+        7 => role(Role::HalfOperator),
+        8 => role(Role::Operator),
+        9 => role(Role::Administrator),
+        _ => role(Role::Owner),
     }
 }
 
@@ -124,8 +164,19 @@ impl Walk {
         self.random.pick(&users)
     }
 
-    fn channel(&mut self) -> Result<ChannelNameValue, DomainError> {
-        ChannelNameValue::parse(self.random.pick(&CHANNELS)?)
+    /// One channel, or several.
+    fn channels(&mut self) -> Result<Vec<ChannelNameValue>, DomainError> {
+        let first = self.random.pick(&[0, 1, 2])?;
+        let count = self.random.pick(&[1, 1, 1, 2, 3])?;
+        let names = CHANNELS.iter().cycle().skip(first).take(count);
+        names.map(|name| ChannelNameValue::parse(name)).collect()
+    }
+
+    /// The nickname of somebody who is there.
+    fn somebody(&mut self) -> Result<NicknameValue, DomainError> {
+        let user = self.user()?;
+        let session = self.harness.state.session(user);
+        Ok(session.ok_or(DomainError::NotFound)?.nickname().clone())
     }
 
     fn nickname(&mut self) -> Result<NicknameValue, DomainError> {
@@ -171,30 +222,31 @@ impl Walk {
     /// A random client command of a random session.
     fn command(&mut self, step: Step) -> Result<(MutationPlan, MutationContext), DomainError> {
         let user = self.user()?;
-        let channel = self.channel()?;
-        let nickname = match step {
-            Step::Kick | Step::Invite => {
-                let target = self.user()?;
-                let state = &self.harness.state;
-                let target = state.session(target).ok_or(DomainError::NotFound)?;
-                target.nickname().clone()
-            }
-            _ => self.nickname()?,
-        };
+        let channels = self.channels()?;
+        let channel = channels.first().ok_or(DomainError::NotFound)?;
+        let (nickname, other) = (self.nickname()?, self.somebody()?);
         let topic = self.random.pick(&["", "Tea"])?;
-        let state = &self.harness.state;
-        let channel_id = state.resolve_channel(&channel);
+        let modes = [self.random.next(), self.random.next(), self.random.next()];
+        let modes = modes.get(..channels.len()).ok_or(DomainError::Overflow)?;
+        let history = self
+            .random
+            .pick(&[HistoryPolicy::Off, HistoryPolicy::OneHour])?;
+        let channel_id = self.harness.state.resolve_channel(channel);
+        let channel_id = channel_id.ok_or(DomainError::NotFound);
         let build = || {
             Ok(match step {
                 Step::Join => {
-                    CanonicalCommand::join(vec![ChannelTarget::new(channel.clone(), false)])?
+                    let targets = channels.iter().cloned();
+                    let targets = targets.map(|name| ChannelTarget::new(name, false));
+                    CanonicalCommand::join(targets.collect())?
                 }
-                Step::Part => CanonicalCommand::part(vec![channel.clone()], None)?,
-                Step::Kick => {
-                    CanonicalCommand::kick(channel.clone(), vec![nickname.clone()], None)?
-                }
-                Step::Invite => CanonicalCommand::invite(nickname.clone(), channel.clone()),
+                Step::Part => CanonicalCommand::part(channels.clone(), None)?,
+                Step::Kick => CanonicalCommand::kick(channel.clone(), vec![other.clone()], None)?,
+                Step::Invite => CanonicalCommand::invite(other.clone(), channel.clone()),
                 Step::Nick => CanonicalCommand::nick(nickname.clone()),
+                Step::RealName => {
+                    CanonicalCommand::setname(DisplayNameValue::prepare(nickname.presentation())?)
+                }
                 Step::Away => CanonicalCommand::presence(PresenceCommand::Away(Some(
                     AwayText::try_from_str(nickname.presentation(), ControlPolicy::RejectAll)?,
                 )))?,
@@ -202,6 +254,19 @@ impl Walk {
                     channel.clone(),
                     TopicText::try_from_str(topic, ControlPolicy::RejectAll)?,
                 ),
+                Step::Modes => {
+                    let changes = modes.iter().map(|number| mode(*number, &other)).collect();
+                    CanonicalCommand::mode(channel.clone(), changes)?
+                }
+                Step::Say => {
+                    let targets = channels.iter().cloned().map(MessageTarget::Channel);
+                    let body = MessageText::parse("Tea")?;
+                    CanonicalCommand::message(MessageCommand::new(
+                        MessageKind::Privmsg,
+                        targets.collect(),
+                        Some(body),
+                    )?)
+                }
                 Step::Label => CanonicalCommand::account(AccountCommand::Label(Some(
                     AccountLabelValue::parse(nickname.presentation())?,
                 ))),
@@ -211,21 +276,18 @@ impl Walk {
                 Step::Release => {
                     CanonicalCommand::account(AccountCommand::NickRelease(nickname.clone()))
                 }
-                Step::Register => CanonicalCommand::channel(ChannelCommand::Register(
-                    channel_id.ok_or(DomainError::NotFound)?,
-                )),
-                Step::Unregister => CanonicalCommand::channel(ChannelCommand::Unregister(
-                    channel_id.ok_or(DomainError::NotFound)?,
-                )),
+                Step::Register => CanonicalCommand::channel(ChannelCommand::Register(channel_id?)),
+                Step::Unregister => {
+                    CanonicalCommand::channel(ChannelCommand::Unregister(channel_id?))
+                }
+                Step::History => {
+                    CanonicalCommand::channel(ChannelCommand::History(channel_id?, history))
+                }
                 _ => return Err(DomainError::InvalidArgument),
             })
         };
+        let context = MutationContext::of_command(&self.harness.state, user, &build()?);
         let plan = self.harness.plan(user, build)?;
-        let context = MutationContext {
-            actor: Some(user),
-            kicked: step == Step::Kick,
-            ..MutationContext::default()
-        };
         Ok((plan, context))
     }
 
@@ -268,6 +330,11 @@ impl Walk {
                 self.harness.state.plan_session_disconnected(user)?
             }
             Step::Outage => self.outage()?,
+            Step::Expire => {
+                let never = MonotonicTick::from_ticks(u64::MAX);
+                let plan = self.harness.state.plan_expired_invites(never)?;
+                plan.ok_or(DomainError::NotFound)?
+            }
             Step::Roster => self.roster()?,
             Step::Root => {
                 let (account_id, generation) = self.login()?;

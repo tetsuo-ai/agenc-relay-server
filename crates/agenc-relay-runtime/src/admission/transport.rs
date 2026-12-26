@@ -97,10 +97,8 @@ impl AcceptAdmission for TransportAdmission {
         }
     }
 
-    fn released(&self, purpose: ListenerPurpose, source: SourceAddressKey) {
-        if purpose != ListenerPurpose::ClientOnion {
-            lock(&self.state).release_direct(source);
-        }
+    fn released(&self, source: SourceAddressKey) {
+        lock(&self.state).release_direct(source);
     }
 }
 
@@ -175,19 +173,12 @@ mod tests {
     }
 
     fn admits(admission: &TransportAdmission, source: SourceAddressKey) -> bool {
-        admission.admit(purpose_of(source), source) == AdmissionVerdict::Admit
-    }
-
-    fn release(admission: &TransportAdmission, source: SourceAddressKey) {
-        admission.released(purpose_of(source), source);
-    }
-
-    fn purpose_of(source: SourceAddressKey) -> ListenerPurpose {
-        if source == TOR {
+        let purpose = if source == TOR {
             ListenerPurpose::ClientOnion
         } else {
             ListenerPurpose::ClientTls
-        }
+        };
+        admission.admit(purpose, source) == AdmissionVerdict::Admit
     }
 
     #[test]
@@ -199,9 +190,23 @@ mod tests {
         assert!(admits(&admission, source));
         assert!(!admits(&admission, source));
         assert!(admits(&admission, neighbour));
-        release(&admission, source);
+        admission.released(source);
         assert!(admits(&admission, source));
         assert!(!admits(&admission, source));
+    }
+
+    /// Otherwise the table would be full one day, and nobody could connect any more.
+    #[test]
+    fn an_address_is_forgotten_with_its_last_connection() {
+        let (admission, _) = admission(RateTable::defaults(), 2);
+        let addresses = || lock(&admission.state).direct_hosts.len();
+        let source = SourceAddressKey::ipv4([192, 0, 2, 7]);
+        assert!(admits(&admission, source));
+        assert!(admits(&admission, source));
+        admission.released(source);
+        assert_eq!(addresses(), 1);
+        admission.released(source);
+        assert_eq!(addresses(), 0);
     }
 
     #[test]
@@ -212,9 +217,20 @@ mod tests {
         assert!(admits(&admission, source));
         admission.reload(RateTable::defaults(), 1);
         assert!(!admits(&admission, source));
-        release(&admission, source);
+        admission.released(source);
         assert!(!admits(&admission, source), "one is still open");
         admission.reload(RateTable::defaults(), 2);
+        assert!(admits(&admission, source));
+        assert!(!admits(&admission, source));
+    }
+
+    #[test]
+    fn a_new_rate_counts_for_the_next_connection() {
+        let (admission, _) = admission(RateTable::defaults(), 16);
+        let source = SourceAddressKey::ipv4([192, 0, 2, 8]);
+        assert!(admits(&admission, source));
+        let rates = RateTable::defaults().with(RateKey::NewDirect, RateSpec::new(1, 1, 1));
+        admission.reload(rates, 16);
         assert!(admits(&admission, source));
         assert!(!admits(&admission, source));
     }
@@ -225,7 +241,7 @@ mod tests {
         let network = |host| SourceAddressKey::ipv4([198, 51, 100, host]);
         for host in 1..=8 {
             assert!(admits(&admission, network(host)));
-            release(&admission, network(host));
+            admission.released(network(host));
         }
         assert!(!admits(&admission, network(9)));
         assert!(admits(
@@ -266,7 +282,7 @@ mod tests {
         let source = SourceAddressKey::ipv4([203, 0, 113, 1]);
         for _ in 0..8 {
             assert!(admits(&admission, source));
-            release(&admission, source);
+            admission.released(source);
         }
         clock.advance(7);
         admission.forget_networks();

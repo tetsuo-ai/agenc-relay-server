@@ -246,6 +246,40 @@ fn a_restore_that_was_killed_goes_on_with_resume() -> TestResult {
     Ok(())
 }
 
+/// The lock can be the one of the new database or the one of the old database.
+#[test]
+fn a_restore_says_who_keeps_it_from_its_database() -> TestResult {
+    let node = NodeFixture::standalone()?;
+    let backup = write_backup(&node, "node.backup")?;
+    let (guard, _) = new_key::<32>(&node, "restored-guard.key")?;
+    let output = node.data_dir.join("restored-state");
+    let unfinished = node.data_dir.join(".restored-state.agenc-construction-v1");
+    DirBuilder::new().mode(0o700).create(&unfinished)?;
+    let restore = || restore_command(&node, &node.config_path, &backup, &output, &guard);
+
+    let lock_file = unfinished.join("writer.lock");
+    write_private(&lock_file, b"")?;
+    let lock = File::open(lock_file)?;
+    lock.lock()?;
+    let other = format!("another restore into {} is still running", output.display());
+    for output in [restore()?.output()?, restore()?.arg("--resume").output()?] {
+        let message = refusal(output, 3)?;
+        assert!(message.contains(&other), "{message}");
+        assert!(!message.contains("delete"), "{message}");
+    }
+    drop(lock);
+
+    let mut daemon = start_node(&node)?;
+    AdminClient::connect(&node)?;
+    let message = refusal(restore()?.arg("--resume").output()?, 3)?;
+    let state = node.config_path_value("state_dir")?;
+    let relay = format!("a relay is using the database in {}", state.display());
+    assert!(message.contains(&relay), "{message}");
+    assert!(!message.contains("move this directory"), "{message}");
+    daemon.stop()?;
+    Ok(())
+}
+
 /// The new database gets the place of the old one, which was moved away.
 #[test]
 fn a_restore_whose_last_words_were_lost_says_them_again() -> TestResult {
@@ -284,11 +318,41 @@ fn only_the_same_backup_and_the_same_keys_go_on_with_a_restore() -> TestResult {
     fs::rename(&output, unfinished)?;
 
     let another = restore(&other, &guard)?.arg("--resume").output()?;
-    assert!(refusal(another, 1)?.contains("is one of another backup; name another directory"));
+    assert!(refusal(another, 1)?.contains("is one of another backup; name that one"));
     let wrong_key = restore(&backup, &other_guard)?.arg("--resume").output()?;
     assert!(refusal(wrong_key, 3)?.contains("name the same files as the first time"));
     printed(restore(&backup, &guard)?.arg("--resume").output()?)?;
     assert!(output.is_dir());
+    Ok(())
+}
+
+/// Nobody loses unknowingly what a relay has stored since its backup.
+#[test]
+fn a_database_that_is_newer_or_damaged_has_to_be_moved_away_first() -> TestResult {
+    let node = &NodeFixture::standalone()?;
+    let backup = write_backup(node, "node.backup")?;
+    let mut daemon = start_node(node)?;
+    AdminClient::connect(node)?.run("STATS RUNTIME")?;
+    daemon.shut_down(node, "restore")?;
+    let (guard, _) = new_key::<32>(node, "restored-guard.key")?;
+    let output = node.data_dir.join("restored-state");
+    let mut restore = restore_command(node, &node.config_path, &backup, &output, &guard)?;
+    let state = node.config_path_value("state_dir")?;
+    let place = format!("the database in {}", state.display());
+
+    let message = refusal(restore.output()?, 1)?;
+    let newer = format!("{place} is not in the state of the backup");
+    assert!(message.contains(&newer), "{message}");
+    assert!(message.contains("move this directory away"), "{message}");
+
+    fs::write(state.join("database.redb"), b"")?;
+    let message = refusal(restore.output()?, 1)?;
+    let damaged = format!("the backup or {place} cannot be used: it is damaged");
+    assert!(message.contains(&damaged), "{message}");
+    assert!(message.contains("move its directory away"), "{message}");
+
+    fs::rename(&state, node.data_dir.join("old-state"))?;
+    printed(restore.output()?)?;
     Ok(())
 }
 
@@ -307,9 +371,14 @@ fn a_refused_restore_speaks_of_the_database_only_while_there_is_one() -> TestRes
 
     let message = refusal(restore.output()?, 1)?;
     assert!(message.contains(&or_the_database), "{message}");
+    assert!(
+        message.contains("move its directory away first"),
+        "{message}"
+    );
     fs::remove_dir_all(database)?;
     let message = refusal(restore.output()?, 1)?;
     assert!(message.contains("the backup does not fit"), "{message}");
+    assert!(!message.contains("the database"), "{message}");
     Ok(())
 }
 

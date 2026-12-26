@@ -328,7 +328,8 @@ fn topic_names_list_and_invite_name_channels() {
             ("LIST #one extra", InvalidArgument),
             ("INVITE", NeedMoreParameters),
             ("INVITE Nick", NeedMoreParameters),
-            ("INVITE #one Nick", InvalidArgument),
+            ("INVITE #one #one", InvalidArgument),
+            ("INVITE Nick Nick", InvalidArgument),
             ("INVITE Nick #one extra", InvalidArgument),
         ],
     );
@@ -430,6 +431,7 @@ fn questions_about_people_name_them() {
             ("WHOIS #one", InvalidArgument),
             ("WHOIS Nick Other", InvalidArgument),
             ("WHOWAS", NeedMoreParameters),
+            ("WHOWAS #one", InvalidArgument),
             ("WHOWAS Nick 0", InvalidArgument),
             ("WHOWAS Nick 01", InvalidArgument),
             ("WHOWAS Nick +1", InvalidArgument),
@@ -553,6 +555,7 @@ fn acct_changes_or_shows_the_settings_of_the_account() {
             ("ACCT CONTACT ADD Nick", InvalidArgument),
             ("ACCT CONTACT add a_AAAAAAAAAAAAAAAAAAAAAA", InvalidArgument),
             ("ACCT NICK KEEP Nick", InvalidArgument),
+            ("ACCT NICK RESERVE #one", InvalidArgument),
         ],
     );
     let too_long = format!("ACCT LABEL {}", "a".repeat(33));
@@ -579,6 +582,7 @@ fn chanctl_registers_a_channel_and_sets_how_long_its_history_is() {
             ("CHANCTL", NeedMoreParameters),
             ("CHANCTL KEEP #one", InvalidArgument),
             ("CHANCTL REGISTER Nick", InvalidArgument),
+            ("CHANCTL HISTORY Nick ON", InvalidArgument),
             ("CHANCTL HISTORY #one 2H", InvalidArgument),
         ],
     );
@@ -614,6 +618,8 @@ fn chathistory_names_messages_by_their_id_or_time() {
         "CHATHISTORY BEFORE #one id=AAAAAAAAAAAAAAAAAAAAAA 1".to_owned(),
         format!("CHATHISTORY BETWEEN #one * {id} 1"),
         format!("CHATHISTORY BETWEEN #one {id} * 1"),
+        format!("CHATHISTORY BETWEEN Nick {id} {id} 1"),
+        format!("CHATHISTORY BETWEEN #one {id} {id} 0"),
     ] {
         check(&[], &[(&line, InvalidArgument)]);
     }

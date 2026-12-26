@@ -134,6 +134,36 @@ async fn a_client_reads_the_lines_of_its_command_once_with_and_without_the_answe
     Ok(())
 }
 
+/// The next command waits until the one before it has its result. Otherwise the client would take
+/// the late change for a part of the next answer, which does not have it.
+#[tokio::test]
+async fn a_client_reads_of_a_late_change_before_its_next_command_runs() -> TestResult {
+    run_with_quinn(|mut hub, mut quinn| async move {
+        quinn.ask_for(LABELS).await?;
+        quinn.client.line("@label=off PART #edge :Later").await?;
+        let (header, _, bytes) = hub.next_request().await?;
+        lose_link(&hub).await?;
+        labelled_reply(&quinn.client, "off").await?;
+        relink(&mut hub).await?;
+        let (_, _, again) = hub.next_request().await?;
+        assert_eq!(again, bytes);
+        quinn.client.line("@label=next AWAY :Out").await?;
+        // The edge takes one line after the other, so it knows hers when somebody else is connected.
+        Client::open(quinn.client.inbox.clone(), 2).await?;
+        hub.state_generation += 1;
+        let parted = quinn.parted(hub.state_generation)?;
+        hub.event(&parted).await?;
+        assert_eq!(quinn.heard(" PART #Edge :Later").len(), 1);
+        let line = WireMessage::new(QUINN, "PART", &["#Edge"], Some("Later"))?;
+        hub.answer((&header, &bytes), vec![line]).await?;
+        let (_, next, _) = hub.next_request().await?;
+        assert_eq!(asked(&next)?.0, "AWAY Out");
+        assert_eq!(quinn.heard(" PART #Edge :Later").len(), 1);
+        Ok(())
+    })
+    .await
+}
+
 /// Neither does it matter whether the JOIN itself waits or only its names.
 #[tokio::test]
 async fn a_join_under_way_does_not_end_the_connection_when_the_link_ends() -> TestResult {

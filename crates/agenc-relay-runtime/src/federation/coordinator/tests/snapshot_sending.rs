@@ -3,10 +3,14 @@
 //! A snapshot is sent piece by piece as the link has room. An entry that has changed since the
 //! snapshot was taken is not stored from it any more.
 
+use agenc_relay_domain::{CanonicalCommand, NicknameValue, PlanDecision};
 use agenc_relay_federation_wire::DeliveryCursor;
 use agenc_relay_storage::StorageError;
+use agenc_relay_testkit::DomainTestIdentity;
 
 use super::*;
+use crate::state_core::fanout::FanoutRequest;
+use crate::test_support::plan_live;
 
 const PEER: ServerId = ServerId::from_bytes([50; 16]);
 const STRANGER: ServerId = ServerId::from_bytes([77; 16]);
@@ -144,6 +148,41 @@ async fn a_finished_or_foreign_snapshot_send_step_queues_nothing() -> TestResult
         idle.is_err(),
         "the newer link received a stale snapshot line"
     );
+    Ok(())
+}
+
+/// The row of the new nickname is there already, and the one from the snapshot would replace it.
+#[tokio::test]
+async fn an_entry_that_has_changed_since_the_snapshot_was_taken_is_not_stored_from_it() -> TestResult
+{
+    let mut cutting = cutting()?;
+    assert_eq!(cutting.open()?, Ok(()));
+    // The first row is refused, so that others can store something.
+    let core = cutting.fixture.state_mut()?;
+    core.reject_fixture_batch_before_submission(StorageError::QueueFull)?;
+    cutting.coordinator.pending = None;
+    let context = cutting.fixture.context_mut()?;
+    context.resume_federation_peer(PEER);
+    let user = context
+        .domain()
+        .resolve_nickname(&NicknameValue::parse("rae")?);
+    let user_id = user.ok_or("user")?;
+    let session = context.domain().session(user_id).ok_or("session")?;
+    let identity = DomainTestIdentity {
+        session_id: session.session_id(),
+        user_id,
+        account_id: None,
+    };
+    let rename = || Ok(CanonicalCommand::nick(NicknameValue::parse("ray")?));
+    let PlanDecision::Mutation(plan) = plan_live(context, identity, &rename)? else {
+        return Err("no new nickname".into());
+    };
+    let staged = context.stage_durable(plan, FanoutRequest::empty(), None);
+    staged.map_err(|error| format!("{error:?}"))?;
+    cutting.fixture.commit_staged_batch().await?;
+    let context = cutting.fixture.context_mut()?;
+    let step = snapshot::write_batch(&mut cutting.coordinator, context, PEER);
+    assert!(matches!(step, snapshot::WriteStep::Skipped));
     Ok(())
 }
 

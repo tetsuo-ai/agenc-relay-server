@@ -1,9 +1,10 @@
 //! Logging in with `AUTHENTICATE` (IRCv3 SASL), seen from the relay.
 //!
-//! There are three [mechanisms](LoginMechanism): a password is proved, a device proves itself, or an
-//! account is created. Each has two messages of the client with an answer to each. What the messages say is
-//! the business of the account service. This module watches the order and the number of attempts,
-//! and cuts messages into lines. The time that a client has is that of its registration.
+//! There are three [mechanisms](LoginMechanism): a password is proved, a device proves itself, or
+//! an account is created. Each has two messages of the client with an answer to each. What the
+//! messages say is the business of the account service. This module watches the order and the
+//! number of attempts, and cuts messages into lines. The time that a client has is that of its
+//! registration.
 
 use agenc_relay_types::LoginMechanism;
 use zeroize::Zeroizing;
@@ -269,11 +270,29 @@ mod tests {
                 [send("d2VsY29tZQ"), numeric(SaslNumeric::Success)]
             );
             assert_eq!(exchange.abort(), []);
-            assert_eq!(
-                receive(&mut exchange, mechanism.name()),
-                [numeric(SaslNumeric::Already)]
-            );
+            for _ in 0..2 {
+                assert_eq!(
+                    receive(&mut exchange, mechanism.name()),
+                    [numeric(SaslNumeric::Already)]
+                );
+            }
         }
+    }
+
+    #[test]
+    fn a_long_message_comes_in_several_lines() {
+        let mut exchange = SaslExchange::default();
+        receive(&mut exchange, "AGENC-CREATE");
+        assert_eq!(receive(&mut exchange, &"A".repeat(8_192)), []);
+        assert_eq!(
+            receive(&mut exchange, "AAAA"),
+            [SaslAction::Ask {
+                attempt: 1,
+                mechanism: LoginMechanism::Create,
+                first: true,
+                message: Zeroizing::new(vec![0; 6_147]),
+            }]
+        );
     }
 
     #[test]

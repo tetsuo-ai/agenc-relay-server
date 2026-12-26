@@ -81,10 +81,8 @@ impl Audience {
         let readers = readers.map(|(device, _)| device_key(device));
         let devices = readers.chain(self.devices.iter().copied());
         let devices = devices.filter(|device| self.except != Some(*device));
-        let devices = devices.filter_map(|(account, device)| {
-            let user = domain.session_of_device(account, device)?;
-            domain.session(user).map(|_| user)
-        });
+        let devices =
+            devices.filter_map(|(account, device)| domain.session_of_device(account, device));
         let accounts = self.accounts.iter().flat_map(|account| {
             let users = domain.users_for_account(*account).into_iter();
             users.filter(|user| {

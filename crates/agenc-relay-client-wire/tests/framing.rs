@@ -112,10 +112,11 @@ fn all_tags_of_a_relay_have_at_most_8191_bytes_with_their_ends() {
     assert!(ServerFramedLine::new(&longest).is_ok());
     let error = ServerFramedLine::new(&too_long).err();
     assert_eq!(error, Some(ServerFramingError::TagSectionTooLong));
+    let stream = format!("{longest}\r\n{too_long}");
+    let failure = Err(ServerFramingError::TagSectionTooLong);
+    assert_eq!(of_relay(&[stream.as_bytes()]), failure);
     let stream = longest.clone() + "\r\n";
     assert_eq!(of_relay(&[stream.as_bytes()]), Ok(vec![longest]));
-    let failure = Err(ServerFramingError::TagSectionTooLong);
-    assert_eq!(of_relay(&[too_long.as_bytes()]), failure);
 }
 
 #[test]

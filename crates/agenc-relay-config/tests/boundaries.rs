@@ -223,6 +223,11 @@ fn a_value_has_the_form_that_its_setting_needs() {
             "permissions = []",
             "permissions",
         ),
+        (
+            "permissions = [\"observe\", \"configure\", \"sessions\"]",
+            "permissions = [\"\"]",
+            "permissions",
+        ),
         // One character too many, and a text of the right length that is no key.
         (
             "account_service_public_key = \"",

@@ -94,6 +94,20 @@ where
     let mut buffer = Zeroizing::new(vec![0; HTTP_UPGRADE_BYTES]);
     let mut filled = 0_usize;
     loop {
+        let room = buffer.get_mut(filled..).ok_or(UpgradeError::Headers)?;
+        let count = stream
+            .read(room)
+            .await
+            .map_err(|_| UpgradeError::Malformed)?;
+        if count == 0 {
+            return Err(UpgradeError::Malformed);
+        }
+        let is_line_end = room.iter().take(count).any(|byte| *byte == b'\n');
+        filled = filled.checked_add(count).ok_or(UpgradeError::Headers)?;
+        if !is_line_end && filled < HTTP_UPGRADE_BYTES {
+            // The parser begins at the first byte each time, and a client can send single bytes.
+            continue;
+        }
         if let Some(request) = parse_upgrade(buffer.get(..filled).ok_or(UpgradeError::Headers)?)? {
             // The configuration counts that is in force when the request is complete.
             if !origin_allowed(request.origin()) {
@@ -103,17 +117,6 @@ where
             let digest = websocket_accept_digest(request.key());
             return Ok((protocol, upgrade_response(&digest, protocol)));
         }
-        if filled == HTTP_UPGRADE_BYTES {
-            return Err(UpgradeError::Headers);
-        }
-        let count = stream
-            .read(buffer.get_mut(filled..).ok_or(UpgradeError::Headers)?)
-            .await
-            .map_err(|_| UpgradeError::Malformed)?;
-        if count == 0 {
-            return Err(UpgradeError::Malformed);
-        }
-        filled = filled.checked_add(count).ok_or(UpgradeError::Headers)?;
     }
 }
 

@@ -129,7 +129,6 @@ pub(super) fn deleted(
 impl FederationCoordinator {
     /// Deletes what is due, batch by batch.
     pub(crate) fn sweep(&mut self, context: &mut StateCoreContext) {
-        self.history.expire(context.now().get());
         self.retention.is_sweeping = true;
         self.continue_work(context);
     }

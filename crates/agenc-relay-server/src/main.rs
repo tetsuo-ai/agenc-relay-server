@@ -19,7 +19,7 @@ mod version;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-use failure::{Failure, print};
+use failure::{Failure, print, warn};
 use options::{Command, Options};
 
 const PROGRAM: &str = "arcd";
@@ -48,7 +48,7 @@ fn main() -> ExitCode {
     match run(&arguments) {
         Ok(()) => ExitCode::SUCCESS,
         Err(failure) => {
-            eprintln!("{PROGRAM}: {}", failure.message);
+            warn(&failure.message);
             ExitCode::from(failure.code)
         }
     }

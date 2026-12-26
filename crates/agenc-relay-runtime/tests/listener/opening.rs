@@ -13,7 +13,7 @@ use tokio::net::TcpStream;
 
 use crate::support::{
     CountingAdmission, Event, Harness, Options, TestResult, client_tls, connect, relay_tls, rest,
-    tcp_spec,
+    tcp_spec, until,
 };
 
 #[tokio::test]
@@ -84,9 +84,7 @@ async fn a_relay_that_stops_does_not_wait_for_a_handshake() -> TestResult {
     };
     let mut harness = Harness::for_clients(1, options)?;
     let _silent = TcpStream::connect(harness.address()?).await?;
-    while admission.counts() == (0, 0) {
-        tokio::task::yield_now().await;
-    }
+    until(|| admission.counts() != (0, 0)).await?;
     harness.set.control().stop_accepting();
     assert_eq!(
         harness.event().await?,
@@ -103,9 +101,7 @@ async fn a_relay_that_stops_does_not_wait_for_the_request_of_a_websocket() -> Te
     let websocket = tcp_spec(ListenerPurpose::ClientWss, 1, Some(relay_tls(alpn)?))?;
     let mut harness = Harness::start(vec![websocket], Options::default())?;
     let mut client = connect(harness.address()?, client_tls(alpn)?).await??;
-    while harness.observer.handshakes.load(Ordering::SeqCst) == 0 {
-        tokio::task::yield_now().await;
-    }
+    until(|| harness.observer.handshakes.load(Ordering::SeqCst) == 1).await?;
     harness.set.control().stop_accepting();
     assert_eq!(
         harness.event().await?,

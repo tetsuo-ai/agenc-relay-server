@@ -95,7 +95,7 @@ where
             .and_then(usize::checked_next_power_of_two);
         let slots = slots.ok_or(RuntimeError::Overflow)?.max(FIRST_SLOTS);
         if slots > self.slots.len() {
-            self.grow(slots)?;
+            self.resize(slots)?;
         }
         Ok(())
     }
@@ -105,7 +105,7 @@ where
     }
 
     /// Removes all rows but those that `is_kept` accepts. It may be asked twice about a row that
-    /// has moved.
+    /// has moved. If most of the table is empty then, it becomes half as large.
     pub(super) fn retain(&mut self, mut is_kept: impl FnMut(&K, &mut V) -> bool) {
         for index in 0..self.slots.len() {
             // The next row may move into the slot that has become empty.
@@ -116,15 +116,15 @@ where
                 self.empty_slot(index);
             }
         }
+        let half = self.slots.len() / 2;
+        if half >= FIRST_SLOTS && 2 * self.len <= half {
+            // Without memory for both it stays large until the next time.
+            let _moved = self.resize(half);
+        }
     }
 
-    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = (&K, &mut V)> {
-        let rows = self.slots.iter_mut().flatten();
-        rows.map(|(key, value)| (&*key, value))
-    }
-
-    /// Moves all rows into a larger table. Until then there is memory for both.
-    fn grow(&mut self, slot_count: usize) -> Result<(), RuntimeError> {
+    /// Moves all rows into another table. Until then there is memory for both.
+    fn resize(&mut self, slot_count: usize) -> Result<(), RuntimeError> {
         let bytes = slot_count.saturating_mul(size_of::<Option<(K, V)>>());
         let backing = self.budget.try_acquire(allocation_charge(bytes))?;
         let mut slots = Vec::new();
@@ -383,11 +383,8 @@ impl BucketTable {
     }
 
     /// Changes the rates. A bucket keeps its tokens, except those that are more than the new burst.
-    pub fn reload(&mut self, rates: RateTable) {
+    pub const fn reload(&mut self, rates: RateTable) {
         self.rates = rates;
-        for ((kind, _), bucket) in self.buckets.iter_mut() {
-            bucket.tokens = bucket.tokens.min(rates.get(*kind).burst);
-        }
     }
 
     /// Makes room for those buckets that are not there.
@@ -487,6 +484,7 @@ mod tests {
                 assert!(wait == 0 || bucket.available(rate, tick(now + wait - 1)) == 0);
                 now += wait;
                 assert_eq!(bucket.available(rate, tick(now)), 1);
+                assert_eq!(bucket.wait(rate, tick(now)), 0);
                 bucket.tokens = 0;
                 // Never faster than the rate, and later than it by less than a millisecond each.
                 let exact = number * seconds * 1_000;
@@ -689,6 +687,27 @@ mod tests {
         table.insert(4, 1)?;
         table.remove(&0);
         table.insert(5, 0)?;
+        Ok(())
+    }
+
+    /// Otherwise a flood of networks would cost the relay memory until it is started again.
+    #[test]
+    fn a_table_that_was_large_gives_its_memory_back() -> Result<(), RuntimeError> {
+        let budget = budget();
+        let mut table = AccountedHashTable::<u64, u64>::new(1_000, Arc::clone(&budget));
+        for row in 0..1_000 {
+            table.insert(row, row)?;
+        }
+        let large = budget.charged();
+        table.retain(|row, _| *row < 4);
+        assert!(budget.charged() < large);
+        for _ in 0..10 {
+            table.retain(|_, _| true);
+        }
+        assert_eq!(budget.charged(), 4_096);
+        for row in 0..1_000 {
+            assert_eq!(table.get(&row).is_some(), row < 4);
+        }
         Ok(())
     }
 

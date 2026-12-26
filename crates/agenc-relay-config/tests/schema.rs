@@ -179,6 +179,19 @@ fn no_value_is_converted_to_another_type() {
 }
 
 #[test]
+fn a_list_of_users_names_somebody_and_nobody_twice() {
+    for (users, refused) in [
+        ("[1000, 1001]", None),
+        ("[]", Some(ConfigError::MissingValue)),
+        ("[1000, 1001, 1000]", Some(ConfigError::InvalidValue)),
+    ] {
+        let listed = format!("allowed_uids = {users}");
+        let text = mutate(PUBLIC, "allowed_uids = [1000]", &listed);
+        assert_eq!(refusal(&text), refused, "{users}");
+    }
+}
+
+#[test]
 fn the_rules_between_settings_come_after_the_single_values() {
     let too_many = mutate(
         PUBLIC,

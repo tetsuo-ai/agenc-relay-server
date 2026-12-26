@@ -266,15 +266,16 @@ fn a_command_of_a_registered_client_is_handed_on_with_its_kind() -> TestResult {
 
 #[test]
 fn a_client_registers_only_once() -> TestResult {
-    let mut client = Client::new()?;
-    client.send("PASS once")?;
-    client.send(USER)?;
-    for line in ["PASS again", USER] {
-        let actions = client.send(line)?;
-        assert!(matches!(
-            actions[..],
-            [RegistrationAction::AlreadyRegistered]
-        ));
+    for (first, again) in [
+        ("PASS once", "PASS again"),
+        (USER, "PASS late"),
+        (USER, USER),
+    ] {
+        let mut client = Client::new()?;
+        assert!(client.send(first)?.is_empty());
+        let actions = client.send(again)?;
+        let is_refused = matches!(actions[..], [RegistrationAction::AlreadyRegistered]);
+        assert!(is_refused, "{first}, {again}");
     }
     let mut client = Client::registered()?;
     for line in ["PASS late", USER, "AUTHENTICATE *"] {
@@ -445,7 +446,8 @@ fn a_client_can_test_the_connection_at_any_time() -> TestResult {
 
 #[test]
 fn a_silent_client_gets_a_ping_and_needs_the_right_pong() -> TestResult {
-    for answers in [false, true] {
+    let right = format!("PONG {FIRST_TOKEN}");
+    for answer in [None, Some("PONG wrong"), Some(&right)] {
         let mut client = Client::registered()?;
         let ping_at = NOW + KEEPALIVE_IDLE_MILLIS;
         let early = client.state.tick(ping_at - 1, Some(FIRST_TOKEN))?;
@@ -454,15 +456,16 @@ fn a_silent_client_gets_a_ping_and_needs_the_right_pong() -> TestResult {
             &client.state.tick(ping_at, Some(FIRST_TOKEN))?[..],
             [RegistrationAction::Ping(token)] if token == FIRST_TOKEN
         ));
-        client.take(parsed("PONG wrong")?, ping_at + 1)?;
-        assert!(client.state.has_outstanding_ping());
-        if answers {
-            client.take(parsed(&format!("PONG {FIRST_TOKEN}"))?, ping_at + 2)?;
+        if let Some(answer) = answer {
+            client.take(parsed(answer)?, ping_at + 1)?;
         }
+        let is_silent = answer != Some(&right);
+        assert_eq!(client.state.has_outstanding_ping(), is_silent);
         let deadline = ping_at + KEEPALIVE_PONG_MILLIS;
         assert!(client.state.tick(deadline - 1, None)?.is_empty());
         let late = client.state.tick(deadline, None)?;
-        assert_eq!(is_closed_with(&late, &ConnectionEnd::PingTimeout), !answers);
+        let is_gone = is_closed_with(&late, &ConnectionEnd::PingTimeout);
+        assert_eq!(is_gone, is_silent, "{answer:?}");
     }
     Ok(())
 }
@@ -551,6 +554,18 @@ fn the_last_line_of_a_client_ends_its_connection_at_any_time() -> TestResult {
             assert!(!client.state.is_committing());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_quit_with_a_wrong_form_does_not_end_the_connection() -> TestResult {
+    let wrong = parsed("QUIT two reasons")?;
+    assert!(!is_last_line(&wrong));
+    let mut client = Client::registered()?;
+    let refused = client.take(wrong, NOW).err();
+    let expected = RegistrationGrammarError::InvalidArgument;
+    assert_eq!(refused, Some(expected.into()));
+    assert!(is_handed_on(&client.send("JOIN #room")?));
     Ok(())
 }
 

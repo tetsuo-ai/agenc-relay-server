@@ -119,10 +119,10 @@ async fn a_network_is_forgotten_a_minute_after_its_last_connection() -> TestResu
     let maintenance = start()?;
     let admission = &maintenance.admission;
     let address = SourceAddressKey::ipv4([192, 0, 2, 7]);
-    let purpose = ListenerPurpose::ClientTls;
     for _ in 0..2 {
-        assert_eq!(admission.admit(purpose, address), AdmissionVerdict::Admit);
-        admission.released(purpose, address);
+        let verdict = admission.admit(ListenerPurpose::ClientTls, address);
+        assert_eq!(verdict, AdmissionVerdict::Admit);
+        admission.released(address);
         assert_ne!(admission.networks(), 0);
         sleep(MINUTE + Duration::from_millis(1)).await;
         assert_eq!(admission.networks(), 0);

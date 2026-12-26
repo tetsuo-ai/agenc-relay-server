@@ -47,17 +47,20 @@ fn the_relay_cannot_reach_its_configuration_or_the_key_of_its_operator() -> Test
     let good = coordinator(&root, "relay")?;
     directory(&good.data_dir, 0o700)?;
     directory(&good.runtime_dir, 0o750)?;
-    for (option, directory) in [
+    let deep = good.data_dir.join("deep");
+    directory(&deep, 0o700)?;
+    for (option, place) in [
         ("--data-dir", &good.data_dir),
+        ("--data-dir", &deep),
         ("--runtime-dir", &good.runtime_dir),
     ] {
         let configuration = InitRequest {
-            config_file: directory.join("config.toml"),
+            config_file: place.join("config.toml"),
             ..good.clone()
         };
         expect(&root, &configuration, &["--config", option, "outside"])?;
         let key = InitRequest {
-            operator_key_file: directory.join("operator.key"),
+            operator_key_file: place.join("operator.key"),
             ..good.clone()
         };
         let words = ["--operator-signing-key-file", option, "outside"];
@@ -80,6 +83,7 @@ fn sockets_and_data_are_kept_apart() -> TestResult {
         (good.data_dir.clone(), good.data_dir.join("run")),
         (good.runtime_dir.join("data"), good.runtime_dir.clone()),
         (good.data_dir.clone(), good.data_dir.clone()),
+        (root.path("relay/new"), root.path("relay/new")),
     ] {
         let request = InitRequest {
             data_dir: data,
@@ -117,6 +121,8 @@ fn nobody_else_can_replace_a_file_of_the_relay() -> TestResult {
         ..good.clone()
     };
     let open_name = format!("{} can be written", open.display());
+    expect(&root, &configuration, &["--config", &open_name])?;
+    set_mode(&open, 0o702)?;
     expect(&root, &configuration, &["--config", &open_name])?;
     let data = InitRequest {
         data_dir: open.join("data"),

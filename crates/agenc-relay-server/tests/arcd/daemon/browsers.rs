@@ -68,20 +68,26 @@ fn pages_and_programs_meet_in_one_channel() -> TestResult {
     daemon.shut_down(&node, "tested")
 }
 
-/// How the relay answers a page of `origin`.
-fn ask_to_enter(node: &NodeFixture, address: SocketAddr, origin: &str) -> TestResult<String> {
+/// How the relay answers a page of `origin`, or a program that names none.
+fn ask_to_enter(
+    node: &NodeFixture,
+    address: SocketAddr,
+    origin: Option<&str>,
+) -> TestResult<String> {
     let mut stream = connect_https(node, address)?;
-    let request = [
+    let host = format!("Host: {}", node.dns_name);
+    let origin = origin.map(|origin| format!("Origin: {origin}"));
+    let mut request = vec![
         "GET /arc HTTP/1.1",
-        &format!("Host: {}", node.dns_name),
+        &host,
         "Upgrade: websocket",
         "Connection: Upgrade",
         "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
         "Sec-WebSocket-Version: 13",
         "Sec-WebSocket-Protocol: binary.ircv3.net",
-        &format!("Origin: {origin}"),
-        "\r\n",
     ];
+    request.extend(origin.as_deref());
+    request.push("\r\n");
     stream.write_all(request.join("\r\n").as_bytes())?;
     stream.flush()?;
     let mut status = String::new();
@@ -97,11 +103,27 @@ fn an_operator_replaces_the_site_whose_pages_may_connect() -> TestResult {
     let mut daemon = start_node(&node)?;
     let mut page = ArcClient::connect_page(&node, address, Frames::Text)?;
     let (old, new) = ("https://chat.example", "https://new.example");
-    assert!(ask_to_enter(&node, address, new)?.contains(" 403 "));
+    assert!(ask_to_enter(&node, address, Some(new))?.contains(" 403 "));
     node.replace_in_config(old, new)?;
     AdminClient::connect(&node)?.run("REHASH :another site")?;
-    assert!(ask_to_enter(&node, address, old)?.contains(" 403 "));
-    assert!(ask_to_enter(&node, address, new)?.contains(" 101 "));
+    assert!(ask_to_enter(&node, address, Some(old))?.contains(" 403 "));
+    assert!(ask_to_enter(&node, address, Some(new))?.contains(" 101 "));
     page.complete_registration("page")?;
+    daemon.shut_down(&node, "tested")
+}
+
+/// Every browser names the page. What names none is another program.
+#[test]
+fn a_program_that_names_no_page_needs_the_permission_of_the_operator() -> TestResult {
+    let node = NodeFixture::standalone()?;
+    let address = serve_pages(&node)?;
+    let mut daemon = start_node(&node)?;
+    assert!(ask_to_enter(&node, address, None)?.contains(" 403 "));
+    let pages = "allowed_origins = [\"https://chat.example\"]";
+    node.replace_in_config(pages, "allow_missing_origin = true")?;
+    AdminClient::connect(&node)?.run("REHASH :programs only")?;
+    assert!(ask_to_enter(&node, address, None)?.contains(" 101 "));
+    let page = Some("https://chat.example");
+    assert!(ask_to_enter(&node, address, page)?.contains(" 403 "));
     daemon.shut_down(&node, "tested")
 }

@@ -19,10 +19,12 @@ use agenc_relay_storage::{
 };
 use agenc_relay_types::{AccountId, NormalizedLogin, TransactionId};
 
+use super::restore::{new_key, replace_path, restore_command};
 use super::{LOGIN, line_value, printed, seed_state};
 use crate::support::{
-    Member, NodeDatabase, NodeFixture, TestResult, arcd, engine_limits, failure,
-    login_when_available, protected_path_text, provision_account, run_network, write_private,
+    AdminClient, Member, NodeDatabase, NodeFixture, TestResult, account_session, arcd,
+    engine_limits, failure, login_session, login_when_available, protected_path_text,
+    provision_account, refusal, run_network, start_node, write_private,
 };
 
 const NEW_KEY: [u8; 32] = [219; 32];
@@ -383,4 +385,42 @@ fn a_start_counts_every_entry_and_a_finish_keeps_them() -> TestResult {
     refused(&rotate(fixture, None)?, "still need the old key");
     assert_eq!(Index::read(fixture, NEW_KEY, Some(old))?, started);
     Ok(())
+}
+
+/// A backup has the entries as they were, so it needs the keys that the relay had at that time.
+#[test]
+fn a_backup_from_the_middle_of_a_rotation_is_restored_with_both_keys() -> TestResult {
+    let node = &NodeFixture::standalone()?;
+    let mut daemon = start_node(node)?;
+    let (member, account) = account_session(node, "member", LOGIN)?;
+    member.quit("a new key")?;
+    daemon.shut_down(node, "a new key")?;
+    let new_index_key = write_new_key(node)?;
+    committed(rotate(node, Some(&new_index_key))?)?;
+    configure_rotation(node, &new_index_key)?;
+    let mut daemon = start_node(node)?;
+    AdminClient::connect(node)?.run("BACKUP CREATE :between the two steps")?;
+    daemon.shut_down(node, "restore")?;
+    let mut backups = fs::read_dir(node.config_path_value("backup_dir")?)?;
+    let backup = backups.next().ok_or("no backup")??.path();
+    let state = node.config_path_value("state_dir")?;
+    fs::remove_dir_all(&state)?;
+
+    let with_both_keys = fs::read(&node.config_path)?;
+    retire_previous_key(node)?;
+    let (guard, _) = new_key::<32>(node, "restored-guard.key")?;
+    let restore = || restore_command(node, &node.config_path, &backup, &state, &guard);
+    for output in [restore()?.output()?, restore()?.arg("--resume").output()?] {
+        let message = refusal(output, 3)?;
+        assert!(
+            message.contains("storage.login_index_previous_key_file"),
+            "{message}"
+        );
+    }
+    fs::write(&node.config_path, with_both_keys)?;
+    printed(restore()?.arg("--resume").output()?)?;
+    replace_path(node, "rollback_guard_key_file", &guard)?;
+    let mut daemon = start_node(node)?;
+    login_session(node, "returning", LOGIN, account)?.quit("checked")?;
+    daemon.shut_down(node, "restored")
 }

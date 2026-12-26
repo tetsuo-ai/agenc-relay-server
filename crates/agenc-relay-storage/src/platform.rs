@@ -935,6 +935,8 @@ fn validate_file(
     Ok(())
 }
 
+/// Checks that there is room for a backup, and that the database can still change afterwards if it
+/// is on the same file system.
 pub(crate) fn admit_backup_output(
     file: &File,
     required_stream_bytes: u64,
@@ -959,7 +961,8 @@ pub(crate) fn admit_backup_output(
     )?)?;
     let required = capacity
         .reserve_bytes
-        .checked_add(required_stream_bytes)
+        .checked_add(MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH)
+        .and_then(|bytes| bytes.checked_add(required_stream_bytes))
         .ok_or(StorageError::Overflow)?;
     if capacity.available_bytes < required {
         return Err(StorageError::FilesystemRejected(

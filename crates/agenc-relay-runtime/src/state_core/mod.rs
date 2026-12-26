@@ -256,11 +256,6 @@ impl StateCoreContext {
         &self.sessions
     }
 
-    /// Shuts an edge out. No session of it can do anything from now on.
-    pub(crate) fn fence_federation_peer(&mut self, peer: ServerId) {
-        self.domain.fence_federation_peer(peer);
-    }
-
     /// Lets the sessions of an edge act again.
     pub(crate) fn resume_federation_peer(&mut self, peer: ServerId) {
         self.domain.resume_federation_peer(peer);

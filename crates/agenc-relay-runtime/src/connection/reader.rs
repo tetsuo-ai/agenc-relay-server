@@ -166,7 +166,14 @@ impl Reader {
             Some(objects) => objects.read(transport, buffer).await?,
             None => transport.read(buffer).await,
         };
-        read.ok().filter(|filled| *filled > 0).ok_or(End::Silence)
+        match read {
+            Ok(0) => Err(End::Silence),
+            Ok(filled) => Ok(filled),
+            Err(error) => match CloseReason::of_stream_error(&error) {
+                CloseReason::TransportLoss => Err(End::Silence),
+                reason => Err(End::Closed(reason)),
+            },
+        }
     }
 
     /// Passes on the lines that end in `bytes`, each one before the next is read.

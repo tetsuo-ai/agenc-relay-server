@@ -6,14 +6,14 @@ use std::path::Path;
 use agenc_relay_admin::{AdminReply, RelayIdentity};
 use agenc_relay_config::encode_base64url;
 use agenc_relay_crypto::{PublicKey, SigningKey};
-use agenc_relay_transport::{CLIENT_ALPN, ServerTrust, client_config};
+use agenc_relay_transport::{CLIENT_ALPN, ServerTrust, TlsIdentity, client_config};
 
 use super::restore::{new_key, replace_path, restore_command, write_backup};
 use super::{LOGIN, line_value, login_works, printed, refusal, seed_state};
 use crate::support::{
     AdminClient, Member, NodeFixture, TestResult, arcd, assert_contains, connect_tls, failure,
-    login_session, provision_account, register_when_available, replace_once, run_network,
-    start_node, write_private, write_replace,
+    login_session, protected_path_text, provision_account, register_when_available, replace_once,
+    run_network, start_node, write_private, write_replace,
 };
 
 /// What `arcd` says about a single key.
@@ -80,6 +80,50 @@ fn a_new_tls_key_is_served_after_a_restart() -> TestResult {
         assert!(!is_known_by(fixture, old)? && is_known_by(fixture, new)?);
         Ok(())
     })
+}
+
+/// The operator replaces the two files of a certificate from an authority one after the other.
+#[test]
+fn a_renewed_certificate_is_served_without_a_restart() -> TestResult {
+    let mut node = NodeFixture::standalone()?;
+    let test_data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/tls");
+    let document = |name: &str| fs::read(test_data.join(name));
+    let (chain, key) = (document("chain.pem")?, document("key.pem")?);
+    let (renewed, renewed_key) = (document("renewed.pem")?, document("renewed-key.pem")?);
+    let old = *TlsIdentity::from_documents(&chain, &key)?.key_sha256();
+    let new = *TlsIdentity::from_documents(&renewed, &renewed_key)?.key_sha256();
+    let chain_file = node.data_dir.join("web.pem");
+    let key_file = node.data_dir.join("web.key");
+    write_private(&chain_file, &chain)?;
+    write_private(&key_file, &key)?;
+    let pin = format!(
+        "dns_tls_spki_sha256 = \"{}\"\n",
+        encode_base64url(&node.tls_key)
+    );
+    node.replace_in_config(&pin, "")?;
+    let own_key = node.config_value("tls_private_key_file")?;
+    node.replace_in_config(
+        &format!("tls_private_key_file = \"{own_key}\"\n"),
+        &format!(
+            "tls_private_key_file = \"{}\"\ntls_certificate_file = \"{}\"\n",
+            protected_path_text(&key_file)?,
+            protected_path_text(&chain_file)?
+        ),
+    )?;
+    node.tls_key = old;
+
+    let mut daemon = start_node(&node)?;
+    let mut open = register_when_available(&node, "connected")?;
+    let mut operator = AdminClient::connect(&node)?;
+    write_replace(&chain_file, &renewed)?;
+    let answer = operator.command("REHASH :renewed")?;
+    assert_contains(&answer, "FAIL REHASH INVALID_CONFIG ")?;
+    assert!(is_known_by(&node, old)?);
+    write_replace(&key_file, &renewed_key)?;
+    operator.run("REHASH :renewed")?;
+    assert!(!is_known_by(&node, old)? && is_known_by(&node, new)?);
+    open.send_until("PING :still-here", "PONG :still-here")?;
+    daemon.shut_down(&node, "tested")
 }
 
 #[test]

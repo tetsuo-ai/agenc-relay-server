@@ -84,11 +84,7 @@ impl<'a> PlannedState<'a> {
         } else {
             self.current
         };
-        let fenced = &self.current.fenced_federation_peers;
-        state
-            .sessions
-            .get(&user)
-            .filter(|session| !fenced.contains(&session.home_server_id))
+        state.sessions.get(&user)
     }
 
     fn account(&self, account: AccountId) -> Option<&'a AccountState> {
@@ -159,8 +155,7 @@ struct Reports<'a> {
 
 impl<'a> Reports<'a> {
     /// Compares what each watcher sees under a nickname before and after the
-    /// plan. Before it, sessions behind a fence still count: the plan that
-    /// removes such a session is the one that reports it.
+    /// plan.
     fn compare(&mut self, nickname: &NicknameValue, watchers: impl Iterator<Item = UserId>) {
         let current = self.planned.current;
         let before = current

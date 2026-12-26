@@ -3,9 +3,12 @@
 use std::fs;
 use std::path::Path;
 
+use agenc_relay_config::{SystemHostReader, check_ports};
 use agenc_relay_runtime::offline::{check_relay, describe_key_file, execute_login_index_start};
 
-use crate::support::{TestResult, TestRoot, directory, edit, file, new_coordinator, refusal};
+use crate::support::{
+    TestResult, TestRoot, config, directory, edit, file, new_coordinator, refusal,
+};
 
 /// The row of a trust manifest for this signing key, which counts from a second on.
 fn trust_row(key: &Path, not_before: u64) -> TestResult<String> {
@@ -90,6 +93,37 @@ fn an_audit_log_that_does_not_verify_is_found() -> TestResult {
     assert!(refused.contains("audit_trust_manifest_file"), "{refused}");
     fs::write(&manifest, present.clone() + &trust_row(&audit_key, 0)?)?;
     check_relay(&config_file)?;
+    Ok(())
+}
+
+#[test]
+fn a_check_says_so_if_there_are_more_mistakes_than_it_names() -> TestResult {
+    let root = TestRoot::create()?;
+    let config_file = new_coordinator(&root, "relay")?;
+    let document = fs::read_to_string(&config_file)?;
+    let wrong_operator = "\n[[moderation.operator]]\npermissions = []\nenabled = true\n";
+    fs::write(&config_file, document + &wrong_operator.repeat(63))?;
+    let refused = refusal(check_relay(&config_file))?;
+    assert!(refused.ends_with("\n  and more"), "{refused}");
+    Ok(())
+}
+
+/// The start would only fail at the port. Root, and whoever has the capability, may open it.
+#[test]
+fn a_port_that_this_process_may_not_open_is_refused() -> TestResult {
+    let root = TestRoot::create()?;
+    let config_file = new_coordinator(&root, "relay")?;
+    edit(&config_file, "192.0.2.7:6697", "192.0.2.7:697")?;
+    let checked = check_relay(&config_file);
+    if check_ports(&config(&config_file)?, &SystemHostReader).is_ok() {
+        checked?;
+        return Ok(());
+    }
+    let refused = refusal(checked)?;
+    assert!(
+        refused.contains("listeners.endpoint[0].bind: the system does not let this process open"),
+        "{refused}"
+    );
     Ok(())
 }
 

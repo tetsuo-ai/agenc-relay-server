@@ -37,12 +37,14 @@ pub(super) struct RestoreDirectory {
     faults: StorageFaultInjector,
 }
 
-/// Whether a restore into this directory was stopped before its end. A command with `resume` goes on
-/// with it.
+/// The directory that a restore into `output_path` has left behind when it was stopped before its
+/// end. A command with `resume` goes on with it.
 #[must_use]
-pub fn is_restore_unfinished(output_path: &Path) -> bool {
+pub fn unfinished_restore(output_path: &Path) -> Option<PathBuf> {
     RestoreDirectory::open(output_path, true, StorageFaultInjector::disabled())
-        .is_ok_and(|directory| directory.phase == RestorePhase::Staging)
+        .ok()
+        .filter(|directory| directory.phase == RestorePhase::Staging)
+        .map(|directory| directory.selected_path())
 }
 
 impl RestoreDirectory {
@@ -338,15 +340,15 @@ mod tests {
         let open =
             |resume| RestoreDirectory::open(&output, resume, StorageFaultInjector::disabled());
         assert!(matches!(open(true), Err(StorageError::ResumeMismatch)));
-        assert!(!is_restore_unfinished(&output));
+        assert_eq!(unfinished_restore(&output), None);
 
         let staging = open(false)?;
         assert_eq!(staging.phase(), RestorePhase::Staging);
-        assert!(is_restore_unfinished(&output));
         assert_eq!(
             staging.selected_path(),
             parent.path().join(".output.agenc-construction-v1")
         );
+        assert_eq!(unfinished_restore(&output), Some(staging.selected_path()));
         assert!(staging.selected_path().is_dir());
         assert!(matches!(open(false), Err(StorageError::ResumeMismatch)));
         assert_eq!(open(true)?.phase(), RestorePhase::Staging);
@@ -359,7 +361,7 @@ mod tests {
         assert_eq!(staging.install()?, output);
         let installed = open(true)?;
         assert_eq!(installed.phase(), RestorePhase::Installed);
-        assert!(!is_restore_unfinished(&output));
+        assert_eq!(unfinished_restore(&output), None);
         assert_eq!(installed.selected_path(), output);
         assert!(matches!(open(false), Err(StorageError::ResumeMismatch)));
 

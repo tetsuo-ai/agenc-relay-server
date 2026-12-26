@@ -1165,8 +1165,9 @@ After `stale` the client reads the log, fetches the rosters and tries again. Aft
 `unavailable` it repeats the request later; section 10.2 says what it does first if the request was
 a message. `unavailable` means that the coordinator cannot be reached, or that the server is
 stopping or does not know the time. If the server cannot store a change, the answer is `limit` if
-its database is full, and otherwise `busy`. A request that cannot be decoded is `invalid`, or
-`limit` if one of its lengths is too large.
+its database is full, and otherwise `busy`. A message that it wanted to store together with others
+gets `busy` in both cases, and the next time it is stored alone. A request that cannot be decoded is
+`invalid`, or `limit` if one of its lengths is too large.
 
 Repeating a request that was already carried out has no further effect. The answer is the original
 result, or a status that tells the client to look at the log. There are four exceptions:
@@ -1457,9 +1458,10 @@ The memory for what the server knows of all conversations has a limit too. When 
 answer to `create` is `limit`, and to every `commit` with which a conversation needs more.
 
 **Requests.** Each account has a budget of units, and so does a session without an account. A
-request costs 1 unit for each started 32,768 bytes of its answer, `claim_packages` at least 10, and
-`create`, `commit` and `put_roster` at least 20. If the budget does not hold this least price, the
-answer is `busy`. A long answer can take the budget below zero.
+request costs 1 unit for each started 32,768 bytes of its answer. `claim_packages` costs at least
+10, `create`, `commit` and `put_roster` at least 20, and `get_rosters` and `describe_accounts` at
+least 1 for each started 10 accounts that they name. If the budget does not hold this least price,
+the answer is `busy`. A long answer can take the budget below zero.
 
 **Commits and messages.** The limit for commits is for accounts that are not admins, in each
 channel. Only accepted commits count, those with which devices join included. The lines of `CONV` do

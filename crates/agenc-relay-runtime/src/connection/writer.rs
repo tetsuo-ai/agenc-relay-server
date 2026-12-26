@@ -8,6 +8,7 @@
 //! object. When the queue closes, nothing more is sent of an object, but the lines of the chat are.
 
 use tokio::io::{AsyncWrite, AsyncWriteExt as _};
+use tokio::time::Instant;
 
 use super::objects::ObjectWriter;
 use super::queue::{QueuePop, WriterQueue};
@@ -83,13 +84,10 @@ async fn write_queued<W: AsyncWrite + Unpin>(
     bytes: &[u8],
     token: &CancellationToken,
 ) -> Option<CloseReason> {
-    let write_started = tokio::time::Instant::now();
-    let started = queue
-        .close_started()
-        .unwrap_or(write_started)
-        .min(write_started);
+    // All lines that are left when the queue closes have this time together.
+    let started = queue.close_started().unwrap_or_else(Instant::now);
     let written = tokio::select! {
-        written = write_frame(transport, bytes, started) => written,
+        written = write_frame(transport, bytes, started + WRITE_STALL_BUDGET) => written,
         () = token.cancelled() => Err(CloseReason::Shutdown),
     };
     match written {
@@ -104,23 +102,15 @@ async fn write_queued<W: AsyncWrite + Unpin>(
 async fn write_frame<W: AsyncWrite + Unpin>(
     transport: &mut W,
     bytes: &[u8],
-    started: tokio::time::Instant,
+    deadline: Instant,
 ) -> Result<(), CloseReason> {
-    // A write already in progress when the queue closes has an earlier
-    // deadline. Later writes share the first close's remaining budget.
-    let deadline = started
-        .checked_add(WRITE_STALL_BUDGET)
-        .ok_or(CloseReason::WriteStall)?;
-    if tokio::time::Instant::now() >= deadline {
-        return Err(CloseReason::WriteStall);
-    }
     let write = async {
         transport.write_all(bytes).await?;
         transport.flush().await
     };
     match tokio::time::timeout_at(deadline, write).await {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) => Err(CloseReason::TransportLoss),
+        Ok(Err(error)) => Err(CloseReason::of_stream_error(&error)),
         Err(_) => Err(CloseReason::WriteStall),
     }
 }
@@ -158,7 +148,7 @@ mod tests {
         use tokio::io::AsyncReadExt as _;
         let (queue, frame_bytes) = three_lines()?;
         let (mut peer, transport) = tokio::io::duplex(1);
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         queue.close_after_flush(CloseReason::SessionEnded);
         let reader_queue = Arc::clone(&queue);
         let reader = tokio::spawn(async move {
@@ -185,7 +175,7 @@ mod tests {
         use tokio::io::AsyncReadExt as _;
         let (queue, frame_bytes) = three_lines()?;
         let (mut peer, transport) = tokio::io::duplex(1);
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         let closing_queue = Arc::clone(&queue);
         let closer = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(10)).await;
@@ -228,7 +218,7 @@ mod tests {
         let (_peer, transport) = tokio::io::duplex(1);
         queue.close_after_flush(CloseReason::Shutdown);
         let token = CancellationToken::root();
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
         let limit = Duration::from_secs(5);
         let cancel = async {
             tokio::time::sleep(limit).await;

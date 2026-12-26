@@ -2,11 +2,9 @@
 //! finds them.
 #![forbid(unsafe_code)]
 
-use agenc_relay_types::{Generation, ServerId, UtcMillisecond};
+use agenc_relay_types::{Generation, UtcMillisecond};
 
 use super::*;
-
-const EDGE: ServerId = ServerId::from_bytes([200; 16]);
 
 /// Applies a plan and tells what each watcher learned, such as
 /// `test3: -test1 +renamed`. A watcher named by two changes has two lines.
@@ -386,34 +384,6 @@ fn a_replaced_credential_reports_every_session_it_closes() -> Result<(), DomainE
         commit(state, plan)?,
         ["test3: -test1 -test4"],
         "a session that ends as well learns nothing"
-    );
-    Ok(())
-}
-
-#[test]
-fn a_session_behind_a_fence_is_reported_by_the_plan_that_removes_it() -> Result<(), DomainError> {
-    let mut f = fixture()?;
-    let state = &mut f.state;
-    set(
-        state,
-        &f.owner,
-        AccountCommand::Presence(PresencePolicy::Public),
-    )?;
-    let mut person = session_seed(4, Some(f.owner_account), 1)?;
-    person.home_server_id = EDGE;
-    let mut watcher = session_seed(5, None, 0)?;
-    watcher.home_server_id = EDGE;
-    let (person_id, watcher_id) = (person.user_id, watcher.user_id);
-    open(state, person)?;
-    open(state, watcher)?;
-    monitor(state, f.outsider.user_id, &["test4", "test1"])?;
-    monitor(state, watcher_id, &["test4", "test1"])?;
-    state.fence_federation_peer(EDGE);
-    assert_eq!(close(state, person_id)?, ["test3: -test4"]);
-    assert_eq!(
-        close(state, f.owner.user_id)?,
-        ["test3: -test1"],
-        "a watcher behind the fence is not told"
     );
     Ok(())
 }

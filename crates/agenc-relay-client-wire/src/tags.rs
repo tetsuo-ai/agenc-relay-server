@@ -142,8 +142,8 @@ impl ParsedTag {
     }
 }
 
-/// The tags of one line. All keys and values stand in one text, so a line with a thousand tags needs
-/// no thousand pieces of memory.
+/// The tags of one line. All keys and values stand in one text, so a line with a thousand tags
+/// needs no thousand pieces of memory.
 pub struct ParsedTags {
     storage: Zeroizing<String>,
     tags: Vec<ParsedTag>,
@@ -273,7 +273,8 @@ pub fn parse_client_tags(raw: &str) -> Result<ParsedTags, TagError> {
     }
     let shape = check_tags(raw)?;
 
-    // Neither of them grows later: a copy of a value would stay behind in memory that is free again.
+    // Neither of them grows later: a copy of a value would stay behind in memory that is free
+    // again.
     let mut storage = Zeroizing::new(String::with_capacity(shape.decoded_bytes));
     let mut tags = Vec::with_capacity(shape.field_count);
     for field in raw.split(';') {

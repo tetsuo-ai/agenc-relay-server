@@ -6,6 +6,8 @@ use super::*;
 impl World {
     /// Makes these requests at the same time.
     pub(super) async fn run(&mut self, errands: Vec<Errand>) -> TestResult {
+        // After a pause the relay does what storage has refused. The model has to follow first.
+        self.relays.finish().await?;
         let is_alone = errands.len() == 1;
         let mut waiting = BTreeMap::new();
         for errand in errands {

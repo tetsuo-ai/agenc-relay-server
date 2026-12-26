@@ -80,7 +80,6 @@ fn expected_backup_flip_rejections(offset: usize) -> &'static [StorageError] {
         // envelopes validate their fields, and every other flip fails authentication or
         // the StateMeta cross-check.
         &[
-            StorageError::FilesystemRejected(agenc_relay_storage::FilesystemCause::IoFailure),
             StorageError::InvalidEncoding,
             StorageError::UnsupportedVersion,
             StorageError::LimitExceeded,
@@ -516,18 +515,16 @@ fn initialized_owner_commits_and_reads_one_manifested_mutation() -> Result<(), B
         let candidate = backup_bytes
             .get(..length)
             .ok_or_else(|| std::io::Error::other("backup truncation is out of range"))?;
-        assert!(
-            matches!(
-                verify_backup(
-                    candidate,
-                    &StorageMasterKey::from_bytes([19; 32]),
-                    &RollbackGuardRootKey::from_bytes([20; 32]),
-                    &[trusted],
-                    limits.backup_max_bytes,
-                )
-                .err(),
-                Some(StorageError::FilesystemRejected(_))
-            ),
+        assert_eq!(
+            verify_backup(
+                candidate,
+                &StorageMasterKey::from_bytes([19; 32]),
+                &RollbackGuardRootKey::from_bytes([20; 32]),
+                &[trusted],
+                limits.backup_max_bytes,
+            )
+            .err(),
+            Some(StorageError::InvalidEncoding),
             "truncation at {length}"
         );
     }

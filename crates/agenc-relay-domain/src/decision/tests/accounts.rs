@@ -566,28 +566,21 @@ fn a_new_session_of_a_device_cannot_take_what_belongs_to_others() -> Result<(), 
 /// It is closed all the same.
 #[test]
 fn an_unreachable_server_does_not_keep_a_session_alive() -> Result<(), DomainError> {
-    type Unreachable = fn(&mut DomainState, ServerId);
-    let states: [Unreachable; 2] = [
-        DomainState::suspend_federation_peer,
-        DomainState::fence_federation_peer,
-    ];
-    for unreachable in states {
-        let (mut f, first, second) = fixture_with_devices()?;
-        let away = ServerId::from_bytes(bytes(240));
-        unreachable(&mut f.state, away);
-        let mut seed = device_seed(21, f.member_account, 1)?;
-        seed.home_server_id = ServerId::from_bytes(bytes(241));
-        let new = open(&mut f.state, seed)?;
-        assert!(!f.state.sessions.contains_key(&first));
-        let deletion = f
-            .state
-            .plan_account_deleted(f.member_account, Generation::new(1))?;
-        apply(&mut f.state, deletion)?;
-        for user_id in [second, new, f.member.user_id] {
-            assert!(!f.state.sessions.contains_key(&user_id));
-        }
-        assert!(f.state.sessions.contains_key(&f.owner.user_id));
+    let (mut f, first, second) = fixture_with_devices()?;
+    let away = ServerId::from_bytes(bytes(240));
+    f.state.suspend_federation_peer(away);
+    let mut seed = device_seed(21, f.member_account, 1)?;
+    seed.home_server_id = ServerId::from_bytes(bytes(241));
+    let new = open(&mut f.state, seed)?;
+    assert!(!f.state.sessions.contains_key(&first));
+    let deletion = f
+        .state
+        .plan_account_deleted(f.member_account, Generation::new(1))?;
+    apply(&mut f.state, deletion)?;
+    for user_id in [second, new, f.member.user_id] {
+        assert!(!f.state.sessions.contains_key(&user_id));
     }
+    assert!(f.state.sessions.contains_key(&f.owner.user_id));
     Ok(())
 }
 

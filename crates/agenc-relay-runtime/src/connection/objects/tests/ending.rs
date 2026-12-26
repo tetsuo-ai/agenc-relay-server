@@ -1,6 +1,6 @@
 //! How connections end while objects are on their way.
 
-use super::support::Asked;
+use super::support::{Asked, LINE};
 use super::*;
 use crate::budget::MemoryBudget;
 
@@ -116,8 +116,7 @@ async fn all_memory_comes_back_however_a_connection_ends() -> TestResult {
             assert_eq!(end, reason, "{name}, {stage:?}");
             assert_eq!(connection.sink.object_bytes(), 0, "{name}, {stage:?}");
             // An answer or a notice that comes too late changes nothing.
-            let answer = ServiceObject::new(object(1), None);
-            connection.sink.answer(1, answer);
+            connection.answer(1, &object(1))?;
             connection.sink.notice(object(1).into());
             assert_eq!(connection.sink.object_bytes(), 0);
             drop(request);
@@ -188,7 +187,8 @@ async fn a_connection_that_closes_still_reads() -> TestResult {
 #[tokio::test(start_paused = true)]
 async fn requests_on_a_connection_that_closes_are_ignored() -> TestResult {
     let mut connection = closing_connection().await?;
-    for line in ["CONV 4 1 0 :AA", "CONV 9 1 0 :AA", "CONV nonsense"] {
+    let begin = object_lines(4, &object(2 * LINE))?.swap_remove(0);
+    for line in [&begin, "CONV 9 1 0 :AA", "CONV nonsense", "CONV 4 1 0 :AA"] {
         connection.send(line).await?;
     }
     connection.settle().await;

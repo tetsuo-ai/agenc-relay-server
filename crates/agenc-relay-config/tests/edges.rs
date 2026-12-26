@@ -378,6 +378,7 @@ fn origins_socks_addresses_and_identities_have_one_spelling() {
         "https://[::ffff:192.0.2.1]",
         "https://exa_mple",
         "https://",
+        "",
     ] {
         assert_eq!(
             HttpsOrigin::parse(bad).err(),
@@ -496,7 +497,11 @@ fn a_file_that_cannot_be_used_is_reported_with_the_reason() {
         (2, "the file or directory does not exist"),
         (13, "the operating system does not let this account use it"),
         (5, "Input/output error (os error 5)"),
-        (30, "Read-only file system (os error 30)"),
+        (
+            30,
+            "the file system is read-only; the packaged service can write only to what its \
+             ReadWritePaths name",
+        ),
         (36, "File name too long (os error 36)"),
     ] {
         let fault = FileFault::from_io(&io::Error::from_raw_os_error(number));

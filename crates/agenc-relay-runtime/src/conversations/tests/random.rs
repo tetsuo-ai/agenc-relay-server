@@ -357,6 +357,8 @@ async fn live(seed: u64, steps: usize) -> TestResult<Counts> {
             .await
             .map_err(|error| format!("seed {seed}, step {step}: {error}"))?;
     }
+    // The pause after a refusal has to be over.
+    world.relays.wait(1)?;
     world.relays.sweep_all().await?;
     world.relays.desk.check(false)?;
     Ok(world.counts)

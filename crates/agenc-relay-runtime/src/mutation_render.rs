@@ -110,7 +110,7 @@ pub(crate) fn render_ended_sessions(
     for user in &ended {
         let session = context
             .domain()
-            .retained_session(*user)
+            .session(*user)
             .ok_or(RuntimeError::InvalidValue)?;
         let mut peers = BTreeSet::new();
         for channel in session.joined_channels() {

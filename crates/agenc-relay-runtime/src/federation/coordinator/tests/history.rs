@@ -120,7 +120,7 @@ pub(super) async fn complete(
 }
 
 /// Sends the same request again.
-async fn send_again(edge: &mut Edge, bytes: &[u8]) -> TestResult {
+pub(super) async fn send_again(edge: &mut Edge, bytes: &[u8]) -> TestResult {
     let object =
         SchemaObject::decode_exact("FederationRequest", bytes, &mut DecodeBudget::new(2048, 64))?;
     send_request(edge, &RequestHeader::from_object(&object)?, bytes).await

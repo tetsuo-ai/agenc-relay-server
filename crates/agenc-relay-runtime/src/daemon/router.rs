@@ -119,22 +119,29 @@ fn coordinator(
     setup: &FederationSetup,
 ) -> Result<FederationCoordinator, DaemonError> {
     let (verifier, dummy) = channel_key_verifier()?;
-    let limits = &config.limits.values;
     Ok(FederationCoordinator::new(
-        CoordinatorConfig {
-            network_id: config.network.network_id,
-            server_id: config.server.server_id,
-            server_name: config.server.name.as_str().to_owned(),
-            recovery_epoch: setup.local.recovery_epoch(),
-            query_cursor_key: random()?,
-            process_nonce: random()?,
-            outbox_bytes_per_edge: limits.get(LimitKey::BaseOutboxBytesPerEdge),
-            outbox_objects_per_edge: limits.get(LimitKey::BaseOutboxObjectsPerEdge),
-        },
+        coordinator_config(config, setup)?,
         &setup.peers,
         verifier,
         dummy,
     ))
+}
+
+pub(super) fn coordinator_config(
+    config: &Config,
+    setup: &FederationSetup,
+) -> Result<CoordinatorConfig, DaemonError> {
+    let limits = &config.limits.values;
+    Ok(CoordinatorConfig {
+        network_id: config.network.network_id,
+        server_id: config.server.server_id,
+        server_name: config.server.name.as_str().to_owned(),
+        recovery_epoch: setup.local.recovery_epoch(),
+        query_cursor_key: random()?,
+        process_nonce: random()?,
+        outbox_bytes_per_edge: limits.get(LimitKey::BaseOutboxBytesPerEdge),
+        outbox_objects_per_edge: limits.get(LimitKey::BaseOutboxObjectsPerEdge),
+    })
 }
 
 fn edge(config: &Config, setup: &FederationSetup) -> Result<EdgeFederation, DaemonError> {

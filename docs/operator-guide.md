@@ -79,6 +79,9 @@ Only programs on the same machine can connect to this address. `init` prints how
 and how to give commands to this relay. Its `check-config` ends with 2, because the protections of
 the service are absent.
 
+Every relay on a machine needs its own address and its own directories. One does not start if
+another program listens at its address or at one of its sockets.
+
 ### An onion service
 
 `init` prints the lines for the `torrc`; they are in `deploy/tor/arcd.torrc.snippet` as well. Tor
@@ -668,9 +671,10 @@ arcd admin --config /etc/arcd/config.toml \
 
 prints the name of a new file in `/var/lib/arcd/backups`. It is encrypted with the storage master
 key and signed with the backup key. Copy it to another machine. It does not hold the configuration
-and the keys. The relay never deletes a backup, so delete the old ones yourself. If you replace the
-master key, the rollback guard key or the [login index key](#the-key-of-the-login-index), keep the
-old one as long as you keep a backup from its time.
+and the keys. The relay never deletes a backup, so delete the old ones yourself. It makes a new one
+only if the disk then still has [the room that has to stay free](#the-disk-and-the-database). If you
+replace the master key, the rollback guard key or the [login index
+key](#the-key-of-the-login-index), keep the old one as long as you keep a backup from its time.
 
 People can go on chatting while the relay writes a backup, but all other commands of operators wait
 until it is done. `arcd admin` gives up if it cannot log in within 30 seconds.
@@ -691,12 +695,15 @@ runuser -u arcd -- arcd storage restore --config /etc/arcd/config.toml \
 ```
 
 The `source` keys are the ones that were in use when the backup was made. If you have replaced the
-login index key since, first enter the old one again as `login_index_key_file`. The command prints
-what to do next: enter the new key as `rollback_guard_key_file` in `[storage]`, and start the relay.
-When everything works, delete `state-old`.
+[login index key](#the-key-of-the-login-index) since, first change `login_index_key_file` and
+`login_index_previous_key_file` back to what they were then. The command prints what to do next:
+enter the new key as `rollback_guard_key_file` in `[storage]`, and start the relay. When everything
+works, delete `state-old`.
 
-If the restore was interrupted or ends with the exit code 3, run it again with `--resume`. If it
-refuses because `/var/lib/arcd/state` exists already, you have not moved the old directory away.
+If the restore was interrupted or ends with the exit code 3, run it again with `--resume`. If you
+want to begin again instead, for example with another backup, first delete the hidden directory that
+the command names. If it refuses because `/var/lib/arcd/state` exists already, you have not moved
+the old directory away.
 
 Try now and then whether you can restore a backup. The relay may run meanwhile:
 
@@ -902,7 +909,7 @@ the kind of listener. `count` is a rounded number: `le_100` means at most 100, `
 | `connection_admitted` | info | somebody is connected |
 | `connection_refused` | warning | the relay did not take a connection ([why](#connections)) |
 | `connection_closed` | differs | a connection has ended ([why](#connections)) |
-| `tls_handshake_failed` | warning | the other side broke off, is unknown or speaks no TLS 1.3 |
+| `tls_handshake_failed` | warning | the other side left, was slow, is unknown or has no TLS 1.3 |
 | `alpn_rejected` | warning | the other side wants another protocol, or does not say which one |
 | `accept_failed` | error | a listener could not take connections ([why](#connections)) |
 | `account_request_refused` | warning | a login has failed ([why](#logins-and-accounts)) |
@@ -956,13 +963,18 @@ session was over, for example because the client sent `QUIT`:
 | `ended_by_operator` | an operator ended the session or suspended the account |
 | `admission_refused` | wrong access token, refused registration, or unknown key of an operator |
 | `deadline` | the client did not register in time, or did not answer a `PING` |
-| `protocol_error` | the client sent a line that no client may send |
+| `protocol_error` | the client sent a line or a WebSocket frame that no client may send |
 | `slow_consumer`, `write_stall` | the client did not read what the relay had for it |
 | `read_stall` | the relay had no memory for a line of the client for 30 seconds |
 | `memory_exhausted` | the relay had too little memory, or too many long answers to send |
 | `network_reset` | on an edge: it had no link for too long, or got the state of the network anew |
 | `internal` | a fault here or at the coordinator |
 | `cancelled` | the relay stopped |
+
+If clients wait long until they are connected, compare `tls_handshakes_in_progress` in
+[`STATS RUNTIME`](#figures) with the limit [`tls_handshakes`](configuration.md#limits). When nearly
+all are in use, connections that say nothing can hold the others back, each for ten seconds. Block
+the networks from which they come, or raise the limit if the relay has the memory for it.
 
 ### Logins and accounts
 
@@ -1072,9 +1084,12 @@ encrypted chats, in channels with a history, and if somebody on another relay wo
 nobody can come in, join or leave, and every command but `PING` is answered with
 `STORAGE_UNAVAILABLE`, even `DIE`. A link to another relay needs room at both ends. So an edge loses
 [its link](#when-the-link-is-down), and a coordinator the links of all edges. Make room, for example
-by deleting old backups, and everything works again without a restart. To stop such a relay use
-`systemctl stop arcd`. It may have no room to close its database. Then make room before the next
-start, which repairs the database.
+by deleting old backups, and everything works again without a restart. If the relay was killed while
+it wrote a backup, a hidden file of it is there too, whose name begins with `.agenc-backup-tmp`. The
+next backup deletes it.
+
+To stop a relay without room use `systemctl stop arcd`. It may have no room to close its database.
+Then make room before the next start, which repairs the database.
 
 The stored data has a limit too, `database_max_bytes`, and so has the size of a backup,
 `backup_max_bytes`. When one of them is reached, the relay refuses every change that needs more
@@ -1113,6 +1128,7 @@ then have one of these texts:
 | a file of it is missing | restore a backup; do not make the file by hand |
 | it belongs to another relay or to other keys | look for the right keys, see below |
 | owner or permissions do not fit | give the files back to `arcd` with the modes in the text |
+| the file system is read-only | look into the log of the kernel, the disk may have failed |
 | too little space is free | make room, see above |
 | this file system is not supported | move the data to ext4 or XFS |
 | the disk reported an error | restore a backup on another disk |

@@ -4,9 +4,8 @@
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::Arc;
 
-use agenc_relay_runtime::listener::{
-    ListenerSource, ListenerSpec, LocalAdminAdmission, RefusalReason,
-};
+use agenc_relay_config::LocalAdminPolicy;
+use agenc_relay_runtime::listener::{ListenerSource, ListenerSpec, RefusalReason};
 use agenc_relay_runtime::purpose::ListenerPurpose;
 use agenc_relay_transport::{
     ADMIN_ALPN, CertificateFault, ServerTrust, TlsHandshakeError, TlsIdentity, client_config,
@@ -37,7 +36,10 @@ async fn only_a_listed_user_or_group_gets_through_the_local_socket() -> TestResu
         let path = directory.path().join("admin.sock");
         let source = ListenerSource::Unix(path.clone());
         let local = ListenerSpec {
-            local_admin: Some(LocalAdminAdmission::new(users, groups)?),
+            local_admin: Some(LocalAdminPolicy {
+                allowed_uids: users,
+                allowed_gids: groups,
+            }),
             ..spec(ListenerPurpose::AdminLocal, source, 1, None)?
         };
         let mut harness = Harness::start(vec![local], Options::default())?;

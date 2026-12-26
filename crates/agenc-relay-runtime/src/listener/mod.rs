@@ -13,18 +13,18 @@ pub mod prefix;
 pub mod socket;
 
 use std::io;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rustls::ServerConfig;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, UnixStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::{JoinError, JoinSet};
 use tokio::time::timeout;
 
 use agenc_relay_admin::{ADMIN_EXPORTER_LABEL, AdminPeer};
-use agenc_relay_config::ListenerName;
+use agenc_relay_config::{ListenerName, LocalAdminPolicy};
 use agenc_relay_conversations::login::{CHANNEL_BINDING_LABEL, ChannelBinding};
 use agenc_relay_transport::{TlsHandshakeError, TlsStream, certificate_key_sha256};
 
@@ -62,48 +62,6 @@ pub const MAX_ADMIN_CONNECTIONS: usize = 64;
 /// many files open. The next one would fail as well.
 pub const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Which users and groups of the operating system may connect to the listener `admin_local`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct LocalAdminAdmission {
-    allowed_uids: Vec<u32>,
-    allowed_gids: Vec<u32>,
-}
-
-impl LocalAdminAdmission {
-    /// Takes at least one user. Nobody is named twice.
-    pub fn new(
-        mut allowed_uids: Vec<u32>,
-        mut allowed_gids: Vec<u32>,
-    ) -> Result<Self, ListenerError> {
-        if allowed_uids.is_empty()
-            || allowed_uids.len() > MAX_ADMIN_CONNECTIONS
-            || allowed_gids.len() > MAX_ADMIN_CONNECTIONS
-        {
-            return Err(ListenerError::AdminPolicy);
-        }
-        allowed_uids.sort_unstable();
-        allowed_gids.sort_unstable();
-        if allowed_uids
-            .windows(2)
-            .any(|pair| pair.first() == pair.get(1))
-            || allowed_gids
-                .windows(2)
-                .any(|pair| pair.first() == pair.get(1))
-        {
-            return Err(ListenerError::AdminPolicy);
-        }
-        Ok(Self {
-            allowed_uids,
-            allowed_gids,
-        })
-    }
-
-    fn admits(&self, uid: u32, gid: u32) -> bool {
-        self.allowed_uids.binary_search(&uid).is_ok()
-            || self.allowed_gids.binary_search(&gid).is_ok()
-    }
-}
-
 /// Whether a connection may come from its address now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionVerdict {
@@ -119,8 +77,8 @@ pub trait AcceptAdmission: Send + Sync {
     fn admit(&self, purpose: ListenerPurpose, source: SourceAddressKey) -> AdmissionVerdict;
 
     /// A connection from `source` that was admitted has ended.
-    fn released(&self, purpose: ListenerPurpose, source: SourceAddressKey) {
-        let _ = (purpose, source);
+    fn released(&self, source: SourceAddressKey) {
+        let _ = source;
     }
 }
 
@@ -165,7 +123,7 @@ pub trait ConnectionObserver: Send + Sync {
         let _ = purpose;
     }
 
-    /// A listener has closed, and all its connections have ended.
+    /// A listener has closed. Its connections go on.
     fn listener_closed(&self, purpose: ListenerPurpose) {
         let _ = purpose;
     }
@@ -219,7 +177,7 @@ pub struct ListenerSpec {
     /// Its TLS. Only the one for local administration has none.
     pub tls: Option<Arc<ServerConfig>>,
     /// Who may connect to the one for local administration.
-    pub local_admin: Option<LocalAdminAdmission>,
+    pub local_admin: Option<LocalAdminPolicy>,
 }
 
 /// What the listeners share with each other and with the rest of the relay.
@@ -271,7 +229,7 @@ struct ValidatedSpec {
     purpose: ListenerPurpose,
     max_connections: usize,
     tls: Option<Arc<ServerConfig>>,
-    local_admin: Option<LocalAdminAdmission>,
+    local_admin: Option<LocalAdminPolicy>,
 }
 
 /// The open listeners with their connections.
@@ -286,44 +244,8 @@ pub struct ListenerSet {
 pub struct ListenerControl {
     accept_token: CancellationToken,
     connection_token: CancellationToken,
-    accept_barrier: Arc<AcceptBarrier>,
-}
-
-/// Counts the listeners that still listen.
-struct AcceptBarrier {
-    remaining: AtomicUsize,
-    notify: tokio::sync::Notify,
-}
-
-impl AcceptBarrier {
-    fn new(listeners: usize) -> Self {
-        Self {
-            remaining: AtomicUsize::new(listeners),
-            notify: tokio::sync::Notify::new(),
-        }
-    }
-
-    fn arrived(&self) {
-        let previous =
-            self.remaining
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                    current.checked_sub(1)
-                });
-        if previous == Ok(1) {
-            self.notify.notify_waiters();
-        }
-    }
-
-    async fn wait(&self) {
-        while self.remaining.load(Ordering::Acquire) != 0 {
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.remaining.load(Ordering::Acquire) != 0 {
-                notified.await;
-            }
-        }
-    }
+    /// Every listener has a sender as long as its socket is open.
+    open_sockets: watch::Receiver<()>,
 }
 
 impl ListenerControl {
@@ -334,7 +256,8 @@ impl ListenerControl {
 
     /// Waits until every listening socket is closed.
     pub async fn wait_accept_stopped(&self) {
-        self.accept_barrier.wait().await;
+        // Nobody sends anything, so this ends when the last sender is gone.
+        let _all_closed = self.open_sockets.clone().changed().await;
     }
 
     /// Cuts off every connection, also if its last lines are not written.
@@ -344,8 +267,8 @@ impl ListenerControl {
 }
 
 impl ListenerSet {
-    /// Opens all sockets and then lets clients in. If one of them cannot be opened, nobody ever gets
-    /// in.
+    /// Opens all sockets and then lets clients in. If one of them cannot be opened, nobody ever
+    /// gets in.
     pub fn start(
         specs: Vec<ListenerSpec>,
         context: ListenerContext,
@@ -381,7 +304,7 @@ impl ListenerSet {
             }
             bound.push((validated, listener, address));
         }
-        let accept_barrier = Arc::new(AcceptBarrier::new(bound.len()));
+        let (open, open_sockets) = watch::channel(());
         let mut tasks = JoinSet::new();
         let mut addresses = Vec::with_capacity(bound.len());
         for (spec, listener, address) in bound {
@@ -392,7 +315,7 @@ impl ListenerSet {
                 Arc::clone(&shared),
                 accept_token.clone(),
                 connection_token.clone(),
-                Arc::clone(&accept_barrier),
+                open.clone(),
             ));
         }
         Ok(Self {
@@ -401,7 +324,7 @@ impl ListenerSet {
             control: ListenerControl {
                 accept_token,
                 connection_token,
-                accept_barrier,
+                open_sockets,
             },
         })
     }
@@ -491,7 +414,7 @@ async fn run_listener(
     shared: Arc<ListenerShared>,
     accept_token: CancellationToken,
     connection_token: CancellationToken,
-    accept_barrier: Arc<AcceptBarrier>,
+    open: watch::Sender<()>,
 ) {
     shared.observer.listener_opened(spec.purpose);
     let slot_capacity = if shared.runtime_config.is_some() {
@@ -535,11 +458,11 @@ async fn run_listener(
         }
     }
     drop(listener);
-    accept_barrier.arrived();
+    shared.observer.listener_closed(spec.purpose);
+    drop(open);
     while let Some(outcome) = connections.join_next().await {
         report(&shared, spec.purpose, outcome);
     }
-    shared.observer.listener_closed(spec.purpose);
 }
 
 /// Tells what became of a connection. A task that has panicked says nothing, because the relay has
@@ -552,9 +475,9 @@ fn report(shared: &ListenerShared, purpose: ListenerPurpose, joined: Result<Outc
     }
 }
 
-/// Waits for a place at the listener, for one among the handshakes and then for a connection. `None`
-/// means that as many are in use as the configuration in force allows, and that the listener has to
-/// look again a little later.
+/// Waits for a place at the listener, for one among the handshakes and then for a connection.
+/// `None` means that as many are in use as the configuration in force allows, and that the listener
+/// has to look again a little later.
 async fn next_accept(
     listener: &BoundListener,
     slots: &Arc<Semaphore>,
@@ -734,7 +657,7 @@ fn prepare_admission(
             return Err(RefusalReason::Admission);
         }
         let admission = Arc::clone(&shared.admission);
-        let release = Box::new(move || admission.released(purpose, source));
+        let release = Box::new(move || admission.released(source));
         Some(AdmissionLease::new(release, close_permit))
     } else {
         None
@@ -788,7 +711,7 @@ struct Endpoint {
     name: ListenerName,
     tls: Option<Arc<ServerConfig>>,
     shared: Arc<ListenerShared>,
-    local_admin: Option<LocalAdminAdmission>,
+    local_admin: Option<LocalAdminPolicy>,
     limits: ConnectionLimits,
 }
 
@@ -1048,13 +971,16 @@ where
 /// listener's policy admits its user or group.
 fn local_admin_peer(
     stream: &UnixStream,
-    policy: Option<&LocalAdminAdmission>,
+    policy: Option<&LocalAdminPolicy>,
 ) -> Result<AdminPeer, RefusalReason> {
     let credentials = stream
         .peer_cred()
         .map_err(|_| RefusalReason::PeerCredentials)?;
     let (uid, gid) = (credentials.uid(), credentials.gid());
-    if !policy.is_some_and(|policy| policy.admits(uid, gid)) {
+    let is_admitted = policy.is_some_and(|policy| {
+        policy.allowed_uids.contains(&uid) || policy.allowed_gids.contains(&gid)
+    });
+    if !is_admitted {
         return Err(RefusalReason::PeerCredentials);
     }
     Ok(AdminPeer::Local { uid, gid })
@@ -1062,7 +988,10 @@ fn local_admin_peer(
 
 #[cfg(test)]
 mod tests {
+    use agenc_relay_config::{Config, LimitKey, WssPolicy};
+
     use super::*;
+    use crate::runtime_config::RuntimeConfigSnapshot;
 
     struct QuietObserver;
 
@@ -1100,22 +1029,38 @@ mod tests {
         Ok((shared, spec))
     }
 
+    /// Puts a configuration into force that differs by this change.
+    fn reload(
+        runtime: &RuntimeConfigHandle,
+        change: impl FnOnce(&mut Config),
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut config = runtime.load().config().clone();
+        change(&mut config);
+        let parts = crate::test_support::golden_parts("example", None)?;
+        runtime.publish(Arc::new(RuntimeConfigSnapshot::from_parts(config, parts)));
+        Ok(())
+    }
+
     fn publish_listener_ceiling(
         runtime: &RuntimeConfigHandle,
         ceiling: u64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        use crate::runtime_config::RuntimeConfigSnapshot;
+        reload(runtime, |config| {
+            let mut listeners = config.listeners.iter_mut();
+            if let Some(public) = listeners.find(|listener| listener.name.as_str() == "public") {
+                public.max_connections = ceiling;
+            }
+        })
+    }
 
-        let mut config = runtime.load().config().clone();
-        let listener = config
-            .listeners
-            .iter_mut()
-            .find(|listener| listener.name.as_str() == "public")
-            .ok_or(RuntimeError::InvalidValue)?;
-        listener.max_connections = ceiling;
-        let parts = crate::test_support::golden_parts("example", None)?;
-        runtime.publish(Arc::new(RuntimeConfigSnapshot::from_parts(config, parts)));
-        Ok(())
+    fn publish_limit(
+        runtime: &RuntimeConfigHandle,
+        key: LimitKey,
+        limit: u64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        reload(runtime, |config| {
+            config.limits.values = config.limits.values.with(key, limit);
+        })
     }
 
     #[tokio::test]
@@ -1181,14 +1126,15 @@ mod tests {
         shared.observer = told.clone();
         let shared = Arc::new(shared);
         let accept_token = CancellationToken::root();
-        let barrier = Arc::new(AcceptBarrier::new(1));
+        let (open, mut open_sockets) = watch::channel(());
+        let started = Instant::now();
         let running = tokio::spawn(run_listener(
             listener,
             spec,
             Arc::clone(&shared),
             accept_token.clone(),
             CancellationToken::root(),
-            Arc::clone(&barrier),
+            open,
         ));
         // There is room for two connections and two handshakes: if a failure
         // kept its place, there would be no third one.
@@ -1199,8 +1145,11 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(20), third_failure).await?;
         accept_token.cancel();
-        barrier.wait().await;
+        assert!(open_sockets.changed().await.is_err());
         running.await?;
+        let pauses = started.elapsed().as_millis() / ACCEPT_BACKOFF.as_millis();
+        let failures = u128::from(told.failures.load(Ordering::Relaxed));
+        assert!(failures <= pauses + 1, "it does not wait after a failure");
         assert_eq!(shared.handshakes.available(), 2);
         assert_eq!(told.reported.load(Ordering::Relaxed), 1);
         Ok(())
@@ -1262,8 +1211,6 @@ mod tests {
     #[tokio::test]
     async fn a_connection_is_closed_if_the_limit_of_handshakes_was_lowered_in_the_meantime()
     -> Result<(), Box<dyn std::error::Error>> {
-        use crate::runtime_config::RuntimeConfigSnapshot;
-        use agenc_relay_config::LimitKey;
         use agenc_relay_transport::{CLIENT_ALPN, TlsIdentity, server_config};
         use std::future::Future as _;
         use std::task::Poll;
@@ -1287,16 +1234,109 @@ mod tests {
         assert!(first_poll.is_pending());
         assert_eq!(shared.handshakes.available(), 0);
 
-        let mut config = runtime.load().config().clone();
-        config.limits.values = config.limits.values.with(LimitKey::TlsHandshakes, 1);
-        let parts = crate::test_support::golden_parts("example", None)?;
-        runtime.publish(Arc::new(RuntimeConfigSnapshot::from_parts(config, parts)));
+        publish_limit(&runtime, LimitKey::TlsHandshakes, 1)?;
         let _client = TcpStream::connect(address).await?;
         assert!(pending.await?.is_none(), "the old limit still counts");
         assert_eq!(slots.available_permits(), 2);
         assert_eq!(shared.handshakes.available(), 1);
+
+        // The next client waits until the other handshake has ended.
+        let _next = TcpStream::connect(address).await?;
+        let accepted = next_accept(&listener, &slots, 2, &shared, &spec).await?;
+        assert!(accepted.is_none());
         drop(held);
-        assert_eq!(shared.handshakes.available(), 2);
+        let accepted = next_accept(&listener, &slots, 2, &shared, &spec);
+        let accepted = timeout(Duration::from_secs(10), accepted).await??;
+        assert!(accepted.is_some(), "one handshake is allowed");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lowered_limit_of_clients_counts_at_once_and_for_nobody_else()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let runtime =
+            RuntimeConfigHandle::new(crate::test_support::golden_snapshot("example", None)?);
+        let (shared, _) = reload_accept_fixture(runtime.clone())?;
+        let take_place = |purpose| global_slot(&shared, purpose);
+        let client = take_place(ListenerPurpose::ClientTls);
+        assert!(matches!(client, Ok(Some(_))));
+        publish_limit(&runtime, LimitKey::ClientConnections, 1)?;
+        let refused = take_place(ListenerPurpose::ClientOnion).err();
+        assert_eq!(refused, Some(RefusalReason::GlobalCeiling));
+        assert!(matches!(take_place(ListenerPurpose::AdminLocal), Ok(None)));
+        drop(client);
+        assert!(matches!(
+            take_place(ListenerPurpose::ClientOnion),
+            Ok(Some(_))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn an_open_websocket_costs_only_56_kib_more_than_another_client()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use agenc_relay_transport::{ServerTrust, TlsIdentity, client_config, server_config};
+        use rustls::pki_types::ServerName;
+        use tokio::io::AsyncWriteExt as _;
+
+        let runtime =
+            RuntimeConfigHandle::new(crate::test_support::golden_snapshot("example", None)?);
+        reload(&runtime, |config| {
+            for listener in &mut config.listeners {
+                listener.wss = Some(WssPolicy {
+                    allowed_origins: Vec::new(),
+                    allow_missing_origin: true,
+                });
+            }
+        })?;
+        let (mut shared, mut spec) = reload_accept_fixture(runtime)?;
+        let (inbox, mut opened) = mpsc::channel(1);
+        let (closes, _closes) = crate::state_core::inbox::connection_close_channel();
+        (shared.inbox, shared.connection_closes) = (inbox, closes);
+        spec.purpose = ListenerPurpose::ClientWss;
+        let source = SourceAddressKey::ipv4([192, 0, 2, 1]);
+        let admission = prepare_admission(&shared, &spec, &CancellationToken::root(), source, true)
+            .map_err(|refused| format!("{refused:?}"))?;
+
+        let alpn = alpn(spec.purpose).ok_or("no TLS")?;
+        let identity = TlsIdentity::self_signed(&[51; 32])?;
+        let trust = ServerTrust::Key(*identity.key_sha256());
+        let budget = Arc::clone(&shared.budget);
+        let endpoint = Endpoint {
+            name: spec.name,
+            tls: Some(server_config(identity, alpn, None)?),
+            limits: shared.limits,
+            shared: Arc::new(shared),
+            local_admin: None,
+        };
+        let admitted = AdmittedConnection {
+            generation: ConnectionGeneration::new(1),
+            purpose: spec.purpose,
+            source: source.prefix_key(),
+        };
+        let slot = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
+        let (local, remote) = tokio::io::duplex(65_536);
+        let serving = tokio::spawn(serve_tls(
+            local,
+            (slot, None),
+            admitted,
+            admission,
+            endpoint,
+        ));
+        let tls = client_config(trust, alpn, None)?;
+        let name = ServerName::try_from("relay.example")?;
+        let mut client = TlsStream::connect(remote, tls, name, alpn).await?;
+        let request = "GET /arc HTTP/1.1\r\nHost: relay.example\r\nUpgrade: websocket\r\n\
+                       Connection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                       Sec-WebSocket-Version: 13\r\n\
+                       Sec-WebSocket-Protocol: text.ircv3.net\r\n\r\n";
+        client.write_all(request.as_bytes()).await?;
+        let connection = opened.recv().await;
+        assert!(matches!(connection, Some(StateCoreMessage::Opened { .. })));
+        assert_eq!(budget.charged(), CLIENT_CONNECTION_BASE_BYTES + 56 * 1_024);
+        drop((connection, client));
+        assert!(serving.await?.is_ok());
+        assert_eq!(budget.charged(), 0);
         Ok(())
     }
 
@@ -1360,7 +1400,7 @@ mod tests {
                 source: ListenerSource::Unix("/tmp/x".into()),
                 max_connections,
                 tls: None,
-                local_admin: is_local.then_some(LocalAdminAdmission {
+                local_admin: is_local.then_some(LocalAdminPolicy {
                     allowed_uids: vec![1],
                     allowed_gids: Vec::new(),
                 }),
@@ -1377,33 +1417,6 @@ mod tests {
             let refused = needs_tls.then_some(ListenerError::MissingTls);
             assert_eq!(check(purpose, most)?, refused);
         }
-        Ok(())
-    }
-
-    #[test]
-    fn local_administration_needs_a_user_and_no_number_twice() {
-        assert!(LocalAdminAdmission::new(Vec::new(), vec![1]).is_err());
-        assert!(
-            LocalAdminAdmission::new((0..=MAX_ADMIN_CONNECTIONS as u32).collect(), Vec::new())
-                .is_err()
-        );
-        assert!(
-            LocalAdminAdmission::new(vec![1], (0..=MAX_ADMIN_CONNECTIONS as u32).collect())
-                .is_err()
-        );
-        assert!(LocalAdminAdmission::new(vec![1, 1], Vec::new()).is_err());
-        assert!(LocalAdminAdmission::new(vec![1], vec![2, 2]).is_err());
-    }
-
-    #[test]
-    fn a_user_or_a_group_is_enough_for_local_administration() -> Result<(), ListenerError> {
-        let admission = LocalAdminAdmission::new(vec![3, 1], vec![9])?;
-        assert!(admission.admits(1, 0));
-        assert!(
-            admission.admits(0, 9),
-            "a listed group admits an unlisted user"
-        );
-        assert!(!admission.admits(0, 0));
         Ok(())
     }
 }

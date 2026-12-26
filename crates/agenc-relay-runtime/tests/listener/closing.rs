@@ -5,7 +5,9 @@ use std::sync::Arc;
 use agenc_relay_runtime::state_core::inbox::CloseReason;
 use tokio::io::AsyncWriteExt as _;
 
-use crate::support::{CountingAdmission, Event, Harness, Options, TestResult, frame, rest, send};
+use crate::support::{
+    CountingAdmission, Event, Harness, Options, TestResult, frame, rest, send, until,
+};
 
 /// What the relay's state gets instead of a line when a client sends nothing more.
 const END: &str = "*";
@@ -77,9 +79,7 @@ async fn a_client_that_has_quit_and_does_not_wait_is_not_recorded_as_lost() -> T
         assert_eq!(harness.line(generation).await?, "QUIT Bye");
 
         let line = frame(&harness.budget, "NOTICE", "too late")?;
-        while send(&harness.budget, &sink, &line)? {
-            tokio::task::yield_now().await;
-        }
+        until(|| matches!(send(&harness.budget, &sink, &line), Ok(false))).await?;
         drop(line);
         assert_eq!(
             harness.event().await?,

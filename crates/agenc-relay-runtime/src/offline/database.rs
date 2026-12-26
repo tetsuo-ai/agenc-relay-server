@@ -86,7 +86,7 @@ pub(super) fn inspect_database(
 }
 
 /// Whether a relay holds the lock of the database.
-fn is_in_use(state: &Path) -> bool {
+pub(super) fn is_in_use(state: &Path) -> bool {
     File::open(state.join("writer.lock"))
         .is_ok_and(|lock| matches!(lock.try_lock_shared(), Err(TryLockError::WouldBlock)))
 }
@@ -108,7 +108,8 @@ pub(crate) fn describe_storage_error(error: StorageError) -> String {
         StorageError::FilesystemRejected(cause) => match cause {
             FilesystemCause::MissingState => "a file of it is missing",
             FilesystemCause::PermissionRejected => {
-                "owner or permissions do not fit; directories need mode 0700 and files 0600"
+                "owner or permissions do not fit; directories need mode 0700 and files 0600, and \
+                 the file system must not be read-only"
             }
             FilesystemCause::InsufficientCapacity => {
                 "too little space is free; the relay never uses the reserve that \
@@ -124,4 +125,37 @@ pub(crate) fn describe_storage_error(error: StorageError) -> String {
         other => return other.to_string(),
     };
     text.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use agenc_relay_storage::{FilesystemCause, StorageError};
+
+    use super::describe_storage_error;
+
+    #[test]
+    fn the_guide_says_what_to_do_about_every_text() {
+        let guide = include_str!("../../../../docs/operator-guide.md");
+        let causes = [
+            FilesystemCause::MissingState,
+            FilesystemCause::PermissionRejected,
+            FilesystemCause::InsufficientCapacity,
+            FilesystemCause::Unsupported,
+            FilesystemCause::IoFailure,
+            FilesystemCause::UnsafePath,
+            FilesystemCause::Unknown,
+        ];
+        let errors = [
+            StorageError::InvalidEncoding,
+            StorageError::AuthenticationFailed,
+            StorageError::StaleState,
+            StorageError::DatabaseRejected,
+        ];
+        let causes = causes.map(StorageError::FilesystemRejected);
+        for error in errors.into_iter().chain(causes) {
+            let text = describe_storage_error(error);
+            let problem = text.split(';').next().unwrap_or(&text);
+            assert!(guide.contains(&format!("\n| {problem} | ")), "{problem}");
+        }
+    }
 }

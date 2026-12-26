@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
 
 use agenc_relay_config::RateKey;
 use agenc_relay_conversations::EncodingError;
@@ -12,15 +13,18 @@ use agenc_relay_conversations::limits::{
     MEMBER_COMMITS, ONE_TIME_CLAIMS_PER_HOUR,
 };
 use agenc_relay_conversations::link::LinkSecret;
-use agenc_relay_conversations::policy::Role;
+use agenc_relay_conversations::policy::{JoinRule, Role};
 use agenc_relay_conversations::service::{
-    Answer, ClaimPackages, Fetch, GetRosters, Item, Known, Leave, LinkGet, ListChannels,
-    Operation as _, PutRoster, Sync,
+    Answer, ClaimPackages, DescribeAccounts, Fetch, GetRosters, Item, Known, Leave, LinkGet,
+    ListChannels, Operation as _, PutRoster, Sync,
 };
 use agenc_relay_conversations::stored::{
     Member as Reader, StoredConversation, StoredLog, StoredMembers,
 };
-use agenc_relay_domain::{CanonicalCommand, ChannelNameValue, ChannelTarget, PlanDecision};
+use agenc_relay_domain::{
+    AccountCommand, CanonicalCommand, ChannelNameValue, ChannelTarget, DirectMessagePolicy,
+    PlanDecision,
+};
 use agenc_relay_testkit::chats::{Person, Phone};
 use agenc_relay_testkit::{DomainTestIdentity, account_id};
 use agenc_relay_types::AccountId;
@@ -474,7 +478,7 @@ async fn only_what_is_stored_counts() -> TestResult {
     Ok(())
 }
 
-/// Puts an account into so many channels of somebody else.
+/// Puts an account into so many channels of somebody else, who alone lets people in.
 async fn fill(desk: &mut Desk, admin: &Member, member: &Member, count: usize) -> TestResult {
     let device = admin.phones[0].device();
     let admin = admin.principal();
@@ -483,6 +487,7 @@ async fn fill(desk: &mut Desk, admin: &Member, member: &Member, count: usize) ->
     let mut update = Update::default();
     for number in 0..count {
         let mut channel = open_channel(&format!("#room-{number}"), &[admin]);
+        channel.join = JoinRule::Invited;
         name_as(&mut channel, member, Role::Member);
         let record = StoredConversation::new(policy(channel), admin.account, BTreeSet::new());
         let mut members = StoredMembers::default();
@@ -549,6 +554,50 @@ async fn an_account_takes_part_in_so_many_conversations_at_once() -> TestResult 
         desk.ask_as(&bob.phones[0], &own).await?,
         Err(Failure::Limit)
     );
+    Ok(())
+}
+
+/// The relay looks through the conversations of an account to see whether somebody may know it. It
+/// does so for an account and not each time that a request names it.
+#[tokio::test]
+async fn a_request_that_names_an_account_a_hundred_times_makes_little_more_work() -> TestResult {
+    let mut desk = Desk::new()?;
+    let ann = desk.add_member(1, 1).await?;
+    let bob = desk.add_member(2, 1).await?;
+    let eve = desk.add_member(3, 1).await?;
+    fill(&mut desk, &ann, &bob, 500).await?;
+    let user = desk.user_of(&bob.phones[0])?;
+    desk.set(user, || {
+        AccountCommand::DirectMessages(DirectMessagePolicy::Deny)
+    })
+    .await?;
+    desk.settle().await?;
+    let account = bob.account();
+    let known = Known { account, known: 1 };
+    let requests: [fn(Known, usize) -> Request; 2] = [
+        |one, count| {
+            let accounts = vec![one.account; count];
+            DescribeAccounts { accounts }.into()
+        },
+        |one, count| {
+            let accounts = vec![one; count];
+            GetRosters { accounts }.into()
+        },
+    ];
+    for request in requests {
+        let mut least = [Duration::MAX; 2];
+        for _ in 0..5 {
+            for (least, count) in least.iter_mut().zip([1, MAX_LISTED]) {
+                desk.post_as(&eve.phones[0], request(known.clone(), count))?;
+                let start = Instant::now();
+                desk.work()?;
+                *least = start.elapsed().min(*least);
+                assert_eq!(desk.take_answers().len(), 1);
+            }
+        }
+        let [once, often] = least;
+        assert!(often < once * 20, "{once:?}, {often:?}");
+    }
     Ok(())
 }
 
