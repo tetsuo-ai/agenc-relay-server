@@ -1,15 +1,14 @@
-//! The login index: codecs, the lookup under two keys and the change of the key.
+//! The rows of the login index, and the change of its key.
 
 use std::error::Error;
 
 use agenc_relay_crypto::{LoginIndexKey, derive_login_index};
 use agenc_relay_storage::{
-    CommitOutcome, ExistingRecord, LoginIndexKeyState, LoginIndexLookupSchedule,
-    LoginIndexStoredKey, LoginIndexTransitionBatch, LoginIndexValue, LoginIndexValueKind,
-    PersistentRecordValue, ReadPlan, RecordMutation, SealedRecord, StateDirectory,
-    StorageAccountingLimits, StorageError, StorageFaultBoundary, StorageFaultCase,
-    StorageFaultInjector, StorageFaultSite, StorageMutationHead, StorageOwner, StoragePort,
-    StoredKey, TableId,
+    CommitOutcome, ExistingRecord, LoginIndexKeyState, LoginIndexStoredKey,
+    LoginIndexTransitionBatch, LoginIndexValue, LoginIndexValueKind, PersistentRecordValue,
+    ReadPlan, RecordMutation, SealedRecord, StateDirectory, StorageAccountingLimits, StorageError,
+    StorageFaultBoundary, StorageFaultCase, StorageFaultInjector, StorageFaultSite,
+    StorageMutationHead, StorageOwner, StoragePort, StoredKey, TableId,
 };
 use agenc_relay_types::{
     AccountRandomId, NetworkId, NormalizedLogin, OpaqueCredentialId, TransactionId,
@@ -263,36 +262,6 @@ fn real_login_transition_commits_inject_start_and_finish_boundaries() -> Result<
 }
 
 #[test]
-fn a_login_is_looked_up_under_the_current_key_and_the_previous_one() -> Result<(), Box<dyn Error>> {
-    let network = NetworkId::from_bytes([1; 32]);
-    let login = NormalizedLogin::prepare("example-login")?;
-    let old_key = LoginIndexKey::from_bytes([2; 32]);
-    let new_key = LoginIndexKey::from_bytes([3; 32]);
-    let stored = |generation, key: &LoginIndexKey| {
-        LoginIndexStoredKey::new(generation, derive_login_index(key, network, &login)?)?.encode()
-    };
-
-    let stable = LoginIndexKeyState::stable(7, old_key.key_id(network))?;
-    let places = LoginIndexLookupSchedule::new(network, &login, stable, &old_key, None)?;
-    assert!(places.current().encode()? == stored(7, &old_key)?);
-    assert!(places.previous_or_dummy().encode()? != stored(7, &old_key)?);
-
-    assert_eq!(
-        stable.start_rotation(old_key.key_id(network), 1),
-        Err(StorageError::InvalidEncoding)
-    );
-    let changing = stable.start_rotation(new_key.key_id(network), 1)?;
-    assert_eq!(changing.previous(), Some((7, 1)));
-    let places =
-        LoginIndexLookupSchedule::new(network, &login, changing, &new_key, Some(&old_key))?;
-    assert!(places.current().encode()? == stored(8, &new_key)?);
-    assert!(places.previous_or_dummy().encode()? == stored(7, &old_key)?);
-    assert_eq!(changing.finish(), Err(StorageError::StaleState));
-    assert_eq!(changing.decrement_previous()?.finish()?.previous(), None);
-    Ok(())
-}
-
-#[test]
 fn login_transition_start_and_finish_are_atomic_audited_batches() -> Result<(), Box<dyn Error>> {
     let network = NetworkId::from_bytes([101; 32]);
     let previous_key = LoginIndexKey::from_bytes([102; 32]);
@@ -398,24 +367,32 @@ fn read_key_state_record(port: &StoragePort) -> Result<ExistingRecord, Box<dyn E
 }
 
 #[test]
-fn login_index_transition_is_exactly_two_generations() -> Result<(), Box<dyn Error>> {
+fn a_change_of_the_key_ends_when_no_row_needs_the_old_one() -> Result<(), Box<dyn Error>> {
     let network = NetworkId::from_bytes([7; 32]);
-    let previous = LoginIndexKey::from_bytes([8; 32]);
-    let current = LoginIndexKey::from_bytes([9; 32]);
-    let state =
-        LoginIndexKeyState::transition(1, previous.key_id(network), current.key_id(network), 2)?;
-    let decoded = LoginIndexKeyState::decode(&state.encode()?)?;
-    decoded.validate_configured_keys(network, &current, Some(&previous))?;
-    let decoded = decoded.decrement_previous()?.decrement_previous()?;
-    assert!(decoded.finish().is_ok());
-    assert!(
-        LoginIndexKeyState::transition(
-            u32::MAX,
-            LoginIndexKey::from_bytes([10; 32]).key_id(network),
-            LoginIndexKey::from_bytes([11; 32]).key_id(network),
-            1,
-        )
-        .is_err()
+    let old = LoginIndexKey::from_bytes([8; 32]);
+    let new = LoginIndexKey::from_bytes([9; 32]);
+    let stable = LoginIndexKeyState::stable(7, old.key_id(network))?;
+    stable.validate_configured_keys(network, &old, None)?;
+    assert_eq!(
+        stable.start_rotation(old.key_id(network), 1),
+        Err(StorageError::InvalidEncoding)
+    );
+    let changing = stable.start_rotation(new.key_id(network), 1)?;
+    let changing = LoginIndexKeyState::decode(&changing.encode()?)?;
+    changing.validate_configured_keys(network, &new, Some(&old))?;
+    assert_eq!(changing.current_generation(), 8);
+    assert_eq!(changing.previous(), Some((7, 1)));
+    assert_eq!(changing.finish(), Err(StorageError::StaleState));
+    let finished = changing.decrement_previous()?.finish()?;
+    assert_eq!(
+        finished,
+        LoginIndexKeyState::stable(8, new.key_id(network))?
+    );
+
+    let last = LoginIndexKeyState::stable(u32::MAX, old.key_id(network))?;
+    assert_eq!(
+        last.start_rotation(new.key_id(network), 1),
+        Err(StorageError::Overflow)
     );
     Ok(())
 }

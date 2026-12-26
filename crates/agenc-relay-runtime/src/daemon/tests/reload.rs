@@ -121,9 +121,15 @@ async fn a_reload_reads_the_files_again_that_the_configuration_names() -> TestRe
     let setting = format!("[privacy]\nmotd_file = {today:?}\n");
     relay.edit("[privacy]\n", &setting)?;
     let events = serving(&relay, async |running| {
-        assert_eq!(running.state.handle.load().motd(), Some("Good morning\n"));
+        assert_eq!(
+            running.state.handle.load().motd().as_deref(),
+            Some("Good morning\n")
+        );
         fs::write(&today, "Good evening\n")?;
-        assert_eq!(running.change().await?.motd(), Some("Good evening\n"));
+        assert_eq!(
+            running.change().await?.motd().as_deref(),
+            Some("Good evening\n")
+        );
         Ok(())
     });
     assert_eq!(events.await?, ["reload_applied"]);
@@ -173,7 +179,7 @@ async fn the_mistakes_of_a_configuration_are_told() -> TestResult {
     let events = serving(&relay, async |running| {
         relay.edit("memory_budget_bytes = 6442450944", "memory_bytes = 1")?;
         let unknown_key =
-            "server: there is a key here that arcd does not know; look for a spelling mistake";
+            "server: arcd does not know the key \"memory_bytes\"; look for a spelling mistake";
         let refusal = ReloadRefusal::InvalidConfig {
             setting: Some(SchemaKey::new("server", "")),
             mistakes: vec![unknown_key.to_owned()],

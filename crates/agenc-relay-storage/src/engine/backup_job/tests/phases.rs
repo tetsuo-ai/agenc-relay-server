@@ -13,9 +13,9 @@ use super::*;
 use crate::engine::tests::EngineFixture;
 use crate::platform::directory_names;
 use crate::{
-    BackupTrustKey, CommitOutcome, PersistentRecordValue, RecordMutation, StorageAccountingLimits,
-    StorageFaultCase, StorageFaultInjector, StorageMutationBatch, StorageMutationHead,
-    verify_backup,
+    BackupTrustKey, CommitOutcome, PersistentRecordValue, RecordMutation, RecordReference,
+    StorageAccountingLimits, StorageFaultCase, StorageFaultInjector, StorageMutationBatch,
+    StorageMutationHead, verify_backup,
 };
 
 const MASTER_KEY: [u8; 32] = [27; 32];
@@ -325,63 +325,28 @@ fn a_refusal_in_any_phase_removes_the_temporary_and_the_same_name_publishes_on_r
 }
 
 #[test]
-fn publication_faults_retract_and_the_scratch_never_survives_a_failure() -> Result<(), StorageError>
-{
-    for site in [
-        StorageFaultSite::BackupFileSync,
-        StorageFaultSite::BackupRename,
-        StorageFaultSite::BackupDirectorySync,
-    ] {
-        for boundary in [StorageFaultBoundary::Before, StorageFaultBoundary::After] {
-            let faults = StorageFaultInjector::new(StorageFaultCase { site, boundary }, 1)?;
-            let mut fixture = EngineFixture::create_with_faults(faults.clone())?;
-            let directory = backup_directory(&fixture, "publication-backups")?;
-            let state_directory = fixture.path().to_path_buf();
-            let engine = fixture.engine_mut()?;
-            insert_accounts(engine, 1, 3)?;
-            start(engine, &directory, "published.backup", 1)?;
-            assert_eq!(
-                drive(engine),
-                Err(StorageError::DatabaseRejected),
-                "{site:?} {boundary:?}"
-            );
-            faults.verify_fired()?;
-            assert_eq!(directory_names(&directory)?, Vec::<String>::new());
-            assert_eq!(
-                names_with_prefix(&state_directory, SCRATCH_PREFIX)?,
-                Vec::<String>::new()
-            );
-            let (receipt, _) = quiescent_backup(engine, &directory, "published.backup", 2)?;
-            assert!(receipt.record_count > 0);
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn a_scratch_allowance_refusal_is_determinate_and_a_following_backup_publishes()
--> Result<(), StorageError> {
-    let mut fixture = EngineFixture::create()?;
-    let directory = backup_directory(&fixture, "allowance-backups")?;
-    let state_directory = fixture.path().to_path_buf();
+fn each_copied_slice_reaches_the_disk_before_the_next_one() -> Result<(), StorageError> {
+    let syncs = StorageFaultInjector::new(
+        StorageFaultCase {
+            site: StorageFaultSite::BackupFileSync,
+            boundary: StorageFaultBoundary::After,
+        },
+        u64::MAX,
+    )?;
+    let mut fixture = EngineFixture::create_with_faults(syncs.clone())?;
+    let directory = backup_directory(&fixture, "sliced-backups")?;
     let engine = fixture.engine_mut()?;
-    insert_accounts(engine, 1, 4)?;
-    start(engine, &directory, "refused.backup", 1)?;
-    engine.set_backup_scratch_allowance(1)?;
-    let refused = drive(engine);
-    assert!(
-        matches!(refused, Err(StorageError::AllowanceRefused(_))),
-        "{refused:?}"
-    );
-    assert!(!engine.backup_is_active());
-    assert_eq!(directory_names(&directory)?, Vec::<String>::new());
-    assert_eq!(
-        names_with_prefix(&state_directory, SCRATCH_PREFIX)?,
-        Vec::<String>::new()
-    );
-
-    let (receipt, _) = quiescent_backup(engine, &directory, "refused.backup", 3)?;
-    assert!(receipt.record_count > 0);
+    insert_accounts(engine, 1, 9)?;
+    start(engine, &directory, "sliced.backup", 1)?;
+    engine.set_backup_slice_budget(3, BACKUP_SLICE_BYTES)?;
+    drive_to_phase(engine, "copying")?;
+    let mut slices = 0;
+    while engine.backup_phase() == Some("copying") {
+        engine.service_backup()?;
+        slices += 1;
+        assert_eq!(syncs.reached()?, slices);
+    }
+    assert!(slices > 2);
     Ok(())
 }
 
@@ -527,11 +492,6 @@ fn the_snapshot_slot_admits_one_job_and_a_restart_in_any_phase_leaves_nothing_be
         start(engine, &directory, "restart.backup", 3)?;
         engine.set_backup_slice_budget(2, BACKUP_SLICE_BYTES)?;
         drive_to_phase(engine, phase)?;
-        if phase == "accounting" {
-            // The scratch is created by the first accounting slice.
-            assert_eq!(engine.service_backup()?, None);
-            assert_eq!(engine.backup_phase(), Some("accounting"));
-        }
         let temporaries = names_with_prefix(&directory, BACKUP_TEMPORARY_PREFIX)?;
         let scratches = names_with_prefix(&state_directory, SCRATCH_PREFIX)?;
         match phase {
@@ -569,32 +529,14 @@ fn the_snapshot_slot_admits_one_job_and_a_restart_in_any_phase_leaves_nothing_be
 }
 
 #[test]
-fn scratch_keys_are_fixed_width_and_ordered() -> Result<(), StorageError> {
-    assert_eq!(reference_key(1, 2)?, [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2]);
-    assert!(reference_key(0, 1)? < reference_key(1, 0)?);
-    assert_eq!(
-        reference_key(0, usize::MAX).map(|_| ()),
-        Err(StorageError::Overflow)
-    );
-    let key = StoredKey::new(vec![7; 3])?;
-    assert_eq!(
-        scratch_identity(TableId::Account, &key)?,
-        vec![0, 1, 7, 7, 7]
-    );
-    Ok(())
-}
-
-#[test]
 fn a_backup_started_while_verification_is_owed_completes_and_leaves_the_debt_owed()
 -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let directory = backup_directory(&fixture, "owed-backups")?;
     let engine = fixture.engine_mut()?;
     insert_accounts(engine, 1, 5)?;
-    // What an open below the scratch gate records: the verification is owed.
-    engine
-        .verification_deferred
-        .store(true, std::sync::atomic::Ordering::Release);
+    // As after a start without room for all its checks.
+    engine.verification_deferred.set(true);
     let (receipt, _) = quiescent_backup(engine, &directory, "owed.backup", 1)?;
     assert!(receipt.record_count > 0);
     assert!(

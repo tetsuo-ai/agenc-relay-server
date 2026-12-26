@@ -14,7 +14,7 @@ fn admission_and_authorization_reject_each_fence_and_role_failure() -> Result<()
         CanonicalCommand::list(Vec::new())?,
     );
     assert_eq!(
-        state.authorize(stale).err().map(|failure| failure.error()),
+        state.authorize(stale).err(),
         Some(DomainError::StaleRevision)
     );
     let unknown = session(9, None)?;
@@ -25,8 +25,7 @@ fn admission_and_authorization_reject_each_fence_and_role_failure() -> Result<()
                 state.revision,
                 CanonicalCommand::list(Vec::new())?,
             ),)
-            .err()
-            .map(|failure| failure.error()),
+            .err(),
         Some(DomainError::NotFound)
     );
     let wrong_session = CommandEnvelope::new(
@@ -36,13 +35,10 @@ fn admission_and_authorization_reject_each_fence_and_role_failure() -> Result<()
         CanonicalCommand::list(Vec::new())?,
     );
     assert_eq!(
-        state
-            .authorize(wrong_session)
-            .err()
-            .map(|failure| failure.error()),
+        state.authorize(wrong_session).err(),
         Some(DomainError::StaleGeneration)
     );
-    let missing = ChannelNameValue::parse("#missing")?;
+    let missing = ChannelName::parse("#missing")?;
     for command in [
         CanonicalCommand::mode(missing.clone(), vec![ModeChange::Moderated(true)])?,
         CanonicalCommand::topic_set(
@@ -55,8 +51,7 @@ fn admission_and_authorization_reject_each_fence_and_role_failure() -> Result<()
         assert_eq!(
             state
                 .authorize(envelope(&fixture.owner, state.revision, command),)
-                .err()
-                .map(|failure| failure.error()),
+                .err(),
             Some(DomainError::SecretUnavailable)
         );
     }
@@ -67,8 +62,7 @@ fn admission_and_authorization_reject_each_fence_and_role_failure() -> Result<()
                 state.revision,
                 CanonicalCommand::mode(fixture.name.clone(), vec![ModeChange::Moderated(true)],)?,
             ),)
-            .err()
-            .map(|failure| failure.error()),
+            .err(),
         Some(DomainError::Forbidden)
     );
     assert_eq!(
@@ -81,8 +75,7 @@ fn admission_and_authorization_reject_each_fence_and_role_failure() -> Result<()
                     TopicText::try_from_str("topic", ControlPolicy::RejectAll)?,
                 ),
             ),)
-            .err()
-            .map(|failure| failure.error()),
+            .err(),
         Some(DomainError::Forbidden)
     );
     Ok(())
@@ -92,7 +85,7 @@ fn admission_and_authorization_reject_each_fence_and_role_failure() -> Result<()
 fn authorization_helpers_cover_invariant_quiet_and_success_paths() -> Result<(), DomainError> {
     let mut fixture = fixture()?;
     let missing_channel_id = ChannelInstanceId::from_bytes(bytes(200));
-    let broken_name = ChannelNameValue::parse("#broken")?;
+    let broken_name = ChannelName::parse("#broken")?;
     fixture
         .state
         .channel_names
@@ -112,7 +105,7 @@ fn authorization_helpers_cover_invariant_quiet_and_success_paths() -> Result<(),
     assert_eq!(
         fixture
             .state
-            .authorize_channel_message(&fixture.owner, &broken_name, MessageKind::Privmsg,),
+            .authorize_channel_message(&fixture.owner, &broken_name),
         Err(DomainError::InvariantViolation)
     );
 
@@ -129,11 +122,9 @@ fn authorization_helpers_cover_invariant_quiet_and_success_paths() -> Result<(),
         Ok(())
     );
     assert_eq!(
-        fixture.state.authorize_channel_message(
-            &fixture.owner,
-            &fixture.name,
-            MessageKind::Privmsg,
-        ),
+        fixture
+            .state
+            .authorize_channel_message(&fixture.owner, &fixture.name),
         Ok(())
     );
 
@@ -156,11 +147,9 @@ fn authorization_helpers_cover_invariant_quiet_and_success_paths() -> Result<(),
         Err(DomainError::Forbidden)
     );
     assert_eq!(
-        fixture.state.authorize_channel_message(
-            &fixture.member,
-            &fixture.name,
-            MessageKind::Privmsg,
-        ),
+        fixture
+            .state
+            .authorize_channel_message(&fixture.member, &fixture.name),
         Err(DomainError::Forbidden)
     );
     let channel = fixture
@@ -177,7 +166,7 @@ fn authorization_helpers_cover_invariant_quiet_and_success_paths() -> Result<(),
         Err(DomainError::Forbidden)
     );
 
-    let missing_target = NicknameValue::parse("missing-direct")?;
+    let missing_target = Nickname::parse("missing-direct")?;
     let now = UtcSecond::from_unix_seconds(20);
     assert_eq!(
         fixture

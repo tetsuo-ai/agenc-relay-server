@@ -17,7 +17,7 @@ use redb::{
 };
 use rustix::fs::{Advice, fadvise};
 
-use crate::bounded::{LIVE_DATABASE_REGION_BYTES, live_database_builder, refusal_phase};
+use crate::bounded::LIVE_DATABASE_REGION_BYTES;
 #[cfg(test)]
 use crate::disk_log::DiskEvent;
 use crate::scratch::{SCRATCH_SLICE_BYTES, SCRATCH_SLICE_ROWS};
@@ -72,7 +72,7 @@ impl RedbDatabase {
         }
     }
 
-    /// An unbounded transaction, kept for the tests that shape a database the adapter refuses.
+    /// Begins a transaction without a limit, for tests that make a database which the relay refuses.
     #[cfg(test)]
     fn begin_write(&self) -> Result<redb::WriteTransaction, StorageError> {
         self.writable()?
@@ -81,7 +81,8 @@ impl RedbDatabase {
     }
 }
 
-/// Whether a buffered slice has reached its row or byte budget.
+/// Whether so many rows, or so many bytes of them, are enough for one transaction of a scratch
+/// database.
 fn slice_is_full(rows: usize, bytes: usize) -> bool {
     rows >= SCRATCH_SLICE_ROWS || bytes >= SCRATCH_SLICE_BYTES
 }
@@ -95,8 +96,10 @@ impl RedbStore {
         if cache_bytes == 0 {
             return Err(StorageError::LimitExceeded);
         }
-        require_bounded_region(&file)?;
-        let mut builder = live_database_builder(cache_bytes);
+        check_region_size(&file)?;
+        let mut builder = redb::Builder::new();
+        builder.set_cache_size(cache_bytes);
+        builder.set_region_size(LIVE_DATABASE_REGION_BYTES);
         let repaired = Arc::new(AtomicBool::new(false));
         let observed_repair = Arc::clone(&repaired);
         let same_file = file.try_clone().map_err(crate::filesystem_rejected)?;
@@ -118,7 +121,7 @@ impl RedbStore {
             log.record(|| DiskEvent::ForgetCache);
         });
         let publishing = Arc::new(AtomicBool::new(false));
-        let database = if faults.is_enabled() {
+        let database = if faults.watches_the_file() {
             builder
                 .create_with_backend(FaultingFileBackend::new(
                     file,
@@ -137,8 +140,8 @@ impl RedbStore {
         })
     }
 
-    /// Reports whether this open had to repair the database, which a close that persisted
-    /// its allocator state within its allowance makes unnecessary.
+    /// Reports whether redb had to look at every page to find the free ones. It need not after a
+    /// close that has stored them.
     pub(crate) fn opened_after_repair(&self) -> bool {
         self.repaired.load(Ordering::Acquire)
     }
@@ -156,7 +159,7 @@ impl RedbStore {
             return Err(StorageError::LimitExceeded);
         }
         let file = File::open(descriptor_path).map_err(crate::filesystem_rejected)?;
-        require_bounded_region(&file)?;
+        check_region_size(&file)?;
         let mut builder = redb::Builder::new();
         builder.set_cache_size(cache_bytes);
         let database = builder
@@ -184,40 +187,30 @@ fn table_definition(table: TableId) -> TableDefinition<'static, &'static [u8], &
     }
 }
 
-/// The redb 4.2.0 file header fields that fix a database's region layout: the magic number,
-/// then at fixed little-endian offsets the page size and the data pages per region.
-const REDB_MAGIC: [u8; 9] = [b'r', b'e', b'd', b'b', 0x1A, 0x0A, 0xA9, 0x0D, 0x0A];
-const REDB_PAGE_SIZE_OFFSET: u64 = 12;
-const REDB_REGION_MAX_DATA_PAGES_OFFSET: u64 = 20;
+/// Where the header of a redb file has the size of a page and the number of pages in a region.
+const PAGE_SIZE_OFFSET: u64 = 12;
+const REGION_PAGES_OFFSET: u64 = 20;
 
-/// Refuses an existing database whose header lays it out with regions larger than
-/// [`LIVE_DATABASE_REGION_BYTES`], which the bounded allowance could never extend.
+/// Refuses a database whose header names another region size than the one with which the relay makes
+/// it.
 ///
-/// An empty file is a creation, which the builder lays out bounded; a file too short or
-/// without the magic number is left for redb to reject. The region size is read exactly as
-/// the vendored header parser reads it, so the check cannot disagree with the open.
-fn require_bounded_region(file: &File) -> Result<(), StorageError> {
+/// No checksum covers this part of the header. If the regions seemed to be larger, the file would
+/// soon have to grow by more than an operation may take, and no change would be possible any more.
+/// An empty file becomes a new database, and redb refuses one that is too short for a header.
+fn check_region_size(file: &File) -> Result<(), StorageError> {
     let length = file.metadata().map_err(crate::filesystem_rejected)?.len();
-    if length < REDB_REGION_MAX_DATA_PAGES_OFFSET + 4 {
+    if length < REGION_PAGES_OFFSET + 4 {
         return Ok(());
     }
-    let mut magic = [0_u8; 9];
-    file.read_exact_at(&mut magic, 0)
+    let mut page_size = [0_u8; 4];
+    let mut region_pages = [0_u8; 4];
+    file.read_exact_at(&mut page_size, PAGE_SIZE_OFFSET)
+        .and_then(|()| file.read_exact_at(&mut region_pages, REGION_PAGES_OFFSET))
         .map_err(crate::filesystem_rejected)?;
-    if magic != REDB_MAGIC {
-        return Ok(());
-    }
-    let mut field = [0_u8; 4];
-    file.read_exact_at(&mut field, REDB_PAGE_SIZE_OFFSET)
-        .map_err(crate::filesystem_rejected)?;
-    let page_size = u64::from(u32::from_le_bytes(field));
-    file.read_exact_at(&mut field, REDB_REGION_MAX_DATA_PAGES_OFFSET)
-        .map_err(crate::filesystem_rejected)?;
-    let region_bytes = u64::from(u32::from_le_bytes(field))
-        .checked_mul(page_size)
-        .ok_or(StorageError::Overflow)?;
-    if region_bytes > LIVE_DATABASE_REGION_BYTES {
-        return Err(StorageError::UnboundedRegion(region_bytes));
+    let page_size = u64::from(u32::from_le_bytes(page_size));
+    let region_pages = u64::from(u32::from_le_bytes(region_pages));
+    if page_size.checked_mul(region_pages) != Some(LIVE_DATABASE_REGION_BYTES) {
+        return Err(StorageError::InvalidEncoding);
     }
     Ok(())
 }
@@ -239,24 +232,15 @@ fn database_error(error: impl Into<redb::Error>) -> StorageError {
         {
             StorageError::InvalidEncoding
         }
-        redb::Error::Allowance(refusal) => StorageError::AllowanceRefused(refusal_phase(refusal)),
+        redb::Error::Allowance(_) => StorageError::GrowthRefused,
         _ => StorageError::DatabaseRejected,
     }
 }
 
-/// A table could not be opened for writing; an allowance refusal keeps its own determinate
-/// outcome and everything else is the determinate rejection before commit.
-fn rejected_table(error: redb::TableError) -> RedbCommitFailure {
+/// A step of a transaction failed before the commit, so nothing of it takes effect.
+fn rejected(error: impl Into<redb::Error>) -> RedbCommitFailure {
     RedbCommitFailure::Rejected(database_error(error))
 }
-
-/// A row could not be written; an allowance refusal keeps its own determinate outcome and
-/// everything else is the determinate rejection before commit.
-fn rejected_storage(error: redb::StorageError) -> RedbCommitFailure {
-    RedbCommitFailure::Rejected(database_error(error))
-}
-
-impl RedbStore {}
 
 #[cfg(test)]
 mod tests;

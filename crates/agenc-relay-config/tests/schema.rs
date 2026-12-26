@@ -15,7 +15,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 /// The first thing that is wrong with a document.
 fn refusal(text: &str) -> Option<ConfigError> {
     let report = parse(text).err()?;
-    report.issues().first().map(|issue| issue.error)
+    report.issues().first().map(|issue| issue.error.clone())
 }
 
 #[test]
@@ -43,6 +43,7 @@ fn each_golden_document_describes_another_kind_of_relay() -> TestResult {
 
 #[test]
 fn no_table_has_a_key_that_the_relay_does_not_know() {
+    let unknown = Some(ConfigError::UnknownKey("unknown_key".to_owned()));
     let tables = [
         "network",
         "server",
@@ -58,15 +59,9 @@ fn no_table_has_a_key_that_the_relay_does_not_know() {
     for table in tables {
         let text = append_to_table(PUBLIC, table, "unknown_key = 1");
         let report = parse(&text).err();
-        let issue = report
-            .as_ref()
-            .and_then(|report| report.issues().first().copied());
-        assert_eq!(
-            issue.map(|issue| issue.error),
-            Some(ConfigError::UnknownKey),
-            "table {table}"
-        );
+        let issue = report.as_ref().and_then(|report| report.issues().first());
         assert_eq!(issue.map(|issue| issue.key.table()), Some(table));
+        assert_eq!(issue.map(|issue| issue.error.clone()), unknown);
     }
     for (old, new) in [
         (
@@ -80,20 +75,46 @@ fn no_table_has_a_key_that_the_relay_does_not_know() {
         ("burst = 8\n", "burst = 8\nunknown_key = 1\n"),
     ] {
         let text = mutate(PUBLIC, old, new);
-        assert_eq!(refusal(&text), Some(ConfigError::UnknownKey), "{old:?}");
+        assert_eq!(refusal(&text), unknown, "{old:?}");
     }
     let peer = mutate(
         DUAL,
         "enabled = true\n\n[storage]",
         "enabled = true\nunknown_key = 1\n\n[storage]",
     );
-    assert_eq!(refusal(&peer), Some(ConfigError::UnknownKey));
+    assert_eq!(refusal(&peer), unknown);
+}
+
+#[test]
+fn every_key_that_the_relay_does_not_know_is_named() {
+    let long = "k".repeat(1_000);
+    let keys = format!("burts = 8\n\"two\\nlines\" = 1\n{long} = 1\n");
+    let text = mutate(PUBLIC, "[limits]\n", &format!("[limits]\n{keys}"));
+    let text = append_to_table(&text, "network", "dns_prot = 6697");
+    let report = parse(&text).err();
+    let mut lines: Vec<_> = report
+        .iter()
+        .flat_map(ConfigReport::issues)
+        .map(ToString::to_string)
+        .collect();
+    lines.sort_unstable();
+    let line = |table, key: &str| {
+        format!("{table}: arcd does not know the key \"{key}\"; look for a spelling mistake")
+    };
+    let expected = [
+        line("limits", "burts"),
+        line("limits", &"k".repeat(64)),
+        line("limits", "two\\nlines"),
+        line("network", "dns_prot"),
+    ];
+    assert_eq!(lines, expected);
 }
 
 #[test]
 fn the_document_has_its_ten_tables_and_its_version() {
     let extra = format!("{PUBLIC}\n[extra]\nvalue = 1\n");
-    assert_eq!(refusal(&extra), Some(ConfigError::UnknownKey));
+    let unknown = ConfigError::UnknownKey("extra".to_owned());
+    assert_eq!(refusal(&extra), Some(unknown));
     let missing = mutate(
         PUBLIC,
         "[conversations]\nretention_days = 30\nconversation_max_bytes = 268435456\ntotal_max_bytes = 42949672960\n",
@@ -202,7 +223,7 @@ fn the_rules_between_settings_come_after_the_single_values() {
         (
             "[privacy]\n",
             "[privacy]\nbogus = 1\n",
-            "privacy: there is a key here that arcd does not know; look for a spelling mistake",
+            "privacy: arcd does not know the key \"bogus\"; look for a spelling mistake",
         ),
         (
             "dns_port = 6697",

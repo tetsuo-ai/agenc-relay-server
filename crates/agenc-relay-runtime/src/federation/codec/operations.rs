@@ -4,11 +4,11 @@ use agenc_relay_federation_wire::access::{
     expect_schema, fixed, opaque, opaque_field, optional_fixed, unsigned_u16,
 };
 use agenc_relay_federation_wire::{CodecError, SchemaObject, WireValue, operation_schema_name};
-use agenc_relay_types::{FederationOpcode, LoginMechanism, SessionId};
+use agenc_relay_types::{DisplayName, FederationOpcode, LoginMechanism, Nickname, SessionId};
 use zeroize::Zeroizing;
 
 use super::numbers::{number, numbered};
-use super::{optional_token, owned_text, presence, presence_of, unsigned_value};
+use super::{optional_token, owned_text, presence, presence_of, text, unsigned_value};
 
 /// One request of an edge for one of its clients.
 #[derive(Eq, PartialEq)]
@@ -17,8 +17,8 @@ pub(crate) enum FederatedOperation {
         /// Whether the client has logged in over this connection. The session belongs to its
         /// account then.
         logged_in: bool,
-        nickname: String,
-        realname: String,
+        nickname: Nickname,
+        realname: DisplayName,
     },
     SessionClose {
         session_id: SessionId,
@@ -72,8 +72,8 @@ impl FederatedOperation {
                 realname,
             } => vec![
                 presence(*logged_in),
-                opaque(nickname.as_bytes())?,
-                opaque(realname.as_bytes())?,
+                opaque(nickname.presentation().as_bytes())?,
+                opaque(realname.as_str().as_bytes())?,
             ],
             Self::SessionClose { session_id, reason } => {
                 vec![opaque(session_id.as_bytes())?, opaque(reason.as_bytes())?]
@@ -103,8 +103,10 @@ impl FederatedOperation {
         Ok(match opcode {
             FederationOpcode::SessionOpen => Self::SessionOpen {
                 logged_in: presence_of(object, "logged_in")?,
-                nickname: owned_text(object, "nickname")?,
-                realname: owned_text(object, "realname")?,
+                nickname: Nickname::parse(text(object, "nickname")?)
+                    .map_err(|_| CodecError::CrossReference)?,
+                realname: DisplayName::prepare(text(object, "realname")?)
+                    .map_err(|_| CodecError::CrossReference)?,
             },
             FederationOpcode::SessionClose => Self::SessionClose {
                 session_id: session_of(object)?,

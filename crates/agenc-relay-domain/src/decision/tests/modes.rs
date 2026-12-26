@@ -3,9 +3,7 @@
 
 use super::*;
 
-fn role_change_parts(
-    change: ModeChange,
-) -> Result<(ModeOperation, NicknameValue, Role), DomainError> {
+fn role_change_parts(change: ModeChange) -> Result<(ModeOperation, Nickname, Role), DomainError> {
     match change {
         ModeChange::Role {
             operation,
@@ -33,7 +31,7 @@ fn validate_role_change(
     channel: &crate::ChannelState,
     actor_role: Role,
     operation: ModeOperation,
-    target: &NicknameValue,
+    target: &Nickname,
     role: Role,
 ) -> Result<(), DomainError> {
     validate_mode_authority(
@@ -123,7 +121,7 @@ fn mode_and_channel_validators_cover_rejections() -> Result<(), DomainError> {
             channel,
             Role::Owner,
             ModeOperation::Add,
-            &NicknameValue::parse("missing")?,
+            &Nickname::parse("missing")?,
             Role::Voice,
         ),
         Err(DomainError::NotFound)
@@ -413,7 +411,7 @@ fn mode_validation_and_role_application_cover_every_authority_class() -> Result<
         &state.nicknames,
         &mut channel,
         ModeOperation::Add,
-        &NicknameValue::parse("missing")?,
+        &Nickname::parse("missing")?,
         Role::Voice,
     );
     channel.memberships.insert(
@@ -967,9 +965,7 @@ fn mask_list_entries_record_the_operator_that_added_them() -> Result<(), DomainE
             mask: TypedMask::parse("$n:troll")?,
         }],
     )?;
-    let authorized = state
-        .authorize(envelope(&fixture.member, state.revision, command))
-        .map_err(|failure| failure.error())?;
+    let authorized = state.authorize(envelope(&fixture.member, state.revision, command))?;
     let inputs = ExternalInputs {
         utc_now: Some(UtcMillisecond::from_unix_milliseconds(20_000)),
         entry_ids: vec![EntryId::from_bytes(bytes(90))],
@@ -999,7 +995,7 @@ fn user_modes_and_channel_privacy_cover_each_outcome() -> Result<(), DomainError
             fixture
                 .state
                 .authorize(envelope(&fixture.owner, fixture.state.revision, command));
-        assert_eq!(authorized.err().map(|failure| failure.error()), refusal);
+        assert_eq!(authorized.err(), refusal);
     }
 
     fixture

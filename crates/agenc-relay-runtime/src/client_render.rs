@@ -1,4 +1,4 @@
-//! Public-safe replies for registered client commands.
+//! The answers to commands that are refused, and lines that several kinds of commands share.
 
 mod grammar;
 
@@ -67,27 +67,35 @@ pub(crate) struct Asker<'a> {
     pub request: &'a ParsedMessage,
 }
 
+/// Refuses a command as a whole.
 pub(crate) fn render_domain_failure(
     context: &mut StateCoreContext,
     reply: ReplyInput<'_>,
     error: DomainError,
-    silent: bool,
-    target: Option<&FailedTarget>,
 ) -> Result<(), RuntimeError> {
-    if silent {
-        return send_logical(context, reply.generation, reply.request, Vec::new());
-    }
-    let frame = refusal(context, reply.asker(context), error, target)?;
+    let frames = refusal_of_command(context, reply.asker(context), error)?;
     publish_failure(
         context,
         reply,
-        vec![frame],
+        frames,
         floored(reply.request, std::slice::from_ref(&error)),
     )
 }
 
+/// The line that refuses a command as a whole, or none for a `NOTICE`.
+pub(crate) fn refusal_of_command(
+    context: &StateCoreContext,
+    asker: Asker<'_>,
+    error: DomainError,
+) -> Result<Vec<WireMessage>, RuntimeError> {
+    if !reports_errors(asker.request.command()) {
+        return Ok(Vec::new());
+    }
+    refusal(context, asker, error, None).map(|line| vec![line])
+}
+
 /// The line that refuses a command, or one target of it.
-pub(crate) fn refusal(
+fn refusal(
     context: &StateCoreContext,
     asker: Asker<'_>,
     error: DomainError,
@@ -104,24 +112,15 @@ pub(crate) fn refusal(
     )
 }
 
-/// The lines that refuse every target of a command, or none if it is refused without a word.
-pub(crate) fn refusals(
-    context: &StateCoreContext,
-    asker: Asker<'_>,
-    plan: &RejectedPlan,
-) -> Result<Vec<WireMessage>, RuntimeError> {
-    if plan.is_silent() {
-        return Ok(Vec::new());
-    }
-    refused_targets(context, asker, plan.failures())
-}
-
-/// The lines that refuse these targets of a command.
+/// The lines that refuse these targets of a command, or none for a `NOTICE`.
 pub(crate) fn refused_targets(
     context: &StateCoreContext,
     asker: Asker<'_>,
     failures: &[TargetFailure],
 ) -> Result<Vec<WireMessage>, RuntimeError> {
+    if !reports_errors(asker.request.command()) {
+        return Ok(Vec::new());
+    }
     if asker.request.command() == "MONITOR" && !failures.is_empty() {
         let nickname = requester_nickname(context, asker.user);
         return monitor_list_is_full(asker.relay, &nickname, failures).map(|line| vec![line]);
@@ -167,10 +166,8 @@ pub(crate) fn hides_a_channel(request: &ParsedMessage, lines: &[WireMessage]) ->
     asks_for_a_channel(request) && !lines.is_empty() && lines.iter().all(is_hidden)
 }
 
-/// Whether a failed request must not answer before the configured
-/// secret-lookup floor: a JOIN, NAMES, TOPIC, or MODE whose every failure
-/// is a missing or concealed target, which must not be told apart by the
-/// time the answer takes.
+/// Whether a refusal says only that something does not exist. It has to wait then, so that the time
+/// that the answer takes does not tell a hidden channel from one that is not there.
 fn floored(request: &ParsedMessage, errors: &[DomainError]) -> bool {
     if !asks_for_a_channel(request) {
         return false;
@@ -184,27 +181,24 @@ fn floored(request: &ParsedMessage, errors: &[DomainError]) -> bool {
         })
 }
 
-/// Publishes one rendered failure, holding it for the floor when the
-/// outcome is a concealment and the floor has not passed.
+/// Sends a refusal, or keeps it for as long as it has to wait.
 fn publish_failure(
     context: &mut StateCoreContext,
     reply: ReplyInput<'_>,
     frames: Vec<WireMessage>,
     floored: bool,
 ) -> Result<(), RuntimeError> {
-    let logical = logical_frames(context.server_prefix(), reply.request, frames)?;
-    let logical = if floored {
-        match context.hold_secret_floor(reply.generation, logical) {
-            Ok(()) => return Ok(()),
-            Err(logical) => logical,
-        }
-    } else {
-        logical
+    if !floored {
+        return send_logical(context, reply.generation, reply.request, frames);
+    }
+    let frames = logical_frames(context.server_prefix(), reply.request, frames)?;
+    let Err(frames) = context.hold_secret_floor(reply.generation, frames) else {
+        return Ok(());
     };
     context
-        .send_to(reply.generation, logical)
-        .map_err(|_| RuntimeError::MemoryExhausted)?;
-    Ok(())
+        .send_to(reply.generation, frames)
+        .map(|_| ())
+        .map_err(|_| RuntimeError::MemoryExhausted)
 }
 
 pub(crate) fn render_rejected(
@@ -212,10 +206,7 @@ pub(crate) fn render_rejected(
     reply: ReplyInput<'_>,
     plan: &RejectedPlan,
 ) -> Result<(), RuntimeError> {
-    let frames = refusals(context, reply.asker(context), plan)?;
-    if frames.is_empty() {
-        return send_logical(context, reply.generation, reply.request, frames);
-    }
+    let frames = refused_targets(context, reply.asker(context), plan.failures())?;
     let errors: Vec<DomainError> = plan
         .failures()
         .iter()
@@ -266,9 +257,11 @@ impl Unanswered {
             ),
             Self::QueryExpired => (PublicErrorCode::QUERYEXPIRED, "Query snapshot expired"),
         };
-        let line = if capabilities.enabled("standard-replies") {
-            WireMessage::new(prefix, "FAIL", &[command, code.as_str()], Some(text))
-        } else if matches!(self, Self::LinkLost) {
+        let replies = StandardReplies::negotiated(capabilities);
+        if replies.enabled() {
+            return fail_line(replies, prefix, command, code, text).map(|line| vec![line]);
+        }
+        let line = if matches!(self, Self::LinkLost) {
             // `263` would tell the client to try again.
             let text = format!("{command}: {text}");
             WireMessage::new(prefix, "NOTICE", &[nickname], Some(&text))
@@ -280,21 +273,21 @@ impl Unanswered {
     }
 }
 
-/// The error that answers a failed command, if it is answered with one.
-pub(crate) fn failure_frames(
-    capabilities: &CapabilityState,
+/// The `FAIL` for a whole command, for a client that gets standard replies.
+pub(crate) fn fail_line(
+    replies: StandardReplies,
     prefix: &str,
-    nickname: &str,
-    request: &ParsedMessage,
-    error: DomainError,
-    target: Option<&FailedTarget>,
-) -> Result<Vec<WireMessage>, RuntimeError> {
-    if !reports_errors(request.command()) {
-        return Ok(Vec::new());
-    }
-    failure_frame(capabilities, prefix, nickname, request, error, target).map(|frame| vec![frame])
+    command: &str,
+    code: PublicErrorCode,
+    text: &'static str,
+) -> Result<WireMessage, RuntimeError> {
+    let text = description(text)?;
+    replies
+        .render(prefix, ReplyKind::Fail, command, code, &[], text)
+        .map_err(|_| RuntimeError::InvalidValue)
 }
 
+/// A refusal as a client with these capabilities gets it.
 pub(crate) fn failure_frame(
     capabilities: &CapabilityState,
     prefix: &str,
@@ -303,32 +296,15 @@ pub(crate) fn failure_frame(
     error: DomainError,
     target: Option<&FailedTarget>,
 ) -> Result<WireMessage, RuntimeError> {
-    projected_failure(
-        StandardReplies::negotiated(capabilities),
-        prefix,
-        nickname,
-        request,
-        error,
-        target,
-    )
-}
-
-pub(crate) fn projected_failure(
-    capabilities: StandardReplies,
-    prefix: &str,
-    nickname: &str,
-    request: &ParsedMessage,
-    error: DomainError,
-    target: Option<&FailedTarget>,
-) -> Result<WireMessage, RuntimeError> {
-    match standard_failure(capabilities, prefix, request, error, target)? {
+    let replies = StandardReplies::negotiated(capabilities);
+    match standard_failure(replies, prefix, request, error, target)? {
         Some(frame) => Ok(frame),
         None => numeric_failure(prefix, nickname, request, error, target),
     }
 }
 
 /// A refusal as a client without standard replies gets it.
-pub(crate) fn numeric_failure(
+fn numeric_failure(
     prefix: &str,
     nickname: &str,
     request: &ParsedMessage,
@@ -373,17 +349,8 @@ fn standard_failure(
     let Some(failure) = plain_standard_failure(request, error) else {
         return Ok(None);
     };
-    let frame = capabilities
-        .render(
-            prefix,
-            ReplyKind::Fail,
-            failure.operation,
-            failure.code,
-            &[],
-            description(failure.description)?,
-        )
-        .map_err(|_| RuntimeError::InvalidValue)?;
-    Ok(Some(frame))
+    let (operation, code) = (failure.operation, failure.code);
+    fail_line(capabilities, prefix, operation, code, failure.description).map(Some)
 }
 
 fn plain_standard_failure(
@@ -783,6 +750,7 @@ mod tests {
     use std::error::Error;
 
     use agenc_relay_client_wire::{FramedLine, OutputBudget, RenderError, parse_message};
+    use agenc_relay_types::Nickname;
 
     use super::*;
     use crate::test_support::text_of;
@@ -892,11 +860,11 @@ mod tests {
     }
 
     fn named(name: &str) -> Result<FailedTarget, DomainError> {
-        if is_channel(name) {
-            agenc_relay_domain::ChannelNameValue::parse(name).map(FailedTarget::Channel)
+        Ok(if is_channel(name) {
+            FailedTarget::Channel(ChannelName::parse(name)?)
         } else {
-            agenc_relay_domain::NicknameValue::parse(name).map(FailedTarget::User)
-        }
+            FailedTarget::User(Nickname::parse(name)?)
+        })
     }
 
     /// The refusal of a request that "sam" sent, without the server prefix.

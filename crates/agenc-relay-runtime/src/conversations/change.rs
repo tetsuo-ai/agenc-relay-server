@@ -19,9 +19,8 @@ use agenc_relay_conversations::stored::{
     StoredMembers, package_hash, row_bytes,
 };
 use agenc_relay_conversations::{Encoded as _, EncodingError};
-use agenc_relay_domain::ChannelNameValue;
 use agenc_relay_storage::StorageError;
-use agenc_relay_types::AccountId;
+use agenc_relay_types::{AccountId, ChannelName};
 
 use super::BUSY;
 use super::rows::DataKind;
@@ -110,7 +109,6 @@ impl View<'_> {
         }
         let own = caller.principal.account;
         let holder = self.known.holder(&new.policy);
-        let mut before = BTreeSet::new();
         if let Some((holder, old)) = holder {
             if !self.has_to_be_replaced(old) {
                 return if is_direct {
@@ -124,9 +122,11 @@ impl View<'_> {
             if !old.policy().may_be_replaced_by(own) {
                 return Err(Failure::Conflict.into());
             }
-            before = old.record.accounts_before_next();
         }
-        let accepts = |account: &AccountId| self.accepts(*account, own) || before.contains(account);
+        let replaced = holder.map(|(_, old)| &old.record);
+        let record = StoredConversation::new(new.policy, own, replaced);
+        let accepts =
+            |account: &AccountId| self.accepts(*account, own) || record.before.contains(account);
         if !new.newcomers.iter().all(accepts) {
             return Err(Failure::Forbidden.into());
         }
@@ -136,12 +136,12 @@ impl View<'_> {
             ratchet_tree: request.ratchet_tree.clone(),
         };
         let group = group.encode().map_err(Failure::from)?;
-        let record = StoredConversation::new(new.policy, own, before);
-        let mut accounts = principals.iter().map(|principal| principal.account);
-        let is_in_old = |account| holder.is_some_and(|(_, old)| old.record.has(account));
-        let has_room = |account| is_in_old(account) || self.known.has_room_for(account);
+        let accounts = record.accounts();
+        let is_in_old = |account| replaced.is_some_and(|old| old.has(account));
+        let has_room =
+            |account: &AccountId| is_in_old(*account) || self.known.has_room_for(*account);
         let length = CONVERSATION_BYTES + row_bytes(group.len());
-        if !accounts.all(has_room)
+        if !accounts.iter().all(has_room)
             || !self.known.has_room(length)
             || !self.known.has_memory(memory_of(&record, 1))
         {
@@ -156,10 +156,15 @@ impl View<'_> {
         let mut members = StoredMembers::default();
         members.devices.insert(*caller, Member::new(0));
         let log = StoredLog::new(self.now.get(), group.len());
-        let accounts = Audience::accounts(record.accounts()).except(caller);
+        let accounts = Audience::accounts(accounts).except(caller);
         update.tell(accounts, &Notice::Changed)?;
+        let left = record.left.clone();
         update.create(id, record, members, log);
         update.put_data(id, DataKind::Group, 0, group)?;
+        // The creator may not know yet who has left the old conversation.
+        for account in left {
+            self.append_left(id, account, update)?;
+        }
         Ok(Created { conversation: id })
     }
 
@@ -168,7 +173,7 @@ impl View<'_> {
         let Kind::Channel(channel) = &policy.kind else {
             return false;
         };
-        ChannelNameValue::parse(&channel.name)
+        ChannelName::parse(&channel.name)
             .is_ok_and(|name| self.domain.resolve_channel(&name).is_some())
     }
 
@@ -178,10 +183,11 @@ impl View<'_> {
         !conversation.is_open() || !policy.can_go_on(|principal| self.is_current(principal))
     }
 
-    /// What the checks of a commit leave to the relay (section 6.5).
-    fn judge(&self, conversation: &Conversation, change: &Change) -> Answer<()> {
-        let has_left =
-            |device: &Device| conversation.record.left.contains(&device.principal.account);
+    /// What the checks of a commit leave to the relay (section 6.5). The committer has read the
+    /// entries up to `after`.
+    fn judge(&self, conversation: &Conversation, change: &Change, after: u64) -> Answer<()> {
+        let record = &conversation.record;
+        let has_left = |device: &Device| record.left.contains(&device.principal.account);
         let committer = &change.committer;
         let may_commit = if change.joined {
             self.certifies(committer)
@@ -191,7 +197,8 @@ impl View<'_> {
         if !may_commit {
             return Err(Failure::Forbidden);
         }
-        if !change.added.iter().all(|device| self.certifies(device)) {
+        let knows_who_left = change.joined || after >= record.left_at;
+        if !knows_who_left || !change.added.iter().all(|device| self.certifies(device)) {
             return Err(conversation.stale());
         }
         let has_to_go = |device: &Device| !self.certifies(device) || has_left(device);
@@ -201,9 +208,10 @@ impl View<'_> {
             ));
         }
         let accepts = |account: AccountId| self.accepts(account, committer.principal.account);
+        let is_in = |account| record.present.contains(account) && !record.left.contains(account);
         let mut newcomers = change.newcomers.iter();
         let mut returned = change.added.iter().filter(|device| has_left(device));
-        if newcomers.all(|one| accepts(*one) || conversation.record.before.contains(one))
+        if newcomers.all(|one| accepts(*one) || is_in(one) || record.before.contains(one))
             && returned.all(|device| accepts(device.principal.account))
         {
             Ok(())
@@ -225,7 +233,7 @@ impl View<'_> {
         let conversation = self.known.get(id).ok_or(Failure::NotFound)?;
         let log = conversation.open_log().ok_or(Failure::Frozen)?;
         let change = next.change;
-        self.judge(conversation, &change)?;
+        self.judge(conversation, &change, request.after)?;
         let group = GroupObject {
             sequence: log.head() + 1,
             group_info: request.group_info.clone(),
@@ -347,14 +355,28 @@ impl View<'_> {
         {
             return Err(Failure::Forbidden.into());
         }
-        update.record_mut(self.known, id)?.leave(account);
         if conversation.is_open() {
-            let event = Event::Left(account);
-            let now = self.now.get();
-            update.append(self.known, id, now, event, Audience::readers(id))?;
+            self.append_left(id, account, update)?;
+        } else {
+            update.record_mut(self.known, id)?.leave(account, None);
         }
         let own = Audience::accounts([account]).except(caller);
         update.tell(own, &Notice::Changed)?;
+        Ok(())
+    }
+
+    /// Notes that an account has left, and tells those who are in the group.
+    fn append_left(
+        &self,
+        id: ConversationId,
+        account: AccountId,
+        update: &mut Update,
+    ) -> Result<(), RuntimeError> {
+        let event = Event::Left(account);
+        let now = self.now.get();
+        let entry = update.append(self.known, id, now, event, Audience::readers(id))?;
+        let record = update.record_mut(self.known, id)?;
+        record.leave(account, Some(entry.sequence));
         Ok(())
     }
 

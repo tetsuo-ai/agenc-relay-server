@@ -105,7 +105,7 @@ impl RegisteredCommandExecutor {
             _ => return Err(RuntimeError::InvalidValue),
         };
         match admit_history(context, bound, origin.capabilities, command) {
-            Err(SessionCommandError::Public { error, .. }) => {
+            Err(SessionCommandError::Public(error)) => {
                 return reject(context, bound, reply, observation, error);
             }
             Err(SessionCommandError::Internal(error)) => return Err(error),
@@ -261,12 +261,8 @@ impl RegisteredCommandExecutor {
         client: ConnectionGeneration,
         sent: Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
-        let Some(pending) = self.history.remove(client) else {
-            return Ok(());
-        };
-        self.released.push(client);
-        super::cancel_command_timer(context, pending.sequence);
-        end_answer(context, pending, sent)
+        self.take_history(context, client)
+            .map_or(Ok(()), |pending| end_answer(context, pending, sent))
     }
 
     pub(super) fn close_history(
@@ -274,10 +270,21 @@ impl RegisteredCommandExecutor {
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
     ) {
-        if let Some(mut pending) = self.history.remove(generation) {
-            super::cancel_command_timer(context, pending.sequence);
+        if let Some(mut pending) = self.take_history(context, generation) {
             complete_observation(context, &mut pending.observation, ResultClass::Closed);
         }
+    }
+
+    /// Takes an answer that ends. The next line of its client can run then.
+    fn take_history(
+        &mut self,
+        context: &mut StateCoreContext,
+        client: ConnectionGeneration,
+    ) -> Option<PendingHistory> {
+        let pending = self.history.remove(client)?;
+        self.released.push(client);
+        super::cancel_command_timer(context, pending.sequence);
+        Some(pending)
     }
 
     pub(super) fn expire_history_timer(
@@ -348,10 +355,7 @@ pub(super) fn admit_history(
         return Err(SessionCommandError::busy());
     }
     if !capabilities.enabled("draft/chathistory") || !context.history_enabled() {
-        return Err(SessionCommandError::Public {
-            error: DomainError::BadState,
-            silent: false,
-        });
+        return Err(SessionCommandError::Public(DomainError::BadState));
     }
     Ok(())
 }
@@ -419,13 +423,8 @@ fn reject(
     observation: &mut Option<CommandObservation>,
     error: DomainError,
 ) -> Result<RouteOutcome, RuntimeError> {
-    crate::client_render::render_domain_failure(
-        context,
-        reply.render_input(bound.user_id),
-        error,
-        false,
-        None,
-    )?;
+    let input = reply.render_input(bound.user_id);
+    crate::client_render::render_domain_failure(context, input, error)?;
     complete_observation(context, observation, super::result_for_domain_error(error));
     Ok(RouteOutcome::Continue)
 }

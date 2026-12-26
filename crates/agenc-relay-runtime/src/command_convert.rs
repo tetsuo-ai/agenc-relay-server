@@ -9,13 +9,14 @@ use agenc_relay_client_wire::{
     listed_nicknames,
 };
 use agenc_relay_domain::{
-    AccountCommand, AccountLabelValue, AwayText, CanonicalCommand, ChannelCommand,
-    ChannelNameValue, ChannelTarget, DirectMessagePolicy, DisplayNameValue, DomainError,
-    DomainState, GuestDirectMessagePolicy, HistoryPolicy, InformationQuery, MaskList,
-    MessageCommand, MessageKind, MessageTarget, ModeChange, ModeOperation, NicknameValue,
-    PresenceCommand, PresencePolicy, Role, TopicText, UserQuery, VisibilityMode, WhoTarget,
+    AccountCommand, AwayText, CanonicalCommand, ChannelCommand, ChannelTarget, DirectMessagePolicy,
+    DomainError, DomainState, GuestDirectMessagePolicy, HistoryPolicy, InformationQuery, MaskList,
+    MessageCommand, MessageKind, MessageTarget, ModeChange, ModeOperation, PresenceCommand,
+    PresencePolicy, Role, TopicText, UserQuery, VisibilityMode, WhoTarget,
 };
-use agenc_relay_types::{AccountId, ControlPolicy, TypedMask};
+use agenc_relay_types::{
+    AccountId, AccountLabel, ChannelName, ControlPolicy, DisplayName, Nickname, TypedMask,
+};
 
 use crate::RuntimeError;
 
@@ -49,17 +50,11 @@ pub(crate) fn require_channel_control_account(
 /// domain on a coordinator, the projected replica on an edge.
 pub(crate) trait ChannelResolver {
     /// The instance identifier of `name`, when the channel exists.
-    fn channel_id_of(
-        &self,
-        name: &ChannelNameValue,
-    ) -> Option<agenc_relay_types::ChannelInstanceId>;
+    fn channel_id_of(&self, name: &ChannelName) -> Option<agenc_relay_types::ChannelInstanceId>;
 }
 
 impl ChannelResolver for DomainState {
-    fn channel_id_of(
-        &self,
-        name: &ChannelNameValue,
-    ) -> Option<agenc_relay_types::ChannelInstanceId> {
+    fn channel_id_of(&self, name: &ChannelName) -> Option<agenc_relay_types::ChannelInstanceId> {
         self.resolve_channel(name)
     }
 }
@@ -503,7 +498,7 @@ fn setname(
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
     Ok(CanonicalCommand::setname(
-        DisplayNameValue::prepare(one(message)?).map_err(closed)?,
+        DisplayName::prepare(one(message)?).map_err(closed)?,
     ))
 }
 
@@ -516,7 +511,7 @@ fn account(
             let value = parameter(message, 1)?;
             AccountCommand::Label(
                 (value != "*")
-                    .then(|| AccountLabelValue::parse(value))
+                    .then(|| AccountLabel::parse(value))
                     .transpose()
                     .map_err(closed)?,
             )
@@ -613,20 +608,20 @@ pub(crate) fn information_query(query: LocalInformationCommand) -> InformationQu
     }
 }
 
-fn parse_channels(raw: &str) -> Result<Vec<ChannelNameValue>, RuntimeError> {
+fn parse_channels(raw: &str) -> Result<Vec<ChannelName>, RuntimeError> {
     raw.split(',').map(parse_channel).collect()
 }
 
-fn parse_nicknames(raw: &str) -> Result<Vec<NicknameValue>, RuntimeError> {
+fn parse_nicknames(raw: &str) -> Result<Vec<Nickname>, RuntimeError> {
     raw.split(',').map(parse_nickname).collect()
 }
 
-fn parse_channel(raw: &str) -> Result<ChannelNameValue, RuntimeError> {
-    ChannelNameValue::parse(raw).map_err(closed)
+fn parse_channel(raw: &str) -> Result<ChannelName, RuntimeError> {
+    ChannelName::parse(raw).map_err(closed)
 }
 
-fn parse_nickname(raw: &str) -> Result<NicknameValue, RuntimeError> {
-    NicknameValue::parse(raw).map_err(closed)
+fn parse_nickname(raw: &str) -> Result<Nickname, RuntimeError> {
+    Nickname::parse(raw).map_err(closed)
 }
 
 fn one(message: &agenc_relay_client_wire::ParsedMessage) -> Result<&str, RuntimeError> {

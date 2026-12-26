@@ -2,7 +2,7 @@
 
 use agenc_relay_domain::{
     CanonicalCommand, ChannelCommand, DomainError, HistoryPolicy, MAX_CHANNELS_PER_SESSION,
-    PersistencePolicy, ProjectionDecision, Role, Visibility,
+    PersistencePolicy, Role, Visibility,
 };
 
 use crate::commands::channel;
@@ -142,18 +142,11 @@ fn a_topic_is_shown_to_everybody_who_may_see_the_channel() {
     world.run(member, "TOPIC #room :Visible topic");
 
     let id = world.channel_id("#room");
-    let view = world.state.project_channel(outsider.user_id, id).unwrap();
-    let ProjectionDecision::Visible(view) = view else {
-        panic!("a listed channel is hidden");
-    };
-    assert_eq!(view.name().presentation(), "#room");
-    assert_eq!(view.visibility(), Visibility::Listed);
-    assert_eq!(view.topic(), Some("Visible topic"));
-    let members = view.members().iter();
-    assert_eq!(
-        members.map(|member| member.role()).collect::<Vec<_>>(),
-        [Role::Owner, Role::Member]
-    );
+    let seen = world.state.channel_seen_by(outsider.user_id, id).unwrap();
+    assert_eq!(seen.topic().unwrap().text(), "Visible topic");
+    world.run(owner, "MODE #room +s");
+    assert!(world.state.channel_seen_by(member.user_id, id).is_some());
+    assert!(world.state.channel_seen_by(outsider.user_id, id).is_none());
 }
 
 #[test]

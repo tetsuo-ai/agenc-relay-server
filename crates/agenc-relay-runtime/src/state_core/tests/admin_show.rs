@@ -6,14 +6,11 @@ use agenc_relay_client_wire::ParsedMessage;
 use agenc_relay_domain::federation::{
     EdgeReplica, ProjectedEvent, SessionEventView, SessionRecord,
 };
-use agenc_relay_domain::{
-    AccountCommand, AccountLabelValue, CanonicalCommand, ChannelCommand, DisplayNameValue,
-    HistoryPolicy, NicknameValue,
-};
+use agenc_relay_domain::{AccountCommand, CanonicalCommand, ChannelCommand, HistoryPolicy};
 use agenc_relay_testkit::{DomainTestIdentity, account_id, deterministic_cloak};
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, ChannelName, Generation, Nickname, Revision, ServerId, SessionId,
-    UserId, UtcSecond,
+    AccountId, AccountLabel, ChannelInstanceId, ChannelName, DisplayName, Generation, Nickname,
+    Revision, ServerId, SessionId, UserId, UtcSecond,
 };
 
 use super::support::{change, join};
@@ -74,7 +71,7 @@ fn a_reserved_nickname_leads_to_its_account_while_nobody_uses_it() -> TestResult
     let account = seed_account(context, 9, 1)?;
     let owner = seed_session(context, 1, "Warden", Some(account))?;
     change_account(context, owner, &|| {
-        NicknameValue::parse("Keeper").map(AccountCommand::NickReserve)
+        Ok(AccountCommand::NickReserve(Nickname::parse("Keeper")?))
     })?;
     let state = fixture.state_mut()?;
     let reserved = Shown::Reservation {
@@ -115,7 +112,9 @@ fn an_account_is_shown_with_its_sessions_and_its_label() -> TestResult {
     let laptop = seed_session(context, 1, "Warden", Some(account))?;
     let phone = seed_session(context, 2, "Pocket", Some(account))?;
     change_account(context, laptop, &|| {
-        AccountLabelValue::parse("Night_Watch").map(|label| AccountCommand::Label(Some(label)))
+        Ok(AccountCommand::Label(Some(AccountLabel::parse(
+            "Night_Watch",
+        )?)))
     })?;
     let session = |user: DomainTestIdentity, nickname: &str| ShownUser {
         user: user.user_id,
@@ -250,8 +249,8 @@ fn an_edge_shows_its_own_users_and_nothing_else() -> TestResult {
         home_server_id: HOME,
         session_revision: Revision::INITIAL,
         account: Some((account, Generation::new(1))),
-        nickname: NicknameValue::parse("Warden")?,
-        display_name: DisplayNameValue::prepare("The Warden")?,
+        nickname: Nickname::parse("Warden")?,
+        display_name: DisplayName::prepare("The Warden")?,
         public_cloak: deterministic_cloak(1)?,
         account_label: None,
         away: None,

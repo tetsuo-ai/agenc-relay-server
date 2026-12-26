@@ -1,7 +1,8 @@
 //! The jobs that a command with channel keys hands to the workers, and what they give back.
 
 use agenc_relay_crypto::{CryptoError, CryptoWorkerError};
-use agenc_relay_domain::{ChannelNameValue, ChannelTarget, ExternalInputRequest, ExternalInputs};
+use agenc_relay_domain::{ChannelTarget, ExternalInputRequest, ExternalInputs};
+use agenc_relay_types::ChannelName;
 
 use super::super::keys::{
     PendingCryptoKind, PreparedCryptoJob, apply_crypto_output, channel_key_target, copy_secret,
@@ -27,10 +28,7 @@ const VERIFICATION: ExternalInputRequest = ExternalInputRequest::ChannelKeyVerif
 fn is_busy(result: Result<(), SessionCommandError>) -> bool {
     matches!(
         result,
-        Err(SessionCommandError::Public {
-            error: DomainError::ServerBusy,
-            silent: false
-        })
+        Err(SessionCommandError::Public(DomainError::ServerBusy))
     )
 }
 
@@ -157,7 +155,7 @@ async fn a_guest_verifies_against_the_stored_key_only_on_an_open_channel() -> Te
     let context = fixture.context_mut()?;
     let owner = locked_channel(context)?;
     let visitor = bound(seed_session(context, 35, "Guest", None)?);
-    let named = |name| ChannelNameValue::parse(name).map(|name| ChannelTarget::new(name, true));
+    let named = |name| ChannelName::parse(name).map(|name| ChannelTarget::new(name, true));
     let (locked, absent) = (named("#locked")?, named("#absent")?);
     let has_stored_key = |context: &StateCoreContext, actor, target| {
         let key = channel_key_target(context, actor, target, record());

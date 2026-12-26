@@ -6,6 +6,7 @@
 //! limits at once. What waits already stays.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use agenc_relay_conversations::login::ChannelBinding;
@@ -159,6 +160,8 @@ pub(crate) struct WriterQueue {
     shared: Arc<QueueShared>,
     /// What goes to the client beside the lines.
     objects: Arc<Objects>,
+    /// The number of the last line that the reader has passed on.
+    accepted_lines: Arc<AtomicU64>,
 }
 
 impl WriterQueue {
@@ -172,11 +175,17 @@ impl WriterQueue {
             runtime_config: policy.runtime_config.clone(),
             shared: Arc::default(),
             objects: Arc::new(Objects::new()),
+            accepted_lines: Arc::default(),
         })
     }
 
     pub(super) const fn objects(&self) -> &Arc<Objects> {
         &self.objects
+    }
+
+    /// Counts the lines that the reader passes on.
+    pub(super) const fn line_counter(&self) -> &Arc<AtomicU64> {
+        &self.accepted_lines
     }
 
     /// The limits that apply now.
@@ -376,6 +385,10 @@ impl ClientSink for WriterQueue {
 
     fn object_bytes(&self) -> u64 {
         self.objects.memory_bytes()
+    }
+
+    fn accepted_lines(&self) -> u64 {
+        self.accepted_lines.load(Ordering::Acquire)
     }
 
     fn request_silence(&self) -> Option<Duration> {

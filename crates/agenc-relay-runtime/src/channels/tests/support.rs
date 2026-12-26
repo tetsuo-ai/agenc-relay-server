@@ -108,7 +108,7 @@ pub(super) fn accepted(
     result: Result<PlanDecision, SessionCommandError>,
 ) -> TestResult<PlanDecision> {
     result.map_err(|error| match error {
-        SessionCommandError::Public { error, .. } => format!("refused: {error:?}").into(),
+        SessionCommandError::Public(error) => format!("refused: {error:?}").into(),
         SessionCommandError::Internal(error) => format!("failed: {error:?}").into(),
     })
 }

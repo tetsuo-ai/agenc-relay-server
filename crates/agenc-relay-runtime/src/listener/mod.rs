@@ -47,7 +47,7 @@ use crate::connection::{
     AdmittedConnection, ConnectionExit, ConnectionGeneration, ConnectionLimits, ConnectionPolicy,
     ConnectionResources, run_connection,
 };
-use crate::federation::{AcceptedFederationSocket, MAX_FEDERATION_PEERS};
+use crate::federation::{AcceptedFederationSocket, MAX_FEDERATION_PEERS, Strangers};
 use crate::purpose::{ListenerPurpose, alpn};
 use crate::runtime_config::RuntimeConfigHandle;
 use crate::state_core::inbox::{ConnectionClosePort, SourceAddressKey, StateCoreMessage};
@@ -219,6 +219,8 @@ struct ListenerShared {
     limits: ConnectionLimits,
     runtime_config: Option<RuntimeConfigHandle>,
     federation_accepts: Option<mpsc::Sender<AcceptedFederationSocket>>,
+    /// Who may be another relay and has not shown it yet.
+    strangers: Strangers,
     generations: AtomicU64,
     /// Cancelled when nobody is let in any more.
     accept_token: CancellationToken,
@@ -292,6 +294,7 @@ impl ListenerSet {
             limits: context.limits,
             runtime_config: context.runtime_config,
             federation_accepts: context.federation_accepts,
+            strangers: Strangers::default(),
             generations: AtomicU64::new(1),
             accept_token: accept_token.clone(),
         });
@@ -475,7 +478,7 @@ fn report(shared: &ListenerShared, purpose: ListenerPurpose, joined: Result<Outc
     }
 }
 
-/// Waits for a place at the listener, for one among the handshakes and then for a connection.
+/// Waits for a place at the listener, takes one among the handshakes and waits for a connection.
 /// `None` means that as many are in use as the configuration in force allows, and that the listener
 /// has to look again a little later.
 async fn next_accept(
@@ -492,12 +495,9 @@ async fn next_accept(
         return Ok(None);
     }
     let handshake_slot = if spec.tls.is_some() {
-        let Ok(permit) = shared.handshakes.acquire().await else {
+        let Some(permit) = shared.handshakes.take(handshake_limit(shared)) else {
             return Ok(None);
         };
-        if !handshake_slot_within_limit(shared) {
-            return Ok(None);
-        }
         Some(permit)
     } else {
         None
@@ -515,7 +515,7 @@ async fn next_accept(
     };
     // A reload may have lowered a limit while the listener waited for the connection.
     if !listener_slot_within_limit(slots, slot_capacity, shared, spec)
-        || (handshake_slot.is_some() && !handshake_slot_within_limit(shared))
+        || (handshake_slot.is_some() && shared.handshakes.in_use() > handshake_limit(shared))
     {
         return Ok(None);
     }
@@ -542,15 +542,11 @@ fn listener_slot_within_limit(
         .is_some_and(|ceiling| active <= ceiling)
 }
 
-fn handshake_slot_within_limit(shared: &ListenerShared) -> bool {
-    let Some(runtime) = &shared.runtime_config else {
-        return true;
-    };
-    let active = shared
-        .handshakes
-        .capacity()
-        .saturating_sub(shared.handshakes.available());
-    active <= runtime.load().tls_handshake_ceiling()
+fn handshake_limit(shared: &ListenerShared) -> usize {
+    let configured = shared.runtime_config.as_ref();
+    configured.map_or(shared.handshakes.capacity(), |runtime| {
+        runtime.load().tls_handshake_ceiling()
+    })
 }
 
 /// Gives an accepted connection a task of its own, unless it is refused.
@@ -595,11 +591,13 @@ fn hand_off_federation(
     let (Some(owner), Some(tls)) = (&shared.federation_accepts, spec.tls.clone()) else {
         return Err(RefusalReason::LinkOwner);
     };
-    let AcceptedTransport::Tcp(stream, _) = accepted.transport else {
+    let AcceptedTransport::Tcp(stream, source) = accepted.transport else {
         return Err(RefusalReason::Admission);
     };
-    let socket =
-        AcceptedFederationSocket::new(stream, tls, accepted.listener_slot, accepted.handshake_slot);
+    let stranger = shared.strangers.enter(source);
+    let stranger = stranger.ok_or(RefusalReason::Admission)?;
+    let handshake = accepted.handshake_slot.map(|slot| (slot, stranger));
+    let socket = AcceptedFederationSocket::new(stream, tls, accepted.listener_slot, handshake);
     owner.try_send(socket).map_err(|error| match error {
         mpsc::error::TrySendError::Full(_) => RefusalReason::GlobalCeiling,
         mpsc::error::TrySendError::Closed(_) => RefusalReason::LinkOwner,
@@ -1016,6 +1014,7 @@ mod tests {
             limits: ConnectionLimits::DEFAULT,
             runtime_config: Some(runtime),
             federation_accepts: None,
+            strangers: Strangers::default(),
             generations: AtomicU64::new(1),
             accept_token: CancellationToken::root(),
         };
@@ -1150,7 +1149,7 @@ mod tests {
         let pauses = started.elapsed().as_millis() / ACCEPT_BACKOFF.as_millis();
         let failures = u128::from(told.failures.load(Ordering::Relaxed));
         assert!(failures <= pauses + 1, "it does not wait after a failure");
-        assert_eq!(shared.handshakes.available(), 2);
+        assert_eq!(shared.handshakes.in_use(), 0);
         assert_eq!(told.reported.load(Ordering::Relaxed), 1);
         Ok(())
     }
@@ -1223,7 +1222,7 @@ mod tests {
             CLIENT_ALPN,
             None,
         )?);
-        let held = shared.handshakes.acquire().await?;
+        let held = shared.handshakes.take(2);
         let tcp = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
         let address = tcp.local_addr()?;
         let listener = BoundListener::Tcp(tcp);
@@ -1232,13 +1231,13 @@ mod tests {
         let first_poll =
             std::future::poll_fn(|context| Poll::Ready(pending.as_mut().poll(context))).await;
         assert!(first_poll.is_pending());
-        assert_eq!(shared.handshakes.available(), 0);
+        assert_eq!(shared.handshakes.in_use(), 2);
 
         publish_limit(&runtime, LimitKey::TlsHandshakes, 1)?;
         let _client = TcpStream::connect(address).await?;
         assert!(pending.await?.is_none(), "the old limit still counts");
         assert_eq!(slots.available_permits(), 2);
-        assert_eq!(shared.handshakes.available(), 1);
+        assert_eq!(shared.handshakes.in_use(), 1);
 
         // The next client waits until the other handshake has ended.
         let _next = TcpStream::connect(address).await?;
@@ -1372,18 +1371,19 @@ mod tests {
                 std::future::pending::<()>().await;
             };
             let purpose = ListenerPurpose::ClientTls;
-            let slot = shared.handshakes.acquire().await?;
+            let slot = shared.handshakes.take(1);
+            assert!(slot.is_some());
             let mut memory = shared
                 .budget
                 .try_acquire(connection_charge(purpose, true))?;
             let started = tokio::time::Instant::now();
             let outcome = tokio::select! {
-                outcome = negotiate(local, Some(slot), purpose, &mut memory, &endpoint) => outcome,
+                outcome = negotiate(local, slot, purpose, &mut memory, &endpoint) => outcome,
                 () = client => return Err("the client does not end".into()),
             };
             assert_eq!(outcome.err(), Some(RefusalReason::TlsTimeout));
             assert_eq!(started.elapsed().as_secs(), 10);
-            assert_eq!(shared.handshakes.available(), 2);
+            assert_eq!(shared.handshakes.in_use(), 0);
             assert_eq!(shared.budget.charged(), CLIENT_CONNECTION_BASE_BYTES);
         }
         Ok(())

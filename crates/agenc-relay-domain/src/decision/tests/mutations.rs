@@ -10,15 +10,13 @@ fn mutation_helpers_ignore_missing_targets_without_corrupting_indexes() -> Resul
     let missing_channel = ChannelInstanceId::from_bytes(bytes(99));
     fixture
         .state
-        .apply_nick(missing_user, NicknameValue::parse("new")?, Revision::new(2));
+        .apply_nick(missing_user, Nickname::parse("new")?, Revision::new(2));
     fixture
         .state
         .apply_away(missing_user, None, Revision::new(2));
-    fixture.state.apply_display_name(
-        missing_user,
-        DisplayNameValue::prepare("new")?,
-        Revision::new(2),
-    );
+    fixture
+        .state
+        .apply_display_name(missing_user, DisplayName::prepare("new")?, Revision::new(2));
     fixture.state.apply_join_existing(
         missing_channel,
         Membership::new(missing_user, None, Role::Member),
@@ -135,7 +133,7 @@ fn mutation_application_covers_optional_cleanup_and_destroy_paths() -> Result<()
     let temporary_id = ChannelInstanceId::from_bytes(bytes(215));
     let temporary = crate::ChannelState::new_ephemeral(
         temporary_id,
-        ChannelNameValue::parse("#temporary")?,
+        ChannelName::parse("#temporary")?,
         fixture.outsider.principal(),
         Membership::new(fixture.outsider.user_id, None, Role::Owner),
         UtcSecond::from_unix_seconds(10),
@@ -261,11 +259,9 @@ fn closed_guards_and_missing_mutation_targets_are_observable() -> Result<(), Dom
     member.session_role = Role::Member;
     member.effective_role = Role::Voice;
     assert_eq!(
-        fixture.state.authorize_channel_message(
-            &fixture.member,
-            &fixture.name,
-            MessageKind::Privmsg,
-        ),
+        fixture
+            .state
+            .authorize_channel_message(&fixture.member, &fixture.name,),
         Ok(())
     );
 
@@ -297,14 +293,11 @@ fn closed_guards_and_missing_mutation_targets_are_observable() -> Result<(), Dom
 #[test]
 fn stale_plans_are_refused() -> Result<(), DomainError> {
     let mut stale_fixture = fixture()?;
-    let authorized = stale_fixture
-        .state
-        .authorize(envelope(
-            &stale_fixture.owner,
-            stale_fixture.state.revision,
-            CanonicalCommand::information(crate::InformationQuery::Motd),
-        ))
-        .map_err(|failure| failure.error())?;
+    let authorized = stale_fixture.state.authorize(envelope(
+        &stale_fixture.owner,
+        stale_fixture.state.revision,
+        CanonicalCommand::information(crate::InformationQuery::Motd),
+    ))?;
     stale_fixture.state.revision = Revision::new(2);
     assert_eq!(
         stale_fixture.state.plan_authorized(authorized, None).err(),
@@ -333,7 +326,7 @@ fn nickname_and_display_name_changes_emit_distinct_events() -> Result<(), Domain
     let nickname = mutation_of(
         fixture
             .state
-            .plan_nick(fixture.owner.user_id, NicknameValue::parse("renamed")?)?,
+            .plan_nick(fixture.owner.user_id, Nickname::parse("renamed")?)?,
     )?;
     assert_eq!(
         nickname.events(),
@@ -341,7 +334,7 @@ fn nickname_and_display_name_changes_emit_distinct_events() -> Result<(), Domain
     );
     let display_name = mutation_of(fixture.state.plan_setname(
         fixture.owner.user_id,
-        DisplayNameValue::prepare("Renamed Display")?,
+        DisplayName::prepare("Renamed Display")?,
     )?)?;
     assert_eq!(
         display_name.events(),

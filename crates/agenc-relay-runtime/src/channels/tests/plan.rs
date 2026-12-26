@@ -89,10 +89,7 @@ fn a_fault_of_the_relay_is_not_told_as_a_refusal() {
     }
     assert!(matches!(
         domain_plan_error(DomainError::Forbidden),
-        SessionCommandError::Public {
-            error: DomainError::Forbidden,
-            silent: false,
-        }
+        SessionCommandError::Public(DomainError::Forbidden)
     ));
 }
 

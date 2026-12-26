@@ -11,8 +11,8 @@ use agenc_relay_conversations::service::{
     ListChannels, Standing, SyncResult,
 };
 use agenc_relay_conversations::stored::{EpochRows, PackageEntry};
-use agenc_relay_domain::{AccountState, DomainState, NicknameValue};
-use agenc_relay_types::{AccountId, UtcMillisecond};
+use agenc_relay_domain::{AccountState, DomainState};
+use agenc_relay_types::{AccountId, Nickname, UtcMillisecond};
 
 use super::objects::ObjectKey;
 use super::rows::{DataKind, DeviceKey};
@@ -230,11 +230,11 @@ impl<'a> View<'a> {
 
     /// The nickname under which others know an account: a reserved one, if possible one that it
     /// uses now, and otherwise that of its oldest session.
-    fn nickname_of(&self, account: &'a AccountState) -> Option<&'a NicknameValue> {
+    fn nickname_of(&self, account: &'a AccountState) -> Option<&'a Nickname> {
         let users = self.domain.users_for_account(account.account_id());
         let sessions = users.iter().filter_map(|user| self.domain.session(*user));
         let sessions: Vec<_> = sessions.collect();
-        let is_used = |nickname: &&NicknameValue| {
+        let is_used = |nickname: &&Nickname| {
             let mut sessions = sessions.iter();
             sessions.any(|session| session.nickname() == *nickname)
         };
@@ -252,7 +252,7 @@ impl<'a> View<'a> {
         caller: &Device,
         request: &FindAccount,
     ) -> Answer<FoundAccount> {
-        let nickname = NicknameValue::parse(&request.nickname).map_err(|_| Failure::NotFound)?;
+        let nickname = Nickname::parse(&request.nickname).map_err(|_| Failure::NotFound)?;
         let session = self.domain.resolve_nickname(&nickname);
         let session = session.and_then(|user| self.domain.session(user));
         session

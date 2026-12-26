@@ -15,8 +15,7 @@ use agenc_relay_crypto::{
     DatabaseBinding, OpenedStoragePlaintext, StorageMasterKey, StorageTable, derive_storage_index,
 };
 use agenc_relay_domain::{
-    ChannelNameValue, DurableAccount, DurableChannel, DurableSession, DurableWrite, MutationPlan,
-    NicknameValue,
+    DurableAccount, DurableChannel, DurableSession, DurableWrite, MutationPlan,
 };
 use agenc_relay_storage::{
     AccountRecordBody, BULK_RECORD_SCHEMA, BulkWrite, ChannelNameRecordBody, ChannelRecordBody,
@@ -25,7 +24,9 @@ use agenc_relay_storage::{
     SessionRecordBody, StorageAccountingLimits, StorageError, StorageMutationBatch,
     StorageMutationHead, StoredKey, TableId, table_schema, validate_record_plaintext,
 };
-use agenc_relay_types::{AccountId, ChannelInstanceId, SessionId, TransactionId};
+use agenc_relay_types::{
+    AccountId, ChannelInstanceId, ChannelName, Nickname, SessionId, TransactionId,
+};
 use zeroize::Zeroizing;
 
 use crate::RuntimeError;
@@ -65,18 +66,6 @@ impl KeyDeriver {
         })
     }
 
-    /// Returns the immutable record-encryption binding.
-    #[must_use]
-    pub const fn binding(&self) -> DatabaseBinding {
-        self.binding
-    }
-
-    /// Returns the active storage-key generation.
-    #[must_use]
-    pub const fn key_generation(&self) -> u32 {
-        self.key_generation
-    }
-
     /// The `account` table key: the 24-byte account identity text.
     pub fn account_key(account_id: AccountId) -> Result<StoredKey, RuntimeError> {
         Ok(StoredKey::new(account_id.to_text().into_bytes())?)
@@ -93,13 +82,13 @@ impl KeyDeriver {
     }
 
     /// The `channel_name` table key: the keyed digest of the canonical name.
-    pub fn channel_name_key(&self, name: &ChannelNameValue) -> Result<StoredKey, RuntimeError> {
+    pub fn channel_name_key(&self, name: &ChannelName) -> Result<StoredKey, RuntimeError> {
         self.keyed(TableId::ChannelName, name.canonical().as_bytes())
     }
 
     /// The `nickname_reservation` table key: the keyed digest of the
     /// canonical nickname.
-    pub fn nickname_key(&self, nickname: &NicknameValue) -> Result<StoredKey, RuntimeError> {
+    pub fn nickname_key(&self, nickname: &Nickname) -> Result<StoredKey, RuntimeError> {
         self.keyed(
             TableId::NicknameReservation,
             nickname.canonical().as_bytes(),
@@ -252,12 +241,6 @@ pub struct DurableIndex {
 }
 
 impl DurableIndex {
-    /// Creates an empty index.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
     /// Records one row read from the database.
     pub fn record_known(&mut self, table: TableId, key: StoredKey, existing: ExistingRecord) {
         self.rows.insert((table, key), existing);
@@ -361,16 +344,10 @@ impl DurableIndex {
         self.rows.keys().filter(|(held, _)| *held == table).count()
     }
 
-    /// Returns the number of tracked rows.
-    #[must_use]
-    pub fn len(&self) -> usize {
+    /// How many rows there are.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
         self.rows.len()
-    }
-
-    /// Returns whether no row is tracked.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.rows.is_empty()
     }
 }
 
@@ -750,7 +727,7 @@ impl Projection<'_> {
         &mut self,
         account_id: AccountId,
         account_key: &StoredKey,
-        nickname: &NicknameValue,
+        nickname: &Nickname,
         revision: u64,
     ) -> Result<(), RuntimeError> {
         let row_key = self.keys.nickname_key(nickname)?;
@@ -858,7 +835,7 @@ impl Projection<'_> {
     fn delete_channel(
         &mut self,
         channel_id: ChannelInstanceId,
-        name: &ChannelNameValue,
+        name: &ChannelName,
     ) -> Result<(), RuntimeError> {
         self.delete(TableId::Channel, KeyDeriver::channel_key(channel_id)?)?;
         let name_key = match self.index.channel_name_row(channel_id) {

@@ -4,8 +4,8 @@ use std::cmp;
 use std::collections::BTreeMap;
 
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, ControlPolicy, EntryId, InviteId, MessageId, MonotonicTick,
-    Revision, TypedMask, UserId, UtcSecond,
+    AccountId, BoundedUtf8, ChannelInstanceId, ChannelName, ControlPolicy, EntryId, InviteId,
+    MessageId, MonotonicTick, Revision, TypedMask, UserId, UtcSecond,
 };
 
 use super::account::Principal;
@@ -13,8 +13,10 @@ use super::limits::{
     MAX_INVITES_PER_CHANNEL, MAX_MASK_ENTRIES_PER_LIST, MAX_MEMBERS_PER_CHANNEL,
     MAX_ROLE_GRANTS_PER_CHANNEL,
 };
-use super::names::{ChannelNameValue, TopicText};
 use crate::DomainError;
+
+/// The topic of a channel.
+pub type TopicText = BoundedUtf8<0, 1024>;
 
 /// Channel discovery policy.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -162,17 +164,10 @@ pub struct Membership {
 }
 
 impl Membership {
-    /// Creates a membership before any durable account grant is applied.
-    #[must_use]
-    pub const fn new(user_id: UserId, account_id: Option<AccountId>, role: Role) -> Self {
-        Self {
-            user_id,
-            account_id,
-            session_role: role,
-            effective_role: role,
-            membership_revision: Revision::INITIAL,
-            joined_at: UtcSecond::UNIX_EPOCH,
-        }
+    #[cfg(test)]
+    pub(crate) const fn new(user_id: UserId, account_id: Option<AccountId>, role: Role) -> Self {
+        let joined_at = UtcSecond::from_unix_seconds(0);
+        Self::joined(user_id, account_id, role, Revision::INITIAL, joined_at)
     }
 
     /// Creates a membership with its accepted channel revision and UTC second.
@@ -340,7 +335,7 @@ pub(crate) struct Invite {
 /// Authoritative channel state.
 pub struct ChannelState {
     pub(crate) channel_id: ChannelInstanceId,
-    pub(crate) name: ChannelNameValue,
+    pub(crate) name: ChannelName,
     pub(crate) visibility: Visibility,
     pub(crate) persistence: PersistencePolicy,
     pub(crate) creator: Principal,
@@ -363,7 +358,7 @@ pub struct ChannelState {
 impl ChannelState {
     pub(crate) fn new_ephemeral(
         channel_id: ChannelInstanceId,
-        name: ChannelNameValue,
+        name: ChannelName,
         creator: Principal,
         creator_membership: Membership,
         created_at: UtcSecond,
@@ -402,7 +397,7 @@ impl ChannelState {
 
     /// Borrows the stable name and display spelling.
     #[must_use]
-    pub const fn name(&self) -> &ChannelNameValue {
+    pub const fn name(&self) -> &ChannelName {
         &self.name
     }
 

@@ -1,77 +1,43 @@
-//! Bounded, incremental online backup over one authenticated snapshot cut.
+//! A backup while the relay goes on working.
 //!
-//! `BACKUP CREATE` runs as a phase machine on the storage owner thread. Each
-//! service call performs at most one bounded slice of one phase and yields,
-//! so commits and reads are served between slices, and every phase is
-//! admitted against its own allowance before it does any work:
+//! The storage owner makes it slice by slice and serves everything else in between. One read
+//! transaction holds the state of the database at the beginning, so what is stored meanwhile is not
+//! in the backup. It goes through these phases:
 //!
-//! 1. Capture (`start_backup`): the single snapshot slot is taken, the table
-//!    inventory and meta membership are checked, the control record is
-//!    re-authenticated, and one redb read transaction is opened. That
-//!    transaction is the cut: accounting and the copy both read it and
-//!    nothing else, so a writer that advances after capture never changes
-//!    what is backed up.
-//! 2. Accounting: every row of the cut is decrypted and checked exactly as
-//!    the post-write pass will check it, the logical and exact stream
-//!    counters are recomputed, and every reference is recorded in a scratch
-//!    whose every transaction is charged to the fork's allowance before it
-//!    allocates. At the end the recomputed counters must equal the
-//!    authenticated StateMeta of the cut, which the engine also holds in
-//!    memory. The exact final length `O` is known here, before any output
-//!    exists.
-//! 3. Resolution: every recorded reference resolves to a recorded row.
-//! 4. Admission: the temporary is created and admitted at `R(F) + O`.
-//! 5. Copy: the cut is streamed through the same read transaction.
-//! 6. Seal: the trailer is written and the temporary's length must be `O`.
-//! 7. Verification: the temporary is re-read, decrypted and authenticated
-//!    frame by frame; the verified facts must equal the captured cut.
-//! 8. Publication: the verified inode is renamed in place.
+//! 1. *Accounting*: every row is opened and checked as a start does it. Its size is counted, and
+//!    what it names goes into a scratch. In the end the sums have to be those of the database, and
+//!    the length of the backup is known.
+//! 2. *Resolving*: everything that a row names has to be there.
+//! 3. *Admitting*: the backup gets a temporary file, if its disk has room for all of it.
+//! 4. *Copying*: the rows are written to the file as they are, sealed.
+//! 5. *Sealing*: the signature is written.
+//! 6. *Verifying*: the file is read again and checked as a restore does it.
+//! 7. *Publishing*: the file gets its name.
 //!
-//! A failure in any phase drops the job: the temporary and the scratch are
-//! removed and nothing is published. Nothing here writes the main database,
-//! so no backup outcome is ever a claim about durable state; the
-//! indeterminate path belongs to the write path alone.
+//! A backup that fails leaves no file behind, and nothing changes in the database.
 
 use std::fs::File;
 use std::io::{Seek as _, SeekFrom};
-use std::ops::Bound::{self, Excluded, Unbounded};
 
 use agenc_relay_crypto::SigningKey;
-use redb::{AllocationAllowance, TableDefinition};
 
 use super::StorageEngine;
 use super::scan::{record_references, validate_recovered_domain_record, verify_hashed_key};
 use crate::backup::{
     BACKUP_FIXED_STREAM_BYTES, BackupRecordVerification, BackupStreamVerifier, backup_record_charge,
 };
-use crate::bounded::{map_table_error, map_write_error};
-use crate::redb_store::SnapshotScan;
-use crate::scratch::{ScratchAdmission, ScratchDatabase};
+use crate::redb_store::{ReferenceScratch, SnapshotScan};
 use crate::{
     BackupDestination, BackupHeader, BackupOutput, BackupReceipt, BackupRecord, BackupStreamWriter,
-    BackupTrustKey, MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, NonceReservationState,
-    RecordReference, StateMetaTbs, StorageError, StorageFaultBoundary, StorageFaultSite, StoredKey,
-    TableId,
+    BackupTrustKey, NonceReservationState, StateMetaTbs, StorageError, StorageFaultBoundary,
+    StorageFaultSite, StoredKey, TableId,
 };
 
-/// Records one accounting, resolution, copy or verification slice may cover.
+/// A slice covers this many rows, or as many as reach these bytes.
 pub(crate) const BACKUP_SLICE_RECORDS: usize = 4_096;
-/// Bytes one accounting, resolution, copy or verification slice may cover.
 pub(crate) const BACKUP_SLICE_BYTES: usize = 16_777_216;
-/// Allowance charged to every bounded scratch transaction: the
-/// per-transaction physical growth ceiling `G`. One slice records at most
-/// the identities and references of `BACKUP_SLICE_BYTES` of sealed rows,
-/// which stays far inside `G`; a transaction that would exceed it refuses
-/// before allocating.
-pub(crate) const SCRATCH_TRANSACTION_ALLOWANCE: u64 = MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH;
 
-const SCRATCH_RECORDS_TABLE: TableDefinition<'static, &'static [u8], &'static [u8]> =
-    TableDefinition::new("backup_reference_records");
-const SCRATCH_REFERENCES_TABLE: TableDefinition<'static, &'static [u8], &'static [u8]> =
-    TableDefinition::new("backup_record_references");
-
-/// One online backup in progress: the captured cut, the boundary facts every
-/// phase binds itself to, and the current phase.
+/// A backup that is being made.
 pub(crate) struct BackupJob {
     destination: Option<BackupDestination>,
     signing_key: SigningKey,
@@ -82,7 +48,6 @@ pub(crate) struct BackupJob {
     scan: SnapshotScan,
     slice_records: usize,
     slice_bytes: usize,
-    scratch_allowance: u64,
     phase: BackupPhase,
 }
 
@@ -114,14 +79,14 @@ impl BackupPhase {
 }
 
 struct Accounting {
-    scratch: Option<ReferenceScratch>,
+    scratch: ReferenceScratch<'static>,
     verification: BackupRecordVerification,
     stream_bytes: u64,
 }
 
 struct Resolving {
-    scratch: ReferenceScratch,
-    cursor: Option<Vec<u8>>,
+    scratch: ReferenceScratch<'static>,
+    next_reference: u64,
 }
 
 struct Copying {
@@ -141,11 +106,11 @@ struct Publishing {
 }
 
 impl StorageEngine {
-    /// Captures one authenticated cut and takes the single snapshot slot.
+    /// Begins a backup of the present state. That takes the same short time however large the
+    /// database is. Only one backup or checkpoint can read the database at a time.
     ///
-    /// Nothing here is proportional to the database: the inventory and meta
-    /// membership checks, the re-authentication of the control record and one
-    /// read transaction. No file is created.
+    /// If a start had no room for all its checks, the backup does not make up for them. It checks
+    /// all rows itself, but not that the manifests lead to them. A restore does that.
     pub(crate) fn start_backup(
         &mut self,
         destination: BackupDestination,
@@ -156,11 +121,6 @@ impl StorageEngine {
         if self.backup_job.is_some() || self.checkpoint_is_scanning() {
             return Err(StorageError::QueueFull);
         }
-        // A backup writes nothing to this database and is admitted at `R(F) + O` on its own
-        // filesystem, far below the scratch gate, so it is not held behind an owed scratch
-        // verification: capture never runs the startup verification, its own reference scratch
-        // is bounded but not reserve-admitted, the debt stays recorded for the next durable
-        // write, and a restore reconstructs and verifies the whole ledger again.
         self.store.validate_inventory()?;
         self.store.validate_meta_membership()?;
         let reservation = NonceReservationState::decode_and_verify(
@@ -188,9 +148,14 @@ impl StorageEngine {
             scan,
             slice_records: BACKUP_SLICE_RECORDS,
             slice_bytes: BACKUP_SLICE_BYTES,
-            scratch_allowance: SCRATCH_TRANSACTION_ALLOWANCE,
             phase: BackupPhase::Accounting(Box::new(Accounting {
-                scratch: None,
+                // It may use the reserve of the disk, so that a relay that refuses every change
+                // because its disk is full can still be saved to another one. It is gone before the
+                // backup takes any room.
+                scratch: ReferenceScratch::create(
+                    self.state_directory.scratch_location()?,
+                    &|| Ok(()),
+                )?,
                 verification,
                 stream_bytes: BACKUP_FIXED_STREAM_BYTES,
             })),
@@ -202,9 +167,8 @@ impl StorageEngine {
         self.backup_job.is_some()
     }
 
-    /// Runs one bounded slice of the active backup. A receipt means the
-    /// artifact is published; an error means the job is gone, its temporary
-    /// and scratch removed, and nothing was published.
+    /// Works on the next slice. Returns the receipt when the backup is complete. After an error the
+    /// backup is over and its files are gone.
     pub(crate) fn service_backup(&mut self) -> Result<Option<BackupReceipt>, StorageError> {
         let mut job = self.backup_job.take().ok_or(StorageError::StaleState)?;
         let receipt = job.service(self)?;
@@ -214,8 +178,7 @@ impl StorageEngine {
         Ok(receipt)
     }
 
-    /// Drops the active backup before it publishes: the temporary and the
-    /// scratch are removed with it.
+    /// Ends a backup that is not complete, and removes its files.
     pub(crate) fn abandon_backup(&mut self) {
         self.backup_job = None;
     }
@@ -223,13 +186,11 @@ impl StorageEngine {
 
 #[cfg(test)]
 impl StorageEngine {
-    /// Names the active backup's phase.
     pub(crate) fn backup_phase(&self) -> Option<&'static str> {
         self.backup_job.as_ref().map(|job| job.phase.name())
     }
 
-    /// Shrinks the active backup's slice budget so a small corpus takes
-    /// several slices per phase.
+    /// Makes the slices smaller, so that a few rows need several of them.
     pub(crate) fn set_backup_slice_budget(
         &mut self,
         records: usize,
@@ -241,16 +202,7 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// Replaces the allowance charged to every scratch transaction of the
-    /// active backup.
-    pub(crate) fn set_backup_scratch_allowance(&mut self, bytes: u64) -> Result<(), StorageError> {
-        let job = self.backup_job.as_mut().ok_or(StorageError::StaleState)?;
-        job.scratch_allowance = bytes;
-        Ok(())
-    }
-
-    /// Lowers the stream ceiling the active backup is admitted under, so a
-    /// small corpus can exhaust it.
+    /// Lowers the limit for the length, so that a few rows exceed it.
     pub(crate) fn set_backup_maximum_bytes(&mut self, bytes: u64) -> Result<(), StorageError> {
         let job = self.backup_job.as_mut().ok_or(StorageError::StaleState)?;
         job.maximum_bytes = bytes;
@@ -259,8 +211,7 @@ impl StorageEngine {
 }
 
 impl BackupJob {
-    /// The stream ceiling this job was admitted under; a later limit change
-    /// does not move it.
+    /// The limit at the beginning. A later change of the limits does not count for this backup.
     #[cfg(test)]
     pub(super) const fn maximum_bytes(&self) -> u64 {
         self.maximum_bytes
@@ -275,16 +226,16 @@ impl BackupJob {
             BackupPhase::Copying(state) => (self.copy(engine, state)?, None),
             BackupPhase::Sealing(state) => (self.seal(engine, state)?, None),
             BackupPhase::Verifying(state) => (self.verify(engine, state)?, None),
-            BackupPhase::Publishing(state) => (BackupPhase::Finished, Some(publish(state)?)),
+            BackupPhase::Publishing(state) => {
+                state.output.publish()?;
+                (BackupPhase::Finished, Some(state.receipt))
+            }
             BackupPhase::Finished => return Err(StorageError::StaleState),
         };
         self.phase = next;
         Ok(receipt)
     }
 
-    /// Decrypts, checks, counts and records the references of one slice of
-    /// the cut. The last slice binds the recomputed counters to the
-    /// authenticated StateMeta and fixes the exact stream length.
     fn account(
         &mut self,
         engine: &StorageEngine,
@@ -294,23 +245,16 @@ impl BackupJob {
             .scan
             .next_all_slice(self.slice_records, self.slice_bytes)?;
         let faults = engine.state_directory.faults();
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(slice.rows.len())
-            .map_err(|_| StorageError::AllocationFailed)?;
+        let mut references = state.scratch.begin();
         for (table, key, sealed_record) in slice.rows {
             faults.check(StorageFaultSite::BackupRecord, StorageFaultBoundary::Before)?;
             let record = source_record(table, key, sealed_record)?;
             let plaintext = state.verification.observe(&engine.master_key, &record)?;
-            validate_domain_row(engine, &record, plaintext.expose_for_storage_codec())?;
+            let plaintext = plaintext.expose_for_storage_codec();
+            validate_domain_row(engine, &record, plaintext)?;
             if table.is_integrity_tracked() {
-                rows.push((
-                    scratch_identity(table, record.stored_key())?,
-                    record_references(
-                        table,
-                        record.stored_key(),
-                        plaintext.expose_for_storage_codec(),
-                    )?,
-                ));
+                let targets = record_references(table, record.stored_key(), plaintext)?;
+                references.insert(table, record.stored_key(), &targets)?;
             }
             state.stream_bytes = state
                 .stream_bytes
@@ -324,13 +268,8 @@ impl BackupJob {
             }
             faults.check(StorageFaultSite::BackupRecord, StorageFaultBoundary::After)?;
         }
-        let mut scratch = match state.scratch.take() {
-            Some(scratch) => scratch,
-            None => ReferenceScratch::create(engine, self.scratch_allowance)?,
-        };
-        scratch.record(engine, &rows)?;
+        references.finish()?;
         if !slice.complete {
-            state.scratch = Some(scratch);
             return Ok(BackupPhase::Accounting(state));
         }
         let (_logical_database_bytes, state_meta) =
@@ -341,36 +280,33 @@ impl BackupJob {
         self.expected_stream_bytes = Some(state.stream_bytes);
         self.scan.reset();
         Ok(BackupPhase::Resolving(Resolving {
-            scratch,
-            cursor: None,
+            scratch: state.scratch,
+            next_reference: 0,
         }))
     }
 
-    fn resolve(&self, mut state: Resolving) -> Result<BackupPhase, StorageError> {
-        let complete =
-            state
-                .scratch
-                .resolve_slice(&mut state.cursor, self.slice_records, self.slice_bytes)?;
-        if complete {
-            Ok(BackupPhase::Admitting)
-        } else {
-            Ok(BackupPhase::Resolving(state))
-        }
+    fn resolve(&self, state: Resolving) -> Result<BackupPhase, StorageError> {
+        let Resolving {
+            scratch,
+            next_reference,
+        } = state;
+        let next_reference = scratch.validate_slice(next_reference, self.slice_records)?;
+        Ok(match next_reference {
+            Some(next_reference) => BackupPhase::Resolving(Resolving {
+                scratch,
+                next_reference,
+            }),
+            None => BackupPhase::Admitting,
+        })
     }
 
-    /// Creates the temporary file, checks that its file system has room for the backup, and
-    /// writes the fixed beginning.
+    /// Makes the temporary file, checks that its disk has room for the backup, and writes the
+    /// beginning.
     fn admit(&mut self, engine: &StorageEngine) -> Result<BackupPhase, StorageError> {
         let expected = self.expected_stream_bytes.ok_or(StorageError::StaleState)?;
         let destination = self.destination.take().ok_or(StorageError::StaleState)?;
-        let output = destination.create_output(engine.state_directory.faults())?;
-        crate::platform::admit_backup_output(
-            output.file(),
-            expected,
-            engine.limits.fixed_reserve_bytes,
-            engine.limits.reserve_percent,
-            &engine.state_directory.faults(),
-        )?;
+        let output = BackupOutput::create(destination, engine.state_directory.faults())?;
+        output.require_room(expected, &engine.limits)?;
         let writer_file = output
             .file()
             .try_clone()
@@ -395,6 +331,9 @@ impl BackupJob {
                 .write_record(&source_record(table, key, sealed_record)?)?;
             faults.check(StorageFaultSite::BackupRecord, StorageFaultBoundary::After)?;
         }
+        // Batches are served between two slices. To flush a large backup as a whole would hold them
+        // up for as long as a slow disk needs for it.
+        state.output.sync()?;
         if slice.complete {
             Ok(BackupPhase::Sealing(state))
         } else {
@@ -402,8 +341,7 @@ impl BackupJob {
         }
     }
 
-    /// Writes the trailer, requires the temporary to be exactly `O` bytes
-    /// long, and opens the post-write pass on the same inode.
+    /// Writes the signature and begins to read the file again.
     fn seal(
         &mut self,
         engine: &StorageEngine,
@@ -418,7 +356,7 @@ impl BackupJob {
             .metadata()
             .map_err(crate::filesystem_rejected)?
             .len();
-        if (actual_bytes, receipt.stream_bytes) != (expected, expected) {
+        if actual_bytes != expected || receipt.stream_bytes != expected {
             return Err(StorageError::StaleState);
         }
         let mut reader = output
@@ -442,8 +380,6 @@ impl BackupJob {
         })))
     }
 
-    /// Verifies one slice of the temporary; the last slice binds the verified
-    /// facts to the captured cut.
     fn verify(
         &mut self,
         engine: &StorageEngine,
@@ -477,26 +413,7 @@ impl BackupJob {
     }
 }
 
-/// Renames the verified inode in place and reports the receipt.
-///
-/// The one full verification ran on the descriptor that the rename carries
-/// under the final name; publication proves by inode identity that the final
-/// name refers to that verified file, so no failure after the rename leaves
-/// the final name occupied.
-fn publish(state: Publishing) -> Result<BackupReceipt, StorageError> {
-    let mut published = state.output.publish()?;
-    let published_bytes = published
-        .file_mut()
-        .metadata()
-        .map_err(crate::filesystem_rejected)?
-        .len();
-    if published_bytes != state.receipt.stream_bytes {
-        return Err(StorageError::AuthenticationFailed);
-    }
-    Ok(state.receipt)
-}
-
-/// Shapes one row of the cut into the record the stream carries.
+/// Makes a record of the backup from a row of the database.
 fn source_record(
     table: TableId,
     key: Vec<u8>,
@@ -508,8 +425,8 @@ fn source_record(
     BackupRecord::new(table, stored_key, record_schema, sealed_record)
 }
 
-/// The startup scan's per-row domain checks: reference legality, required
-/// references and keys that are hashes of the content.
+/// Checks what a start checks in a row of its own: what it may and must name, and its key if that is
+/// a hash of the content.
 fn validate_domain_row(
     engine: &StorageEngine,
     record: &BackupRecord,
@@ -521,183 +438,6 @@ fn validate_domain_row(
     let value = crate::PersistentRecordValue::decode(record.table(), plaintext)?;
     validate_recovered_domain_record(record.table(), &value)?;
     verify_hashed_key(record.stored_key(), &value, &engine.seal_context()?)
-}
-
-fn scratch_identity(table: TableId, stored_key: &StoredKey) -> Result<Vec<u8>, StorageError> {
-    let capacity = 2_usize
-        .checked_add(stored_key.as_bytes().len())
-        .ok_or(StorageError::Overflow)?;
-    let mut key = Vec::new();
-    key.try_reserve_exact(capacity)
-        .map_err(|_| StorageError::AllocationFailed)?;
-    key.extend_from_slice(&table.as_u16().to_be_bytes());
-    key.extend_from_slice(stored_key.as_bytes());
-    Ok(key)
-}
-
-/// References are keyed by the record's ordinal in cut order and the
-/// reference's index, so a record's identity is stored once however many
-/// references it carries.
-fn reference_key(ordinal: u64, index: usize) -> Result<[u8; 12], StorageError> {
-    let index = u32::try_from(index).map_err(|_| StorageError::Overflow)?;
-    let mut key = [0_u8; 12];
-    key.get_mut(..8)
-        .ok_or(StorageError::Overflow)?
-        .copy_from_slice(&ordinal.to_be_bytes());
-    key.get_mut(8..)
-        .ok_or(StorageError::Overflow)?
-        .copy_from_slice(&index.to_be_bytes());
-    Ok(key)
-}
-
-/// The backup scratch is deliberately not admitted against the filesystem
-/// reserve: it lives only for the phases that build and read it and is
-/// unlinked before the output is admitted at `R(F) + O`, so the
-/// backup boundaries hold whether or not the state and backup directories
-/// share a filesystem. Every transaction is still bounded by the allowance.
-struct UnreservedScratch;
-
-impl ScratchAdmission for UnreservedScratch {
-    fn admit_scratch(&self, _allowance: AllocationAllowance) -> Result<(), StorageError> {
-        Ok(())
-    }
-}
-
-static UNRESERVED_SCRATCH: UnreservedScratch = UnreservedScratch;
-
-/// Reference scratch over the shared [`ScratchDatabase`]: every transaction
-/// is a bounded publication under one allowance, created with regions a
-/// quarter of it. A refusal is the determinate `AllowanceRefused` with its
-/// phase and leaves the scratch exactly as it was; a real I/O failure
-/// discards the scratch with the job.
-struct ReferenceScratch {
-    database: ScratchDatabase<'static>,
-    ordinal: u64,
-}
-
-impl ReferenceScratch {
-    fn create(engine: &StorageEngine, allowance: u64) -> Result<Self, StorageError> {
-        let database = ScratchDatabase::create_with_allowance(
-            engine.state_directory.scratch_location()?,
-            &UNRESERVED_SCRATCH,
-            &[SCRATCH_RECORDS_TABLE, SCRATCH_REFERENCES_TABLE],
-            AllocationAllowance::new(allowance),
-        )?;
-        Ok(Self {
-            database,
-            ordinal: 0,
-        })
-    }
-
-    /// Records one slice's identities and references in one bounded
-    /// publication; an empty slice publishes nothing.
-    fn record(
-        &mut self,
-        engine: &StorageEngine,
-        rows: &[(Vec<u8>, Vec<RecordReference>)],
-    ) -> Result<(), StorageError> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let first_ordinal = self.ordinal;
-        let next_ordinal = self.publish_bounded(engine, |transaction| {
-            let mut records = transaction
-                .open_table(SCRATCH_RECORDS_TABLE)
-                .map_err(map_table_error)?;
-            let mut references = transaction
-                .open_table(SCRATCH_REFERENCES_TABLE)
-                .map_err(map_table_error)?;
-            let mut ordinal = first_ordinal;
-            for (identity, targets) in rows {
-                let empty: &[u8] = &[];
-                if records
-                    .insert(identity.as_slice(), empty)
-                    .map_err(map_write_error)?
-                    .is_some()
-                {
-                    return Err(StorageError::StaleState);
-                }
-                for (index, target) in targets.iter().enumerate() {
-                    let key = reference_key(ordinal, index)?;
-                    let target = scratch_identity(target.table(), target.key())?;
-                    references
-                        .insert(key.as_slice(), target.as_slice())
-                        .map_err(map_write_error)?;
-                }
-                ordinal = ordinal.checked_add(1).ok_or(StorageError::Overflow)?;
-            }
-            Ok(ordinal)
-        })?;
-        self.ordinal = next_ordinal;
-        Ok(())
-    }
-
-    /// One bounded transaction through the shared scratch: charged to the
-    /// allowance before it allocates, prepared into new pages, and published.
-    fn publish_bounded<T>(
-        &mut self,
-        engine: &StorageEngine,
-        fill: impl FnOnce(&redb::BoundedWriteTransaction) -> Result<T, StorageError>,
-    ) -> Result<T, StorageError> {
-        let faults = engine.state_directory.faults();
-        faults.check(StorageFaultSite::Allocation, StorageFaultBoundary::Before)?;
-        let transaction = self.database.begin()?;
-        let value = fill(&transaction)?;
-        self.database.publish(transaction)?;
-        faults.check(StorageFaultSite::Allocation, StorageFaultBoundary::After)?;
-        Ok(value)
-    }
-
-    /// Resolves at most `maximum_records` references or `maximum_bytes` of
-    /// scratch rows from the cursor and reports whether every reference has
-    /// been resolved.
-    fn resolve_slice(
-        &self,
-        cursor: &mut Option<Vec<u8>>,
-        maximum_records: usize,
-        maximum_bytes: usize,
-    ) -> Result<bool, StorageError> {
-        if maximum_records == 0 || maximum_bytes == 0 {
-            return Err(StorageError::LimitExceeded);
-        }
-        let read = self.database.read()?;
-        let records = read
-            .open_table(SCRATCH_RECORDS_TABLE)
-            .map_err(|_| StorageError::DatabaseRejected)?;
-        let references = read
-            .open_table(SCRATCH_REFERENCES_TABLE)
-            .map_err(|_| StorageError::DatabaseRejected)?;
-        let range = match cursor.as_deref() {
-            Some(previous) => references.range::<&[u8]>((Excluded(previous), Unbounded)),
-            None => {
-                let bounds: (Bound<&[u8]>, Bound<&[u8]>) = (Unbounded, Unbounded);
-                references.range::<&[u8]>(bounds)
-            }
-        }
-        .map_err(|_| StorageError::DatabaseRejected)?;
-        let mut checked = 0_usize;
-        let mut bytes = 0_usize;
-        for entry in range {
-            let (key, target) = entry.map_err(|_| StorageError::DatabaseRejected)?;
-            if records
-                .get(target.value())
-                .map_err(|_| StorageError::DatabaseRejected)?
-                .is_none()
-            {
-                return Err(StorageError::StaleState);
-            }
-            bytes = bytes
-                .checked_add(key.value().len())
-                .and_then(|bytes| bytes.checked_add(target.value().len()))
-                .ok_or(StorageError::Overflow)?;
-            checked = checked.checked_add(1).ok_or(StorageError::Overflow)?;
-            *cursor = Some(key.value().to_vec());
-            if checked >= maximum_records || bytes >= maximum_bytes {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
 }
 
 #[cfg(test)]

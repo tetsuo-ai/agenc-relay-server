@@ -14,22 +14,21 @@ mod presence_change;
 pub(crate) mod projection;
 pub(crate) mod results;
 
+use agenc_relay_domain::Principal;
 use agenc_relay_domain::federation::{
     AccountRecord, ActorView, ChannelDetailRecord, DeliveredMessageRecord, DeliveryTarget,
     InviteRecord, MembershipRecord, MembershipView, ProjectedModeChange, SessionEventView,
     SessionRecord, SourceView,
-};
-use agenc_relay_domain::{
-    AccountLabelValue, ChannelNameValue, DisplayNameValue, NicknameValue, Principal,
 };
 use agenc_relay_federation_wire::access::{
     expect_schema, fixed, opaque, opaque_field, structure, text, unsigned, unsigned_u16, vector,
 };
 use agenc_relay_federation_wire::{CanonicalEncode, CodecError, SchemaObject, WireValue};
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, ChannelMode, FederationMaskKind, Generation, InviteId,
-    MaskSubject, MessageId, Presence, PrincipalKind, PublicCloak, Revision, ServerId, SessionId,
-    TargetKind, TypedMask, UserId, UtcSecond,
+    AccountId, AccountLabel, ChannelInstanceId, ChannelMode, ChannelName, DisplayName,
+    FederationMaskKind, Generation, InviteId, MaskSubject, MessageId, Nickname, Presence,
+    PrincipalKind, PublicCloak, Revision, ServerId, SessionId, TargetKind, TypedMask, UserId,
+    UtcSecond,
 };
 
 use self::numbers::{number, numbered};
@@ -113,25 +112,25 @@ fn account_text(account: AccountId) -> Result<WireValue, CodecError> {
     opaque(account.to_text().as_bytes())
 }
 
-pub(crate) fn nickname_object(nickname: &NicknameValue) -> Result<SchemaObject, CodecError> {
+pub(crate) fn nickname_object(nickname: &Nickname) -> Result<SchemaObject, CodecError> {
     SchemaObject::new(
         "FederationNickname",
         vec![opaque(nickname.presentation().as_bytes())?],
     )
 }
 
-pub(crate) fn nickname_of(object: &SchemaObject) -> Result<NicknameValue, CodecError> {
+pub(crate) fn nickname_of(object: &SchemaObject) -> Result<Nickname, CodecError> {
     expect_schema(object, "FederationNickname")?;
-    NicknameValue::parse(text(object, "value")?).map_err(|_| CodecError::CrossReference)
+    Nickname::parse(text(object, "value")?).map_err(|_| CodecError::CrossReference)
 }
 
 pub(crate) fn channel_name_object(name: &str) -> Result<SchemaObject, CodecError> {
     SchemaObject::new("FederationChannelName", vec![opaque(name.as_bytes())?])
 }
 
-pub(crate) fn channel_name_of(object: &SchemaObject) -> Result<ChannelNameValue, CodecError> {
+pub(crate) fn channel_name_of(object: &SchemaObject) -> Result<ChannelName, CodecError> {
     expect_schema(object, "FederationChannelName")?;
-    ChannelNameValue::parse(text(object, "value")?).map_err(|_| CodecError::CrossReference)
+    ChannelName::parse(text(object, "value")?).map_err(|_| CodecError::CrossReference)
 }
 
 fn cloak_object(cloak: &PublicCloak) -> Result<SchemaObject, CodecError> {
@@ -153,14 +152,14 @@ fn cloak_of(object: &SchemaObject) -> Result<PublicCloak, CodecError> {
     .map_err(|_| CodecError::CrossReference)
 }
 
-fn label_value(label: Option<&AccountLabelValue>) -> Result<WireValue, CodecError> {
-    opaque(label.map_or("", AccountLabelValue::as_str).as_bytes())
+fn label_value(label: Option<&AccountLabel>) -> Result<WireValue, CodecError> {
+    opaque(label.map_or("", AccountLabel::as_str).as_bytes())
 }
 
-fn label_of(object: &SchemaObject, name: &str) -> Result<Option<AccountLabelValue>, CodecError> {
+fn label_of(object: &SchemaObject, name: &str) -> Result<Option<AccountLabel>, CodecError> {
     match text(object, name)? {
         "" => Ok(None),
-        label => AccountLabelValue::parse(label)
+        label => AccountLabel::parse(label)
             .map(Some)
             .map_err(|_| CodecError::CrossReference),
     }
@@ -218,9 +217,6 @@ pub(crate) fn session_projection_of(object: &SchemaObject) -> Result<SessionReco
     expect_schema(object, "FederationSessionProjection")?;
     let account = optional_account_id(object, "account_id")?;
     let generation = generation_of(object, "account_session_generation")?;
-    if account.is_some() == (generation.get() == 0) {
-        return Err(CodecError::CrossReference);
-    }
     Ok(SessionRecord {
         session_id: SessionId::from_bytes(fixed(object, "session_id")?),
         user_id: UserId::from_bytes(fixed(object, "user_id")?),
@@ -228,7 +224,7 @@ pub(crate) fn session_projection_of(object: &SchemaObject) -> Result<SessionReco
         session_revision: revision_of(object, "session_revision")?,
         account: account.map(|account| (account, generation)),
         nickname: nickname_of(structure(object, "nickname")?)?,
-        display_name: DisplayNameValue::prepare(text(object, "display_name")?)
+        display_name: DisplayName::prepare(text(object, "display_name")?)
             .map_err(|_| CodecError::CrossReference)?,
         public_cloak: cloak_of(structure(object, "public_cloak")?)?,
         account_label: label_of(object, "account_label")?,
@@ -259,20 +255,15 @@ pub(crate) fn session_event_view_of(
     budget: &mut agenc_relay_federation_wire::DecodeBudget,
 ) -> Result<SessionEventView, CodecError> {
     expect_schema(object, "FederationSessionEventView")?;
-    let source = source_view_of(structure(object, "source")?)?;
     let encoded = opaque_field(object, "home_session_projection")?;
     let home_projection = if encoded.is_empty() {
         None
     } else {
         let nested = SchemaObject::decode_exact("FederationSessionProjection", encoded, budget)?;
-        let record = session_projection_of(&nested)?;
-        if record.user_id != source.user_id {
-            return Err(CodecError::CrossReference);
-        }
-        Some(record)
+        Some(session_projection_of(&nested)?)
     };
     Ok(SessionEventView {
-        source,
+        source: source_view_of(structure(object, "source")?)?,
         home_projection,
         channels: channel_ids_of(vector(object, "channels")?)?,
     })
@@ -292,7 +283,6 @@ pub(crate) fn channel_ids_value(channels: &[ChannelInstanceId]) -> Result<WireVa
     Ok(WireValue::Vector(encoded))
 }
 
-/// Reads channels, which are in ascending order.
 pub(crate) fn channel_ids_of(items: &[SchemaObject]) -> Result<Vec<ChannelInstanceId>, CodecError> {
     let mut channels = Vec::new();
     channels
@@ -300,11 +290,7 @@ pub(crate) fn channel_ids_of(items: &[SchemaObject]) -> Result<Vec<ChannelInstan
         .map_err(|_| CodecError::AllocationFailed)?;
     for item in items {
         expect_schema(item, "FederationChannelId")?;
-        let channel = ChannelInstanceId::from_bytes(fixed(item, "value")?);
-        if channels.last().is_some_and(|last| *last >= channel) {
-            return Err(CodecError::CrossReference);
-        }
-        channels.push(channel);
+        channels.push(ChannelInstanceId::from_bytes(fixed(item, "value")?));
     }
     Ok(channels)
 }
@@ -329,14 +315,9 @@ pub(crate) fn channel_detail_object(
 
 pub(crate) fn channel_detail_of(object: &SchemaObject) -> Result<ChannelDetailRecord, CodecError> {
     expect_schema(object, "FederationChannelDetail")?;
-    let name = channel_name_of(structure(object, "display_name")?)?;
-    let canonical = channel_name_of(structure(object, "canonical_name")?)?;
-    if canonical.canonical() != name.canonical() {
-        return Err(CodecError::CrossReference);
-    }
     Ok(ChannelDetailRecord {
         channel_id: ChannelInstanceId::from_bytes(fixed(object, "channel_instance_id")?),
-        name,
+        name: channel_name_of(structure(object, "display_name")?)?,
         channel_revision: revision_of(object, "channel_revision")?,
         visibility: numbered(object, "visibility")?,
         persistence: numbered(object, "persistence_policy")?,
@@ -381,12 +362,10 @@ pub(crate) fn membership_view_object(view: &MembershipView) -> Result<SchemaObje
 
 pub(crate) fn membership_view_of(object: &SchemaObject) -> Result<MembershipView, CodecError> {
     expect_schema(object, "FederationMembershipView")?;
-    let membership = membership_of(structure(object, "membership")?)?;
-    let source = source_view_of(structure(object, "source")?)?;
-    if membership.user_id != source.user_id {
-        return Err(CodecError::CrossReference);
-    }
-    Ok(MembershipView { membership, source })
+    Ok(MembershipView {
+        membership: membership_of(structure(object, "membership")?)?,
+        source: source_view_of(structure(object, "source")?)?,
+    })
 }
 
 fn principal_object(principal: Principal) -> Result<SchemaObject, CodecError> {
@@ -471,14 +450,10 @@ pub(crate) fn actor_view_of(
     budget: &mut agenc_relay_federation_wire::DecodeBudget,
 ) -> Result<ActorView, CodecError> {
     expect_schema(object, "FederationActorView")?;
-    let present = presence_of(object, "user_present")?;
-    let encoded = opaque_field(object, "source")?;
-    if present != !encoded.is_empty() {
-        return Err(CodecError::CrossReference);
-    }
-    if !present {
+    if !presence_of(object, "user_present")? {
         return Ok(ActorView(None));
     }
+    let encoded = opaque_field(object, "source")?;
     let nested = SchemaObject::decode_exact("FederationSourceView", encoded, budget)?;
     Ok(ActorView(Some(source_view_of(&nested)?)))
 }
@@ -515,7 +490,7 @@ fn typed_mask_of(object: &SchemaObject) -> Result<String, CodecError> {
     } else {
         ""
     };
-    let mask = match numbered(object, "kind")? {
+    Ok(match numbered(object, "kind")? {
         FederationMaskKind::AccountMask => format!("{quiet}$a:{}", text(object, "value")?),
         FederationMaskKind::UserMask => {
             let user_id = UserId::from_bytes(fixed(object, "value")?);
@@ -523,9 +498,7 @@ fn typed_mask_of(object: &SchemaObject) -> Result<String, CodecError> {
         }
         FederationMaskKind::NicknameGlob => format!("{quiet}$n:{}", text(object, "value")?),
         FederationMaskKind::CloakGlob => format!("{quiet}$c:{}", text(object, "value")?),
-    };
-    TypedMask::parse(&mask).map_err(|_| CodecError::CrossReference)?;
-    Ok(mask)
+    })
 }
 
 /// Encodes one projected mode change as `FederationProjectedModeChange`.
@@ -596,12 +569,7 @@ pub(crate) fn projected_mode_change_of(
         | ChannelMode::Moderated
         | ChannelMode::Private
         | ChannelMode::Secret
-        | ChannelMode::TopicProtected => {
-            if !argument.is_empty() {
-                return Err(CodecError::CrossReference);
-            }
-            ProjectedModeChange::Simple { direction, mode }
-        }
+        | ChannelMode::TopicProtected => ProjectedModeChange::Simple { direction, mode },
         ChannelMode::Owner
         | ChannelMode::Admin
         | ChannelMode::Operator
@@ -684,7 +652,7 @@ pub(crate) fn delivered_message_of(
         }
         TargetKind::UserTarget => DeliveryTarget::User(
             UserId::from_bytes(target_id),
-            NicknameValue::parse(text(object, "target_nickname")?)
+            Nickname::parse(text(object, "target_nickname")?)
                 .map_err(|_| CodecError::CrossReference)?,
         ),
     };

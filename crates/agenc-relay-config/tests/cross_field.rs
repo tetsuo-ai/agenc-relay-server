@@ -896,10 +896,6 @@ fn no_two_operators_share_an_identity() {
 #[test]
 fn operators_can_reach_the_admin_listeners() {
     let pin = "tls_spki_sha256 = \"BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU\"\n";
-    let remote = one(
-        SchemaKey::new("moderation", "operator"),
-        "set tls_spki_sha256 of an enabled operator",
-    );
     check(vec![
         (
             "a user that may not connect",
@@ -917,16 +913,10 @@ fn operators_can_reach_the_admin_listeners() {
         (
             "a remote admin listener for nobody",
             mutate(DUAL, pin, ""),
-            remote.clone(),
-        ),
-        (
-            "a remote admin listener for a disabled operator",
-            mutate(
-                DUAL,
-                "\"process\"]\nenabled = true",
-                "\"process\"]\nenabled = false",
+            one(
+                SchemaKey::new("moderation", "operator"),
+                "set tls_spki_sha256 of an operator",
             ),
-            remote,
         ),
     ]);
     // Without a local admin listener the user IDs of an operator have no effect.
@@ -936,6 +926,18 @@ fn operators_can_reach_the_admin_listeners() {
         .zip(end)
         .map(|(start, end)| format!("{}{}", &DUAL[..start], &DUAL[end..]));
     assert!(remote_only.is_some_and(|text| parse(&text).is_ok()));
+}
+
+/// The key of an operator can be stolen, and a reload does not take a listener that is off.
+#[test]
+fn the_only_operator_who_can_reach_a_listener_can_be_disabled() {
+    let disabled = mutate(
+        DUAL,
+        "\"process\"]\nenabled = true",
+        "\"process\"]\nenabled = false",
+    );
+    let refused = parse(&disabled).err();
+    assert!(refused.is_none(), "{refused:?}");
 }
 
 #[test]
@@ -1012,6 +1014,17 @@ fn limits_agree_with_each_other_and_with_the_memory_budget() {
             one(
                 SchemaKey::new("limits", "members_per_channel"),
                 "use less than query_snapshot_rows",
+            ),
+        ),
+        (
+            "answers that leave a client no room for others",
+            limit(
+                "response_batch_bytes = 65536\nclient_output_bytes = 1048576",
+                "response_batch_bytes = 262144\nclient_output_bytes = 1048575",
+            ),
+            one(
+                SchemaKey::new("limits", "response_batch_bytes"),
+                "use at most a quarter of client_output_bytes",
             ),
         ),
         (

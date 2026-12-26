@@ -7,14 +7,15 @@ use agenc_relay_admin::{
     MAX_ADMIN_COMMAND_BYTES, RelayIdentity,
 };
 use agenc_relay_crypto::{LoginIndexKey, StorageDigest};
-use agenc_relay_domain::{AccountState, DisplayNameValue, DomainState, NicknameValue, SessionSeed};
+use agenc_relay_domain::{AccountState, DomainState, SessionSeed};
 use agenc_relay_storage::{
     LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState, MIN_SEALED_RECORD_BYTES, STATE_META_STORED_KEY,
     logical_record_charge,
 };
 use agenc_relay_testkit::{account_id, deterministic_cloak};
 use agenc_relay_types::{
-    DatabaseId, Generation, NetworkId, ServerId, ServerIncarnation, SessionId, UserId, UtcSecond,
+    DatabaseId, DisplayName, Generation, NetworkId, Nickname, ServerId, ServerIncarnation,
+    SessionId, UserId, UtcSecond,
 };
 
 use super::*;
@@ -84,8 +85,8 @@ fn session_plan() -> TestResult<(DomainState, MutationPlan, SessionId, UserId)> 
         account_id: None,
         device: None,
         account_session_generation: Generation::new(0),
-        nickname: NicknameValue::parse("Projected")?,
-        display_name: DisplayNameValue::prepare("Projected")?,
+        nickname: Nickname::parse("Projected")?,
+        display_name: DisplayName::prepare("Projected")?,
         public_cloak: deterministic_cloak(43)?,
         created_at_utc: UtcSecond::from_unix_seconds(1_000),
         revision: state.revision(),
@@ -161,7 +162,7 @@ fn an_audit_event_alone_does_not_advance_the_state() -> TestResult {
         transaction(25),
         &audit_event(AdminAuditPhase::Observed, "MOTD")?,
         None,
-        &DurableIndex::new(),
+        &DurableIndex::default(),
         &keys()?,
         current,
         ceilings(),
@@ -188,7 +189,7 @@ fn a_change_and_its_audit_event_are_one_batch() -> TestResult {
         transaction(26),
         &event,
         Some((&AdminMutationAfterImage::Account(account), &[])),
-        &DurableIndex::new(),
+        &DurableIndex::default(),
         &keys()?,
         head(0, 0),
         ceilings(),
@@ -204,7 +205,7 @@ fn a_checkpoint_replaces_at_most_one_batch_of_events() -> TestResult {
     let projected = project_admin_audit_retention(
         transaction(32),
         &checkpoint(too_many)?,
-        &DurableIndex::new(),
+        &DurableIndex::default(),
         &keys()?,
         head(100_000, 100_000),
         ceilings(),
@@ -223,7 +224,7 @@ fn the_longest_events_fit_into_the_batch_of_a_full_checkpoint() -> TestResult {
     let (_, value) = audit_event_row(&AuditEvent::Admin(longest))?;
     let row = stored(value.encode()?.len())?;
     let count = u64::try_from(MAX_AUDIT_RETENTION_EVENTS)?;
-    let mut index = DurableIndex::new();
+    let mut index = DurableIndex::default();
     for sequence in 0..count {
         index.record_known(TableId::Audit, audit_key(sequence)?, row);
     }
@@ -248,7 +249,7 @@ fn the_longest_events_fit_into_the_batch_of_a_full_checkpoint() -> TestResult {
 
 #[test]
 fn a_checkpoint_and_the_events_it_replaces_are_one_batch() -> TestResult {
-    let mut index = DurableIndex::new();
+    let mut index = DurableIndex::default();
     index.record_known(TableId::Audit, audit_key(0)?, stored(0)?);
     let projected = project_admin_audit_retention(
         transaction(32),
@@ -277,14 +278,14 @@ fn a_checkpoint_and_the_events_it_replaces_are_one_batch() -> TestResult {
 fn an_account_counts_what_its_row_held_before() -> TestResult {
     let plan = account_plan()?;
     let current = head(10_000, 20_000);
-    let fresh = project(&plan, &[], &DurableIndex::new(), current)?;
+    let fresh = project(&plan, &[], &DurableIndex::default(), current)?;
     assert_eq!(fresh.batch.expected_state_generation(), 0);
     assert_eq!(fresh.batch.resulting_state_generation(), 1);
     assert_eq!(tables(&fresh), [TableId::Account]);
 
     let key = KeyDeriver::account_key(account_id(1))?;
     let before = stored(10)?;
-    let mut index = DurableIndex::new();
+    let mut index = DurableIndex::default();
     index.record_known(TableId::Account, key.clone(), before);
     let replacement = project(&plan, &[], &index, current)?;
     let charge = logical_record_charge(
@@ -308,14 +309,14 @@ fn an_account_counts_what_its_row_held_before() -> TestResult {
 fn a_session_and_its_end_use_the_same_row() -> TestResult {
     let (mut state, opened, session_id, user_id) = session_plan()?;
     let key = KeyDeriver::session_key(session_id)?;
-    let projected = project(&opened, &[], &DurableIndex::new(), head(0, 0))?;
+    let projected = project(&opened, &[], &DurableIndex::default(), head(0, 0))?;
     assert_eq!(tables(&projected), [TableId::Session]);
     let row = projected.batch.mutations().first().ok_or("no row")?;
     assert!(row.key() == &key);
 
     agenc_relay_testkit::apply_plan(&mut state, opened)?;
     let disconnected = state.plan_session_disconnected(user_id)?;
-    let mut index = DurableIndex::new();
+    let mut index = DurableIndex::default();
     index.record_known(TableId::Session, key.clone(), stored(0)?);
     let current = HeadCounters {
         state_generation: 1,
@@ -352,7 +353,7 @@ fn an_encoded_row_advances_the_state_with_its_plan() -> TestResult {
     let plan = DomainState::new().plan_account_service_checkpoint()?;
     assert!(plan.durable_writes().is_empty());
     let write = spent_invitation(plan.resulting_revision().get())?;
-    let projected = project(&plan, &[write], &DurableIndex::new(), head(0, 0))?;
+    let projected = project(&plan, &[write], &DurableIndex::default(), head(0, 0))?;
     assert_eq!(projected.batch.resulting_state_generation(), 1);
     assert_eq!(tables(&projected), [TableId::SpentInvite]);
     Ok(())
@@ -362,7 +363,7 @@ fn an_encoded_row_advances_the_state_with_its_plan() -> TestResult {
 fn an_encoded_row_of_another_revision_is_refused() -> TestResult {
     let plan = DomainState::new().plan_account_service_checkpoint()?;
     let stale = spent_invitation(plan.resulting_revision().get() + 1)?;
-    let projected = try_project(&plan, &[stale], &DurableIndex::new(), head(0, 0))?;
+    let projected = try_project(&plan, &[stale], &DurableIndex::default(), head(0, 0))?;
     assert_eq!(projected.err(), Some(STALE));
     Ok(())
 }
@@ -386,7 +387,7 @@ fn rows_with_a_format_of_their_own_are_stored_as_they_are() -> TestResult {
         )?,
     ];
     let plan = DomainState::new().plan_account_service_checkpoint()?;
-    let projected = project(&plan, &writes, &DurableIndex::new(), head(0, 0))?;
+    let projected = project(&plan, &writes, &DurableIndex::default(), head(0, 0))?;
     assert_eq!(
         tables(&projected),
         [TableId::LoginIndexKeyState, TableId::Roster]
@@ -414,14 +415,14 @@ fn only_some_tables_take_encoded_rows() -> TestResult {
 fn only_a_row_that_is_there_can_be_deleted() -> TestResult {
     let keys = keys()?;
     let row = StoredKey::new(vec![1])?;
-    let empty = DurableIndex::new();
+    let empty = DurableIndex::default();
     let mut missing = Projection::new(&empty, &keys);
     assert_eq!(
         missing.delete(TableId::NicknameReservation, row.clone()),
         Err(STALE)
     );
 
-    let mut known = DurableIndex::new();
+    let mut known = DurableIndex::default();
     known.record_known(TableId::NicknameReservation, row.clone(), stored(0)?);
     let mut present = Projection::new(&known, &keys);
     present.delete(TableId::NicknameReservation, row)?;
@@ -434,11 +435,11 @@ fn only_a_row_that_is_there_can_be_deleted() -> TestResult {
 #[test]
 fn a_deleted_account_and_an_ended_channel_lose_all_their_rows() -> TestResult {
     let keys = keys()?;
-    let (account, nickname) = (account_id(1), NicknameValue::parse("Alice")?);
+    let (account, nickname) = (account_id(1), Nickname::parse("Alice")?);
     let channel = ChannelInstanceId::from_bytes([11; 16]);
-    let name = ChannelNameValue::parse("#ended")?;
+    let name = ChannelName::parse("#ended")?;
     let nickname_key = keys.nickname_key(&nickname)?;
-    let mut index = DurableIndex::new();
+    let mut index = DurableIndex::default();
     index.record_nickname(
         account,
         nickname.canonical().to_owned(),
@@ -469,7 +470,7 @@ fn the_index_follows_what_storage_reports() -> TestResult {
     let (kept, gone) = (StoredKey::new(vec![8])?, StoredKey::new(vec![9])?);
     let name = StoredKey::new(vec![10])?;
     let channel_id = ChannelInstanceId::from_bytes([11; 16]);
-    let mut index = DurableIndex::new();
+    let mut index = DurableIndex::default();
     index.record_known(TableId::Account, gone.clone(), stored(0)?);
     let owned = |canonical: &str| IndexUpdate::NicknameOwned {
         account_id: account_id(1),
@@ -534,7 +535,7 @@ fn the_state_generation_does_not_wrap() -> TestResult {
         ..head(0, 0)
     };
     let plan = account_plan()?;
-    let projected = try_project(&plan, &[], &DurableIndex::new(), last)?;
+    let projected = try_project(&plan, &[], &DurableIndex::default(), last)?;
     let overflow = RuntimeError::Storage(StorageError::Overflow);
     assert_eq!(projected.err(), Some(overflow));
     Ok(())
@@ -559,7 +560,7 @@ fn a_session_row_carries_the_revision_of_its_plan() -> TestResult {
     let Some(DurableWrite::PutSession(session)) = plan.durable_writes().first() else {
         return Err("no session".into());
     };
-    let (keys, index) = (keys()?, DurableIndex::new());
+    let (keys, index) = (keys()?, DurableIndex::default());
     let mut projection = Projection::new(&index, &keys);
     assert_eq!(projection.put_session(session, 999), Err(STALE));
     let revision = plan.resulting_revision().get();

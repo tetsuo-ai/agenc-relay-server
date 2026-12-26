@@ -165,12 +165,13 @@ fn everybody_joins_again() {
         (255, true),
     ] {
         let (mut relay, mut phones) = group(&people(size), filled);
+        let after = phones[0].position;
         let (client, group) = phones[0].both();
         let bad = client
             .provider
             .cheat(
                 |attack| &attack.garble_ciphertexts,
-                || client.commit(group, Edit::default(), NOW),
+                || client.commit(group, Edit::default(), after, NOW),
             )
             .unwrap();
         relay.commit(&phones[0].device, &bad).unwrap();

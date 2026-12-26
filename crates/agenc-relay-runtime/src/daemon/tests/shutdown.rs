@@ -1,82 +1,43 @@
 //! The end of the daemon, phase by phase.
 #![forbid(unsafe_code)]
 
+use std::env;
 use std::future::{pending, ready};
+use std::mem::replace;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
-use agenc_relay_config::{RateTable, SecretSet};
-use agenc_relay_storage::StorageOwner;
+use agenc_relay_config::{RateTable, SecretSet, ShutdownPhases, ValidationDepth, load_config};
+use tokio::runtime::Runtime;
 use tokio::sync::{Semaphore, mpsc, oneshot};
-use tokio::time::{Instant, timeout};
+use tokio::time::timeout;
 
 use super::log::{Log, logged_events};
 use super::relay::Start;
 use super::*;
 use crate::RuntimeError;
-use crate::admin::{AdminLifecycleControl, admin_lifecycle_channel};
+use crate::admin::admin_lifecycle_channel;
 use crate::admission::TransportAdmission;
 use crate::clock::SystemMonotonicClock;
 use crate::daemon::owners::report_exit;
 use crate::daemon::prepare::runtime_parts;
-use crate::daemon::shutdown::{
-    NestedOwnerJoins, RuntimeShutdownHooks, TrackedLogFlush, join_or_abort_supervised_remainder,
-    validate_shutdown_report,
-};
+use crate::daemon::shutdown::RuntimeShutdownHooks;
 use crate::daemon::watch::ShutdownTrigger;
 use crate::daemon::{DaemonExit, finish_daemon_run};
-use crate::listener::{ListenerContext, ListenerControl, ListenerSet, ListenerSource};
+use crate::listener::{ListenerContext, ListenerSet, ListenerSource};
 use crate::observe::health::{ReadinessGate, ReadinessStage};
-use crate::observe::log::FileLogControl;
 use crate::purpose::ListenerPurpose;
 use crate::state_core::inbox::{
-    LifecycleControl, LifecyclePhase, LifecycleRequest, connection_close_channel, lifecycle_channel,
+    LifecyclePhase, LifecycleRequest, connection_close_channel, lifecycle_channel,
 };
+use crate::state_core::{CorruptionCause, StateCoreExit};
 use crate::supervisor::{
-    ChildFailure, ChildName, ShutdownFailure, ShutdownHooks, ShutdownPhase, ShutdownPlan,
-    SignalEvent, Supervisor, run_shutdown,
+    CRASH_EXIT_CODE, Part, ShutdownPhase, ShutdownProblem, SignalEvent, Supervisor,
 };
 use crate::sync::Arc;
 use crate::tls::{HandshakeLimiter, MAX_HANDSHAKES_IN_PROGRESS};
-
-/// A shutdown that comes to a stop in one phase or fails there.
-struct Played {
-    phase: ShutdownPhase,
-    failure: Option<ShutdownFailure>,
-}
-
-impl ShutdownHooks for Played {
-    async fn run(&mut self, phase: ShutdownPhase, _: Duration) -> Result<(), ShutdownFailure> {
-        if phase != self.phase {
-            return Ok(());
-        }
-        match self.failure {
-            Some(failure) => Err(failure),
-            None => pending().await,
-        }
-    }
-
-    fn stop_deadline_expired(&mut self) {}
-}
-
-#[tokio::test(start_paused = true)]
-async fn the_first_phase_that_failed_or_took_too_long_is_reported() {
-    for phase in ShutdownPhase::ALL {
-        for failure in [Some(ShutdownFailure::Storage), None] {
-            let (_signals, mut signals) = mpsc::channel(1);
-            let mut hooks = Played { phase, failure };
-            let report = run_shutdown(ShutdownPlan::DEFAULT, &mut hooks, &mut signals).await;
-            let reported = validate_shutdown_report(report);
-            assert!(match (reported, failure) {
-                (Err(DaemonError::ShutdownFailed(at, reason)), Some(failure)) =>
-                    at == phase && reason == failure,
-                (Err(DaemonError::ShutdownPhaseTimeout(at)), None) => at == phase,
-                _ => false,
-            });
-        }
-    }
-}
 
 #[test]
 fn a_run_ends_as_it_was_asked_to_if_nothing_failed() -> TestResult {
@@ -100,37 +61,34 @@ fn a_run_ends_as_it_was_asked_to_if_nothing_failed() -> TestResult {
         assert!(matches!(ended, Err(DaemonError::RuntimeStart)));
     }
     // The reason for the shutdown says more than what went wrong afterwards.
-    let ended = finish_daemon_run(Err(DaemonError::TaskFailed), Err(DaemonError::RuntimeStart));
-    assert!(matches!(ended, Err(DaemonError::TaskFailed)));
+    let ended = finish_daemon_run(Err(DaemonError::CoreDumps), Err(DaemonError::RuntimeStart));
+    assert!(matches!(ended, Err(DaemonError::CoreDumps)));
     Ok(())
 }
 
-/// More time than a phase needs.
-const PATIENCE: Duration = Duration::from_secs(30);
+/// More time than a phase needs, however much the computer has to do.
+const PATIENCE: ShutdownPhases = ShutdownPhases {
+    quiesce_seconds: 60,
+    drain_seconds: 60,
+    flush_seconds: 60,
+    stop_seconds: 60,
+};
 
 /// A daemon that is about to end. The test plays its owners.
 struct Daemon {
     /// The socket of the operators on this computer.
     socket: PathBuf,
-    storage: StorageOwner,
-    log: Log,
-    log_control: FileLogControl,
-    supervisor: Supervisor,
-    listeners: ListenerControl,
-    listener_exited: oneshot::Receiver<()>,
-    lifecycle: LifecycleControl,
-    admin: AdminLifecycleControl,
-    readiness: Arc<ReadinessGate>,
+    hooks: RuntimeShutdownHooks,
+    phases: ShutdownPhases,
     signals: mpsc::Receiver<SignalEvent>,
-    /// The time for the first phase.
-    quiesce: Duration,
 }
 
 /// What the owners hear during the shutdown.
 struct Owners {
     state: mpsc::Receiver<LifecycleRequest>,
-    /// What the state owner cannot do.
-    refused: Option<LifecyclePhase>,
+    /// The state owner ends when it is asked for this, and why.
+    fails: Option<(LifecyclePhase, StateCoreExit)>,
+    state_exit: oneshot::Sender<StateCoreExit>,
     admin: mpsc::Receiver<oneshot::Sender<()>>,
     /// The listeners end when this connection has ended.
     connection: oneshot::Sender<()>,
@@ -152,6 +110,18 @@ const STEPS: [Step; 6] = [
     Step::StateOwner(LifecyclePhase::Flush),
     Step::StateOwner(LifecyclePhase::Stop),
 ];
+
+/// The steps without those that this part takes.
+fn steps_without(part: Part) -> Vec<Step> {
+    let taker = |step: &Step| match step {
+        Step::Administration => Part::Administration,
+        Step::StateOwner(_) => Part::StateOwner,
+    };
+    STEPS
+        .into_iter()
+        .filter(|step| taker(step) != part)
+        .collect()
+}
 
 impl Daemon {
     /// Starts what a shutdown closes: the storage, the log and the socket of the operators.
@@ -188,7 +158,7 @@ impl Daemon {
         let control = listeners.control();
         let (connection, connection_ended) = oneshot::channel();
         let (listener_exit, listener_exited) = oneshot::channel();
-        supervisor.spawn(ChildName::ListenerSet, |stop| async move {
+        supervisor.spawn(Part::Listeners, |stop| async move {
             listeners.join().await?;
             let written = tokio::select! {
                 ended = connection_ended => ended.is_ok(),
@@ -200,6 +170,7 @@ impl Daemon {
             Ok(())
         })?;
         let (lifecycle, state) = lifecycle_channel();
+        let (state_exit, state_exited) = oneshot::channel();
         let (admin, admin_steps) = admin_lifecycle_channel();
         let (signal, signals) = mpsc::channel(1);
         let readiness = Arc::new(ReadinessGate::new());
@@ -207,21 +178,25 @@ impl Daemon {
         readiness.mark(ReadinessStage::Federation);
         let daemon = Self {
             socket,
-            storage: storage.owner,
-            log_control: log.owner.control(),
-            log,
-            supervisor,
-            listeners: control,
-            listener_exited,
-            lifecycle,
-            admin,
-            readiness,
+            hooks: RuntimeShutdownHooks {
+                storage: storage.owner.into_shutdown(),
+                log: log.owner,
+                supervisor,
+                listeners: control,
+                listener_exited,
+                admin,
+                lifecycle,
+                state_exited,
+                readiness,
+                observer: log.observer,
+            },
+            phases: PATIENCE,
             signals,
-            quiesce: PATIENCE,
         };
         let owners = Owners {
             state,
-            refused: None,
+            fails: None,
+            state_exit,
             admin: admin_steps,
             connection,
             signals: signal,
@@ -229,32 +204,20 @@ impl Daemon {
         Ok((daemon, owners))
     }
 
-    async fn shut_down(mut self) -> Result<(), DaemonError> {
-        let plan = ShutdownPlan::new(self.quiesce, PATIENCE, PATIENCE, PATIENCE)?;
-        let mut hooks = RuntimeShutdownHooks {
-            storage_shutdown: self.storage.into_shutdown(),
-            supervisor: &mut self.supervisor,
-            listeners: &self.listeners,
-            lifecycle: &self.lifecycle,
-            admin: &self.admin,
-            listener_exited: &mut self.listener_exited,
-            listener_joined: false,
-            readiness: self.readiness,
-            observer: self.log.observer,
-            log_control: self.log_control,
-            log_owner: self.log.owner,
-            log_flush: TrackedLogFlush::default(),
-            stop_failure: None,
-        };
-        validate_shutdown_report(run_shutdown(plan, &mut hooks, &mut self.signals).await)
+    async fn shut_down(mut self) -> Result<DaemonExit, DaemonError> {
+        let trigger = Ok(ShutdownTrigger::Signal);
+        let config_file = Path::new("config.toml");
+        let ended = self
+            .hooks
+            .shut_down(trigger, self.phases, &mut self.signals, config_file);
+        Box::pin(ended).await
     }
 }
 
 impl Owners {
-    /// Takes every step that it is asked for and tells which ones, until the last one.
+    /// Takes every step that it is asked for and tells which ones, until nobody can ask any more.
     async fn obey(mut self) -> Vec<Step> {
         let mut steps = Vec::new();
-        let mut connection = Some(self.connection);
         loop {
             tokio::select! {
                 Some(done) = self.admin.recv() => {
@@ -262,28 +225,48 @@ impl Owners {
                     let _ = done.send(());
                 }
                 Some(request) = self.state.recv() => {
-                    let LifecycleRequest { phase, reply } = request;
-                    steps.push(Step::StateOwner(phase));
-                    if self.refused != Some(phase) {
-                        let _ = reply.send(());
-                    }
-                    if phase == LifecyclePhase::Flush
-                        && let Some(connection) = connection.take()
-                    {
-                        let _ = connection.send(());
-                    }
-                    if phase == LifecyclePhase::Stop {
-                        return steps;
-                    }
+                    steps.push(Step::StateOwner(request.phase));
+                    self.play_state_owner(request);
                 }
+                else => return steps,
             }
         }
     }
+
+    fn play_state_owner(&mut self, request: LifecycleRequest) {
+        let LifecycleRequest { phase, reply } = request;
+        if let Some((at, exit)) = self.fails
+            && at == phase
+        {
+            // It does not answer, and nobody can ask it any more.
+            self.state = mpsc::channel(1).1;
+            return end(&mut self.state_exit, exit);
+        }
+        let _ = reply.send(());
+        match phase {
+            LifecyclePhase::Quiesce | LifecyclePhase::Drain => {}
+            LifecyclePhase::Flush => end(&mut self.connection, ()),
+            LifecyclePhase::Stop => end(&mut self.state_exit, StateCoreExit::Stopped),
+        }
+    }
+}
+
+/// A part tells how it ends.
+fn end<T>(part: &mut oneshot::Sender<T>, how: T) {
+    let _ = replace(part, oneshot::channel().0).send(how);
 }
 
 /// The storage is closed if it can be opened.
 fn assert_storage_closed(config: &Config) -> TestResult {
     Ok(Start::new(config)?.open_storage()?.owner.shutdown()?)
+}
+
+/// What went wrong in a shutdown that did not end in order.
+fn problem(ended: Result<DaemonExit, DaemonError>) -> Option<ShutdownProblem> {
+    match ended {
+        Err(DaemonError::Shutdown(problem)) => Some(problem),
+        _ => None,
+    }
 }
 
 #[tokio::test]
@@ -293,10 +276,10 @@ async fn a_shutdown_goes_through_its_phases_and_closes_everything() -> TestResul
     let (daemon, owners) = Daemon::start(&config)?;
     let socket = daemon.socket.clone();
     drop(UnixStream::connect(&socket)?);
-    let readiness = Arc::clone(&daemon.readiness);
+    let readiness = Arc::clone(&daemon.hooks.readiness);
 
     let (ended, steps) = tokio::join!(daemon.shut_down(), owners.obey());
-    ended?;
+    assert_eq!(ended?, DaemonExit::Stopped);
     assert_eq!(steps, STEPS);
     assert!(!readiness.ready());
     assert!(UnixStream::connect(&socket).is_err());
@@ -330,93 +313,77 @@ async fn the_last_lines_of_the_clients_are_written_before_the_state_owner_stops(
     };
     let (ended, served) = tokio::join!(daemon.shut_down(), served);
     served?;
-    Ok(ended?)
+    assert_eq!(ended?, DaemonExit::Stopped);
+    Ok(())
 }
 
 #[tokio::test]
-async fn a_missing_owner_is_reported_and_everything_else_ends() -> TestResult {
-    let failure = |ended: Result<(), DaemonError>| match ended {
-        Err(DaemonError::ShutdownFailed(phase, failure)) => Some((phase, failure)),
-        _ => None,
-    };
+async fn a_missing_owner_is_named_and_everything_else_ends() -> TestResult {
     let relay = Relay::new()?;
     let config = relay.config()?;
-
-    let (daemon, mut owners) = Daemon::start(&config)?;
-    owners.admin = mpsc::channel(1).1;
-    let (ended, steps) = tokio::join!(daemon.shut_down(), owners.obey());
-    assert_eq!(
-        failure(ended),
-        Some((ShutdownPhase::Quiesce, ShutdownFailure::Administration))
-    );
-    let mut expected = STEPS.to_vec();
-    expected.retain(|step| *step != Step::Administration);
-    assert_eq!(steps, expected);
-    assert_storage_closed(&config)?;
-
-    let (daemon, mut owners) = Daemon::start(&config)?;
-    owners.connection = oneshot::channel().0;
-    let (ended, steps) = tokio::join!(daemon.shut_down(), owners.obey());
-    assert_eq!(
-        failure(ended),
-        Some((ShutdownPhase::Flush, ShutdownFailure::Writer))
-    );
-    assert_eq!(steps, STEPS);
-    assert_storage_closed(&config)?;
-
-    let (mut daemon, owners) = Daemon::start(&config)?;
-    // The log ends together with its owner.
-    daemon.log_control = Log::start(&Relay::new()?.config()?)?.owner.control();
-    let (ended, steps) = tokio::join!(daemon.shut_down(), owners.obey());
-    assert_eq!(
-        failure(ended),
-        Some((ShutdownPhase::Flush, ShutdownFailure::Writer))
-    );
-    assert_eq!(steps, STEPS);
-    assert_storage_closed(&config)?;
-
-    let (daemon, mut owners) = Daemon::start(&config)?;
-    drop(owners.state);
-    let obedient = async {
-        while let Some(done) = owners.admin.recv().await {
-            let _ = done.send(());
-        }
-    };
-    let ended = tokio::select! {
-        biased;
-        () = obedient => return Err("the administration is not asked any more".into()),
-        ended = daemon.shut_down() => ended,
-    };
-    assert_eq!(
-        failure(ended),
-        Some((ShutdownPhase::Quiesce, ShutdownFailure::StateCore))
-    );
-    assert_storage_closed(&config)
-}
-
-#[tokio::test]
-async fn the_first_failure_is_reported_when_everything_is_closed() -> TestResult {
-    let relay = Relay::new()?;
-    let config = relay.config()?;
-    for (refused, first) in [
-        (None, ShutdownFailure::Join),
-        (Some(LifecyclePhase::Stop), ShutdownFailure::StateCore),
+    for (part, phase) in [
+        (Part::Administration, ShutdownPhase::Quiesce),
+        (Part::StateOwner, ShutdownPhase::Quiesce),
+        (Part::Listeners, ShutdownPhase::Flush),
     ] {
-        let (mut daemon, mut owners) = Daemon::start(&config)?;
-        owners.refused = refused;
-        let failing = |_| async { Err(RuntimeError::InvalidValue) };
-        daemon
-            .supervisor
-            .spawn(ChildName::MaintenanceTask, failing)?;
+        let (daemon, mut owners) = Daemon::start(&config)?;
+        match part {
+            Part::Administration => owners.admin = mpsc::channel(1).1,
+            Part::StateOwner => owners.state = mpsc::channel(1).1,
+            _ => owners.connection = oneshot::channel().0,
+        }
         let (ended, steps) = tokio::join!(daemon.shut_down(), owners.obey());
-        assert!(matches!(
-            ended,
-            Err(DaemonError::ShutdownFailed(ShutdownPhase::Stop, failure)) if failure == first
-        ));
-        assert_eq!(steps, STEPS);
+        assert_eq!(problem(ended), Some(ShutdownProblem::Failed(phase, part)));
+        assert_eq!(steps, steps_without(part));
         assert_storage_closed(&config)?;
     }
     Ok(())
+}
+
+/// The phase that waits for it only finds that it is gone.
+#[tokio::test]
+async fn a_state_owner_that_fails_during_the_shutdown_says_why() -> TestResult {
+    let relay = Relay::new()?;
+    let config = relay.config()?;
+    let exit = StateCoreExit::Corrupt(CorruptionCause::ApplyFailed);
+    for phase in [LifecyclePhase::Drain, LifecyclePhase::Stop] {
+        let (daemon, mut owners) = Daemon::start(&config)?;
+        owners.fails = Some((phase, exit));
+        let (ended, _) = tokio::join!(daemon.shut_down(), owners.obey());
+        assert!(matches!(ended, Err(DaemonError::StateCore(reason)) if reason == exit));
+        assert_storage_closed(&config)?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_that_failed_is_named_when_everything_is_closed() -> TestResult {
+    let relay = Relay::new()?;
+    let config = relay.config()?;
+    let (mut daemon, owners) = Daemon::start(&config)?;
+    let failing = |_| ready(Err(RuntimeError::InvalidValue));
+    let supervisor = &mut daemon.hooks.supervisor;
+    supervisor.spawn(Part::Maintenance, failing)?;
+    let (ended, steps) = tokio::join!(daemon.shut_down(), owners.obey());
+    let failed = ShutdownProblem::Failed(ShutdownPhase::Stop, Part::Maintenance);
+    assert_eq!(problem(ended), Some(failed));
+    assert_eq!(steps, STEPS);
+    assert_storage_closed(&config)
+}
+
+/// The daemon has seen the end of the listeners then, and cannot wait for it a second time.
+#[tokio::test]
+async fn listeners_that_ended_before_the_shutdown_are_not_waited_for() -> TestResult {
+    let relay = Relay::new()?;
+    let config = relay.config()?;
+    let (mut daemon, mut owners) = Daemon::start(&config)?;
+    daemon.hooks.listeners.stop_accepting();
+    end(&mut owners.connection, ());
+    (&mut daemon.hooks.listener_exited).await?;
+    let (ended, steps) = tokio::join!(daemon.shut_down(), owners.obey());
+    assert_eq!(ended?, DaemonExit::Stopped);
+    assert_eq!(steps, STEPS);
+    assert_storage_closed(&config)
 }
 
 #[tokio::test]
@@ -427,7 +394,7 @@ async fn a_second_signal_closes_everything_without_the_other_phases() -> TestRes
     let impatient = async {
         // The administration never says that it is done.
         let _done = owners.admin.recv().await;
-        owners.signals.send(SignalEvent::Interrupt).await?;
+        owners.signals.send(SignalEvent::Stop).await?;
         let request = owners.state.recv().await.ok_or("no request")?;
         assert_eq!(request.phase, LifecyclePhase::Stop);
         let _ = request.reply.send(());
@@ -435,7 +402,7 @@ async fn a_second_signal_closes_everything_without_the_other_phases() -> TestRes
     };
     let (ended, impatient) = tokio::join!(daemon.shut_down(), impatient);
     impatient?;
-    ended?;
+    assert_eq!(ended?, DaemonExit::Stopped);
     assert_storage_closed(&config)
 }
 
@@ -444,77 +411,46 @@ async fn a_phase_that_takes_too_long_does_not_hold_up_the_others() -> TestResult
     let relay = Relay::new()?;
     let config = relay.config()?;
     let (mut daemon, mut owners) = Daemon::start(&config)?;
-    daemon.quiesce = Duration::from_secs(1);
+    daemon.phases.quiesce_seconds = 1;
     let slow = async {
         // The administration does not answer before the second phase asks it again.
         let _done = owners.admin.recv().await;
         owners.obey().await
     };
     let (ended, steps) = tokio::join!(daemon.shut_down(), slow);
-    assert!(matches!(
-        ended,
-        Err(DaemonError::ShutdownPhaseTimeout(ShutdownPhase::Quiesce))
-    ));
+    let late = ShutdownProblem::TookTooLong(ShutdownPhase::Quiesce);
+    assert_eq!(problem(ended), Some(late));
     assert_eq!(steps, STEPS[2..]);
     assert_storage_closed(&config)
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_task_is_only_aborted_when_the_owners_have_ended() -> TestResult {
-    let mut supervisor = Supervisor::new();
-    let quick = |_| async { Ok(()) };
-    supervisor.spawn(ChildName::AdminOwner, quick)?;
-    supervisor.spawn(ChildName::ListenerSet, quick)?;
-    let (release, released) = oneshot::channel::<()>();
-    supervisor.spawn(ChildName::StateCoreTask, |_| async {
-        let _ = released.await;
-        Ok(())
-    })?;
-    supervisor.spawn(ChildName::MaintenanceTask, |_| pending())?;
-
-    let limit = Duration::from_secs(1);
-    let owners = NestedOwnerJoins::default();
-    let first =
-        join_or_abort_supervised_remainder(&mut supervisor, Instant::now() + limit, owners).await;
-    assert_eq!(first.unfinished, 2);
-    assert!(first.exits.iter().all(|exit| exit.outcome.is_ok()));
-
-    let mut owners = NestedOwnerJoins::default();
-    owners.observe_report(&first);
-    let _ = release.send(());
-    let rest =
-        join_or_abort_supervised_remainder(&mut supervisor, Instant::now() + limit, owners).await;
-    assert_eq!(rest.unfinished, 0);
-    let ends = rest.exits.iter().map(|exit| (exit.name, exit.outcome));
-    assert_eq!(
-        ends.collect::<Vec<_>>(),
-        [
-            (ChildName::StateCoreTask, Ok(())),
-            (ChildName::MaintenanceTask, Err(ChildFailure::Cancelled)),
-        ]
-    );
-    Ok(())
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_flush_of_the_log_goes_on_in_the_next_phase() -> TestResult {
-    let (written, end) = oneshot::channel::<()>();
-    let mut flush = TrackedLogFlush {
-        future: Some(Box::pin(async {
-            end.await.map_err(|_| ShutdownFailure::Writer)
-        })),
-        result: None,
-    };
-    let limit = Duration::from_secs(1);
-    assert!(timeout(limit, flush.finish()).await.is_err());
-    let _ = written.send(());
-    assert_eq!(flush.finish().await, Ok(()));
-
-    // A failure is not forgotten either.
-    flush.future = Some(Box::pin(ready(Err(ShutdownFailure::Writer))));
-    for _ in 0..2 {
-        assert_eq!(flush.finish().await, Err(ShutdownFailure::Writer));
+/// Everything would wait for the part that does not end, so the process has to go. The test starts
+/// itself once more to see how.
+#[test]
+fn a_relay_that_cannot_stop_ends_and_says_why() -> TestResult {
+    const HANGS: &str = "AGENC_RELAY_TEST_HANGS";
+    if let Some(config_file) = env::var_os(HANGS) {
+        let config = load_config(Path::new(&config_file), ValidationDepth::Document)?;
+        return Runtime::new()?.block_on(async {
+            let (mut daemon, owners) = Daemon::start(&config)?;
+            let supervisor = &mut daemon.hooks.supervisor;
+            supervisor.spawn(Part::Links, |_| pending())?;
+            daemon.phases.stop_seconds = 1;
+            let (ended, _) = tokio::join!(daemon.shut_down(), owners.obey());
+            ended?;
+            Ok(())
+        });
     }
+    let relay = Relay::new()?;
+    let name = "daemon::tests::shutdown::a_relay_that_cannot_stop_ends_and_says_why";
+    let ended = Command::new(env::current_exe()?)
+        .args(["--exact", name, "--nocapture"])
+        .env(HANGS, relay.config_file())
+        .output()?;
+    let said = String::from_utf8(ended.stderr)?;
+    assert_eq!(ended.status.code(), Some(CRASH_EXIT_CODE), "{said}");
+    let reason = "arcd: the relay did not stop in time: stop_seconds ";
+    assert!(said.starts_with(reason), "{said}");
     Ok(())
 }
 
@@ -523,13 +459,10 @@ async fn the_end_of_an_owner_is_known_before_its_task_is_joined() -> TestResult 
     let mut supervisor = Supervisor::new();
     let (exit, exited) = oneshot::channel();
     let failure = RuntimeError::InvalidValue;
-    supervisor.spawn(ChildName::AdminOwner, |_| {
+    supervisor.spawn(Part::Administration, |_| {
         report_exit(ready(Err(failure)), exit)
     })?;
     assert_eq!(exited.await?, Err(failure));
-    assert_eq!(supervisor.live_children(), 1);
-    let exit = supervisor.next_exit().await.ok_or("no exit")?;
-    assert_eq!(exit.name, ChildName::AdminOwner);
-    assert_eq!(exit.outcome, Err(ChildFailure::Failed(failure)));
+    assert_eq!(supervisor.join_all().await, Err(Part::Administration));
     Ok(())
 }

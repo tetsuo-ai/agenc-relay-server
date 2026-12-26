@@ -1,16 +1,17 @@
 //! `event.<kind>` arm objects for every projected event.
 
-use agenc_relay_domain::DisplayNameValue;
 use agenc_relay_domain::federation::{
     ActorView, InviteRecord, ProjectedEvent, ProjectedModeChange,
 };
 use agenc_relay_federation_wire::access::{
-    expect_schema, fixed, opaque, opaque_field, optional_fixed, structure, unsigned, vector,
+    expect_schema, fixed, opaque, opaque_field, structure, unsigned, vector,
 };
 use agenc_relay_federation_wire::{
     CodecError, DecodeBudget, SchemaObject, WireValue, event_schema_name,
 };
-use agenc_relay_types::{ChannelInstanceId, FederationEventKind, InviteId, MessageId, Revision};
+use agenc_relay_types::{
+    ChannelInstanceId, DisplayName, FederationEventKind, InviteId, MessageId, Revision,
+};
 
 use super::numbers::{number, numbered};
 use super::presence_change::{presence_change_fields, presence_change_of};
@@ -19,9 +20,8 @@ use super::{
     channel_detail_object, channel_detail_of, delivered_message_object, delivered_message_of,
     encoded_or_empty, invite_projection_object, invite_projection_of, membership_view_object,
     membership_view_of, nickname_object, nickname_of, optional_text, owned_text, presence,
-    presence_of, projected_mode_change_object, projected_mode_change_of, revision_of,
-    session_event_view_object, session_event_view_of, source_view_object, source_view_of,
-    unsigned_value,
+    projected_mode_change_object, projected_mode_change_of, revision_of, session_event_view_object,
+    session_event_view_of, source_view_object, source_view_of, unsigned_value, utc_of,
 };
 
 fn id_value(bytes: &[u8]) -> Result<WireValue, CodecError> {
@@ -302,22 +302,16 @@ fn invited_of(
 ) -> Result<ProjectedEvent, CodecError> {
     let view = structure(object, "invite")?;
     expect_schema(view, "FederationInviteEventView")?;
-    let channel_id = channel_of(view)?;
-    let invite_id = InviteId::from_bytes(fixed(view, "invite_id")?);
     let encoded = opaque_field(view, "local_invite_projection")?;
     let local_projection: Option<InviteRecord> = if encoded.is_empty() {
         None
     } else {
         let nested = SchemaObject::decode_exact("FederationInviteProjection", encoded, budget)?;
-        let record = invite_projection_of(&nested)?;
-        if record.channel_id != channel_id || record.invite_id != invite_id {
-            return Err(CodecError::CrossReference);
-        }
-        Some(record)
+        Some(invite_projection_of(&nested)?)
     };
     Ok(ProjectedEvent::Invited {
-        channel_id,
-        invite_id,
+        channel_id: channel_of(view)?,
+        invite_id: InviteId::from_bytes(fixed(view, "invite_id")?),
         resulting_revision: revision_of(view, "resulting_revision")?,
         local_projection,
         inviter: actor_view_of(structure(view, "inviter")?, budget)?,
@@ -332,21 +326,12 @@ fn topic_of(
     let ActorView(Some(actor)) = actor_view_of(structure(object, "actor")?, budget)? else {
         return Err(CodecError::CrossReference);
     };
-    let present = presence_of(object, "topic_presence")?;
-    let message_id: Option<[u8; 16]> = optional_fixed(object, "message_id")?;
-    let set_at = unsigned(object, "set_at")?;
-    let topic = if present {
-        Some((
-            owned_text(object, "topic")?,
-            agenc_relay_types::UtcSecond::from_unix_seconds(set_at),
-            MessageId::from_bytes(message_id.ok_or(CodecError::CrossReference)?),
-        ))
-    } else {
-        if message_id.is_some() || set_at != 0 || !opaque_field(object, "topic")?.is_empty() {
-            return Err(CodecError::CrossReference);
-        }
-        None
-    };
+    let topic = optional_text(object, "topic_presence", "topic")?
+        .map(|topic| -> Result<_, CodecError> {
+            let message_id = MessageId::from_bytes(fixed(object, "message_id")?);
+            Ok((topic, utc_of(object, "set_at")?, message_id))
+        })
+        .transpose()?;
     Ok(ProjectedEvent::TopicChanged {
         channel_id: channel_of(object)?,
         resulting_revision: revision_of(object, "resulting_revision")?,
@@ -406,7 +391,7 @@ pub(crate) fn projected_event_of(
         FederationEventKind::MemberJoined => ProjectedEvent::MemberJoined {
             view: membership_view_of(structure(object, "membership")?)?,
             home_session_revision: optional_revision(object, "resulting_home_session_revision")?,
-            display_name: DisplayNameValue::prepare(super::text(object, "display_name")?)
+            display_name: DisplayName::prepare(super::text(object, "display_name")?)
                 .map_err(|_| CodecError::CrossReference)?,
         },
         FederationEventKind::MemberParted => ProjectedEvent::MemberParted {
@@ -441,20 +426,13 @@ pub(crate) fn projected_event_of(
             )?,
             reason: optional_text(object, "reason_presence", "reason")?,
         },
-        FederationEventKind::AwayChanged => {
-            let present = presence_of(object, "away_kind")?;
-            let text = owned_text(object, "away_text")?;
-            if !present && !text.is_empty() {
-                return Err(CodecError::CrossReference);
-            }
-            ProjectedEvent::AwayChanged {
-                view: session_event_view_of(structure(object, "session")?, budget)?,
-                away: present.then_some(text),
-            }
-        }
+        FederationEventKind::AwayChanged => ProjectedEvent::AwayChanged {
+            view: session_event_view_of(structure(object, "session")?, budget)?,
+            away: optional_text(object, "away_kind", "away_text")?,
+        },
         FederationEventKind::DisplayNameChanged => ProjectedEvent::DisplayNameChanged {
             view: session_event_view_of(structure(object, "session")?, budget)?,
-            display_name: DisplayNameValue::prepare(super::text(object, "display_name")?)
+            display_name: DisplayName::prepare(super::text(object, "display_name")?)
                 .map_err(|_| CodecError::CrossReference)?,
         },
         FederationEventKind::MessageDelivered => {

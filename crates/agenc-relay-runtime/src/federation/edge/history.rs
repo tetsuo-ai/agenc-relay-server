@@ -11,12 +11,11 @@ use std::collections::BTreeMap;
 
 use agenc_relay_client_wire::{ParsedMessage, WireMessage};
 use agenc_relay_domain::{
-    ChannelNameValue, DomainError, HistoryPolicy, MAX_HISTORY_RESULTS, PersistencePolicy,
-    Visibility,
+    DomainError, HistoryPolicy, MAX_HISTORY_RESULTS, PersistencePolicy, Visibility,
 };
 use agenc_relay_federation_wire::HistoryPage;
 use agenc_relay_storage::history_records::{HistoryAuthorizationBinding, HistoryMessageRecord};
-use agenc_relay_types::{ChannelInstanceId, PublicErrorCode, RequestId, UserId};
+use agenc_relay_types::{ChannelInstanceId, ChannelName, PublicErrorCode, RequestId, UserId};
 
 use super::request::{self, PendingKind};
 use super::{EdgeFederation, Phase, Violation};
@@ -49,7 +48,7 @@ struct Read {
 struct Page {
     authorization: HistoryAuthorizationBinding,
     channel: ChannelInstanceId,
-    channel_name: ChannelNameValue,
+    channel_name: ChannelName,
     token: [u8; 32],
     next: Option<[u8; 32]>,
 }
@@ -196,7 +195,7 @@ fn lines_of(
 fn name_channel(
     edge: &mut EdgeFederation,
     id: RequestId,
-    channel: &ChannelNameValue,
+    channel: &ChannelName,
 ) -> Result<(), Violation> {
     let pending = edge.pending.get_mut(&id).ok_or(Violation::Consistency)?;
     let PendingKind::History { message } = &mut pending.kind else {

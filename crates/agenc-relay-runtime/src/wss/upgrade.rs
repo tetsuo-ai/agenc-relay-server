@@ -17,7 +17,7 @@ use super::{WssBuffers, WssStream};
 use crate::budget::MemoryBudget;
 use crate::cancel::CancellationToken;
 use crate::listener::RefusalReason;
-use crate::tls::close_with_notice;
+use crate::tls::close_and_drop_the_rest;
 
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -42,7 +42,7 @@ where
     match agreed {
         Ok(buffers) => Ok(WssStream::new(stream, buffers)),
         Err(reason) => {
-            close_with_notice(&mut stream).await;
+            close_and_drop_the_rest(&mut stream, token).await;
             Err(reason)
         }
     }

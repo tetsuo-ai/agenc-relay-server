@@ -16,9 +16,7 @@ fn plan_for(
     command: CanonicalCommand,
     inputs: Option<ExternalInputs>,
 ) -> Result<PlanDecision, DomainError> {
-    let authorized = state
-        .authorize(envelope(actor, state.revision, command))
-        .map_err(|failure| failure.error())?;
+    let authorized = state.authorize(envelope(actor, state.revision, command))?;
     state.plan_authorized(authorized, inputs)
 }
 
@@ -60,7 +58,7 @@ fn a_session_behind_a_suspended_peer_cannot_plan() -> Result<(), DomainError> {
         .state
         .suspend_federation_peer(ServerId::from_bytes(bytes(240)));
     let join = CanonicalCommand::join(vec![ChannelTarget::new(
-        ChannelNameValue::parse("#elsewhere")?,
+        ChannelName::parse("#elsewhere")?,
         false,
     )])?;
     assert_eq!(
@@ -92,7 +90,7 @@ fn a_join_creating_a_channel_beyond_the_ceiling_of_the_network_is_refused()
     let mut fixture = fixture()?;
     admit_channels(&mut fixture, 1)?;
     let join = CanonicalCommand::join(vec![ChannelTarget::new(
-        ChannelNameValue::parse("#second")?,
+        ChannelName::parse("#second")?,
         false,
     )])?;
     assert_eq!(
@@ -112,7 +110,7 @@ fn a_join_creating_two_channels_gets_only_the_one_for_which_there_is_room()
 -> Result<(), DomainError> {
     let mut fixture = fixture()?;
     admit_channels(&mut fixture, 2)?;
-    let targets = ["#second", "#third"].map(ChannelNameValue::parse);
+    let targets = ["#second", "#third"].map(ChannelName::parse);
     let targets = targets.into_iter().collect::<Result<Vec<_>, _>>()?;
     let targets = targets
         .into_iter()

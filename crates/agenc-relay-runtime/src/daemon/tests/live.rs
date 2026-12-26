@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use agenc_relay_admin::AdminAuditPhase;
 use agenc_relay_config::{LimitKey, RateKey, RateSpec};
+use agenc_relay_domain::MessageKind;
 use agenc_relay_domain::federation::SourceView;
-use agenc_relay_domain::{ChannelNameValue, MessageKind, NicknameValue};
 use agenc_relay_storage::federation_records::{
     DeliveryCursorRecord, FederationPeerRecord, PEER_RECORD_KIND, PeerPhase, peer_key,
 };
@@ -19,26 +19,34 @@ use agenc_relay_storage::{
     BulkWrite, MIN_SEALED_RECORD_BYTES, PersistentRecordValue, StorageError, StoredKey, TableId,
     logical_record_charge,
 };
-use agenc_relay_types::{ChannelInstanceId, MessageId, UserId, WallClock as _};
+use agenc_relay_types::{
+    ChannelInstanceId, ChannelName, MessageId, Nickname, UserId, WallClock as _,
+};
+use tokio::sync::{mpsc, oneshot};
 
 use super::links::edge_config;
 use super::relay::{Row, Start, peer, run, run_built, store, store_bulk_row};
 use super::*;
 use crate::RuntimeError;
+use crate::cancel::CancellationToken;
 use crate::clock::SystemWallClock;
 use crate::daemon::ReconstructionSurface;
 use crate::daemon::live::LiveState;
+use crate::daemon::owners::StateOwner;
 use crate::daemon::shutdown::join_bridges;
 use crate::federation::edge::{EdgeRestoreCause, EdgeRestoreStep};
+use crate::observe::health::{Liveness, ReadinessGate};
 use crate::offline::{check_relay, describe_daemon_error};
 use crate::state_core::durable::RecordWrite;
+use crate::state_core::inbox::{connection_close_channel, lifecycle_channel};
+use crate::state_core::{IndeterminateCause, StateCoreExit};
+use crate::sync::Arc;
 use crate::test_support::audit::{audit_event_of, signed_command};
 
 /// Builds the state owner of a relay, but does not let it run.
 fn build(config: &Config) -> TestResult<LiveState> {
     let start = Start::new(config)?;
-    let built = start.build(start.open_storage()?)?;
-    let (live, _admin) = built.map_err(|failure| failure.1)?;
+    let (live, _admin) = start.build(start.open_storage()?)??;
     Ok(live)
 }
 
@@ -50,11 +58,52 @@ async fn an_operator_hears_of_damaged_rows_at_the_start() -> TestResult {
     let row = BulkWrite::put(table, StoredKey::new(vec![0; 33])?, b"damaged".to_vec())?;
     store_bulk_row(&config, row)?;
     let start = Start::new(&config)?;
-    let built = start.build(start.open_storage()?)?;
-    end(built.map_err(|failure| failure.1)?.0).await?;
+    let (live, _admin) = start.build(start.open_storage()?)??;
+    end(live).await?;
     let log = start.log().await;
     let event = |line: &&String| line.contains("event=conversation_rows_damaged severity=error");
     assert_eq!(log.iter().filter(event).count(), 1, "{log:?}");
+    Ok(())
+}
+
+/// Whether the change is stored only shows when the relay starts again.
+#[tokio::test]
+async fn an_operator_hears_that_the_last_change_may_not_be_stored() -> TestResult {
+    let relay = Relay::new()?;
+    let config = relay.config()?;
+    let lost = StateCoreExit::Indeterminate(IndeterminateCause::CompletionChannelClosed);
+    for (exit, events) in [(lost, 1), (StateCoreExit::Cancelled, 0)] {
+        let start = Start::new(&config)?;
+        let (mut live, _admin) = start.build(start.open_storage()?)??;
+        let stop = CancellationToken::root();
+        if exit == lost {
+            // The storage has gone without a word.
+            live.completions.storage = mpsc::channel(1).1;
+        } else {
+            stop.cancel();
+        }
+        let (_inbox, inbox) = mpsc::channel(1);
+        let (_closes, connection_closes) = connection_close_channel();
+        let (_lifecycle, lifecycle) = lifecycle_channel();
+        let owner = StateOwner {
+            state: live.state,
+            inbox,
+            connection_closes,
+            lifecycle,
+            completions: live.completions,
+            readiness: Arc::new(ReadinessGate::new()),
+            liveness: Arc::new(Liveness::new()),
+            observer: Arc::clone(&start.observer),
+        };
+        let (exited, reason) = oneshot::channel();
+        let ended = Box::pin(owner.run(stop, oneshot::channel().0, exited)).await;
+        assert_eq!(ended.is_ok(), exit == StateCoreExit::Cancelled);
+        assert_eq!(reason.await?, exit);
+        live.owner.shutdown()?;
+        let log = start.log().await;
+        let event = |line: &&String| line.starts_with("event=storage_indeterminate ");
+        assert_eq!(log.iter().filter(event).count(), events, "{log:?}");
+    }
     Ok(())
 }
 
@@ -118,10 +167,10 @@ fn store_messages(config: &Config, count: u64) -> TestResult {
         received_unix_milliseconds: 1,
         expires_unix_milliseconds: 3_600_001,
         retention_seconds: 3_600,
-        channel_name: ChannelNameValue::parse("#history")?,
+        channel_name: ChannelName::parse("#history")?,
         sender: SourceView {
             user_id: UserId::from_bytes([3; 16]),
-            nickname: NicknameValue::parse("sender")?,
+            nickname: Nickname::parse("sender")?,
             public_cloak: agenc_relay_testkit::deterministic_cloak(4)?,
             account_label: None,
         },
@@ -175,15 +224,12 @@ fn what_the_channels_keep_has_to_fit_into_the_memory() -> TestResult {
     Ok(())
 }
 
-/// Why no state owner can be built. The storage is still in order.
+/// Why no state owner can be built. The storage is closed then, and can be opened again.
 fn refusal_to_build(config: &Config) -> TestResult<DaemonError> {
     let start = Start::new(config)?;
-    let Err(failure) = start.build(start.open_storage()?)? else {
-        return Err("the state owner was built".into());
-    };
-    let (storage, error) = *failure;
-    storage.owner.shutdown()?;
-    Ok(error)
+    let refused = start.build(start.open_storage()?)?.err();
+    start.open_storage()?.owner.shutdown()?;
+    refused.ok_or_else(|| "the state owner was built".into())
 }
 
 #[tokio::test]
@@ -225,8 +271,7 @@ async fn a_relay_with_a_full_database_refuses_newcomers_and_goes_on() -> TestRes
     let relay = Relay::new()?;
     let config = relay.config()?;
     let start = Start::new(&config)?;
-    let built = start.build(start.open_storage()?)?;
-    let mut built = built.map_err(|failure| failure.1)?;
+    let mut built = start.build(start.open_storage()?)??;
     built.0.state.fill_fixture_database();
     let visit = run_built(&config, built, async |relay| {
         for nickname in ["alice", "bob"] {
@@ -248,8 +293,7 @@ async fn a_backup_of_an_operator_is_made_and_found_in_the_configured_directory()
     let relay = Relay::new()?;
     let config = relay.config()?;
     let start = Start::new(&config)?;
-    let built = start.build(start.open_storage()?)?;
-    let (live, admin) = built.map_err(|failure| failure.1)?;
+    let (live, admin) = start.build(start.open_storage()?)??;
     let now = SystemWallClock.utc_now()?.get();
     let command = signed_command("BACKUP")?;
     let intent = audit_event_of(AdminAuditPhase::Intent, &command, now)?;

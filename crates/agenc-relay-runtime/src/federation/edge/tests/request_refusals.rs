@@ -99,21 +99,13 @@ async fn a_login_needs_an_active_link_and_an_open_connection() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_session_open_names_its_refusal_and_consumes_no_sequence() -> TestResult {
+async fn a_session_needs_a_connection_that_the_edge_knows() -> TestResult {
     let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut edge = registered_edge(context)?;
-    let mut open = |edge: &mut EdgeFederation, connection, nickname| {
-        request::send_session_open(edge, context, connection, 1, nickname, "Real", false)
-    };
-    assert_eq!(
-        open(&mut edge, ConnectionGeneration::new(9), "nick"),
-        Err(Violation::Phase)
-    );
-    assert_eq!(
-        open(&mut edge, CONNECTION, "not a nick"),
-        Err(Violation::Codec)
-    );
+    let nobody = ConnectionGeneration::new(9);
+    let asked = ask_for_session(&mut edge, context, nobody, 1, "nobody");
+    assert_eq!(asked, Err(Violation::Phase));
     assert_eq!(edge.pending.len(), 0);
     assert_eq!(edge.origins.get(&CONNECTION).ok_or("origin")?.sequence, 0);
     assert_eq!(edge.counters.requests_sent, 0);

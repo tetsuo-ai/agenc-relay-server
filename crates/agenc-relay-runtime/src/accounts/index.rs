@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 
 use agenc_relay_crypto::{LoginIndexKey, derive_login_index};
 use agenc_relay_storage::{
-    LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState, LoginIndexLookupSchedule, LoginIndexStoredKey,
-    LoginIndexValue, LoginIndexValueKind, StoredKey, TableId,
+    LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState, LoginIndexStoredKey, LoginIndexValue,
+    LoginIndexValueKind, StorageError, StoredKey, TableId,
 };
 use agenc_relay_types::{AccountId, NetworkId, NormalizedLogin, OpaqueCredentialId};
 
@@ -83,9 +83,9 @@ impl LoginIndex {
         &self,
         login: &NormalizedLogin,
     ) -> Result<Option<&LoginOwner>, RuntimeError> {
-        let places = self.places(login)?;
-        let current = self.owners.get(&places.current().encode()?);
-        let previous = self.owners.get(&places.previous_or_dummy().encode()?);
+        let (current, previous) = self.places(login)?;
+        let current = self.owners.get(&current.encode()?);
+        let previous = previous.and_then(|key| self.owners.get(&key));
         Ok(current.or(previous))
     }
 
@@ -95,13 +95,9 @@ impl LoginIndex {
         login: &NormalizedLogin,
         stored: &DurableIndex,
     ) -> Result<bool, RuntimeError> {
-        let places = self.places(login)?;
-        Ok([places.current(), places.previous_or_dummy()]
-            .into_iter()
-            .map(LoginIndexStoredKey::encode)
-            .collect::<Result<Vec<_>, _>>()?
-            .iter()
-            .any(|key| stored.holds(TableId::LoginIndex, key)))
+        let (current, previous) = self.places(login)?;
+        let holds = |key: &StoredKey| stored.holds(TableId::LoginIndex, key);
+        Ok(holds(&current.encode()?) || previous.as_ref().is_some_and(holds))
     }
 
     /// Gives a login to an account.
@@ -146,8 +142,8 @@ impl LoginIndex {
         login: &NormalizedLogin,
         rows: &mut Rows,
     ) -> Result<(), RuntimeError> {
-        let previous = self.places(login)?.previous_or_dummy().encode()?;
-        match self.owners.get(&previous) {
+        let (_, previous) = self.places(login)?;
+        match previous.and_then(|key| self.owners.get(&key)) {
             Some(owner) => self.put_owner(login, owner.clone(), rows),
             None => Ok(()),
         }
@@ -187,14 +183,21 @@ impl LoginIndex {
         }
     }
 
-    fn places(&self, login: &NormalizedLogin) -> Result<LoginIndexLookupSchedule, RuntimeError> {
-        Ok(LoginIndexLookupSchedule::new(
-            self.network,
-            login,
-            self.state,
-            &self.key,
-            self.previous_key.as_ref(),
-        )?)
+    /// Returns under which key a login is stored, and under which one it may still lie while the
+    /// key of the index is being replaced.
+    fn places(
+        &self,
+        login: &NormalizedLogin,
+    ) -> Result<(LoginIndexStoredKey, Option<StoredKey>), StorageError> {
+        let place = |generation, key| {
+            LoginIndexStoredKey::new(generation, derive_login_index(key, self.network, login)?)
+        };
+        let current = place(self.state.current_generation(), &self.key)?;
+        let previous = match (self.state.previous(), &self.previous_key) {
+            (Some((generation, _)), Some(key)) => Some(place(generation, key)?.encode()?),
+            _ => None,
+        };
+        Ok((current, previous))
     }
 
     /// Writes the row of a login under the current key and returns the row's key.
@@ -204,12 +207,11 @@ impl LoginIndex {
         kind: LoginIndexValueKind,
         rows: &mut Rows,
     ) -> Result<StoredKey, RuntimeError> {
-        let places = self.places(login)?;
-        let key = places.current().encode()?;
-        let value = LoginIndexValue::new(places.current(), kind)?;
+        let (place, previous) = self.places(login)?;
+        let key = place.encode()?;
+        let value = LoginIndexValue::new(&place, kind)?;
         rows.put(TableId::LoginIndex, key.clone(), value.encode()?)?;
-        let previous = places.previous_or_dummy().encode()?;
-        if self.owners.contains_key(&previous) {
+        if let Some(previous) = previous.filter(|key| self.owners.contains_key(key)) {
             rows.delete(TableId::LoginIndex, previous.clone())?;
             rows.effects
                 .push(Effect::Index(IndexEffect::Freed(previous)));

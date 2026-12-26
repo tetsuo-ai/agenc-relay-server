@@ -12,10 +12,8 @@ use agenc_relay_types::{
     AccountRandomId, DatabaseId, NetworkId, NormalizedLogin, OpaqueCredentialId, RecoveryEpoch,
     ServerId, ServerIncarnation, TransactionId,
 };
-use redb::AllocationAllowance;
 
 use super::commit::{backup_charge, row_charges, verify_existing, verify_prepared_accounting};
-use super::directory::ScratchGate;
 use super::figures::{CheckpointOutcome, CheckpointReceipt, RecoveredStorageState};
 use super::limits::{
     MAX_RETAINED_MANIFEST_BYTES, MAX_RETAINED_MANIFESTS, MAX_STORAGE_BYTES,
@@ -30,20 +28,17 @@ use super::steps::{
     EngineCommitFailure, NONCE_BLOCK, STEPS_PER_GUARD, draw_nonces_with_faults, rejected,
 };
 use super::*;
-use crate::bounded::MaintenanceOutcome;
 use crate::records::hashed_row_key;
 use crate::redb_store::{RESERVATION_META_KEY, RedbCommitFailure, RedbWrite};
-use crate::scratch::ScratchUsage;
 use crate::{
-    AllowancePhase, BULK_RECORD_SCHEMA, BackupDestination, CommitOutcome, CommitReceipt,
-    CommittedRecord, InitialStorageRecord, InspectionStateDirectory, IntegrityCheckpoint,
-    IntegrityCheckpointTbs, IntegrityManifest, IntegrityManifestTbs, LoginIndexKeyState,
-    LoginIndexStoredKey, LoginIndexValue, LoginIndexValueKind, MAX_NONCE_DRAWS,
-    PersistentRecordValue, RecordMutation, RecordReference, SCHEMA_GENERATION, StateDirectory,
-    StateMetaTbs, StorageAccountingLimits, StorageFaultBoundary, StorageFaultCase,
-    StorageFaultInjector, StorageFaultSite, StorageInitializationConfig,
-    StorageInitializationOutcome, StorageMutationBatch, StorageMutationHead, initialize_storage,
-    logical_record_charge,
+    BULK_RECORD_SCHEMA, BackupDestination, CommitOutcome, CommitReceipt, CommittedRecord,
+    InitialStorageRecord, InspectionStateDirectory, IntegrityCheckpoint, IntegrityCheckpointTbs,
+    IntegrityManifest, IntegrityManifestTbs, LoginIndexKeyState, LoginIndexStoredKey,
+    LoginIndexValue, LoginIndexValueKind, MAX_NONCE_DRAWS, PersistentRecordValue, RecordMutation,
+    RecordReference, SCHEMA_GENERATION, StateDirectory, StateMetaTbs, StorageAccountingLimits,
+    StorageFaultBoundary, StorageFaultCase, StorageFaultInjector, StorageFaultSite,
+    StorageInitializationConfig, StorageInitializationOutcome, StorageMutationBatch,
+    StorageMutationHead, initialize_storage, logical_record_charge,
 };
 
 mod batches;
@@ -198,7 +193,8 @@ fn open_fixture_engine(
 
 const fn engine_limits() -> StorageEngineLimits {
     StorageEngineLimits {
-        redb_cache_bytes: 8 * 1_024 * 1_024,
+        // Nothing stays in memory, so that a test can let every read of the file fail.
+        redb_cache_bytes: 1,
         fixed_reserve_bytes: MIN_FIXED_RESERVE_BYTES,
         reserve_percent: 1,
         database_max_bytes: MIN_STORAGE_BYTES,
@@ -476,7 +472,13 @@ fn batch_with(
     )
 }
 
-/// The whole growth allowance, which every test row set fits.
+/// What the last operation of the engine has taken of its allowance, or nothing before the first.
+fn last_charge(engine: &StorageEngine) -> Result<Option<u64>, StorageError> {
+    let whole = engine.operation_allowance()?.allowance().bytes();
+    Ok(engine.allowance_left.map(|left| whole - left))
+}
+
+/// What an operation of the relay may take.
 fn full_allowance() -> redb::AllocationAllowance {
     redb::AllocationAllowance::new(crate::MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH)
 }

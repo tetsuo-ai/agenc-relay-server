@@ -194,16 +194,8 @@ impl Scene {
             _ => {}
         }
         let nickname = format!("client{client}");
-        request::send_session_open(
-            &mut self.edge,
-            context,
-            connection,
-            1,
-            &nickname,
-            "Real Name",
-            false,
-        )
-        .map_err(|error| format!("{error:?}"))?;
+        ask_for_session(&mut self.edge, context, connection, 1, &nickname)
+            .map_err(|error| format!("{error:?}"))?;
         let result = self.session_result(client)?;
         if stage == Stage::OpeningSession {
             return Ok(vec![result]);
@@ -360,7 +352,7 @@ async fn a_new_link_repeats_the_requests_of_the_clients_that_are_still_here() ->
             FederationFrame::OriginEnd { .. },
         ]
     ));
-    sync::origin_ready(&mut scene.edge, EDGE_INCARNATION).map_err(|error| format!("{error:?}"))?;
+    sync::origin_ready(&mut scene.edge).map_err(|error| format!("{error:?}"))?;
     let frames = queued(&mut scene.queue).await?;
     assert!(matches!(
         frames.as_slice(),
@@ -385,7 +377,7 @@ async fn a_new_link_repeats_the_end_of_a_session_that_was_on_its_way() -> TestRe
     sync::begin(&mut scene.edge);
     sync::resume_ok(&mut scene.edge, 1, scene.next_event).map_err(|error| format!("{error:?}"))?;
     scene.settle().await?;
-    sync::origin_ready(&mut scene.edge, EDGE_INCARNATION).map_err(|error| format!("{error:?}"))?;
+    sync::origin_ready(&mut scene.edge).map_err(|error| format!("{error:?}"))?;
     let frames = queued(&mut scene.queue).await?;
     assert!(matches!(
         frames.as_slice(),

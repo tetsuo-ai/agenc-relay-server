@@ -43,10 +43,6 @@ pub enum CodecError {
     SchemaMismatch,
     /// Static schema nesting exceeded the reviewed closed maximum.
     SchemaDepth,
-    /// A repeated canonical key was found.
-    DuplicateValue,
-    /// A canonical collection was not in required order.
-    NonCanonicalOrder,
     /// A presence, fixed-optional, or cross-field rule was violated.
     CrossReference,
 }
@@ -68,8 +64,6 @@ impl fmt::Display for CodecError {
             Self::AllocationFailed => "federation codec allocation failed",
             Self::SchemaMismatch => "nested federation schema mismatch",
             Self::SchemaDepth => "federation schema nesting limit exceeded",
-            Self::DuplicateValue => "duplicate canonical federation value",
-            Self::NonCanonicalOrder => "federation values are not canonically ordered",
             Self::CrossReference => "federation field presence or cross-reference mismatch",
         };
         formatter.write_str(message)
@@ -528,7 +522,6 @@ fn validate_fields(schema: &SchemaDescriptor, fields: &[WireValue]) -> Result<()
         validate_value(descriptor.kind, value)?;
         validate_field_semantics(schema.name, descriptor.name, value)?;
     }
-    validate_collection_semantics(schema, fields)?;
     <FederationSemanticValidator as SemanticValidator>::validate_schema(schema, fields)
 }
 
@@ -543,7 +536,6 @@ fn validate_decoded_fields(
         validate_decoded_value(descriptor.kind, value)?;
         validate_field_semantics(schema.name, descriptor.name, value)?;
     }
-    validate_collection_semantics(schema, fields)?;
     <FederationSemanticValidator as SemanticValidator>::validate_schema(schema, fields)
 }
 
@@ -701,88 +693,6 @@ fn validate_optional_fixed_field(
         return Err(CodecError::CrossReference);
     }
     Ok(())
-}
-
-fn validate_collection_semantics(
-    schema: &SchemaDescriptor,
-    fields: &[WireValue],
-) -> Result<(), CodecError> {
-    for (descriptor, value) in schema.fields.iter().zip(fields) {
-        let WireValue::Vector(values) = value else {
-            continue;
-        };
-        if !matches!(
-            (schema.name, descriptor.name),
-            ("FederationDeliveredMessage", "tags") | ("event.session_hidden", "channels")
-        ) {
-            continue;
-        }
-        validate_ordered_unique(schema.name, descriptor.name, values)?;
-    }
-    Ok(())
-}
-
-fn validate_ordered_unique(
-    owner_schema: &str,
-    field_name: &str,
-    values: &[SchemaObject],
-) -> Result<(), CodecError> {
-    let mut previous: Option<Vec<u8>> = None;
-    for value in values {
-        let encoded = collection_key(owner_schema, field_name, value)?;
-        if let Some(prior) = &previous {
-            if prior == &encoded {
-                return Err(CodecError::DuplicateValue);
-            }
-            if prior > &encoded {
-                return Err(CodecError::NonCanonicalOrder);
-            }
-        }
-        previous = Some(encoded);
-    }
-    Ok(())
-}
-
-fn collection_key(
-    owner_schema: &str,
-    field_name: &str,
-    value: &SchemaObject,
-) -> Result<Vec<u8>, CodecError> {
-    match (owner_schema, field_name) {
-        ("FederationDeliveredMessage", "tags") => opaque_value(value, "key").and_then(copy_key),
-        ("event.session_hidden", "channels") => {
-            opaque_value(value, "channel_instance_id").and_then(copy_key)
-        }
-        _ => Err(CodecError::SchemaMismatch),
-    }
-}
-
-fn object_value<'a>(
-    value: &'a SchemaObject,
-    field_name: &str,
-) -> Result<&'a WireValue, CodecError> {
-    value
-        .schema
-        .fields
-        .iter()
-        .zip(&value.fields)
-        .find_map(|(descriptor, field)| (descriptor.name == field_name).then_some(field))
-        .ok_or(CodecError::SchemaMismatch)
-}
-
-fn opaque_value<'a>(value: &'a SchemaObject, field_name: &str) -> Result<&'a [u8], CodecError> {
-    match object_value(value, field_name)? {
-        WireValue::Opaque(bytes) => Ok(bytes),
-        _ => Err(CodecError::TypeMismatch),
-    }
-}
-
-fn copy_key(bytes: &[u8]) -> Result<Vec<u8>, CodecError> {
-    let mut key = Vec::new();
-    key.try_reserve_exact(bytes.len())
-        .map_err(|_| CodecError::AllocationFailed)?;
-    key.extend_from_slice(bytes);
-    Ok(key)
 }
 
 fn encoded_fields_len(

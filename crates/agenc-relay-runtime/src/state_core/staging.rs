@@ -2,7 +2,7 @@
 //! and the rows. If a part of it is refused, nothing has happened.
 
 use agenc_relay_domain::federation::MutationContext;
-use agenc_relay_domain::{ApplyReceipt, DomainError, DomainEvent, MutationPlan};
+use agenc_relay_domain::{DomainError, DomainEvent, MutationPlan};
 use agenc_relay_types::UtcMillisecond;
 
 use super::history::HistoryMutation;
@@ -15,7 +15,7 @@ use crate::state_core::fanout::{FanoutRefused, FanoutRequest};
 use crate::state_core::pending::{PendingBatch, StagedPlan};
 use crate::state_core::projector::PendingProjection;
 
-/// One fully prepared durable staging request.
+/// All that belongs to a change.
 pub(super) struct Staging {
     pub(super) plan: MutationPlan,
     pub(super) request: FanoutRequest,
@@ -27,25 +27,25 @@ pub(super) struct Staging {
     pub(super) history: Option<HistoryMutation>,
 }
 
-/// Why a durable plan could not be staged; nothing changed.
+/// Why a change was refused. Nothing has happened.
 #[derive(Debug)]
 pub enum StageRefused {
-    /// The fanout could not be represented.
+    /// Its lines cannot be sent.
     Fanout(FanoutRefused),
-    /// Another change is staged or with storage; plan again after it.
+    /// Another change is staged or with storage. Plan again after it.
     Busy,
-    /// The owner is quiescing and accepts no new mutation.
+    /// The relay stops.
     Quiescing,
-    /// An empty-projection plan failed to prepare or apply.
+    /// The change is wrong, or an edge or the history has no room for it.
     Domain(DomainError),
 }
 
-/// How a staged plan was accepted.
+/// What has become of a change.
 pub enum StageAccepted {
-    /// The plan waits on the storage receipt.
+    /// It goes to storage.
     Staged,
-    /// The plan produced no persisted delta and was applied in this step.
-    AppliedInStep(Box<ApplyReceipt>),
+    /// There was nothing to store, so it has happened already.
+    AppliedInStep,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -62,9 +62,8 @@ pub(super) fn ended_sessions(plan: &MutationPlan) -> usize {
 }
 
 impl StateCoreContext {
-    /// Supplies the intent of the next staged plan that the
-    /// plan alone cannot express (actor, reason, hide kind, client tags).
-    /// The value is consumed by exactly the next plan.
+    /// Says what the next plan does not say itself: who does it and why, how sessions end, and the
+    /// tags of a client.
     pub fn set_mutation_context(&mut self, mutation: MutationContext) {
         self.next_mutation = mutation;
     }
@@ -103,8 +102,7 @@ impl StateCoreContext {
         self.stage_durable_with_records(plan, request, origin, Vec::new())
     }
 
-    /// Stages already encoded rows behind the same durable barrier as the
-    /// domain transition that they belong to.
+    /// Stages rows together with the plan that they belong to.
     pub(crate) fn stage_durable_with_records(
         &mut self,
         plan: MutationPlan,
@@ -280,14 +278,14 @@ impl StateCoreContext {
             }
         };
         if plan.durable_writes().is_empty() && record_writes.is_empty() && bulk_writes.is_empty() {
-            let receipt = self.apply_plan(plan).map_err(|error| {
+            if let Err(error) = self.apply_plan(plan) {
                 self.complete_staged_origin(&mut origin, ResultClass::Error);
-                StageRefused::Domain(error)
-            })?;
+                return Err(StageRefused::Domain(error));
+            }
             self.conversations.apply(conversations, &[]);
             self.commit_fanout(reservation);
             self.complete_staged_origin(&mut origin, ResultClass::Ok);
-            return Ok(StageAccepted::AppliedInStep(Box::new(receipt)));
+            return Ok(StageAccepted::AppliedInStep);
         }
         let staged = StagedPlan::with_record_writes(plan, reservation, origin, record_writes)
             .with_conversations(conversations, bulk_writes)

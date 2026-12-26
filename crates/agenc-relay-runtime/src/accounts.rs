@@ -377,7 +377,7 @@ impl AccountService {
         let staged = Staged { effects, reply };
         match accepted {
             StageAccepted::Staged => self.staged = Some(staged),
-            StageAccepted::AppliedInStep(_) => self.stored(staged),
+            StageAccepted::AppliedInStep => self.stored(staged),
         }
     }
 

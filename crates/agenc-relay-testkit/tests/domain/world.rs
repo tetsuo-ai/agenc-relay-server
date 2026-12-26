@@ -3,14 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_domain::{
-    ApplyReceipt, ChannelKeyVerifier, ChannelNameValue, ChannelState, DomainError, DomainState,
-    EntropyPurpose, ExternalInputRequest, ExternalInputs, MutationPlan, PlanDecision, Role,
-    SessionState, TargetFailure,
+    ApplyReceipt, ChannelKeyVerifier, ChannelState, DomainError, DomainState, EntropyPurpose,
+    ExternalInputRequest, ExternalInputs, MutationPlan, PlanDecision, Role, SessionState,
+    TargetFailure,
 };
 use agenc_relay_testkit::{DomainTestIdentity, apply_plan, create_account, open_session, plan};
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, EntryId, Generation, InviteId, MessageId, MonotonicTick,
-    UtcMillisecond, UtcSecond,
+    AccountId, ChannelInstanceId, ChannelName, EntryId, Generation, InviteId, MessageId,
+    MonotonicTick, UtcMillisecond, UtcSecond,
 };
 
 use crate::commands::{Command, channel, nick};
@@ -38,7 +38,7 @@ pub(crate) struct World {
     /// them.
     pub(crate) key_verdict: Option<bool>,
     /// The names that encrypted channels have.
-    pub(crate) encrypted_channels: BTreeSet<ChannelNameValue>,
+    pub(crate) encrypted_channels: BTreeSet<ChannelName>,
     /// When the last messages of channels came.
     pub(crate) last_messages: BTreeMap<ChannelInstanceId, UtcMillisecond>,
     last_person: u8,

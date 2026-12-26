@@ -2,15 +2,11 @@
 //! other.
 
 use agenc_relay_crypto::{StorageDigest, TrackedStateHasher, tracked_record_commitment};
-use redb::ReadableTable as _;
-use redb::{AllocationAllowance, TableDefinition};
+use redb::{ReadableTable as _, TableDefinition};
 
 use super::slice_is_full;
 use super::snapshot::OwnedRow;
-use crate::bounded::{map_table_error, map_write_error};
-use crate::scratch::{
-    SCRATCH_TRANSACTION_ALLOWANCE, ScratchAdmission, ScratchDatabase, ScratchLocation, ScratchUsage,
-};
+use crate::scratch::{RoomCheck, ScratchDatabase, ScratchLocation, scratch_error};
 use crate::{
     IntegrityManifest, IntegrityRecordMutation, IntegrityRecordVersion, StorageError, StoredKey,
     TableId,
@@ -19,8 +15,8 @@ use crate::{
 pub(super) const RECOVERY_SCRATCH_TABLE: TableDefinition<'static, &'static [u8], &'static [u8]> =
     TableDefinition::new("recovery_versions");
 
-/// The tracked-record index one verification rebuilds from the current records and reverses
-/// through the manifests since the checkpoint cut, in admitted, bounded slices.
+/// The versions of the tracked rows. They begin as those that the database has now, and end as those
+/// of the last checkpoint, if the manifests since then are right.
 pub(crate) struct RecoveryScratch<'a> {
     pub(super) inner: ScratchDatabase<'a>,
 }
@@ -28,24 +24,10 @@ pub(crate) struct RecoveryScratch<'a> {
 impl<'a> RecoveryScratch<'a> {
     pub(crate) fn create(
         location: ScratchLocation,
-        admission: &'a dyn ScratchAdmission,
-    ) -> Result<Self, StorageError> {
-        Self::create_with_allowance(location, admission, SCRATCH_TRANSACTION_ALLOWANCE)
-    }
-
-    /// Creates the index bounding every transaction by `allowance` instead of the fixed one.
-    pub(crate) fn create_with_allowance(
-        location: ScratchLocation,
-        admission: &'a dyn ScratchAdmission,
-        allowance: AllocationAllowance,
+        require_room: RoomCheck<'a>,
     ) -> Result<Self, StorageError> {
         Ok(Self {
-            inner: ScratchDatabase::create_with_allowance(
-                location,
-                admission,
-                &[RECOVERY_SCRATCH_TABLE],
-                allowance,
-            )?,
+            inner: ScratchDatabase::create(location, require_room, &[RECOVERY_SCRATCH_TABLE])?,
         })
     }
 
@@ -69,10 +51,10 @@ impl<'a> RecoveryScratch<'a> {
         let transaction = self.inner.read()?;
         let table = transaction
             .open_table(RECOVERY_SCRATCH_TABLE)
-            .map_err(|_| StorageError::DatabaseRejected)?;
+            .map_err(scratch_error)?;
         let mut hasher = TrackedStateHasher::new();
-        for entry in table.iter().map_err(|_| StorageError::DatabaseRejected)? {
-            let (key, value) = entry.map_err(|_| StorageError::DatabaseRejected)?;
+        for entry in table.iter().map_err(scratch_error)? {
+            let (key, value) = entry.map_err(scratch_error)?;
             let (table_id, stored_key) = decode_scratch_key(key.value())?;
             let version = decode_present_version(value.value())?;
             let IntegrityRecordVersion::Present {
@@ -87,14 +69,9 @@ impl<'a> RecoveryScratch<'a> {
         }
         Ok(hasher.finalize())
     }
-
-    /// Closes the scratch, removes its entry, and reports its complete metered usage.
-    pub(crate) fn close(self) -> ScratchUsage {
-        self.inner.close()
-    }
 }
 
-/// Buffers current tracked rows and publishes them one bounded slice at a time.
+/// Takes the versions that the database has now, slice by slice.
 pub(crate) struct RecoveryScratchWriter<'s, 'a> {
     scratch: &'s mut RecoveryScratch<'a>,
     pending: Vec<OwnedRow>,
@@ -130,23 +107,19 @@ impl RecoveryScratchWriter<'_, '_> {
         Ok(())
     }
 
-    /// Publishes the buffered slice: one bounded transaction, the table opened once.
     fn flush(&mut self) -> Result<(), StorageError> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        self.scratch
-            .inner
-            .observe_buffer(u64::try_from(self.pending_bytes).map_err(|_| StorageError::Overflow)?);
         let transaction = self.scratch.inner.begin()?;
         {
             let mut table = transaction
                 .open_table(RECOVERY_SCRATCH_TABLE)
-                .map_err(map_table_error)?;
+                .map_err(scratch_error)?;
             for (key, value) in self.pending.drain(..) {
                 if table
                     .insert(key.as_slice(), value.as_slice())
-                    .map_err(map_write_error)?
+                    .map_err(scratch_error)?
                     .is_some()
                 {
                     return Err(StorageError::StaleState);
@@ -157,14 +130,13 @@ impl RecoveryScratchWriter<'_, '_> {
         self.scratch.inner.publish(transaction)
     }
 
-    /// Publishes whatever remains buffered.
+    /// Stores the last slice.
     pub(crate) fn finish(mut self) -> Result<(), StorageError> {
         self.flush()
     }
 }
 
-/// Undoes manifests in the scratch and publishes the changes one bounded slice at a time. A slice
-/// may hold many manifests, because every publication costs disk syncs of its own.
+/// Undoes manifests, slice by slice. A slice may hold many of them or a part of one.
 pub(crate) struct RecoveryScratchReversal<'s, 'a> {
     scratch: &'s mut RecoveryScratch<'a>,
     pending: Vec<IntegrityRecordMutation>,
@@ -201,7 +173,7 @@ impl RecoveryScratchReversal<'_, '_> {
         {
             let mut table = transaction
                 .open_table(RECOVERY_SCRATCH_TABLE)
-                .map_err(map_table_error)?;
+                .map_err(scratch_error)?;
             for mutation in self.pending.drain(..) {
                 reverse_mutation(&mut table, &mutation)?;
             }
@@ -210,7 +182,7 @@ impl RecoveryScratchReversal<'_, '_> {
         self.scratch.inner.publish(transaction)
     }
 
-    /// Publishes whatever remains buffered.
+    /// Stores the last slice.
     pub(crate) fn finish(mut self) -> Result<(), StorageError> {
         self.flush()
     }
@@ -223,7 +195,7 @@ fn reverse_mutation(
     let key = scratch_key(mutation.table(), mutation.stored_key())?;
     let current = table
         .get(key.as_slice())
-        .map_err(|_| StorageError::DatabaseRejected)?
+        .map_err(scratch_error)?
         .map(|value| decode_present_version(value.value()))
         .transpose()?;
     let current = current.unwrap_or(IntegrityRecordVersion::Absent);
@@ -234,10 +206,10 @@ fn reverse_mutation(
         Some(value) => {
             table
                 .insert(key.as_slice(), value.as_slice())
-                .map_err(map_write_error)?;
+                .map_err(scratch_error)?;
         }
         None => {
-            table.remove(key.as_slice()).map_err(map_write_error)?;
+            table.remove(key.as_slice()).map_err(scratch_error)?;
         }
     }
     Ok(())

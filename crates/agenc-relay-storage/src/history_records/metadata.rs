@@ -1,9 +1,8 @@
 //! Bounded body-free facts needed to reconstruct an exact history result.
 
-use agenc_relay_domain::ChannelNameValue;
-
 use crate::StorageError;
 use crate::codec::{Decoder, Encoder};
+use agenc_relay_types::ChannelName;
 
 use super::{HistoryAuthorizationBinding, MAX_HISTORY_QUERY_MESSAGES, text};
 
@@ -108,7 +107,7 @@ impl HistoryPageMetadata {
     /// Validates a bounded ordered snapshot without accessing message bodies.
     pub fn validate(&self) -> Result<(), StorageError> {
         self.authorization.validate()?;
-        if ChannelNameValue::parse(&self.channel_name).is_err()
+        if ChannelName::parse(&self.channel_name).is_err()
             || self.state_cut == 0
             || self.selected.len() > MAX_HISTORY_QUERY_MESSAGES
             || self.deadline_unix_milliseconds <= self.created_unix_milliseconds

@@ -8,18 +8,17 @@
 use std::fmt;
 
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, ControlPolicy, DeviceId, DeviceList, EntryId, Generation,
-    InviteId, MaskSubject, MessageId, MonotonicTick, PublicCloak, Revision, ServerId, SessionId,
-    TypedMask, UserId, UtcSecond,
+    AccountId, AccountLabel, ChannelInstanceId, ChannelName, ControlPolicy, DeviceId, DeviceList,
+    DisplayName, EntryId, Generation, InviteId, MaskSubject, MessageId, MonotonicTick, Nickname,
+    PublicCloak, Revision, ServerId, SessionId, TypedMask, UserId, UtcSecond,
 };
 
 use crate::decision::INVITE_LIFETIME_SECONDS;
 use crate::error::DomainError;
 use crate::model::{
-    AccountLabelValue, AccountState, AwayText, ChannelKeyVerifier, ChannelModes, ChannelNameValue,
-    ChannelState, ChannelTopic, DirectMessagePolicy, DisplayNameValue, GuestDirectMessagePolicy,
-    HistoryPolicy, ListEntry, NicknameValue, PersistencePolicy, PresencePolicy, Principal, Role,
-    SessionState, TopicText, Visibility,
+    AccountState, AwayText, ChannelKeyVerifier, ChannelModes, ChannelState, ChannelTopic,
+    DirectMessagePolicy, GuestDirectMessagePolicy, HistoryPolicy, ListEntry, PersistencePolicy,
+    PresencePolicy, Principal, Role, SessionState, TopicText, Visibility,
 };
 
 /// The persisted value of one account.
@@ -34,7 +33,7 @@ pub struct DurableAccount {
     /// Devices of the account.
     pub devices: DeviceList,
     /// Optional public label.
-    pub label: Option<AccountLabelValue>,
+    pub label: Option<AccountLabel>,
     /// Account-wide presence policy.
     pub presence: PresencePolicy,
     /// Guest direct-message policy.
@@ -44,7 +43,7 @@ pub struct DurableAccount {
     /// Unilateral contacts in ascending Account ID order without duplicates.
     pub contacts: Vec<AccountId>,
     /// Reserved nicknames in canonical order without duplicates.
-    pub reserved_nicknames: Vec<NicknameValue>,
+    pub reserved_nicknames: Vec<Nickname>,
     /// Account-session fence.
     pub session_generation: Generation,
     /// Revision of the last persisted change to this account.
@@ -129,9 +128,9 @@ pub struct DurableSession {
     /// Account-session fence, zero exactly for guests.
     pub account_session_generation: Generation,
     /// Current routing nickname.
-    pub nickname: NicknameValue,
+    pub nickname: Nickname,
     /// Current prepared presentation name.
-    pub display_name: DisplayNameValue,
+    pub display_name: DisplayName,
     /// Independently random public cloak.
     pub public_cloak: PublicCloak,
     /// Optional bounded away text.
@@ -230,7 +229,7 @@ type DurableSessionContentKey<'a> = (
         &'a Option<DeviceId>,
         &'a Generation,
         &'a str,
-        &'a DisplayNameValue,
+        &'a DisplayName,
         &'a PublicCloak,
     ),
     (&'a Option<String>, &'a [ChannelInstanceId], &'a UtcSecond),
@@ -402,7 +401,7 @@ pub struct DurableChannel {
     /// Immutable channel creation identity.
     pub channel_id: ChannelInstanceId,
     /// Stable name and display spelling.
-    pub name: ChannelNameValue,
+    pub name: ChannelName,
     /// Discovery policy.
     pub visibility: Visibility,
     /// Lifetime policy; an ephemeral channel is stored while it exists.
@@ -593,7 +592,7 @@ impl DurableChannel {
 type ChannelContentKey<'a> = (
     (
         &'a ChannelInstanceId,
-        &'a ChannelNameValue,
+        &'a ChannelName,
         &'a Visibility,
         &'a PersistencePolicy,
         &'a Principal,
@@ -638,7 +637,7 @@ pub enum DurableWrite {
         /// Channel creation identity.
         channel_id: ChannelInstanceId,
         /// The name that it had.
-        name: ChannelNameValue,
+        name: ChannelName,
     },
 }
 
@@ -768,15 +767,12 @@ impl fmt::Debug for DurableWrite {
 #[cfg(test)]
 mod tests {
     use agenc_relay_types::{
-        AccountDevice, AccountRandomId, DeviceId, DeviceList, Generation, InviteId, MonotonicTick,
-        Revision, ServerId, SessionId, TypedMask, UserId, UtcSecond,
+        AccountDevice, AccountRandomId, DeviceId, DeviceList, DisplayName, Generation, InviteId,
+        MonotonicTick, Nickname, Revision, ServerId, SessionId, TypedMask, UserId, UtcSecond,
     };
 
     use super::{DurableAccount, DurableInvite, DurableSession, typed_mask_text};
-    use crate::{
-        AccountState, DisplayNameValue, DomainError, NicknameValue, PresencePolicy, Principal,
-        SessionSeed, SessionState,
-    };
+    use crate::{AccountState, DomainError, PresencePolicy, Principal, SessionSeed, SessionState};
 
     fn durable_account() -> Result<DurableAccount, DomainError> {
         let mut account = AccountState::new(
@@ -790,9 +786,7 @@ mod tests {
             leaf_hash: [4; 32],
             login_hash: [5; 32],
         }])?;
-        account
-            .reserved_nicknames
-            .insert(NicknameValue::parse("Alice")?);
+        account.reserved_nicknames.insert(Nickname::parse("Alice")?);
         Ok(DurableAccount::from_state(&account))
     }
 
@@ -805,8 +799,8 @@ mod tests {
                 account_id: Some(AccountRandomId::from_bytes([1; 16]).to_account_id()),
                 device: Some(DeviceId::from_bytes([4; 16])),
                 account_session_generation: Generation::new(1),
-                nickname: NicknameValue::parse("Alice")?,
-                display_name: DisplayNameValue::prepare("Alice")?,
+                nickname: Nickname::parse("Alice")?,
+                display_name: DisplayName::prepare("Alice")?,
                 public_cloak: crate::model::test_public_cloak(1)?,
                 created_at_utc: UtcSecond::from_unix_seconds(10),
                 revision: Revision::new(1),
@@ -892,7 +886,7 @@ mod tests {
             assert!(!account.same_content(&changed));
         }
         let mut renamed = account.clone();
-        renamed.reserved_nicknames = vec![NicknameValue::parse("alice")?];
+        renamed.reserved_nicknames = vec![Nickname::parse("alice")?];
         assert!(account.same_content(&renamed));
 
         let session = durable_session()?;
@@ -904,7 +898,7 @@ mod tests {
         assert!(!session.same_content(&other_device));
         let mut other_spelling = session.clone();
         let nickname = session.nickname.presentation().to_ascii_uppercase();
-        other_spelling.nickname = NicknameValue::parse(&nickname)?;
+        other_spelling.nickname = Nickname::parse(&nickname)?;
         assert!(session.nickname == other_spelling.nickname);
         assert!(!session.same_content(&other_spelling));
         Ok(())
@@ -944,8 +938,7 @@ mod tests {
     #[test]
     fn unsorted_projections_are_rejected_on_restore() -> Result<(), crate::DomainError> {
         let mut account = durable_account()?;
-        account.reserved_nicknames =
-            vec![NicknameValue::parse("bob")?, NicknameValue::parse("alice")?];
+        account.reserved_nicknames = vec![Nickname::parse("bob")?, Nickname::parse("alice")?];
         assert_eq!(
             account.into_state().map(|_| ()),
             Err(crate::DomainError::InvalidArgument)

@@ -8,6 +8,7 @@ one.
 [Configuration](configuration.md) explains every setting. [Architecture](architecture.md) says how
 the relay works inside and who has to trust whom.
 
+- [What the machine needs](#what-the-machine-needs)
 - [Make a relay](#make-a-relay)
 - [Check and start](#check-and-start)
 - [Invite people](#invite-people)
@@ -23,10 +24,33 @@ the relay works inside and who has to trust whom.
 - [Figures](#figures)
 - [After a break-in](#after-a-break-in)
 
+## What the machine needs
+
+The relay runs on Linux. It was tried on Ubuntu 24.04 with a 64-bit x86 processor.
+
+- **Memory.** Without clients the relay takes about 35 MB, and up to 90 MB while it starts. Every
+  client that is connected takes about 40 KB more. `memory_budget_bytes` in `[server]` is not what
+  the relay takes at the start, but the most that it uses for connections, logins, encrypted chats
+  and the storage together. The default of 6 GiB is for a machine with 8 GiB or more. On a smaller
+  one lower it: 1 GiB is enough for about 5,000 clients at the same time, and 2 GiB for 20,000. With
+  512 MiB the relay starts only if you also set `crypto_worker_threads` to 1.
+- **Processor.** One thread at a time works on the chat, so a few fast processors do more than many
+  slow ones. On an AMD Threadripper PRO 9975WX with an SSD, 240 people in groups of five wrote 4,000
+  encrypted messages in a second, which kept three quarters of one processor busy. A message was
+  with the others after 2 ms, and only one of a hundred took longer than 5 ms.
+- **Disk.** A local disk with ext4 or XFS; tmpfs works too, for tests. A new relay takes less than
+  1 MB of it. The relay [leaves a part of the disk free](#the-disk-and-the-database), and every
+  backup takes as much room as the stored data. Whatever has to last is on the disk before anybody
+  hears that it is done, so a disk that writes quickly, such as an SSD, makes the relay faster.
+- **Network.** One TCP port for clients. With the profile `onion` none has to be open, because Tor
+  connects from the machine itself. An edge has to reach the port of its coordinator.
+- **Clock.** Let the system keep it right, for example with `systemd-timesyncd`. The relay trusts
+  the clock that it finds when it starts, and writes this time on every message.
+
 ## Make a relay
 
 Install the program, the account and the service as [deploy/README.md](../deploy/README.md) says.
-`/var/lib/arcd` has to be on a local ext4 or XFS file system. tmpfs works too, for tests. Then:
+Then:
 
 ```sh
 arcd init --config /etc/arcd/config.toml --profile public \
@@ -212,14 +236,15 @@ also has to if the disk was too full to close the database.
 | 1 | the command was refused or failed, or the relay did not start, go on or stop as it has to |
 | 2 | only `check-config`: a protection is absent |
 | 3 | something went wrong, but all or a part of the work is done, or nobody can tell |
-| 70 | the relay has crashed, or did not manage to stop in time |
+| 70 | the relay has crashed, or did not end within `stop_seconds` |
 | 75 | an operator gave the command `RESTART` |
 
-With 1, 2 and 3 there is a text that says why, and after 3 also how to go on. `init`,
-`storage restore` and the two commands for the [login index key](#the-key-of-the-login-index) end
-with 3 if the disk has failed in the middle, and `arcd admin` if the connection has ended before the
-answer: then the [audit log](#the-audit-log) tells whether the relay has carried out the command.
-All of them also end with 3 if everything is done, but their output cannot be written.
+With every code but 0 there is a text that says why, or the event `crash` if the relay has crashed.
+After 3 the text also says how to go on. `init`, `storage restore` and the two commands for the
+[login index key](#the-key-of-the-login-index) end with 3 if the disk has failed in the middle, and
+`arcd admin` if the connection has ended before the answer: then the [audit log](#the-audit-log)
+tells whether the relay has carried out the command. All of them also end with 3 if everything is
+done, but their output cannot be written.
 
 The service starts the relay again after every code but 0, but gives up after five starts within ten
 seconds. Then remove the cause and use `systemctl start arcd`.
@@ -429,6 +454,10 @@ arcd admin --connect 192.0.2.7:6698 --tls-pin <pin of the listener> \
 
 `arcd identity` prints the pin of the listener and both IDs on the machine of the relay.
 
+This listener has few places, and a connection that says nothing keeps one for ten seconds. So let a
+firewall keep everybody but the operators away from its port. On the machine of the relay the
+listener `admin-local` works in any case.
+
 ## Change the configuration
 
 `arcd admin ... REHASH <reason>` lets the running relay read its configuration again, and so does
@@ -607,6 +636,11 @@ Relays know each other by their keys. A table that `arcd identity` printed holds
 the relay change. After a restore nothing has to be changed on the other relays: the edges get
 everything anew, and their clients have to connect again.
 
+Let only your edges reach the port of the federation listener, if you know from which addresses they
+come. This listener takes at most 64 connections, and one that says nothing keeps its place for ten
+seconds. A single address gets only eight such places, but strangers with many addresses can keep an
+edge out for a while.
+
 Install a new version of `arcd` on all relays of a network at the same time. Relays that speak
 different versions of their protocol refuse the link.
 
@@ -661,6 +695,11 @@ coordinator forward to the address of its federation listener. On the edge write
 as `endpoints = ["onion:<address>.onion:<port>"]` into the table of the coordinator, and the SOCKS
 port of Tor into `[federation]`, for example `tor_socks_endpoint = "127.0.0.1:9050"`. The edge does
 not try a direct connection instead.
+
+For the coordinator everybody who comes through the onion service has the same address. So whoever
+knows the onion address can take the eight places that a single address gets, and keep your edges
+out. Give each edge a key for the onion service, and nobody else can reach it. The manual of Tor
+describes this under "Client authorization".
 
 ## Back up and restore
 
@@ -795,10 +834,11 @@ For most keys something else has to change too:
 - `client-tls` and `onion-tls`: the `tls-pin` of the new key is the new value of
   `dns_tls_spki_sha256` or `onion_tls_spki_sha256`. All clients need the new text of
   `arcd print-onboarding`.
-- `account-service`: `arcd identity` prints the new `account_service_public_key`, which every relay
-  of the network needs. All clients need the new text of `arcd print-onboarding`. The texts of open
-  invitations contain the old key and do not work any more, so make new ones. But the invitations
-  themselves stay valid: only a new `invitation` key ends them.
+- `account-service`: the `account-service-public-key` of the new key is the new value of
+  `account_service_public_key`, for this relay and all others of the network. All clients need the
+  new text of `arcd print-onboarding`. The texts of open invitations contain the old key and do not
+  work any more, so make new ones. But the invitations themselves stay valid: only a new
+  `invitation` key ends them.
 - `invitation`: open invitations end.
 - `federation-tls` and `federation-signing`: the other relays need the new table of this relay, and
   a restart.
@@ -976,6 +1016,11 @@ If clients wait long until they are connected, compare `tls_handshakes_in_progre
 all are in use, connections that say nothing can hold the others back, each for ten seconds. Block
 the networks from which they come, or raise the limit if the relay has the memory for it.
 
+If clients cannot connect and the log says nothing about it, look at the messages of the kernel with
+`journalctl -k`. A firewall that follows connections has room for a certain number of them, and one
+that has ended still counts for two minutes. `nf_conntrack: table full, dropping packet` means that
+the system drops new connections: raise `net.netfilter.nf_conntrack_max`.
+
 ### Logins and accounts
 
 If a login or a request for an account fails, the client learns little about the reason, on purpose.
@@ -1006,7 +1051,7 @@ look into both logs:
 | `cancelled` | this relay stops, or an operator has ended the link with `SQUIT` |
 | `peer_closed` | the other relay has ended the link. Its log says why |
 | `refused` | the coordinator does not take this edge back, for example after `PEER QUARANTINE` |
-| `transport` | the connection broke |
+| `transport` | the connection broke. On a busy link this can also be the end of the other relay |
 | `no_answer` | the other relay has said nothing for 25 seconds |
 | `overload` | this relay did not get to the messages of the other one for 30 seconds |
 | `slow_consumer` | the other relay did not take what it had asked for |

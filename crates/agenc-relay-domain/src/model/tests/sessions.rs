@@ -117,7 +117,7 @@ fn monitored_nicknames_have_a_limit() -> Result<(), DomainError> {
     let mut monitored = session(26, None)?;
     let mut state = DomainState::new();
     for index in 0..=MAX_MONITORED_NICKNAMES {
-        let nickname = NicknameValue::parse(&format!("watch{index}"))?;
+        let nickname = Nickname::parse(&format!("watch{index}"))?;
         state.watchers.insert(&nickname, monitored.user_id);
         monitored.monitored_nicknames.insert(nickname);
     }

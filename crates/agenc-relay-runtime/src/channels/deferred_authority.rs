@@ -4,9 +4,9 @@
 
 use agenc_relay_domain::{
     AuthorizedCommand, CanonicalCommand, CanonicalCommandView, ChannelKeyVerifier as StoredKey,
-    ChannelNameValue, DomainError, DomainState, ExternalInputs, ModeCommand, PlanDecision,
+    DomainError, DomainState, ExternalInputs, ModeCommand, PlanDecision,
 };
-use agenc_relay_types::ChannelInstanceId;
+use agenc_relay_types::{ChannelInstanceId, ChannelName};
 
 use super::plan::{SessionCommandError, authorize_command, domain_plan_error, plan_completed};
 use crate::RuntimeError;
@@ -17,7 +17,7 @@ pub(super) struct DeferredAuthority {
     bound: BoundSession,
     /// The keys with which those of a JOIN were compared. The command is planned against the
     /// current state afterwards, so the channels may differ in everything else.
-    compared: Vec<(ChannelNameValue, ChannelKey)>,
+    compared: Vec<(ChannelName, ChannelKey)>,
 }
 
 /// The key of a channel. There is nothing for one that does not exist.
@@ -65,7 +65,7 @@ impl DeferredAuthority {
     }
 }
 
-fn key_of(domain: &DomainState, name: &ChannelNameValue) -> ChannelKey {
+fn key_of(domain: &DomainState, name: &ChannelName) -> ChannelKey {
     let id = domain.resolve_channel(name)?;
     Some((id, domain.channel(id)?.key_verifier().copied()))
 }

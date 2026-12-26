@@ -1,8 +1,12 @@
-//! Private login-index value codecs and two-generation transition state.
+//! The rows of the login index, and the change of its key.
+//!
+//! The index says which account a login name belongs to. A row lies under a hash of the login name
+//! that is made with a secret key, so the database does not say what the name is. The operator can
+//! change the key while the relay does not run. Then the old key is kept until no row needs it: a
+//! row moves to the new key when somebody proves the password of its login.
 
-use agenc_relay_crypto::{LoginIndexDigest, LoginIndexKey, LoginIndexKeyId, derive_login_index};
-use agenc_relay_types::{AccountId, NetworkId, NormalizedLogin, OpaqueCredentialId};
-use subtle::ConstantTimeEq as _;
+use agenc_relay_crypto::{LoginIndexDigest, LoginIndexKey, LoginIndexKeyId};
+use agenc_relay_types::{AccountId, NetworkId, OpaqueCredentialId};
 
 use crate::codec::{Decoder, Encoder};
 use crate::{
@@ -10,19 +14,20 @@ use crate::{
     StorageMutationBatch, StorageMutationHead, StoredKey, TableId,
 };
 
-/// Fixed key of the single login-index key-state record.
+/// The key of the only row of its table, which says what keys the index uses.
 pub const LOGIN_INDEX_KEY_STATE_KEY: &[u8] = b"agenc-chat/login-index-key-state/v1";
-/// Exact redb key size: generation plus keyed digest.
 pub(crate) const LOGIN_INDEX_STORED_KEY_BYTES: usize = 36;
+const LOGIN_INDEX_VALUE_BYTES: usize = 96;
+const LOGIN_INDEX_KEY_STATE_BYTES: usize = 88;
 
-/// Private generation/digest lookup key with no formatting surface.
+/// The key of a row: which key of the index made the hash, and the hash of the login name.
 pub struct LoginIndexStoredKey {
     generation: u32,
     digest: [u8; 32],
 }
 
 impl LoginIndexStoredKey {
-    /// Binds one nonzero generation to a derived private digest.
+    /// Makes the key of a row. Generations count from 1.
     pub fn new(generation: u32, digest: LoginIndexDigest) -> Result<Self, StorageError> {
         if generation == 0 {
             return Err(StorageError::InvalidEncoding);
@@ -33,11 +38,8 @@ impl LoginIndexStoredKey {
         })
     }
 
-    /// Parses the exact 36-byte private redb key.
+    /// Reads the key of a row.
     pub fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
-        if bytes.len() != LOGIN_INDEX_STORED_KEY_BYTES {
-            return Err(StorageError::InvalidEncoding);
-        }
         let mut decoder = Decoder::new(bytes);
         let generation = decoder.u32()?;
         let digest = decoder.array()?;
@@ -48,7 +50,7 @@ impl LoginIndexStoredKey {
         Ok(Self { generation, digest })
     }
 
-    /// Encodes the exact private redb key.
+    /// Writes the key of a row.
     pub fn encode(&self) -> Result<StoredKey, StorageError> {
         let mut encoder =
             Encoder::with_capacity(LOGIN_INDEX_STORED_KEY_BYTES, LOGIN_INDEX_STORED_KEY_BYTES)?;
@@ -57,38 +59,20 @@ impl LoginIndexStoredKey {
         StoredKey::new(encoder.finish())
     }
 
-    /// Returns the registered nonzero generation.
+    /// Returns which key of the index made the hash.
     #[must_use]
     pub const fn generation(&self) -> u32 {
         self.generation
     }
-
-    fn digest_matches(&self, candidate: &[u8; 32]) -> bool {
-        bool::from(self.digest.ct_eq(candidate))
-    }
-
-    fn dummy(generation: u32) -> Result<Self, StorageError> {
-        if generation == 0 {
-            return Err(StorageError::InvalidEncoding);
-        }
-        Ok(Self {
-            generation,
-            digest: [0; 32],
-        })
-    }
-
-    fn same_identity(&self, other: &Self) -> bool {
-        self.generation == other.generation && self.digest_matches(&other.digest)
-    }
 }
 
-/// Closed login-index ownership or conflict state.
+/// What a row says about a login name.
 pub enum LoginIndexValueKind {
-    /// Live account and OPAQUE credential binding.
+    /// It belongs to an account.
     Live {
-        /// Canonical public account authority.
+        /// The account.
         account_id: AccountId,
-        /// Private OPAQUE lookup identity.
+        /// Names the password record of the account.
         opaque_credential_id: OpaqueCredentialId,
     },
     /// The login name of a deleted account, which nobody gets for a while.
@@ -98,7 +82,7 @@ pub enum LoginIndexValueKind {
     },
 }
 
-/// Plaintext that repeats its private stored-key generation and digest.
+/// A row. It repeats its key.
 pub struct LoginIndexValue {
     generation: u32,
     digest: [u8; 32],
@@ -106,7 +90,7 @@ pub struct LoginIndexValue {
 }
 
 impl LoginIndexValue {
-    /// Constructs a value that exactly repeats its private redb key.
+    /// Makes the row that lies under this key.
     pub fn new(key: &LoginIndexStoredKey, kind: LoginIndexValueKind) -> Result<Self, StorageError> {
         if matches!(kind, LoginIndexValueKind::Deleted { expires_at: 0 }) {
             return Err(StorageError::InvalidEncoding);
@@ -118,7 +102,7 @@ impl LoginIndexValue {
         })
     }
 
-    /// Parses one full-consumption value and checks its redb key.
+    /// Reads the row that lies under this key.
     pub fn decode(encoded: &[u8], stored_key: &LoginIndexStoredKey) -> Result<Self, StorageError> {
         let mut decoder = Decoder::new(encoded);
         if decoder.u16()? != 1 {
@@ -126,7 +110,7 @@ impl LoginIndexValue {
         }
         let generation = decoder.u32()?;
         let digest: [u8; 32] = decoder.array()?;
-        if generation != stored_key.generation || !stored_key.digest_matches(&digest) {
+        if generation != stored_key.generation || digest != stored_key.digest {
             return Err(StorageError::AuthenticationFailed);
         }
         let kind = match decoder.u16()? {
@@ -152,9 +136,9 @@ impl LoginIndexValue {
         })
     }
 
-    /// Encodes one canonical value.
+    /// Writes the row.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        let mut encoder = Encoder::with_capacity(80, 104)?;
+        let mut encoder = Encoder::with_capacity(LOGIN_INDEX_VALUE_BYTES, LOGIN_INDEX_VALUE_BYTES)?;
         encoder.put_u16(1)?;
         encoder.put_u32(self.generation)?;
         encoder.put_fixed(&self.digest)?;
@@ -175,46 +159,40 @@ impl LoginIndexValue {
         Ok(encoder.finish())
     }
 
-    /// Returns the repeated generation.
-    #[must_use]
-    pub const fn generation(&self) -> u32 {
-        self.generation
-    }
-
-    /// Returns the closed value arm.
+    /// Returns what the row says.
     #[must_use]
     pub const fn kind(&self) -> &LoginIndexValueKind {
         &self.kind
     }
 }
 
-/// Stable or one-previous-generation login-index key state.
+/// Which keys the index uses: one, or two while the key is being changed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LoginIndexKeyState {
-    /// Only one current generation is registered.
+    /// There is one key.
     Stable {
-        /// Nonzero current generation.
+        /// The number of the key. The first one is 1.
         current_generation: u32,
-        /// Configured current-key ID.
+        /// Names the key.
         current_key_id: LoginIndexKeyId,
     },
-    /// Exactly one consecutive previous generation remains.
+    /// The key is being changed.
     Transition {
-        /// New current generation.
+        /// The number of the new key, one more than that of the old one.
         current_generation: u32,
-        /// New current-key ID.
+        /// Names the new key.
         current_key_id: LoginIndexKeyId,
-        /// Exact predecessor generation.
+        /// The number of the old key.
         previous_generation: u32,
-        /// Previous-key ID.
+        /// Names the old key.
         previous_key_id: LoginIndexKeyId,
-        /// Number of remaining previous-generation entries.
+        /// How many rows still need the old key.
         previous_entry_count: u64,
     },
 }
 
 impl LoginIndexKeyState {
-    /// Creates the initial or finalized stable state.
+    /// Makes the state with one key.
     pub fn stable(
         current_generation: u32,
         current_key_id: LoginIndexKeyId,
@@ -228,7 +206,7 @@ impl LoginIndexKeyState {
         })
     }
 
-    /// Starts exactly one consecutive transition.
+    /// Makes the state with two keys, of which so many rows need the old one.
     pub fn transition(
         previous_generation: u32,
         previous_key_id: LoginIndexKeyId,
@@ -250,7 +228,7 @@ impl LoginIndexKeyState {
         })
     }
 
-    /// Parses and validates the exact key-state union.
+    /// Reads the state.
     pub fn decode(encoded: &[u8]) -> Result<Self, StorageError> {
         let mut decoder = Decoder::new(encoded);
         if decoder.u16()? != 1 {
@@ -291,9 +269,10 @@ impl LoginIndexKeyState {
         }
     }
 
-    /// Encodes the exact key-state union.
+    /// Writes the state.
     pub fn encode(self) -> Result<Vec<u8>, StorageError> {
-        let mut encoder = Encoder::with_capacity(88, 88)?;
+        let mut encoder =
+            Encoder::with_capacity(LOGIN_INDEX_KEY_STATE_BYTES, LOGIN_INDEX_KEY_STATE_BYTES)?;
         encoder.put_u16(1)?;
         match self {
             Self::Stable {
@@ -325,7 +304,7 @@ impl LoginIndexKeyState {
         Ok(encoder.finish())
     }
 
-    /// Requires exact agreement with the configured current and optional previous keys.
+    /// Refuses if the configuration has other keys, or an old one that is not needed.
     pub fn validate_configured_keys(
         self,
         network_id: NetworkId,
@@ -354,7 +333,7 @@ impl LoginIndexKeyState {
         }
     }
 
-    /// Returns the current generation.
+    /// Returns the number of the present key.
     #[must_use]
     pub const fn current_generation(self) -> u32 {
         match self {
@@ -367,7 +346,7 @@ impl LoginIndexKeyState {
         }
     }
 
-    /// Returns the optional previous generation and exact remaining count.
+    /// Returns the number of the old key and how many rows need it, while the key is being changed.
     #[must_use]
     pub const fn previous(self) -> Option<(u32, u64)> {
         match self {
@@ -380,7 +359,7 @@ impl LoginIndexKeyState {
         }
     }
 
-    /// Returns the configured current key identifier.
+    /// Returns the name of the present key.
     #[must_use]
     pub const fn current_key_id(self) -> LoginIndexKeyId {
         match self {
@@ -390,7 +369,7 @@ impl LoginIndexKeyState {
         }
     }
 
-    /// Starts an offline rotation from stable state after a complete old-generation scan.
+    /// Returns the state in which the change to a new key begins. All rows need the old key then.
     pub fn start_rotation(
         self,
         new_key_id: LoginIndexKeyId,
@@ -411,7 +390,7 @@ impl LoginIndexKeyState {
         )
     }
 
-    /// Decrements exactly one migrated or expired previous entry.
+    /// Returns the state after a row under the old key has moved or is gone.
     pub fn decrement_previous(self) -> Result<Self, StorageError> {
         let Self::Transition {
             current_generation,
@@ -434,7 +413,7 @@ impl LoginIndexKeyState {
         })
     }
 
-    /// Finalizes only an exact zero-count transition.
+    /// Returns the state without the old key. No row may need it any more.
     pub fn finish(self) -> Result<Self, StorageError> {
         let Self::Transition {
             current_generation,
@@ -449,64 +428,12 @@ impl LoginIndexKeyState {
     }
 }
 
-/// Fixed current-then-previous lookup schedule for one normalized login.
-pub struct LoginIndexLookupSchedule {
-    current: LoginIndexStoredKey,
-    previous_or_dummy: LoginIndexStoredKey,
-}
-
-impl LoginIndexLookupSchedule {
-    /// Derives exactly two storage lookups and verifies configured key-state agreement.
-    pub fn new(
-        network_id: NetworkId,
-        login: &NormalizedLogin,
-        state: LoginIndexKeyState,
-        current_key: &LoginIndexKey,
-        previous_key: Option<&LoginIndexKey>,
-    ) -> Result<Self, StorageError> {
-        state.validate_configured_keys(network_id, current_key, previous_key)?;
-        let current = LoginIndexStoredKey::new(
-            state.current_generation(),
-            derive_login_index(current_key, network_id, login)?,
-        )?;
-        let previous_or_dummy = match (state.previous(), previous_key) {
-            (Some((generation, _)), Some(previous_key)) => LoginIndexStoredKey::new(
-                generation,
-                derive_login_index(previous_key, network_id, login)?,
-            )?,
-            (None, None) => {
-                let dummy = LoginIndexStoredKey::dummy(state.current_generation())?;
-                if current.same_identity(&dummy) {
-                    return Err(StorageError::AuthenticationFailed);
-                }
-                dummy
-            }
-            _ => return Err(StorageError::AuthenticationFailed),
-        };
-        Ok(Self {
-            current,
-            previous_or_dummy,
-        })
-    }
-
-    /// Borrows the mandatory first lookup key.
-    #[must_use]
-    pub const fn current(&self) -> &LoginIndexStoredKey {
-        &self.current
-    }
-
-    /// Borrows the mandatory second lookup key, which is a dummy in stable state.
-    #[must_use]
-    pub const fn previous_or_dummy(&self) -> &LoginIndexStoredKey {
-        &self.previous_or_dummy
-    }
-}
-
-/// Atomic start/finalize constructors for the audited key-transition state machine.
+/// Makes the batches that begin and end a change of the key. Each has the new state and the event for
+/// the audit log.
 pub struct LoginIndexTransitionBatch;
 
 impl LoginIndexTransitionBatch {
-    /// Starts exactly one previous/current overlap after a complete old-generation scan.
+    /// Makes the batch that begins a change. So many rows need the old key then.
     pub fn start(
         head: StorageMutationHead,
         accounting: StorageAccountingLimits,
@@ -527,7 +454,7 @@ impl LoginIndexTransitionBatch {
         )
     }
 
-    /// Finalizes only a zero-count transition and removes configured previous-key authority.
+    /// Makes the batch that ends a change. No row may need the old key any more.
     pub fn finalize(
         head: StorageMutationHead,
         accounting: StorageAccountingLimits,
@@ -576,26 +503,5 @@ impl LoginIndexTransitionBatch {
             Vec::new(),
         )
         .map(|batch| batch.with_fault_site(fault_site))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_dummy_key_is_equal_only_to_itself() -> Result<(), StorageError> {
-        assert!(matches!(
-            LoginIndexStoredKey::dummy(0),
-            Err(StorageError::InvalidEncoding)
-        ));
-        let dummy = LoginIndexStoredKey::dummy(1)?;
-        assert!(dummy.same_identity(&LoginIndexStoredKey::dummy(1)?));
-        assert!(!dummy.same_identity(&LoginIndexStoredKey::dummy(2)?));
-        assert!(!dummy.same_identity(&LoginIndexStoredKey {
-            generation: 1,
-            digest: [1; 32],
-        }));
-        Ok(())
     }
 }

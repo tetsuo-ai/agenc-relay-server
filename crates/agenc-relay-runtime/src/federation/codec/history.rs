@@ -9,7 +9,7 @@ use agenc_relay_federation_wire::{CodecError, HistoryPage, SchemaObject, WireVal
 use agenc_relay_storage::history_records::{
     HistoryAuthorizationBinding, HistoryMessageRecord, HistoryPageMetadata,
 };
-use agenc_relay_types::MessageId;
+use agenc_relay_types::{ChannelName, MessageId};
 
 pub(crate) fn authorization_object(
     binding: HistoryAuthorizationBinding,
@@ -110,7 +110,7 @@ fn message_object(message: &HistoryMessageRecord) -> Result<SchemaObject, CodecE
 
 pub(crate) fn messages_of(
     page: &HistoryPage,
-    channel_name: &agenc_relay_domain::ChannelNameValue,
+    channel_name: &ChannelName,
 ) -> Result<Vec<HistoryMessageRecord>, CodecError> {
     let channel_id = page.channel_id()?;
     let objects = page.messages()?;

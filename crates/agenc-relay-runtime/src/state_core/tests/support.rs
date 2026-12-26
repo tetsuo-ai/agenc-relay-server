@@ -2,11 +2,11 @@
 #![forbid(unsafe_code)]
 
 use agenc_relay_domain::{
-    CanonicalCommand, ChannelNameValue, ChannelTarget, DomainError, MutationPlan, PlanDecision,
+    CanonicalCommand, ChannelTarget, DomainError, MutationPlan, PlanDecision,
 };
 use agenc_relay_storage::CommitReceipt;
 use agenc_relay_testkit::DomainTestIdentity;
-use agenc_relay_types::{ChannelInstanceId, TransactionId};
+use agenc_relay_types::{ChannelInstanceId, ChannelName, TransactionId};
 
 use super::*;
 use crate::state_core::inbox::ConnectionClosePort;
@@ -143,7 +143,7 @@ pub(super) fn join(
     user: DomainTestIdentity,
     name: &str,
 ) -> TestResult<ChannelInstanceId> {
-    let name = ChannelNameValue::parse(name)?;
+    let name = ChannelName::parse(name)?;
     let target = || ChannelTarget::new(name.clone(), false);
     change(context, user, &|| CanonicalCommand::join(vec![target()]))?;
     let channel = context.domain().resolve_channel(&name);

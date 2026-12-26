@@ -119,7 +119,8 @@ fn edge_of_many(fixture: &mut StateCoreFixture) -> TestResult<EdgeFederation> {
         let connection = ConnectionGeneration::new(number);
         edge.connection_opened(context, connection);
         let nickname = format!("guest{number}");
-        assert!(edge.open_session(context, connection, 1, &nickname, "Guest", false));
+        ask_for_session(&mut edge, context, connection, 1, &nickname)
+            .map_err(|error| format!("{error:?}"))?;
     }
     let lost = LinkEvent::Closed;
     deliver(&mut edge, context, 1, lost);

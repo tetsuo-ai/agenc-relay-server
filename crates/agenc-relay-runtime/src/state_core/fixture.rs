@@ -201,7 +201,8 @@ impl StateCore {
             return Ok(Some(error));
         }
         let completion = storage.recv().await.ok_or("storage completion closed")?;
-        match self.step_completion(completion) {
+        let exit = self.step_completion(completion);
+        match exit.or_else(|| self.finish_departures()) {
             None => Ok(None),
             Some(exit) => Err(format!("commit: {exit:?}").into()),
         }

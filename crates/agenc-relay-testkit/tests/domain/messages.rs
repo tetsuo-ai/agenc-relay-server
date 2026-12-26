@@ -1,10 +1,8 @@
 //! Who gets a message, and what one is refused for.
 
-use std::collections::BTreeMap;
-
 use agenc_relay_domain::{
     AccountCommand, CanonicalCommand, ChannelCommand, DirectMessagePolicy, DomainError,
-    HistoryPolicy, MessageKind, PlanDecision, ResolvedMessageTarget,
+    HistoryPolicy, MessageKind, PlanDecision, RateBucket, ResolvedMessageTarget,
 };
 use agenc_relay_types::UtcMillisecond;
 
@@ -49,16 +47,17 @@ fn a_message_is_never_older_than_the_last_one_of_its_channel() {
     world.last_messages = [(past, earlier), (future, later)].into();
     let receipt = world.run(sender, "PRIVMSG #past,#future,#empty,Friend :hello");
     let routes = receipt.message_batch().unwrap().routes().iter();
-    let times: BTreeMap<_, _> = routes
+    let times: Vec<_> = routes
         .map(|route| (route.target(), route.accepted_at()))
         .collect();
+    // The channels come first, and all in the order of their names.
     let expected = [
-        (ResolvedMessageTarget::Channel(past), MILLISECOND),
-        (ResolvedMessageTarget::Channel(future), later),
         (ResolvedMessageTarget::Channel(empty), MILLISECOND),
+        (ResolvedMessageTarget::Channel(future), later),
+        (ResolvedMessageTarget::Channel(past), MILLISECOND),
         (ResolvedMessageTarget::User(friend.user_id), MILLISECOND),
     ];
-    assert_eq!(times, expected.into());
+    assert_eq!(times, expected);
 }
 
 #[test]
@@ -79,7 +78,25 @@ fn a_moderated_channel_takes_messages_from_members_with_a_voice() {
 }
 
 #[test]
-fn a_refused_notice_costs_the_same_and_gets_no_answer() {
+fn only_those_who_may_speak_in_a_channel_use_up_its_messages() {
+    let mut world = World::new();
+    let owner = world.person("Owner");
+    let muted = world.guest("Muted");
+    let outsider = world.guest("Outsider");
+    world.run(owner, "JOIN #room");
+    world.run(muted, "JOIN #room");
+    world.run(owner, "MODE #room +b $q:$n:muted");
+    let room = RateBucket::ChannelMessage(world.channel_id("#room"));
+    for (who, is_counted) in [(owner, true), (muted, false), (outsider, false)] {
+        let command = "PRIVMSG #room :hello".make();
+        let charges = world.state.command_charges(who.user_id, &command);
+        let of_the_room = charges.iter().filter(|charge| charge.bucket() == room);
+        assert_eq!(of_the_room.count(), usize::from(is_counted));
+    }
+}
+
+#[test]
+fn a_refused_message_costs_the_same_as_one_that_is_taken() {
     let mut world = World::new();
     let recipient = world.person("Recipient");
     let stranger = world.person("Stranger");
@@ -88,10 +105,7 @@ fn a_refused_notice_costs_the_same_and_gets_no_answer() {
             DirectMessagePolicy::Contacts,
         ))
     });
-    for (command, silent) in [
-        ("NOTICE Recipient :a", true),
-        ("PRIVMSG Recipient :a", false),
-    ] {
+    for command in ["NOTICE Recipient :a", "PRIVMSG Recipient :a"] {
         let PlanDecision::Rejected(plan) = world.decide(stranger, command).unwrap() else {
             panic!("a stranger's message was taken");
         };
@@ -99,7 +113,6 @@ fn a_refused_notice_costs_the_same_and_gets_no_answer() {
             reasons(plan.failures()),
             [("Recipient".to_owned(), DomainError::Forbidden)]
         );
-        assert_eq!(plan.is_silent(), silent);
         let charges = world
             .state
             .command_charges(stranger.user_id, &command.make());

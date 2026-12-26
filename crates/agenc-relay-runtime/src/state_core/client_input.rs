@@ -28,8 +28,8 @@ const OWNER_BACKING_BYTES: usize = 4096;
 /// Overflow slots in one allocation quantum: the first charged growth.
 pub(crate) const FIRST_OVERFLOW_SLOTS: usize =
     (MEMORY_QUANTUM_BYTES - ALLOCATION_BOOKKEEPING_BYTES) as usize / size_of::<StateCoreMessage>();
-/// Overflow slots beside the inline message at the request maximum.
-pub(crate) const MAX_OVERFLOW_SLOTS: usize = MAX_REQUESTS_PER_CONNECTION - 1;
+/// All messages that can wait. When the inline one was taken, the others and one more are here.
+pub(crate) const MAX_OVERFLOW_SLOTS: usize = MAX_REQUESTS_PER_CONNECTION;
 
 /// Charged overflow storage of one connection's queue.
 struct Overflow {

@@ -55,7 +55,7 @@ fn account_limits_reject_corrupt_state() -> Result<(), DomainError> {
     for index in 0..=MAX_RESERVED_NICKNAMES {
         reservation_limited
             .reserved_nicknames
-            .insert(NicknameValue::parse(&format!("reserve{index}"))?);
+            .insert(Nickname::parse(&format!("reserve{index}"))?);
     }
     let mut state = DomainState::new();
     state.insert_account(reservation_limited);
@@ -96,7 +96,7 @@ fn account_limits_reject_corrupt_state() -> Result<(), DomainError> {
 fn nickname_reservations_and_their_index_agree() -> Result<(), DomainError> {
     let first = account(23);
     let second = account(24);
-    let reserved = NicknameValue::parse("reserved")?;
+    let reserved = Nickname::parse("reserved")?;
     let reserving = |account_id| {
         let mut value =
             AccountState::new(account_id, [1; 32], Generation::new(1), Revision::new(1));
@@ -132,7 +132,7 @@ fn nickname_reservations_and_their_index_agree() -> Result<(), DomainError> {
     assert_eq!(state.validate(), Ok(()));
     state
         .reserved_nicknames
-        .insert(NicknameValue::parse("nobodys")?, first);
+        .insert(Nickname::parse("nobodys")?, first);
     assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
 
     // Only the account that reserves a nickname may use it.

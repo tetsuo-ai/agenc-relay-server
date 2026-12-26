@@ -62,14 +62,20 @@ async fn an_acknowledgement_must_name_what_the_link_has_carried() -> TestResult 
         server_incarnation: HUB_INCARNATION,
         ..sent
     };
-    for (name, descriptor, object_id) in [
-        ("object", sent, Some(FederationHash32::from_bytes([99; 32]))),
-        ("the answer to a deletion", sent, None),
-        ("generation", other_generation, exact),
-        ("incarnation", other_incarnation, exact),
+    let other_object = Some(FederationHash32::from_bytes([99; 32]));
+    for (name, descriptor, object_id, violation) in [
+        ("object", sent, other_object, Violation::Origin),
+        ("the answer to a deletion", sent, None, Violation::Origin),
+        ("generation", other_generation, exact, Violation::Origin),
+        (
+            "incarnation",
+            other_incarnation,
+            exact,
+            Violation::Misaddressed,
+        ),
     ] {
         let refused = acknowledge(&mut edge, context, descriptor, object_id);
-        assert_eq!(refused, Err(Violation::Consistency), "{name}");
+        assert_eq!(refused, Err(violation), "{name}");
         assert!(!is_known(&edge), "{name}");
     }
     for _ in 0..2 {

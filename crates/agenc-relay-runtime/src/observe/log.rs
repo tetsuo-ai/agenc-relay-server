@@ -15,9 +15,8 @@ use std::time::Duration;
 
 use agenc_relay_config::{FileFault, check_own_directory, check_private_directory};
 use agenc_relay_types::{ServerId, UtcSecond};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
-use crate::RuntimeError;
 use crate::observe::events::{
     CorrelationSource, CountBucket, LogEvent, LogEventCode, LogSubject, Severity,
 };
@@ -72,8 +71,6 @@ impl LogHandle {
 enum LogQueueItem {
     Event(LogEvent),
     Time(UtcSecond),
-    /// Wants to hear when everything before it is written.
-    Flush(oneshot::Sender<()>),
     /// Nothing comes after this.
     Stop,
 }
@@ -171,9 +168,6 @@ impl<T: LogTarget> LogWriter<T> {
             LogQueueItem::Time(now) => {
                 self.delete_old_files(hour_of(now));
                 self.report_missing(now);
-            }
-            LogQueueItem::Flush(waiter) => {
-                let _is_heard = waiter.send(());
             }
             // What is in the queue already is still written.
             LogQueueItem::Stop => self.receiver.close(),
@@ -284,25 +278,9 @@ impl FileLogTarget {
     }
 }
 
-/// Waits for the log.
-#[derive(Clone)]
-pub struct FileLogControl {
-    sender: mpsc::Sender<LogQueueItem>,
-}
-
-impl FileLogControl {
-    /// Waits until everything that the log has been told so far is written.
-    pub async fn flush(&self) -> Result<(), RuntimeError> {
-        let (waiter, written) = oneshot::channel();
-        let queued = self.sender.send(LogQueueItem::Flush(waiter)).await;
-        queued.map_err(|_| RuntimeError::Cancelled)?;
-        written.await.map_err(|_| RuntimeError::Cancelled)
-    }
-}
-
 /// The thread that writes the log files.
 pub struct FileLogOwner {
-    control: FileLogControl,
+    sender: mpsc::Sender<LogQueueItem>,
     thread: JoinHandle<()>,
 }
 
@@ -316,28 +294,20 @@ impl FileLogOwner {
     ) -> io::Result<(Self, LogHandle)> {
         let target = FileLogTarget::new(directory);
         let (writer, handle) = LogWriter::start(target, retention, server_id, correlation);
-        let control = FileLogControl {
-            sender: handle.sender.clone(),
-        };
+        let sender = handle.sender.clone();
         let thread = thread::Builder::new()
             .name(LOG_OWNER_THREAD_NAME.to_owned())
             .spawn(move || writer.run_blocking())?;
-        Ok((Self { control, thread }, handle))
+        Ok((Self { sender, thread }, handle))
     }
 
-    /// Returns what the shutdown waits with.
-    #[must_use]
-    pub fn control(&self) -> FileLogControl {
-        self.control.clone()
-    }
-
-    /// Tells the thread to end, and says whether it has. The caller asks again until then,
-    /// because the disk can take its time.
+    /// Tells the thread to end, and says whether it has. It first writes what it was told until
+    /// then. The caller asks again until then, because the disk can take its time.
     pub fn try_stop(&self) -> bool {
         let has_ended = self.thread.is_finished();
         if !has_ended {
             // If there is no room, the next call has some.
-            let _is_told = self.control.sender.try_send(LogQueueItem::Stop);
+            let _is_told = self.sender.try_send(LogQueueItem::Stop);
         }
         has_ended
     }
@@ -828,8 +798,8 @@ mod tests {
         assert!(writer.target.segments.is_empty());
     }
 
-    #[tokio::test]
-    async fn the_thread_writes_private_files_until_it_has_to_end() -> io::Result<()> {
+    #[test]
+    fn the_thread_writes_everything_to_private_files_before_it_ends() -> io::Result<()> {
         let data_directory = scratch_directory("owner")?;
         let log_directory = log_directory(&data_directory);
         prepare_log_directory(&log_directory).map_err(io::Error::other)?;
@@ -838,9 +808,15 @@ mod tests {
             FileLogOwner::start(log_directory.clone(), 24, server_id(), correlation)?;
         let happens = |code| event(code, Severity::Info, 2 * SECONDS_PER_HOUR);
         let segment = log_directory.join("arcd-2.log");
-        assert!(handle.try_emit(happens(LogEventCode::ProcessStarted)));
-        owner.control().flush().await.map_err(io::Error::other)?;
-        assert!(std::fs::read_to_string(&segment)?.starts_with("event=process_started "));
+        for code in [LogEventCode::ProcessStarted, LogEventCode::ShutdownStop] {
+            assert!(handle.try_emit(happens(code)));
+        }
+        drop(owner);
+        assert!(!handle.try_emit(happens(LogEventCode::Crash)));
+        let written = std::fs::read_to_string(&segment)?;
+        let names = written.lines().map(|line| line.split(' ').next());
+        let expected = ["event=process_started", "event=shutdown_stop"].map(Some);
+        assert_eq!(names.collect::<Vec<_>>(), expected);
         for (path, mode) in [
             (&log_directory, LOG_DIRECTORY_MODE),
             (&segment, LOG_SEGMENT_MODE),
@@ -848,12 +824,6 @@ mod tests {
             let permissions = std::fs::metadata(path)?.permissions();
             assert_eq!(permissions.mode() & 0o777, mode, "{path:?}");
         }
-
-        // The last lines are written, although nobody waits for them.
-        assert!(handle.try_emit(happens(LogEventCode::ShutdownStop)));
-        drop(owner);
-        assert!(std::fs::read_to_string(&segment)?.contains("event=shutdown_stop "));
-        assert!(!handle.try_emit(happens(LogEventCode::Crash)));
         std::fs::remove_dir_all(data_directory)
     }
 

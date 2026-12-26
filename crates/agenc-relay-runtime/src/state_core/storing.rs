@@ -38,21 +38,21 @@ pub(super) fn next_transaction_id(
 
 pub(super) const fn storage_rejection_result(error: StorageError) -> ResultClass {
     match error {
-        StorageError::LimitExceeded
-        | StorageError::StaleState
-        | StorageError::AllowanceRefused(_) => ResultClass::Rejected,
+        StorageError::LimitExceeded | StorageError::StaleState | StorageError::GrowthRefused => {
+            ResultClass::Rejected
+        }
         StorageError::AllocationFailed | StorageError::QueueFull => ResultClass::Busy,
         StorageError::InvalidEncoding
         | StorageError::UnsupportedVersion
         | StorageError::Overflow
         | StorageError::AuthenticationFailed
         | StorageError::Unavailable
+        | StorageError::NoThread
         | StorageError::FilesystemRejected(_)
         | StorageError::WriterLocked
         | StorageError::DatabaseRejected
         | StorageError::DatabaseNotClosed
-        | StorageError::ResumeMismatch
-        | StorageError::UnboundedRegion(_) => ResultClass::Error,
+        | StorageError::ResumeMismatch => ResultClass::Error,
     }
 }
 

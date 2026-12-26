@@ -5,10 +5,10 @@ use agenc_relay_client_wire::{
     user_mask,
 };
 use agenc_relay_domain::{
-    CanonicalCommandView, ChannelListProjection, ChannelProjection, DomainState, MaskList,
-    ModeCommand, ProjectionDecision, QueryPlan, Role, UserQuery, Visibility,
+    CanonicalCommandView, ChannelListProjection, ChannelState, DomainState, MaskList, ModeCommand,
+    QueryPlan, Role, SessionState, UserQuery, Visibility,
 };
-use agenc_relay_types::{ChannelInstanceId, MaskSubject, PublicCloak, TypedMask, UserId};
+use agenc_relay_types::{ChannelName, MaskSubject, PublicCloak, TypedMask, UserId};
 
 use crate::RuntimeError;
 use crate::client_render::{Asker, ReplyInput};
@@ -166,7 +166,7 @@ fn render_mode(
 fn render_channel_modes(
     prefix: &str,
     nickname: &str,
-    channel: &agenc_relay_domain::ChannelState,
+    channel: &ChannelState,
 ) -> Result<Vec<WireMessage>, RuntimeError> {
     let modes = channel_mode_text(channel);
     let key = channel.modes().join_key.then_some(HIDDEN_KEY);
@@ -189,7 +189,7 @@ fn render_channel_modes(
     Ok(frames)
 }
 
-fn channel_mode_text(channel: &agenc_relay_domain::ChannelState) -> String {
+fn channel_mode_text(channel: &ChannelState) -> String {
     let simple = channel.modes();
     let mut modes = String::from("+");
     if simple.invite_only {
@@ -219,7 +219,7 @@ fn channel_mode_text(channel: &agenc_relay_domain::ChannelState) -> String {
 fn render_mask_list(
     prefix: &str,
     nickname: &str,
-    channel: &agenc_relay_domain::ChannelState,
+    channel: &ChannelState,
     list: MaskList,
 ) -> Result<Vec<WireMessage>, RuntimeError> {
     let (entry_code, end_code, end_text) = match list {
@@ -274,17 +274,11 @@ fn render_topic(
     prefix: &str,
     nickname: &str,
     requester: UserId,
-    name: &agenc_relay_domain::ChannelNameValue,
+    name: &ChannelName,
 ) -> Result<Vec<WireMessage>, RuntimeError> {
     let channel = visible_channel(domain, requester, name)?;
-    let projected = visible_projection(
-        domain
-            .project_channel(requester, channel.channel_id())
-            .map_err(|_| RuntimeError::InvalidValue)?,
-    )?;
-    let topic = channel.topic().filter(|_| projected.topic().is_some());
     let name = channel.name().presentation();
-    crate::mutation_render::topic_lines(domain, prefix, nickname, name, topic)
+    crate::mutation_render::topic_lines(domain, prefix, nickname, name, channel.topic())
 }
 
 pub(crate) fn render_names(
@@ -293,15 +287,15 @@ pub(crate) fn render_names(
     nickname: &str,
     requester: UserId,
     include_userhost: bool,
-    selected: &[agenc_relay_domain::ChannelNameValue],
+    selected: &[ChannelName],
 ) -> Result<Vec<WireMessage>, RuntimeError> {
-    let channel_ids = selected_channel_ids(domain, requester, selected)?;
+    let channels = selected_channels(domain, requester, selected)?;
     let mut frames = Vec::new();
     let mut endings = Vec::new();
     endings
-        .try_reserve_exact(channel_ids.len())
+        .try_reserve_exact(channels.len())
         .map_err(|_| RuntimeError::MemoryExhausted)?;
-    if channel_ids.is_empty() {
+    if channels.is_empty() {
         push_numeric(
             &mut frames,
             prefix,
@@ -311,18 +305,13 @@ pub(crate) fn render_names(
             "End of NAMES list",
         )?;
     }
-    for channel_id in channel_ids {
-        let projected = visible_projection(
-            domain
-                .project_channel(requester, channel_id)
-                .map_err(|_| RuntimeError::InvalidValue)?,
-        )?;
+    for channel in channels {
         render_names_channel(
             domain,
             prefix,
             nickname,
             include_userhost,
-            &projected,
+            channel,
             &mut frames,
         )?;
         endings.push(frames.pop().ok_or(RuntimeError::InvalidValue)?);
@@ -338,25 +327,24 @@ pub(crate) fn render_names(
 
 /// The channels of a NAMES in the order of their names; without a name all that the client has
 /// joined.
-fn selected_channel_ids(
-    domain: &DomainState,
+fn selected_channels<'a>(
+    domain: &'a DomainState,
     requester: UserId,
-    selected: &[agenc_relay_domain::ChannelNameValue],
-) -> Result<Vec<ChannelInstanceId>, RuntimeError> {
-    if selected.is_empty() {
-        let session = domain
-            .session(requester)
-            .ok_or(RuntimeError::InvalidValue)?;
-        let joined = session.joined_channels();
-        let mut joined: Vec<_> = joined.filter_map(|id| domain.channel(id)).collect();
-        joined.sort_unstable_by_key(|channel| channel.name());
-        return Ok(joined.iter().map(|channel| channel.channel_id()).collect());
+    selected: &[ChannelName],
+) -> Result<Vec<&'a ChannelState>, RuntimeError> {
+    if !selected.is_empty() {
+        let named = selected.iter();
+        return named
+            .map(|name| visible_channel(domain, requester, name))
+            .collect();
     }
-    let id_of = |name| {
-        let id = domain.resolve_channel(name);
-        id.ok_or(RuntimeError::InvalidValue)
-    };
-    selected.iter().map(id_of).collect()
+    let session = domain
+        .session(requester)
+        .ok_or(RuntimeError::InvalidValue)?;
+    let joined = session.joined_channels();
+    let mut joined: Vec<_> = joined.filter_map(|id| domain.channel(id)).collect();
+    joined.sort_unstable_by_key(|channel| channel.name());
+    Ok(joined)
 }
 
 fn render_names_channel(
@@ -364,7 +352,7 @@ fn render_names_channel(
     prefix: &str,
     nickname: &str,
     include_userhost: bool,
-    channel: &ChannelProjection<'_>,
+    channel: &ChannelState,
     frames: &mut Vec<WireMessage>,
 ) -> Result<(), RuntimeError> {
     let symbol = match channel.visibility() {
@@ -375,13 +363,9 @@ fn render_names_channel(
     let mut chunk = String::new();
     let mut chunk_users = 0_usize;
     for member in channel.members() {
-        let entry = names_entry(
-            domain,
-            member.user_id(),
-            member.nickname().presentation(),
-            member.role(),
-            include_userhost,
-        )?;
+        let session = domain.session(member).ok_or(RuntimeError::InvalidValue)?;
+        let role = channel.role_of(member).ok_or(RuntimeError::InvalidValue)?;
+        let entry = names_entry(session, role, include_userhost)?;
         if !chunk.is_empty()
             && (chunk.len().saturating_add(entry.len()).saturating_add(1) > NAMES_CHUNK_BYTES
                 || chunk_users >= crate::query_pages::MAX_NAMES_USERS)
@@ -423,23 +407,17 @@ fn render_names_channel(
     )
 }
 
+/// A member in the answer to `NAMES`: the nickname or the whole mask, behind the sign of the role.
 fn names_entry(
-    domain: &DomainState,
-    user_id: UserId,
-    nickname: &str,
+    session: &SessionState,
     role: Role,
     include_userhost: bool,
 ) -> Result<String, RuntimeError> {
-    let mut entry = String::new();
-    if let Some(prefix) = role_prefix(role) {
-        entry.push(prefix);
-    }
+    let nickname = session.nickname().presentation();
+    let mut entry = String::from_iter(role_prefix(role));
     if include_userhost {
-        let session = domain.session(user_id).ok_or(RuntimeError::InvalidValue)?;
-        entry.push_str(
-            &user_mask(nickname, &session.public_cloak())
-                .map_err(|_| RuntimeError::InvalidValue)?,
-        );
+        let mask = user_mask(nickname, &session.public_cloak());
+        entry.push_str(&mask.map_err(|_| RuntimeError::InvalidValue)?);
     } else {
         entry.push_str(nickname);
     }
@@ -450,11 +428,8 @@ fn render_list(
     domain: &DomainState,
     prefix: &str,
     nickname: &str,
-    selected: &[agenc_relay_domain::ChannelNameValue],
+    selected: &[ChannelName],
 ) -> Result<Vec<WireMessage>, RuntimeError> {
-    let scan = domain
-        .select_channel_list(selected)
-        .map_err(|_| RuntimeError::InvalidValue)?;
     let mut frames = Vec::new();
     push_numeric(
         &mut frames,
@@ -464,8 +439,8 @@ fn render_list(
         &["Channel"],
         "Users Name",
     )?;
-    for channel in scan.rows() {
-        render_list_row(prefix, nickname, channel, &mut frames)?;
+    for channel in domain.select_channel_list(selected) {
+        render_list_row(prefix, nickname, &channel, &mut frames)?;
     }
     push_numeric(&mut frames, prefix, 323, nickname, &[], "End of LIST")?;
     Ok(frames)
@@ -488,30 +463,16 @@ fn render_list_row(
     )
 }
 
+/// A channel that a query names. The domain has refused the query if the client may not see it.
 fn visible_channel<'a>(
     domain: &'a DomainState,
     requester: UserId,
-    name: &agenc_relay_domain::ChannelNameValue,
-) -> Result<&'a agenc_relay_domain::ChannelState, RuntimeError> {
-    let channel_id = domain
+    name: &ChannelName,
+) -> Result<&'a ChannelState, RuntimeError> {
+    domain
         .resolve_channel(name)
-        .ok_or(RuntimeError::InvalidValue)?;
-    let channel = domain
-        .channel(channel_id)
-        .ok_or(RuntimeError::InvalidValue)?;
-    let _projection = visible_projection(
-        domain
-            .project_channel(requester, channel_id)
-            .map_err(|_| RuntimeError::InvalidValue)?,
-    )?;
-    Ok(channel)
-}
-
-fn visible_projection<T>(decision: ProjectionDecision<T>) -> Result<T, RuntimeError> {
-    match decision {
-        ProjectionDecision::Visible(value) => Ok(value),
-        ProjectionDecision::Hidden => Err(RuntimeError::InvalidValue),
-    }
+        .and_then(|channel| domain.channel_seen_by(requester, channel))
+        .ok_or(RuntimeError::InvalidValue)
 }
 
 fn typed_mask_text(mask: &TypedMask) -> String {
@@ -612,10 +573,6 @@ fn numeric_bare(
 ) -> Result<WireMessage, RuntimeError> {
     numeric_reply(prefix, code, nickname, middle, None).map_err(|_| RuntimeError::InvalidValue)
 }
-
-#[cfg(test)]
-#[path = "tests/query_render.rs"]
-mod tests;
 
 #[cfg(test)]
 #[path = "tests/query_render_reach.rs"]

@@ -8,8 +8,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 use agenc_relay_client_wire::RegistrationGrammarError::{
-    self, InputTooLong, InvalidArgument, MissingCapability, NeedMoreParameters, NoPrivileges,
-    UnknownCommand,
+    self, ForbiddenCharacter, InputTooLong, InvalidArgument, MissingCapability, NeedMoreParameters,
+    NoPrivileges, UnknownCommand,
 };
 use agenc_relay_client_wire::{
     AccessTokenPolicy, AccountControlCommand, ChannelControlCommand, ChatHistoryCommand,
@@ -162,6 +162,7 @@ fn the_first_three_parameters_of_user_must_be_there_and_have_no_effect() {
     for first in [
         "user 0 *",
         "user anything unused",
+        "user host.example 2001:db8::1",
         "some@body 0 *",
         "un\u{7}usual 0 *",
         "a:b-\u{e9} 0 *",
@@ -196,8 +197,7 @@ fn control_characters_and_extra_spaces_do_not_count_as_part_of_a_real_name() {
     }
     for (real_name, refusal) in [
         (format!("{longest}x"), InputTooLong),
-        // No name can be made of it.
-        ("\u{4e2d}\u{ad}".to_owned(), InvalidArgument),
+        ("\u{4e2d}\u{ad}".to_owned(), ForbiddenCharacter),
     ] {
         let line = format!("USER user 0 * :{real_name}");
         assert_eq!(classify(&line), Err(refusal), "{line}");
@@ -507,11 +507,31 @@ fn away_and_setname_have_one_text() {
             ("AWAY two words", InvalidArgument),
             ("SETNAME", NeedMoreParameters),
             ("SETNAME two words", InvalidArgument),
-            ("SETNAME :bell\u{7}", InvalidArgument),
+            ("SETNAME :bell\u{7}", ForbiddenCharacter),
+            ("SETNAME :a\ttab", ForbiddenCharacter),
+            ("SETNAME :\u{4e2d}\u{ad}", ForbiddenCharacter),
             (&too_long, InputTooLong),
             (&far_too_long, InputTooLong),
         ],
     );
+}
+
+#[test]
+fn a_tab_is_the_only_control_character_in_a_text_that_others_read() {
+    for (command, kind) in [
+        ("TOPIC #one", Kind::TopicSet),
+        ("PART #one", Kind::Part),
+        ("KICK #one a", Kind::Kick),
+        ("AWAY", Kind::Away),
+    ] {
+        check(&[(&format!("{command} :a\tb"), kind)], &[]);
+        for character in ['\u{1}', '\u{7}', '\u{1b}', '\u{7f}', '\u{85}'] {
+            let line = format!("{command} :a{character}b");
+            check(&[], &[(&line, ForbiddenCharacter)]);
+        }
+    }
+    let quit = classify("QUIT :a\u{7}b");
+    assert_eq!(quit, Ok(RegistrationCommand::Quit));
 }
 
 #[test]

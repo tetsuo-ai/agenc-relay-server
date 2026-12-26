@@ -1,4 +1,7 @@
-//! Canonical SealedRecord envelope and authenticated opening boundary.
+//! A sealed row, as the database and a backup hold it.
+//!
+//! Its content is encrypted. It opens only in the database, in the table and under the key for which
+//! it was sealed.
 
 use agenc_relay_crypto::{
     MAX_STORAGE_CIPHERTEXT_BYTES, MAX_STORAGE_PLAINTEXT_BYTES, OpenedStoragePlaintext,
@@ -12,13 +15,16 @@ use crate::{StorageError, StoredKey, TableId};
 use std::borrow::Cow;
 
 const ENVELOPE_VERSION: u16 = 1;
+/// What lies before the ciphertext.
 const FIXED_ENVELOPE_BYTES: usize = 40;
-/// Smallest complete envelope: fixed fields plus one authentication tag.
-pub const MIN_SEALED_RECORD_BYTES: usize = 56;
-/// Largest complete SealedRecord.
-pub const MAX_SEALED_RECORD_BYTES: usize = 16_777_256;
+/// How much longer the ciphertext is than the content.
+const TAG_BYTES: usize = 16;
+/// The length of a sealed row without content.
+pub const MIN_SEALED_RECORD_BYTES: usize = FIXED_ENVELOPE_BYTES + TAG_BYTES;
+/// The largest length of a sealed row.
+pub const MAX_SEALED_RECORD_BYTES: usize = FIXED_ENVELOPE_BYTES + MAX_STORAGE_CIPHERTEXT_BYTES;
 
-/// Borrowed secret and immutable binding reused for one sealing generation.
+/// Seals the rows of one database with its present key.
 pub struct StorageSealContext<'a> {
     master_key: &'a StorageMasterKey,
     binding: agenc_relay_crypto::DatabaseBinding,
@@ -26,7 +32,8 @@ pub struct StorageSealContext<'a> {
 }
 
 impl<'a> StorageSealContext<'a> {
-    /// Creates a sealing context for one nonzero header key generation.
+    /// Takes the master key, what tells this database from others, and the number of the key. The
+    /// first number is 1.
     pub fn new(
         master_key: &'a StorageMasterKey,
         binding: agenc_relay_crypto::DatabaseBinding,
@@ -42,7 +49,8 @@ impl<'a> StorageSealContext<'a> {
         })
     }
 
-    /// Returns the keyed hash of `content` that serves as a stored key of one table.
+    /// Returns the hash of `content` that is the key of its row in this table. Without the master key
+    /// nobody can tell what was hashed.
     pub(crate) fn hashed_key(
         &self,
         table: TableId,
@@ -58,7 +66,7 @@ impl<'a> StorageSealContext<'a> {
         StoredKey::new(index.expose_for_storage_key().to_vec())
     }
 
-    /// Seals one bounded plaintext under its table/key/schema binding.
+    /// Seals the content of a row. A nonce must never be used twice.
     pub fn seal(
         &self,
         table: TableId,
@@ -95,7 +103,7 @@ impl<'a> StorageSealContext<'a> {
     }
 }
 
-/// A complete authenticated persistent envelope.
+/// A sealed row.
 pub struct SealedRecord<'a> {
     table: TableId,
     record_schema: u32,
@@ -105,11 +113,8 @@ pub struct SealedRecord<'a> {
 }
 
 impl<'a> SealedRecord<'a> {
-    /// Borrows a complete envelope without copying ciphertext or authenticating plaintext.
+    /// Reads a sealed row. Whether anybody has changed it, only [`Self::open`] finds out.
     pub fn decode(encoded: &'a [u8]) -> Result<Self, StorageError> {
-        if !(MIN_SEALED_RECORD_BYTES..=MAX_SEALED_RECORD_BYTES).contains(&encoded.len()) {
-            return Err(StorageError::LimitExceeded);
-        }
         let mut decoder = Decoder::new(encoded);
         if decoder.u16()? != ENVELOPE_VERSION {
             return Err(StorageError::UnsupportedVersion);
@@ -123,7 +128,7 @@ impl<'a> SealedRecord<'a> {
         let nonce = decoder.array()?;
         let ciphertext = decoder.vector_u32(MAX_STORAGE_CIPHERTEXT_BYTES)?;
         decoder.finish()?;
-        if ciphertext.len() < 16 {
+        if ciphertext.len() < TAG_BYTES {
             return Err(StorageError::InvalidEncoding);
         }
         Ok(Self {
@@ -135,7 +140,7 @@ impl<'a> SealedRecord<'a> {
         })
     }
 
-    /// Authenticates the envelope before exposing plaintext to a record codec.
+    /// Returns the content, if the row was sealed for this place and nobody has changed it.
     pub fn open(
         &self,
         master_key: &StorageMasterKey,
@@ -165,7 +170,7 @@ impl<'a> SealedRecord<'a> {
         .map_err(StorageError::from)
     }
 
-    /// Encodes the exact canonical SealedRecord bytes.
+    /// Writes the sealed row.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         let capacity = FIXED_ENVELOPE_BYTES
             .checked_add(self.ciphertext.len())
@@ -180,24 +185,24 @@ impl<'a> SealedRecord<'a> {
         Ok(encoder.finish())
     }
 
-    /// Computes the stable commitment to the complete encoded envelope.
+    /// Returns a hash of the whole sealed row. The integrity ledger names the version of a row by it.
     pub fn record_id(&self) -> Result<StorageDigest, StorageError> {
         sealed_record_id(&self.encode()?).map_err(StorageError::from)
     }
 
-    /// Returns the registered table.
+    /// Returns the table of the row.
     #[must_use]
     pub const fn table(&self) -> TableId {
         self.table
     }
 
-    /// Returns the record schema repeated by backup and integrity entries.
+    /// Returns the version of the format of the content.
     #[must_use]
     pub const fn record_schema(&self) -> u32 {
         self.record_schema
     }
 
-    /// Returns the active storage-key generation.
+    /// Returns the number of the key with which the row was sealed.
     #[must_use]
     pub const fn key_generation(&self) -> u32 {
         self.key_generation

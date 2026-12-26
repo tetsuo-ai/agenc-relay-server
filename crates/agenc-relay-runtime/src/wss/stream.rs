@@ -94,6 +94,8 @@ pub(crate) struct WssStream<T> {
     control_offset: usize,
     control_timer: Pin<Box<Sleep>>,
     closing: bool,
+    /// The relay has ended its side. Whatever still comes is read and dropped.
+    has_ended: bool,
     /// What the client has done wrong, if the relay closes the stream for that.
     fault: Option<WebSocketClose>,
     /// The last field, because the memory has to be free before its reservation is.
@@ -119,6 +121,7 @@ impl<T> WssStream<T> {
             control_offset: 0,
             control_timer: Box::pin(tokio::time::sleep(WRITE_STALL_BUDGET)),
             closing: false,
+            has_ended: false,
             fault: None,
             _memory: buffers.memory,
         }
@@ -219,6 +222,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> WssStream<T> {
         Poll::Ready(Ok(count > 0))
     }
 
+    /// Reads some bytes and drops them. Says whether there were any.
+    fn drop_bytes(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        let mut dropped = ReadBuf::new(&mut self.raw);
+        ready!(Pin::new(&mut self.inner).poll_read(cx, &mut dropped))?;
+        Poll::Ready(Ok(!dropped.filled().is_empty()))
+    }
+
     /// Takes the frame as soon as it is complete.
     fn decode_frame(&mut self) -> io::Result<()> {
         let received = self.raw.get_mut(..self.filled).ok_or_else(invalid)?;
@@ -297,6 +307,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for WssStream<T> {
         let this = self.get_mut();
         // A client with nothing but empty frames must not keep the thread.
         for _ in 0..64 {
+            if this.has_ended {
+                if ready!(this.drop_bytes(cx))? {
+                    continue;
+                }
+                return Poll::Ready(Ok(()));
+            }
             if this.control_len > 0 {
                 ready!(this.drain(cx))?;
             }
@@ -363,7 +379,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WssStream<T> {
             this.close(1000)?;
             ready!(this.drain(cx))?;
         }
-        Pin::new(&mut this.inner).poll_shutdown(cx)
+        ready!(Pin::new(&mut this.inner).poll_shutdown(cx))?;
+        this.has_ended = true;
+        Poll::Ready(Ok(()))
     }
 }
 

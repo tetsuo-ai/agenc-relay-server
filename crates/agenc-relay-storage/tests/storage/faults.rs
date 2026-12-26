@@ -1,18 +1,16 @@
-//! Deterministic fault injection at every durable boundary of a live database and a backup.
+//! What a failure of the disk leaves of a new database, a change, a checkpoint and a backup.
 
 use std::error::Error;
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs;
 
-use agenc_relay_crypto::{
-    CryptoError, LoginIndexKey, RollbackGuardRootKey, SigningKey, StorageMasterKey,
-};
+use agenc_relay_crypto::{LoginIndexKey, RollbackGuardRootKey, SigningKey, StorageMasterKey};
 use agenc_relay_storage::{
     CheckpointOutcome, CommitOutcome, InitialStorageRecord, LoginIndexKeyState,
     PersistentRecordValue, ReadPlan, RecordMutation, SCHEMA_GENERATION, StateDirectory,
-    StorageError, StorageFaultBoundary, StorageFaultCase, StorageFaultInjector, StorageFaultSite,
-    StorageInitializationConfig, StorageInitializationOutcome, StorageMutationBatch,
-    StorageMutationHead, StorageOwner, StoredKey, TableId, initialize_storage,
+    StorageCompletion, StorageError, StorageFaultBoundary, StorageFaultCase, StorageFaultInjector,
+    StorageFaultSite, StorageInitializationConfig, StorageInitializationOutcome,
+    StorageMutationBatch, StorageMutationHead, StorageOwner, StoredKey, TableId,
+    initialize_storage,
 };
 use agenc_relay_types::{
     DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation, TransactionId,
@@ -24,294 +22,7 @@ use crate::support::{
 };
 
 #[test]
-fn fault_campaign_covers_before_and_after_of_every_site() -> Result<(), Box<dyn Error>> {
-    let cases = StorageFaultCase::all()?;
-    assert_eq!(cases.len(), StorageFaultSite::all().len() * 2);
-    for case in cases {
-        let schedule = StorageFaultInjector::new(case, 2)?;
-        schedule.check(case.site, case.boundary)?;
-        assert!(schedule.check(case.site, case.boundary).is_err());
-        schedule.verify_fired()?;
-    }
-    let schedule = StorageFaultInjector::new(
-        StorageFaultCase {
-            site: StorageFaultSite::GuardRename,
-            boundary: StorageFaultBoundary::After,
-        },
-        1,
-    )?;
-    schedule.check(StorageFaultSite::RecordRead, StorageFaultBoundary::After)?;
-    assert!(schedule.verify_fired().is_err());
-    let before_effect = std::cell::Cell::new(false);
-    let before = StorageFaultInjector::new(
-        StorageFaultCase {
-            site: StorageFaultSite::RecordWrite,
-            boundary: StorageFaultBoundary::Before,
-        },
-        1,
-    )?;
-    assert!(
-        before
-            .run(StorageFaultSite::RecordWrite, || {
-                before_effect.set(true);
-                Ok(())
-            })
-            .is_err()
-    );
-    assert!(!before_effect.get());
-    before.verify_fired()?;
-    let after_effect = std::cell::Cell::new(false);
-    let after = StorageFaultInjector::new(
-        StorageFaultCase {
-            site: StorageFaultSite::RecordWrite,
-            boundary: StorageFaultBoundary::After,
-        },
-        1,
-    )?;
-    assert!(
-        after
-            .run(StorageFaultSite::RecordWrite, || {
-                after_effect.set(true);
-                Ok(())
-            })
-            .is_err()
-    );
-    assert!(after_effect.get());
-    after.verify_fired()?;
-    Ok(())
-}
-
-#[test]
-fn storage_errors_and_fault_controllers_cover_the_closed_failure_surface()
--> Result<(), Box<dyn Error>> {
-    let errors = [
-        (StorageError::InvalidEncoding, "storage encoding is invalid"),
-        (
-            StorageError::UnsupportedVersion,
-            "storage version is unsupported",
-        ),
-        (
-            StorageError::LimitExceeded,
-            "storage input exceeds its limit",
-        ),
-        (StorageError::Overflow, "storage arithmetic overflowed"),
-        (
-            StorageError::AllocationFailed,
-            "bounded storage allocation failed",
-        ),
-        (
-            StorageError::AuthenticationFailed,
-            "storage authentication failed",
-        ),
-        (
-            StorageError::StaleState,
-            "storage state is stale or inconsistent",
-        ),
-        (StorageError::QueueFull, "storage queue is full"),
-        (StorageError::Unavailable, "storage owner is unavailable"),
-        (
-            StorageError::FilesystemRejected(agenc_relay_storage::FilesystemCause::IoFailure),
-            "filesystem policy rejected storage: io_failure",
-        ),
-        (
-            StorageError::WriterLocked,
-            "storage writer is already locked",
-        ),
-        (
-            StorageError::DatabaseRejected,
-            "database rejected the operation",
-        ),
-        (
-            StorageError::ResumeMismatch,
-            "the named restore cannot be resumed",
-        ),
-        (
-            StorageError::AllowanceRefused(agenc_relay_storage::AllowancePhase::Preparation),
-            "storage growth allowance refused the operation during preparation",
-        ),
-        (
-            StorageError::UnboundedRegion(4_294_967_296),
-            "database region size 4294967296 bytes cannot grow under the bounded allowance; \
-             recreate the database with 67108864-byte regions",
-        ),
-    ];
-    for (error, expected) in errors {
-        assert_eq!(error.to_string(), expected);
-    }
-    // The allowance phase set is closed and fixed-label as well.
-    let mut phases = agenc_relay_storage::AllowancePhase::ALL
-        .iter()
-        .map(|phase| phase.label())
-        .collect::<Vec<_>>();
-    assert_eq!(phases.len(), 4);
-    phases.sort_unstable();
-    phases.dedup();
-    assert_eq!(phases.len(), 4);
-    for phase in agenc_relay_storage::AllowancePhase::ALL {
-        assert!(phase.label().bytes().all(|byte| byte.is_ascii_lowercase()));
-        assert_eq!(
-            StorageError::AllowanceRefused(phase).to_string(),
-            format!("storage growth allowance refused the operation during {phase}")
-        );
-    }
-    // The cause set is closed and fixed-label: one distinct lowercase label per
-    // cause, rendered inside the same outer rejection, and every classified
-    // errno lands in the set with a generic fallback for the rest.
-    use agenc_relay_storage::FilesystemCause;
-    let mut labels = FilesystemCause::ALL
-        .iter()
-        .map(|cause| cause.label())
-        .collect::<Vec<_>>();
-    assert_eq!(labels.len(), 7);
-    labels.sort_unstable();
-    labels.dedup();
-    assert_eq!(labels.len(), 7);
-    for cause in FilesystemCause::ALL {
-        assert!(
-            cause
-                .label()
-                .bytes()
-                .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
-        );
-        assert_eq!(
-            StorageError::FilesystemRejected(cause).to_string(),
-            format!("filesystem policy rejected storage: {}", cause.label())
-        );
-    }
-    for (raw, expected) in [
-        (2, FilesystemCause::MissingState),
-        (13, FilesystemCause::PermissionRejected),
-        (28, FilesystemCause::InsufficientCapacity),
-        (5, FilesystemCause::IoFailure),
-        (17, FilesystemCause::UnsafePath),
-        (40, FilesystemCause::UnsafePath),
-        (4, FilesystemCause::Unknown),
-    ] {
-        assert_eq!(
-            FilesystemCause::from_io(&std::io::Error::from_raw_os_error(raw)),
-            expected,
-            "errno {raw}"
-        );
-    }
-    assert_eq!(
-        FilesystemCause::from_io(&std::io::Error::other("no errno")),
-        FilesystemCause::Unknown
-    );
-    // A cause never changes the outer outcome class or leaks text: the
-    // rendered rejection for a path-bearing OS error is the fixed label only.
-    let leaky = std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        "/var/lib/arcd/state/rollback.guard secret-canary",
-    );
-    let rendered = agenc_relay_storage::filesystem_rejected(leaky).to_string();
-    assert_eq!(
-        rendered,
-        "filesystem policy rejected storage: permission_rejected"
-    );
-    assert!(!rendered.contains("canary") && !rendered.contains('/'));
-
-    let crypto_conversions = [
-        (
-            CryptoError::AuthenticationFailed,
-            StorageError::AuthenticationFailed,
-        ),
-        (CryptoError::LimitExceeded, StorageError::LimitExceeded),
-        (CryptoError::Overflow, StorageError::Overflow),
-        (
-            CryptoError::AllocationFailed,
-            StorageError::AllocationFailed,
-        ),
-        (CryptoError::EntropyUnavailable, StorageError::Unavailable),
-        (CryptoError::InvalidEncoding, StorageError::InvalidEncoding),
-    ];
-    for (source, expected) in crypto_conversions {
-        assert_eq!(StorageError::from(source), expected);
-    }
-
-    let case = StorageFaultCase {
-        site: StorageFaultSite::Batch,
-        boundary: StorageFaultBoundary::After,
-    };
-    assert!(StorageFaultInjector::new(case, 0).is_err());
-    let operation_error = StorageFaultInjector::new(case, 1)?;
-    assert_eq!(
-        operation_error.run(StorageFaultSite::Batch, || Err::<(), _>(
-            StorageError::Overflow
-        )),
-        Err(StorageError::Overflow)
-    );
-    assert_eq!(
-        operation_error.verify_fired(),
-        Err(StorageError::StaleState)
-    );
-
-    let disabled = StorageFaultInjector::disabled();
-    assert!(!disabled.is_enabled());
-    disabled.check(StorageFaultSite::Batch, StorageFaultBoundary::Before)?;
-    assert_eq!(
-        disabled.run(StorageFaultSite::Batch, || Ok::<_, StorageError>(17))?,
-        17
-    );
-    disabled.verify_fired()?;
-    assert_eq!(
-        disabled.arm_after_current(1),
-        Err(StorageError::InvalidEncoding)
-    );
-
-    let armed = StorageFaultInjector::new(case, u64::MAX)?;
-    assert!(armed.is_enabled());
-    assert_eq!(
-        armed.arm_after_current(0),
-        Err(StorageError::InvalidEncoding)
-    );
-    armed.arm_after_current(1)?;
-    assert_eq!(
-        armed.check(StorageFaultSite::Batch, StorageFaultBoundary::After),
-        Err(StorageError::DatabaseRejected)
-    );
-    armed.verify_fired()?;
-    assert_eq!(armed.arm_after_current(1), Err(StorageError::StaleState));
-    assert_eq!(
-        armed.check(StorageFaultSite::Batch, StorageFaultBoundary::After),
-        Ok(())
-    );
-    Ok(())
-}
-
-#[test]
-fn fault_campaign_classifies_real_durable_file_effects() -> Result<(), Box<dyn Error>> {
-    for case in StorageFaultCase::all()? {
-        let directory = TestDirectory::create()?;
-        let path = directory.path().join("fault-boundary.bin");
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&path)?;
-        let schedule = StorageFaultInjector::new(case, 1)?;
-        let result = schedule.run(case.site, || {
-            file.write_all(&(case.site as u16).to_be_bytes())
-                .map_err(agenc_relay_storage::filesystem_rejected)?;
-            file.sync_all()
-                .map_err(agenc_relay_storage::filesystem_rejected)?;
-            Ok(())
-        });
-        assert!(result.is_err());
-        schedule.verify_fired()?;
-        drop(file);
-        let bytes = fs::read(path)?;
-        match case.boundary {
-            StorageFaultBoundary::Before => assert!(bytes.is_empty()),
-            StorageFaultBoundary::After => {
-                assert_eq!(bytes, (case.site as u16).to_be_bytes())
-            }
-        }
-    }
-    Ok(())
-}
-
-#[test]
-fn real_storage_initialization_injects_every_durable_boundary() -> Result<(), Box<dyn Error>> {
+fn a_new_database_whose_disk_fails_is_never_called_complete() -> Result<(), Box<dyn Error>> {
     for boundary in [StorageFaultBoundary::Before, StorageFaultBoundary::After] {
         let directory = TestDirectory::create()?;
         let faults = StorageFaultInjector::new(
@@ -444,6 +155,35 @@ fn a_storage_ends_after_a_failure_of_its_disk() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
+fn a_storage_ends_if_its_disk_fails_during_a_checkpoint() -> Result<(), Box<dyn Error>> {
+    let fixture = initialized_live_fixture()?;
+    let failure = StorageFaultCase {
+        site: StorageFaultSite::RecordRead,
+        boundary: StorageFaultBoundary::Before,
+    };
+    let faults = StorageFaultInjector::new(failure, u64::MAX)?;
+    let state_directory =
+        StateDirectory::open_with_faults(fixture.directory.path(), faults.clone())?;
+    let owner = StorageOwner::start(live_open_config(state_directory))?;
+    // The cache has no room for this row, so the checkpoint reads it from the file.
+    let batch = first_account_batch(&fixture, true)?;
+    let outcome = owner.port().try_commit(batch)?.wait()?;
+    assert!(matches!(outcome, CommitOutcome::Committed(_)));
+    faults.arm_after_current(1)?;
+    let outcome = owner.port().try_checkpoint()?.wait()?;
+    faults.verify_fired()?;
+    assert!(
+        matches!(outcome, CheckpointOutcome::Indeterminate),
+        "{outcome:?}"
+    );
+    let next = owner.port().try_statistics();
+    let next = next.and_then(StorageCompletion::wait);
+    assert_eq!(next.err(), Some(StorageError::Unavailable));
+    owner.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn every_checkpoint_fault_reopens_to_a_verified_commit_or_checkpoint() -> Result<(), Box<dyn Error>>
 {
     for site in [
@@ -535,7 +275,7 @@ fn first_account_batch(
 }
 
 #[test]
-fn real_startup_and_backup_inject_read_and_publication_boundaries() -> Result<(), Box<dyn Error>> {
+fn a_database_that_cannot_be_read_does_not_start() -> Result<(), Box<dyn Error>> {
     let fixture = initialized_live_fixture()?;
     for boundary in [StorageFaultBoundary::Before, StorageFaultBoundary::After] {
         let faults = StorageFaultInjector::new(
@@ -550,20 +290,28 @@ fn real_startup_and_backup_inject_read_and_publication_boundaries() -> Result<()
         assert!(StorageOwner::start(live_open_config(state_directory)).is_err());
         faults.verify_fired()?;
     }
+    Ok(())
+}
 
-    for site in [
+#[test]
+fn a_backup_that_fails_leaves_nothing_and_can_be_made_again() -> Result<(), Box<dyn Error>> {
+    let fixture = initialized_live_fixture()?;
+    for (number, site) in [
         StorageFaultSite::BackupRecord,
         StorageFaultSite::BackupFileSync,
         StorageFaultSite::BackupRename,
         StorageFaultSite::BackupDirectorySync,
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         for boundary in [StorageFaultBoundary::Before, StorageFaultBoundary::After] {
             let faults = StorageFaultInjector::new(StorageFaultCase { site, boundary }, 1)?;
             let state_directory =
                 StateDirectory::open_with_faults(fixture.directory.path(), faults.clone())?;
             let owner = StorageOwner::start(live_open_config(state_directory))?;
             let backup_directory = TestDirectory::create()?;
-            let backup_name = format!("backup-{}-{boundary:?}.agenc", site as u16);
+            let backup_name = format!("backup-{number}-{boundary:?}.agenc");
             let completion = owner.port().try_backup(
                 agenc_relay_storage::BackupDestination::new(backup_directory.path(), &backup_name)?,
                 SigningKey::from_seed(&[209; 64]),
@@ -572,15 +320,11 @@ fn real_startup_and_backup_inject_read_and_publication_boundaries() -> Result<()
             )?;
             assert!(completion.wait().is_err());
             faults.verify_fired()?;
-            // Whatever side of whichever boundary failed, the backup
-            // directory holds neither the final name nor a temporary.
             assert_eq!(
                 directory_names(backup_directory.path())?,
                 Vec::<String>::new(),
                 "{site:?} {boundary:?}"
             );
-            // The same name publishes on the retry with the same producer,
-            // and the artifact is the exact verified stream for that cut.
             let receipt = owner
                 .port()
                 .try_backup(
@@ -611,53 +355,6 @@ fn real_startup_and_backup_inject_read_and_publication_boundaries() -> Result<()
             owner.shutdown()?;
         }
     }
-    Ok(())
-}
-
-/// A failure immediately after the no-replace rename must not leave the final
-/// name occupied by an unverified artifact, and the same-name retry must succeed.
-#[test]
-fn a_failed_backup_rename_frees_the_final_name_for_a_retry() -> Result<(), Box<dyn Error>> {
-    let fixture = initialized_live_fixture()?;
-    let faults = StorageFaultInjector::new(
-        StorageFaultCase {
-            site: StorageFaultSite::BackupRename,
-            boundary: StorageFaultBoundary::After,
-        },
-        1,
-    )?;
-    let state = StateDirectory::open_with_faults(fixture.directory.path(), faults.clone())?;
-    let owner = StorageOwner::start(live_open_config(state))?;
-    let backups = TestDirectory::create()?;
-    let name = "renamed-backup.agenc";
-    let result = owner
-        .port()
-        .try_backup(
-            agenc_relay_storage::BackupDestination::new(backups.path(), name)?,
-            SigningKey::from_seed(&[209; 64]),
-            1,
-            [210; 16],
-        )?
-        .wait();
-    assert!(result.is_err());
-    faults.verify_fired()?;
-    let final_exists = backups.path().join(name).exists();
-    let retry = owner
-        .port()
-        .try_backup(
-            agenc_relay_storage::BackupDestination::new(backups.path(), name)?,
-            SigningKey::from_seed(&[209; 64]),
-            1,
-            [211; 16],
-        )?
-        .wait();
-    eprintln!("result={result:?} final_exists={final_exists} retry={retry:?}");
-    owner.shutdown()?;
-    assert!(
-        !final_exists,
-        "undifferentiated failure occupied the final name"
-    );
-    assert!(retry.is_ok(), "failed publication blocked same-name retry");
     Ok(())
 }
 

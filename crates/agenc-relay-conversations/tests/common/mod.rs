@@ -267,6 +267,8 @@ pub struct Relay {
     pub members: BTreeMap<Device, Membership>,
     /// The accounts that have left and not come back.
     pub left: BTreeSet<AccountId>,
+    /// The number of the last entry that says of an account that it has left, or 0.
+    pub left_at: u64,
     /// The accounts that accept nobody.
     pub shy: BTreeSet<AccountId>,
 }
@@ -299,6 +301,7 @@ impl Relay {
             trimmed: 0,
             members: BTreeMap::from([(*creator, creator_reads)]),
             left: BTreeSet::new(),
+            left_at: 0,
             shy: BTreeSet::new(),
         }
     }
@@ -333,7 +336,7 @@ impl Relay {
     }
 
     /// What the crate leaves to the relay.
-    fn judge(&self, change: &Change) -> Answer<()> {
+    fn judge(&self, change: &Change, after: u64) -> Answer<()> {
         let certified = |device: &Device| self.rosters.certifies(device);
         let has_left = |device: &Device| self.left.contains(&device.principal.account);
         if change.joined && !certified(&change.committer)
@@ -341,7 +344,8 @@ impl Relay {
         {
             return Err(Failure::Forbidden);
         }
-        if !change.added.iter().all(certified) {
+        let knows_who_left = change.joined || after >= self.left_at;
+        if !knows_who_left || !change.added.iter().all(certified) {
             return Err(self.stale());
         }
         let has_to_go = |device: &Device| !certified(device) || has_left(device);
@@ -364,7 +368,7 @@ impl Relay {
         let next = self
             .check(sender, commit)
             .map_err(|refusal| refusal.answer(self.epoch, self.head()))?;
-        self.judge(&next.change)?;
+        self.judge(&next.change, commit.after)?;
         self.accept(commit, next.epoch, next.ratchet_tree);
         let change = next.change;
         self.policy = change.policy.clone();
@@ -444,7 +448,7 @@ impl Relay {
             return Err(Failure::Forbidden);
         }
         if self.left.insert(account) {
-            self.append(Event::Left(account));
+            self.left_at = self.append(Event::Left(account)).sequence;
         }
         Ok(())
     }
@@ -757,8 +761,9 @@ impl Phone {
     }
 
     pub fn prepare(&mut self, edit: Edit) -> Result<Commit, Error> {
+        let after = self.position;
         let (client, group) = self.both();
-        client.commit(group, edit, NOW)
+        client.commit(group, edit, after, NOW)
     }
 
     pub fn discard(&mut self) {

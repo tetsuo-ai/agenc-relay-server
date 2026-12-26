@@ -81,7 +81,8 @@ fn an_answer_holds_as_many_entries_as_fit() {
     // The longest commit that a request can carry fits into an answer.
     let commit = Request::from(Commit {
         conversation: CONVERSATION,
-        commit: vec![1; MAX_OBJECT_BYTES - 1 - 32 - 4 - 2 - 1],
+        after: 1,
+        commit: vec![1; MAX_OBJECT_BYTES - 1 - 32 - 8 - 4 - 2 - 1],
         group_info: vec![1],
         welcome: Vec::new(),
     });
@@ -156,6 +157,7 @@ fn what_a_request_costs() {
     };
     let commit = Commit {
         conversation,
+        after: 0,
         commit: vec![1],
         group_info: vec![1],
         welcome: vec![],

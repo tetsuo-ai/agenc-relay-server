@@ -9,14 +9,14 @@ use std::collections::BTreeSet;
 
 use super::*;
 use crate::federation::replica::ReplicaError;
-use crate::{AccountCommand, AccountLabelValue, ChannelCommand, HistoryPolicy, PresencePolicy};
-use agenc_relay_types::{AccountId, FederationEventKind as K};
+use crate::{AccountCommand, ChannelCommand, HistoryPolicy, PresencePolicy};
+use agenc_relay_types::{AccountId, AccountLabel, FederationEventKind as K};
 
 const EDGE_C: ServerId = ServerId::from_bytes([12; 16]);
 const EDGES: [ServerId; 3] = [EDGE_A, EDGE_B, EDGE_C];
 
-fn room() -> Result<ChannelNameValue, DomainError> {
-    ChannelNameValue::parse("#room")
+fn room() -> Result<ChannelName, DomainError> {
+    Ok(ChannelName::parse("#room")?)
 }
 
 fn three_edges() -> Harness {
@@ -114,7 +114,7 @@ fn an_invite_hosted_elsewhere_advances_the_channel_on_every_member_edge() -> Res
         join(&mut harness, member)?;
     }
     let name = room()?;
-    let nickname = NicknameValue::parse("user3")?;
+    let nickname = Nickname::parse("user3")?;
     let invite = || Ok(CanonicalCommand::invite(nickname.clone(), name.clone()));
     let plan = harness.plan(alice, invite)?;
     assert_eq!(
@@ -133,7 +133,7 @@ fn an_invite_hosted_elsewhere_advances_the_channel_on_every_member_edge() -> Res
 
 fn invite_user(harness: &mut Harness, inviter: UserId, target: u8) -> Result<(), DomainError> {
     let name = room()?;
-    let nickname = NicknameValue::parse(&format!("user{target}"))?;
+    let nickname = Nickname::parse(&format!("user{target}"))?;
     let invite = || Ok(CanonicalCommand::invite(nickname.clone(), name.clone()));
     harness.run(inviter, invite, &MutationContext::default())?;
     Ok(())
@@ -262,11 +262,7 @@ fn a_repeated_session_setting_keeps_the_revision_its_edge_holds() -> Result<(), 
             let away = crate::AwayText::try_from_str("lunch", ControlPolicy::RejectAll)?;
             CanonicalCommand::presence(crate::PresenceCommand::Away(Some(away)))
         },
-        &|| {
-            Ok(CanonicalCommand::setname(DisplayNameValue::prepare(
-                "Alice",
-            )?))
-        },
+        &|| Ok(CanonicalCommand::setname(DisplayName::prepare("Alice")?)),
     ];
     for setting in settings {
         let plan = harness.plan(alice, setting)?;
@@ -433,14 +429,10 @@ fn a_repeated_setting_keeps_the_revisions_that_edges_hold() -> Result<(), Domain
                 crate::AwayText::try_from_str("brb", ControlPolicy::RejectAll)?,
             )))
         },
-        &|| {
-            Ok(CanonicalCommand::setname(DisplayNameValue::prepare(
-                "Robert",
-            )?))
-        },
+        &|| Ok(CanonicalCommand::setname(DisplayName::prepare("Robert")?)),
         &|| {
             Ok(CanonicalCommand::account(crate::AccountCommand::Label(
-                Some(crate::AccountLabelValue::parse("Kestrel")?),
+                Some(AccountLabel::parse("Kestrel")?),
             )))
         },
     ];
@@ -477,7 +469,7 @@ fn relabel(
 ) -> Result<crate::MutationPlan, DomainError> {
     harness.plan(user, || {
         Ok(CanonicalCommand::account(crate::AccountCommand::Label(
-            Some(crate::AccountLabelValue::parse(label)?),
+            Some(AccountLabel::parse(label)?),
         )))
     })
 }
@@ -583,7 +575,7 @@ fn every_edge_tells_the_members_that_a_session_meets_of_its_changes() -> Result<
         expected
     );
     let rename = harness.plan(bob, || {
-        Ok(CanonicalCommand::nick(NicknameValue::parse("bobby")?))
+        Ok(CanonicalCommand::nick(Nickname::parse("bobby")?))
     })?;
     assert_eq!(
         recipients(&mut harness, rename, K::NicknameChanged)?,
@@ -595,7 +587,7 @@ fn every_edge_tells_the_members_that_a_session_meets_of_its_changes() -> Result<
     })?;
     assert_eq!(recipients(&mut harness, leave, K::AwayChanged)?, expected);
     let setname = harness.plan(bob, || {
-        let name = DisplayNameValue::prepare("Bob")?;
+        let name = DisplayName::prepare("Bob")?;
         Ok(CanonicalCommand::setname(name))
     })?;
     assert_eq!(
@@ -609,7 +601,7 @@ fn every_edge_tells_the_members_that_a_session_meets_of_its_changes() -> Result<
 type Setting = fn() -> Result<AccountCommand, DomainError>;
 
 fn kestrel() -> Result<AccountCommand, DomainError> {
-    AccountLabelValue::parse("Kestrel").map(|label| AccountCommand::Label(Some(label)))
+    Ok(AccountCommand::Label(Some(AccountLabel::parse("Kestrel")?)))
 }
 
 fn change_account(
@@ -643,7 +635,7 @@ fn only_an_effective_setting_advances_the_account() -> Result<(), DomainError> {
         (|| Ok(AccountCommand::ContactRemove(CONTACT)), true),
         (|| Ok(AccountCommand::ContactRemove(CONTACT)), false),
         (
-            || NicknameValue::parse("nobody").map(AccountCommand::NickRelease),
+            || Ok(AccountCommand::NickRelease(Nickname::parse("nobody")?)),
             false,
         ),
     ];

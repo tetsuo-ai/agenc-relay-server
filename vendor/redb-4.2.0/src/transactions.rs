@@ -1706,9 +1706,6 @@ impl WriteTransaction {
     /// transaction unable to commit. In that case the transaction is rolled back and the database
     /// remains usable.
     ///
-    /// An allocation probe is also explicitly aborted and returns
-    /// [`CommitError::AllocationProbe`]; it never enters commit preparation.
-    ///
     /// On any other error the commit did not complete cleanly: the transaction's changes are
     /// applied atomically -- fully or not at all -- but may already have become durable, so they
     /// must not be assumed rolled back. The database refuses further write transactions; closing
@@ -1904,7 +1901,7 @@ impl WriteTransaction {
     ) -> Result<FreedExtraction> {
         let page_allocator = self.page_allocator();
         let mut journal = Vec::new();
-        let extraction = self.extract_freed_pages_limited(free_until, Some(limit), |page| {
+        let extraction = self.extract_freed_pages_limited(free_until, limit, |page| {
             // See process_freed_pages(): free_until excludes every page a live reader or pending
             // non-durable commit still needs.
             debug_assert!(!self.mem.unpersisted(page));
@@ -1915,16 +1912,16 @@ impl WriteTransaction {
         Ok(extraction)
     }
 
-    // Extracts freed-page records of transactions before `free_until` from both freed tables,
-    // at most `limit` records when given, offering every page to `process_page`.
+    // Extracts at most `limit` freed-page records of transactions before `free_until` from both
+    // freed tables, offering every page to `process_page`. The records behind the last one are not
+    // read, because there may be very many of them.
     fn extract_freed_pages_limited(
         &self,
         free_until: TransactionId,
-        limit: Option<usize>,
+        limit: usize,
         mut process_page: impl FnMut(PageNumber),
     ) -> Result<FreedExtraction> {
         assert_eq!(PageNumber::serialized_size(), 8);
-        let mut budget = limit;
         let mut extraction = FreedExtraction {
             transactions: vec![],
             records: 0,
@@ -1941,14 +1938,11 @@ impl WriteTransaction {
                 transaction_id: free_until.raw_id(),
                 pagination_id: 0,
             };
-            for entry in freed.extract_from_if(..key(), |_, _| match budget.as_mut() {
-                Some(0) => false,
-                Some(remaining) => {
-                    *remaining -= 1;
-                    true
-                }
-                None => true,
-            })? {
+            let mut entries = freed.extract_from_if(..key(), |_, _| true)?;
+            while extraction.records < limit {
+                let Some(entry) = entries.next() else {
+                    break;
+                };
                 let (key, page_list) = entry?;
                 let transaction_id = TransactionId::new(key.value().transaction_id);
                 if extraction.transactions.last().copied() != Some(transaction_id) {
@@ -1961,6 +1955,7 @@ impl WriteTransaction {
                     process_page(page_list.get(i));
                 }
             }
+            entries.close()?;
             if freed.range(..key())?.next().is_some() {
                 extraction.remaining = true;
             }

@@ -445,7 +445,7 @@ fn login_index_codecs_cover_all_arms_and_transition_failures() -> Result<(), Box
     ];
     for value in values {
         let encoded = value.encode()?;
-        assert_eq!(LoginIndexValue::decode(&encoded, &stored)?.generation(), 2);
+        assert!(LoginIndexValue::decode(&encoded, &stored)?.encode()? == encoded);
         assert_all_truncations_fail(&encoded, |candidate| {
             LoginIndexValue::decode(candidate, &stored).map(|_| ())
         });

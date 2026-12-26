@@ -3,8 +3,8 @@
 use agenc_relay_client_wire::{
     MAX_COMMAND_BYTES, MAX_NICKNAME_BYTES, MAX_SERVER_NAME_BYTES, WireMessage, numeric_reply,
 };
-use agenc_relay_domain::{MAX_MONITORED_NICKNAMES, MutationPlan, NicknameValue, PresenceChange};
-use agenc_relay_types::UserId;
+use agenc_relay_domain::{MAX_MONITORED_NICKNAMES, MutationPlan, PresenceChange};
+use agenc_relay_types::{Nickname, UserId};
 
 use super::StateCoreContext;
 use super::fanout::{FanoutRequest, FanoutTarget};
@@ -31,7 +31,7 @@ pub(crate) fn presence_lines(
         .into_iter()
         .filter(|(_, nicknames)| !nicknames.is_empty())
         .map(|(code, nicknames)| {
-            let names: Vec<&str> = nicknames.iter().map(NicknameValue::presentation).collect();
+            let names: Vec<&str> = nicknames.iter().map(Nickname::presentation).collect();
             numeric_reply(prefix, code, "*", &[], Some(&names.join(",")))
                 .map_err(|_| RuntimeError::InvalidValue)
         })

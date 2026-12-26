@@ -36,11 +36,9 @@ fn commit_command(
     commit(state, mutation_of(decision)?)
 }
 
-fn nicknames(names: &[&str]) -> Result<Vec<NicknameValue>, DomainError> {
-    names
-        .iter()
-        .map(|name| NicknameValue::parse(name))
-        .collect()
+fn nicknames(names: &[&str]) -> Result<Vec<Nickname>, DomainError> {
+    let names = names.iter().map(|name| Nickname::parse(name));
+    Ok(names.collect::<Result<_, _>>()?)
 }
 
 fn monitor(state: &mut DomainState, user: UserId, names: &[&str]) -> Result<(), DomainError> {
@@ -63,7 +61,7 @@ fn rename(
     user: UserId,
     nickname: &str,
 ) -> Result<Vec<String>, DomainError> {
-    let nickname = NicknameValue::parse(nickname)?;
+    let nickname = Nickname::parse(nickname)?;
     commit_command(state, state.plan_nick(user, nickname)?)
 }
 
@@ -72,7 +70,7 @@ fn join(
     member: &SessionState,
     name: &str,
 ) -> Result<Vec<String>, DomainError> {
-    let name = ChannelNameValue::parse(name)?;
+    let name = ChannelName::parse(name)?;
     let channel_ids = if state.channel_names.contains_key(&name) {
         Vec::new()
     } else {
@@ -120,7 +118,7 @@ fn the_index_follows_every_list_until_its_session_ends() -> Result<(), DomainErr
     monitor(state, second, &["alice", "carol"])?;
     monitor(state, second, &["ALICE"])?;
     let watched = |state: &DomainState, name: &str| -> Result<Vec<UserId>, DomainError> {
-        let nickname = NicknameValue::parse(name)?;
+        let nickname = Nickname::parse(name)?;
         Ok([first, second]
             .into_iter()
             .filter(|user| state.watchers.contains(&nickname, *user))
@@ -146,7 +144,7 @@ fn the_index_follows_every_list_until_its_session_ends() -> Result<(), DomainErr
 
 #[test]
 fn an_index_that_differs_from_the_lists_is_an_invariant_violation() -> Result<(), DomainError> {
-    let nickname = NicknameValue::parse("alice")?;
+    let nickname = Nickname::parse("alice")?;
     let mut f = fixture()?;
     monitor(&mut f.state, f.owner.user_id, &["alice"])?;
     f.state.watchers.insert(&nickname, f.member.user_id);
@@ -403,7 +401,7 @@ fn many_different_reports_become_one_for_each_nickname() -> Result<(), DomainErr
     for subset in 1..128_u8 {
         let seed = subset.wrapping_add(64);
         let mut watcher = session_seed(seed, None, 0)?;
-        watcher.nickname = NicknameValue::parse(&format!("watcher{subset}"))?;
+        watcher.nickname = Nickname::parse(&format!("watcher{subset}"))?;
         let user = watcher.user_id;
         open(state, watcher)?;
         let watched: Vec<&str> = people

@@ -6,9 +6,7 @@
 
 use agenc_relay_client_wire::ParsedMessage;
 use agenc_relay_config::{RateKey, RateTable};
-use agenc_relay_domain::{
-    CanonicalCommand, CanonicalCommandView, DomainError, MessageKind, RateBucket, RateCharge,
-};
+use agenc_relay_domain::{CanonicalCommand, RateBucket, RateCharge};
 
 use super::plan::SessionCommandError;
 use crate::RuntimeError;
@@ -97,10 +95,7 @@ pub(super) fn charge_command(
     let demands = command_demands(&charges, context.buckets_mut().rates());
     let now = context.now();
     let charged = context.buckets_mut().charge_all_or_nothing(now, &demands);
-    charged.map_err(|_| SessionCommandError::Public {
-        error: DomainError::ServerBusy,
-        silent: command_is_silent(command),
-    })
+    charged.map_err(|_| SessionCommandError::busy())
 }
 
 fn command_demands(charges: &[RateCharge], rates: RateTable) -> Vec<BucketDemand> {
@@ -114,11 +109,4 @@ fn command_demands(charges: &[RateCharge], rates: RateTable) -> Vec<BucketDemand
     };
     let charges = charges.iter().filter(|charge| !counted_already(charge));
     charges.map(demand).collect()
-}
-
-pub(super) fn command_is_silent(command: &CanonicalCommand) -> bool {
-    matches!(
-        command.view(),
-        CanonicalCommandView::Message(message) if message.kind() == MessageKind::Notice
-    )
 }

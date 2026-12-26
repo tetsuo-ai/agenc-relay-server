@@ -6,7 +6,7 @@ use super::*;
 use crate::accounts::AcceptedLogin;
 use crate::registration::session::{Newcomer, plan_session};
 use crate::test_support::{StateCoreFixture, varied_entropy};
-use agenc_relay_types::{DeviceId, ServerId, SessionId, UserId};
+use agenc_relay_types::{DeviceId, DisplayName, Nickname, ServerId, SessionId, UserId};
 
 fn with_token() -> TestResult<Harness> {
     Harness::with(Options {
@@ -146,11 +146,11 @@ async fn an_account_that_cannot_have_a_session_is_told_apart_from_a_busy_relay()
     let open = |context: &mut StateCoreContext, login| {
         let newcomer = Newcomer {
             server: ServerId::from_bytes([1; 16]),
-            nickname: "mia",
-            realname: "Mia",
+            nickname: Nickname::parse("mia").unwrap(),
+            realname: DisplayName::prepare("Mia").unwrap(),
             login: Some(login),
         };
-        plan_session(context, &newcomer).err()
+        plan_session(context, newcomer).err()
     };
     let context = fixture.context_mut()?;
     assert_eq!(open(context, login), None);

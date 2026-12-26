@@ -221,7 +221,7 @@ async fn a_refused_registration_says_why() -> TestResult {
         edge.phase = Phase::Active;
         let context = fixture.context_mut()?;
         connect(&mut edge, context, CONNECTION.get())?;
-        request::send_session_open(&mut edge, context, CONNECTION, 5, "taken", "Taken", false)
+        ask_for_session(&mut edge, context, CONNECTION, 5, "taken")
             .map_err(|violation| format!("{violation:?}"))?;
         let request_id = *edge.pending.keys().next().ok_or("request")?;
         let mut scene = Scene {

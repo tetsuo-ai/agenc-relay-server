@@ -13,6 +13,7 @@ use super::arrivals::Arrival;
 use super::{
     EdgeCompletion, EdgeFederation, PendingCommit, Phase, Violation, ordinary_batch, render, rows,
 };
+use crate::RuntimeError;
 use crate::connection::ConnectionGeneration;
 use crate::federation::IngressCharge;
 use crate::federation::codec::events::projected_event_of;
@@ -52,28 +53,30 @@ pub(super) fn receive(
         encoded_bytes: object.len(),
         _charge: charge,
     };
-    edge.arrivals.push(Arrival::Event(Box::new(event)))
+    edge.arrivals.push(Arrival::Event(Box::new(event)));
+    Ok(())
 }
 
-/// Checks the event header against its carrier, the link and the replica
-/// generation.
+/// Whether the line and the event say the same, and the event belongs to the copy of this edge.
 fn check_header(
     edge: &EdgeFederation,
     header: &EventHeader,
     descriptor: &EventDescriptor,
     object: &AssembledObject,
 ) -> Result<(), Violation> {
-    let matches = header.target_server_id == edge.config.server_id
-        && header.network_id == edge.config.network_id
-        && header.delivery_sequence == descriptor.delivery_sequence
-        && header.event_id == descriptor.event_id
-        && descriptor.object_id == object.object_id()
-        && header.projection_generation == edge.replica.projection_generation();
-    if matches {
-        Ok(())
-    } else {
-        Err(Violation::Consistency)
+    let is_addressed = header.network_id == edge.config.network_id
+        && header.target_server_id == edge.config.server_id
+        && descriptor.target_server_id == header.target_server_id
+        && descriptor.delivery_sequence == header.delivery_sequence
+        && descriptor.event_id == header.event_id
+        && descriptor.object_id == object.object_id();
+    if !is_addressed {
+        return Err(Violation::Misaddressed);
     }
+    if header.projection_generation != edge.replica.projection_generation() {
+        return Err(Violation::Consistency);
+    }
+    Ok(())
 }
 
 /// A session of this edge's client that the coordinator ended. The client hears of it when the
@@ -143,36 +146,39 @@ fn apply_projection(
     header: EventHeader,
     projected: ProjectedEvent,
 ) -> Result<(), Violation> {
-    let label = render::event_channel_label(edge, &projected);
     let outcome = edge
         .replica
         .apply(&projected, header.coordinator_state_generation)
         .map_err(|_| Violation::Consistency)?;
     let mut fanout = render::EventFanout::default();
-    render::render_event(
-        edge,
-        context,
-        &header,
-        &projected,
-        &outcome,
-        label.as_deref(),
-        &mut fanout,
-    )?;
+    render::render_event(edge, context, &projected, &outcome, &mut fanout)
+        .map_err(render_violation)?;
+    let request = fanout.finish()?;
     let cursor = (header.delivery_sequence, header.event_id);
     let pending = PendingCommit::Event {
         cursor,
         ended: EndedSession::of(context, &projected),
+        held: fanout.held,
     };
     stage_rows(
         edge,
         context,
         Some(cursor),
         pending,
-        fanout.finish()?,
+        request,
         |edge, context, revision| {
             projection_writes(edge, context, revision, &outcome.upserted, &outcome.removed)
         },
     )
+}
+
+/// There may be memory for the lines of an event the next time. An event that no client can read
+/// stays what it is.
+const fn render_violation(error: RuntimeError) -> Violation {
+    match error {
+        RuntimeError::MemoryExhausted | RuntimeError::LimitExceeded => Violation::Ceiling,
+        _ => Violation::Consistency,
+    }
 }
 
 fn projection_writes(
@@ -227,9 +233,6 @@ pub(super) fn stage_rows(
     fanout: crate::state_core::fanout::FanoutRequest,
     build: impl FnOnce(&EdgeFederation, &StateCoreContext, u64) -> Result<Vec<RecordWrite>, Violation>,
 ) -> Result<(), Violation> {
-    if edge.commit.is_some() {
-        return Err(Violation::Ceiling);
-    }
     let plan = context
         .domain()
         .plan_account_service_checkpoint()

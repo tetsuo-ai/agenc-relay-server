@@ -6,7 +6,7 @@ use agenc_relay_crypto::{SEALING_PUBLIC_KEY_BYTES, SealingPublicKey};
 use toml::Table;
 
 use crate::bounds::MAX_CONTACTS;
-use crate::document::{check_keys, optional_boolean, optional_string, optional_unsigned, string};
+use crate::document::{optional_boolean, optional_string, optional_unsigned, string};
 use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::paths::{PathResolver, optional_path};
 use crate::scalar::{base64url, closed_enum};
@@ -112,7 +112,7 @@ pub(crate) fn parse(
     sink: &mut IssueSink,
 ) -> Option<AccountsConfig> {
     let key = |field| SchemaKey::new(TABLE, field);
-    sink.field(key(""), check_keys(table, ACCOUNTS_KEYS))?;
+    sink.check_keys(key(""), table, ACCOUNTS_KEYS);
     let flags = parse_flags(table, sink);
     let registration = sink.field(key("registration"), parse_registration(table, onion_only));
     let paths = parse_paths(table, resolver, sink);

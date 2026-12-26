@@ -90,7 +90,8 @@ to them. The last two need exactly the mode 0700, and the directory of a Unix so
 `data_dir`, with the mode 0700. If this directory is missing, a start makes it, and then `data_dir`
 has to belong to the account of the relay. `state_dir`, `backup_dir`, the directory of a socket and
 `logs` always have to, and the relay has to be able to write there. The packaged service can do that
-only in the directories that its [unit names](../deploy/README.md#install).
+only in the directories that its [unit names](../deploy/README.md#install). `state_dir` and
+`backup_dir` need a local file system, ext4 or XFS; NFS does not do.
 
 ## Three small files
 
@@ -566,8 +567,8 @@ These rules concern more than one setting. The relay does not start unless they 
 - Every peer of a coordinator has `role = "edge"` and no `endpoints`. No two peers have the same ID,
   name or key, and none has the ID or the name of this relay.
 - No two operators have the same ID, key, user or group. Their users and groups are also allowed at
-  the `admin_local` listener. An enabled `admin_tls` listener needs an enabled operator with
-  `tls_spki_sha256`.
+  the `admin_local` listener. An enabled `admin_tls` listener needs an operator with
+  `tls_spki_sha256`, who may be disabled.
 - `state_dir` is below `data_dir`. It does not overlap with `runtime_dir` or `backup_dir`, and these
   two do not overlap with each other. Neither of them is `data_dir`.
 - The four phases of a shutdown have at most 120 seconds together.
@@ -578,6 +579,8 @@ These rules concern more than one setting. The relay does not start unless they 
 - `invites_per_channel` and `invites_per_principal` are at most `invites_global`.
 - `query_snapshot_rows` is at most `query_snapshot_rows_global` and more than `members_per_channel`.
   Otherwise nobody could list the members of a full channel.
+- `response_batch_bytes` is at most a quarter of `client_output_bytes`. Otherwise a few answers in a
+  row could cut off a client that reads.
 - `query_snapshot_bytes_global` and the largest connection fit into the pool of
   `memory_budget_bytes`.
 - `database_max_bytes` is at most `backup_max_bytes`, `conversation_max_bytes` at most

@@ -12,6 +12,7 @@ use agenc_relay_client_wire::{
     RegistrationAction, RegistrationError, RegistrationEvent, RegistrationGrammarError,
     RegistrationOutcome, RegistrationPhase, RegistrationState, is_last_line, parse_message,
 };
+use agenc_relay_types::Nickname;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -78,9 +79,9 @@ impl Client {
     fn nick(&mut self, nickname: &str, accepted: bool) -> TestResult<Vec<RegistrationAction>> {
         let actions = self.send(&format!("NICK {nickname}"))?;
         assert!(
-            matches!(&actions[..], [RegistrationAction::ReserveNickname(asked)] if asked == nickname)
+            matches!(&actions[..], [RegistrationAction::ReserveNickname(asked)] if asked.presentation() == nickname)
         );
-        let nickname = nickname.to_owned();
+        let nickname = Nickname::parse(nickname)?;
         let reserved = RegistrationEvent::NicknameReserved { nickname, accepted };
         Ok(self.state.event(reserved, NOW))
     }
@@ -111,7 +112,9 @@ fn commit(actions: &[RegistrationAction], expected: &str) -> TestResult<u64> {
                 nickname,
                 realname,
             },
-        ] if nickname == expected && realname == "Real Name" => Ok(*generation),
+        ] if nickname.presentation() == expected && realname.as_str() == "Real Name" => {
+            Ok(*generation)
+        }
         other => Err(format!("no registration of {expected}: {other:?}").into()),
     }
 }
@@ -159,7 +162,7 @@ fn a_client_is_registered_with_the_last_nickname_that_it_could_have() -> TestRes
     assert!(client.nick("Second", true)?.is_empty());
     let refused = client.nick("Taken", false)?;
     assert!(
-        matches!(&refused[..], [RegistrationAction::NicknameInUse(nickname)] if nickname == "Taken")
+        matches!(&refused[..], [RegistrationAction::NicknameInUse(nickname)] if nickname.presentation() == "Taken")
     );
     commit(&client.send(USER)?, "Second")?;
     Ok(())
@@ -178,7 +181,7 @@ fn a_client_whose_nickname_is_gone_chooses_another_one() -> TestResult {
         [
             RegistrationAction::ReleaseNickname,
             RegistrationAction::NicknameInUse(nickname)
-        ] if nickname == "First"
+        ] if nickname.presentation() == "First"
     ));
     assert_eq!(client.state.phase(), RegistrationPhase::Negotiating);
     assert!(!client.state.is_committing());
@@ -302,6 +305,9 @@ fn a_wrong_nickname_is_shown_in_the_answer_as_far_as_there_is_room() -> TestResu
             "{requested}"
         );
     }
+    let two = Client::new()?.refusal("NICK good better")?;
+    let expected = RegistrationGrammarError::InvalidArgument;
+    assert_eq!(two, Some(expected.into()), "neither of them is wrong");
     Ok(())
 }
 
@@ -309,7 +315,7 @@ fn a_wrong_nickname_is_shown_in_the_answer_as_far_as_there_is_room() -> TestResu
 fn a_real_name_that_nobody_can_be_shown_is_refused() -> TestResult {
     let mut client = Client::new()?;
     let refused = client.refusal("USER user 0 * :\u{4e2d}\u{ad}")?;
-    let expected = RegistrationGrammarError::InvalidArgument;
+    let expected = RegistrationGrammarError::ForbiddenCharacter;
     assert_eq!(refused, Some(expected.into()));
     client.nick("Alice", true)?;
     commit(&client.send("USER user 0 * :Real\u{7} Name")?, "Alice")?;

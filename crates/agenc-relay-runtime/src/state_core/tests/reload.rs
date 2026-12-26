@@ -154,8 +154,8 @@ async fn everything_that_can_change_changes_in_one_step() -> TestResult {
     assert_eq!(database_max_bytes, 3 * GIBIBYTE);
     assert_eq!(backup_max_bytes, 5 * GIBIBYTE);
     assert!(news.has_changed()?);
-    assert_eq!(news.borrow_and_update().motd(), Some("Welcome"));
-    assert_eq!(handle.load().motd(), Some("Welcome"));
+    assert_eq!(news.borrow_and_update().motd().as_deref(), Some("Welcome"));
+    assert_eq!(handle.load().motd().as_deref(), Some("Welcome"));
     Ok(())
 }
 
@@ -193,11 +193,11 @@ fn a_limit_below_what_is_stored_refuses_the_whole_configuration() -> TestResult 
         assert_eq!(reload(state, golden_config()?, parts)?, Err(refusal));
         assert_eq!(state.context.ceilings, before);
         assert_eq!(state.context.motd.as_deref(), Some("Before"));
-        assert_eq!(handle.load().motd(), Some("Before"));
+        assert_eq!(handle.load().motd().as_deref(), Some("Before"));
     }
     let exact = parts("After", 2 * GIBIBYTE, 3 * GIBIBYTE)?;
     assert_eq!(reload(state, golden_config()?, exact)?, Ok(()));
-    assert_eq!(handle.load().motd(), Some("After"));
+    assert_eq!(handle.load().motd().as_deref(), Some("After"));
     Ok(())
 }
 
@@ -218,7 +218,7 @@ fn a_relay_above_its_limits_can_change_its_other_settings() -> TestResult {
     ] {
         let parts = parts(motd, database, backup)?;
         assert_eq!(reload(state, golden_config()?, parts)?, Ok(()));
-        assert_eq!(handle.load().motd(), Some(motd));
+        assert_eq!(handle.load().motd().as_deref(), Some(motd));
     }
     Ok(())
 }

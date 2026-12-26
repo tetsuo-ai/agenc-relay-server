@@ -1,14 +1,11 @@
 //! What a command costs, and where that is counted.
 
 use agenc_relay_config::{RateKey, RateTable};
-use agenc_relay_domain::{
-    ExternalInputRequest, MessageCommand, MessageKind, MessageTarget, MessageText, NicknameValue,
-    SessionState,
-};
+use agenc_relay_domain::{ExternalInputRequest, SessionState};
 use agenc_relay_types::UserId;
 
 use super::super::plan::PlannedCommand;
-use super::super::rates::{charge_command, command_is_silent};
+use super::super::rates::charge_command;
 use super::support::typed;
 use super::*;
 use crate::admission::BucketKey;
@@ -189,24 +186,8 @@ async fn carrying_out_a_command_does_not_count_it_again() -> TestResult {
     }
     assert!(matches!(
         charge_command(context, visitor, &command),
-        Err(SessionCommandError::Public {
-            error: DomainError::ServerBusy,
-            silent: false
-        })
+        Err(SessionCommandError::Public(DomainError::ServerBusy))
     ));
     assert_eq!(commands_left(context, visitor.user_id), before);
-    Ok(())
-}
-
-#[test]
-fn only_a_notice_is_refused_in_silence() -> TestResult {
-    let message = |kind| {
-        let target = MessageTarget::User(NicknameValue::parse("target")?);
-        let text = Some(MessageText::parse("body")?);
-        MessageCommand::new(kind, vec![target], text).map(CanonicalCommand::message)
-    };
-    assert!(command_is_silent(&message(MessageKind::Notice)?));
-    assert!(!command_is_silent(&message(MessageKind::Privmsg)?));
-    assert!(!command_is_silent(&CanonicalCommand::part_all()));
     Ok(())
 }

@@ -74,7 +74,7 @@ pub(super) struct Connection {
     chat_budget: Arc<MemoryBudget>,
     pub(super) token: CancellationToken,
     pub(super) running: JoinHandle<CloseReason>,
-    _closes: ConnectionCloseInbox,
+    closes: ConnectionCloseInbox,
 }
 
 impl Connection {
@@ -157,7 +157,7 @@ impl Connection {
             chat_budget,
             token,
             running,
-            _closes: closes,
+            closes,
         };
         connection.settle().await;
         Ok(connection)
@@ -315,13 +315,13 @@ impl Connection {
         Ok(())
     }
 
-    /// Takes the lines of the chat until the connection ends, and closes it if the client has left.
-    /// Returns why it has ended.
+    /// Takes the lines of the chat until the state owner hears that the connection has ended, and
+    /// closes it if the client has left. Returns why it has ended.
     pub(super) async fn end(&mut self) -> TestResult<CloseReason> {
         loop {
             let line = tokio::select! {
                 line = self.inputs.recv() => line,
-                reason = &mut self.running => return Ok(reason?),
+                notice = self.closes.recv() => return Ok(notice.ok_or("no notice")?.reason),
             };
             if let StateCoreMessage::Line { message, .. } = line
                 && message.fault() == Some(MessageParseError::EndOfStream)
@@ -335,7 +335,7 @@ impl Connection {
     pub(super) fn lost_memory(self) -> u64 {
         let Self {
             budget,
-            _closes: closes,
+            closes,
             requests,
             ..
         } = self;

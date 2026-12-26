@@ -4,7 +4,7 @@
 
 use agenc_relay_auth::{AccountAnswer, LoginAction};
 use agenc_relay_domain::federation::SessionHideKind;
-use agenc_relay_types::{AccountId, LoginOutcome};
+use agenc_relay_types::{AccountId, DisplayName, LoginOutcome};
 
 use super::declared_together::send_declaration;
 use super::join_results::asked_again;
@@ -132,8 +132,8 @@ impl Visitor {
     async fn enter(&mut self, nickname: &str, logged_in: bool) -> TestResult<ResultArm> {
         self.ask(&FederatedOperation::SessionOpen {
             logged_in,
-            nickname: nickname.to_owned(),
-            realname: "Real Name".to_owned(),
+            nickname: Nickname::parse(nickname)?,
+            realname: DisplayName::prepare("Real Name")?,
         })
         .await
     }
@@ -328,11 +328,7 @@ async fn a_connection_has_one_session_and_logs_in_before_it() -> TestResult {
                 let again = if logs_in {
                     login_of_nobody()?
                 } else {
-                    FederatedOperation::SessionOpen {
-                        logged_in: false,
-                        nickname: "rosa-too".to_owned(),
-                        realname: "Real Name".to_owned(),
-                    }
+                    session_open("rosa-too")
                 };
                 request(&mut visitor.edge, &mut visitor.origin, &again).await?;
                 visitor.edge.expect_closed().await

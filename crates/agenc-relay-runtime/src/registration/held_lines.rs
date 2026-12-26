@@ -141,7 +141,8 @@ impl RegistrationRouter {
             || edge.is_some_and(|edge| edge.is_working(generation))
     }
 
-    /// Whether lines of a client are being carried out, or will be.
+    /// Whether lines of a client are being carried out, or will be. When the relay has ended the
+    /// connection, none of them counts any more.
     pub(super) fn works_for(
         &self,
         context: &StateCoreContext,
@@ -149,6 +150,7 @@ impl RegistrationRouter {
     ) -> bool {
         let state = self.connections.get(&generation);
         !context.is_quiescing()
+            && context.sessions().hears(generation)
             && state.is_some_and(|state| {
                 !state.held.is_empty() || self.is_answering(context, generation, state)
             })

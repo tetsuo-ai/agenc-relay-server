@@ -127,6 +127,30 @@ async fn a_client_whose_lines_wait_need_not_answer_in_time() -> TestResult {
     Ok(())
 }
 
+/// While the storage is at work, the state owner takes no lines. The answer may be among them.
+#[tokio::test]
+async fn a_client_whose_lines_nobody_has_taken_need_not_answer_in_time() -> TestResult {
+    let mut harness = Harness::new(Role::Hosted)?;
+    let (sink, _) = asked_client(&mut harness).await?;
+    sink.set_unread_lines(1);
+    harness.fire_timers_at(KEEPALIVE_IDLE_MILLIS + KEEPALIVE_PONG_MILLIS + 20)?;
+    assert_eq!(sink.closed(), None, "{:?}", sink.lines());
+    assert!(matches!(harness.state(1)?.deadline, DeadlineState::Idle));
+    Ok(())
+}
+
+/// The question may be among the lines that it has not read yet.
+#[tokio::test]
+async fn a_client_for_which_lines_wait_need_not_answer_in_time() -> TestResult {
+    let mut harness = Harness::new(Role::Hosted)?;
+    let (sink, _) = asked_client(&mut harness).await?;
+    sink.set_congested(true);
+    harness.fire_timers_at(KEEPALIVE_IDLE_MILLIS + KEEPALIVE_PONG_MILLIS + 20)?;
+    assert_eq!(sink.closed(), None, "{:?}", sink.lines());
+    assert!(matches!(harness.state(1)?.deadline, DeadlineState::Idle));
+    Ok(())
+}
+
 #[tokio::test]
 async fn a_client_that_answers_the_question_may_be_silent_again() -> TestResult {
     let mut harness = Harness::new(Role::Hosted)?;

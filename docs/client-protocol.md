@@ -233,12 +233,15 @@ The relay limits how often something can happen. By default
 - a guest can send 4 messages at once, and then one in 2 seconds; an account 10, and then 2 in a
   second; and everybody together 40 to one channel, and then 10 in a second;
 - a session can make 2 large queries at once, and then one in 5 seconds. These are `NAMES`, `LIST`,
-  `WHO`, `WHOIS`, `WHOWAS`, `ACCT SETTINGS` and `CHATHISTORY`. A `LIST` that looks at more than 20
+  `WHO`, `WHOIS`, `WHOWAS`, `ACCT SETTINGS` and `CHATHISTORY`. A `LIST` that shows more than 20
   channels counts as two.
 
 What is used up comes back evenly: with 4 in a second, one line every 250 milliseconds. There are
 also rates for connections, logins, new accounts and the keys of channels.
 [Configuration](configuration.md#limitsratename) has all of them.
+
+A message to several targets counts once for its sender, and once for each of the channels. For a
+channel only the messages of those count who may speak there.
 
 A command over the limit is not carried out. The answer is `SERVER_BUSY`, or `263` without
 `standard-replies` ([10.1](#101-errors-and-notes)). Only a `JOIN` with more keys than the client can
@@ -582,8 +585,9 @@ People tell it to each other, or a client with a device looks it up with
 [`find_account`](encrypted-conversations.md#114-operations).
 
 The relay brings a real name into the normal form of RFC 8266, where every space is the ordinary
-one and none stands at an end or beside another. It refuses characters that nobody can see, such as
-the one that joins two emoji, and everything that is newer than Unicode 6.3, with it many emoji.
+one and none stands at an end or beside another. In this form it can have 64 bytes. The relay
+refuses characters that nobody can see, such as the one that joins two emoji, and everything that is
+newer than Unicode 6.3, with it many emoji.
 
 ### 7.2 Masks
 
@@ -614,16 +618,18 @@ Whoever joins a channel that does not exist makes it and is its owner. It starts
 | `m` | only who has a role can speak | operator |
 | `k <key>` | only who knows the key can join; 8 to 256 bytes, shown as `*` | operator |
 | `l <number>` | the channel takes no more members than this, 1 to 65,535 | operator |
-| `p` | hidden: only members can tell that it exists, and no guest can join | operator |
+| `p` | hidden: the relay tells only members that it exists, and no guest can join | operator |
 | `s` | the same as `p` | owner with an account; an operator removes it |
 | `b` | masks of people who cannot join, or with `$q:` cannot speak | half-operator |
 | `e` | masks of people for whom an entry in `b` does not count | half-operator |
 | `I` | masks of people who can join in spite of `i` | half-operator |
 
 A channel has `p`, `s` or neither. To join a hidden channel an account needs an invitation, an entry
-in `I` or the key. Everybody can ask for the topic, modes, lists and members of all other channels.
-A key has no comma and no space and does not begin with a colon, so that every client can send it
-with a `JOIN`.
+in `I` or the key. Everybody else gets the answer for a channel that does not exist (`403`). Only
+from the answer to a `JOIN` a person can conclude that the name is taken, because this command would
+make the channel. Everybody can ask for the topic, modes, lists and members of all other channels. A
+key has no comma and no space and does not begin with a colon, so that every client can send it with
+a `JOIN`.
 
 A role does not open a channel, not even for its owner. When the last member has left a registered
 channel with `i`, `p` or `s`, there is nobody who could invite somebody. So an owner puts the own
@@ -674,9 +680,9 @@ In these grammars `<20 channels>` is a list of up to 20 channels, with commas an
 and `<4 nicknames>` the same with nicknames. No name can be in a list twice. A command with several
 targets is carried out for each of them, and each refused one gets its own error, after the lines
 for the others. The targets can have another order in the answer than in the command. A long list
-takes several lines with the same numeric. A topic, a reason, a real name and the text of `AWAY`
-must not have control characters. [Section 13.3](#133-numerics) has the parameters of the numerics,
-and [section 10.1](#101-errors-and-notes) the errors that every command can have. `CAP`,
+takes several lines with the same numeric. In a topic, a reason and the text of `AWAY` a tab is the
+only control character that is allowed. [Section 13.3](#133-numerics) has the parameters of the
+numerics, and [section 10.1](#101-errors-and-notes) the errors that every command can have. `CAP`,
 `AUTHENTICATE`, `PASS` and `USER` are in sections 5 and 6.
 
 ### 8.1 Yourself
@@ -688,7 +694,8 @@ and [section 10.1](#101-errors-and-notes) the errors that every command can have
 - `AWAY :<text>` says that the person is away (`306`), and `AWAY` without a text that the person is
   back (`305`). The text has up to 256 bytes. People in a common channel find it with `WHOIS`, and
   get `AWAY [:<text>]` if they have enabled `away-notify`. Who writes to the person is not told.
-- `QUIT [:<reason>]` ends the session ([12.1](#121-error)). The reason has up to 256 bytes.
+- `QUIT [:<reason>]` ends the session ([12.1](#121-error)). The reason has up to 256 bytes. If it
+  has a control character that is not allowed, others read `connection closed` instead.
 - `PING <token>` with up to 64 bytes gets `PONG :<token>` ([12.2](#122-ping-and-pong)).
 
 ### 8.2 Channels
@@ -714,19 +721,20 @@ and [section 10.1](#101-errors-and-notes) the errors that every command can have
   `353` for all channels, then `366` for each. If one of the channels does not exist or is hidden,
   there is only the error.
 - `LIST [<20 channels>]` shows channels: `321`, `322` for each, `323`. The number of members is
-  rounded down to 0, 1, 2, 5, 10, 25, 50 or 100. Hidden ones are left out. Without names the relay
-  looks at 200 channels at most, so a large network has more than the answer shows.
+  rounded down to 0, 1, 2, 5, 10, 25, 50 or 100. Hidden ones are left out. Without names the answer
+  shows 200 channels at most, so a large network can have more.
 - `INVITE <nickname> <channel>` of an operator gives a person who is not in the channel 10 minutes
   to join once in spite of `i`, `p` or `s`, but not in spite of a ban, a key or `l`. Another
   invitation starts the 10 minutes again. The operator gets `341`. The person and operators with
   `invite-notify` get `INVITE <nickname> <channel>`. A guest cannot join a channel with `p` or `s`,
   so nobody can invite one (`477`).
-- `KICK <channel> <4 nicknames> [:<reason>]` removes members with a lower role. The members and the
-  person get `KICK <channel> <nickname> [:<reason>]` for each of them.
+- `KICK <channel> <4 nicknames> [:<reason>]` removes members with a lower role, one after the other.
+  The members and the person get `KICK <channel> <nickname> [:<reason>]` for each of them.
 - `MODE <channel>` shows the modes of the channel (`324`) and when it was made (`329`).
 - `MODE <channel> b|e|I` shows this list: `367`, `348` or `346`, then `368`, `349` or `347`.
 - `MODE <channel> <changes> [<parameters>]`, for example `+tl-k 20`, makes up to 6 changes, all or
-  none. The members get `:<mask> MODE <channel> <changes>`, but nothing if nothing has changed.
+  none. No change can be there twice. The members get `:<mask> MODE <channel> <changes>`, but
+  nothing if nothing has changed.
 - `MODE <own nickname>` shows the modes of the person (`221`). The only one is `i`: others see only
   what section 7.3 says. It is always there.
 
@@ -767,8 +775,9 @@ These commands tell only about people whom the client can see ([7.3](#73-who-see
 - `MONITOR + <20 nicknames>` puts nicknames on a list of up to 100, and says for each whether it is
   there (`730`) or not (`731`). When the list is full, `734` names those that it did not take.
   Whenever something changes, the client gets another such line, with a `*` in place of its own
-  nickname. `MONITOR - <20 nicknames>` takes them off. `MONITOR C` empties the list, `L` shows it
-  (`732`, `733`), and `S` shows the state of all.
+  nickname. If a command of the client itself is the cause, such as a `PART`, this line can come
+  before or after the answer. `MONITOR - <20 nicknames>` takes them off. `MONITOR C` empties the
+  list, `L` shows it (`732`, `733`), and `S` shows the state of all.
 
 ### 8.5 The relay
 
@@ -834,6 +843,8 @@ for the lines. The most important ones are:
   has the number of the request. Notices of the relay have the number 0.
 - A request has at most 655,360 bytes, or 16,384 if the session has no device.
 - Chat lines can stand between the lines of an object, but not lines of another object.
+- With the end of the session the relay gives up the requests that it has not answered yet, though
+  it may have carried out the first of them. So a client that leaves waits for the answers first.
 
 A line that breaks a rule ends the connection ([4.3](#43-faults)). An object that is not finished
 ends it too, without an `ERROR` line, when none of its lines arrives for 60 seconds.
@@ -912,6 +923,8 @@ An edge answers like the coordinator, apart from this:
   `NETWORK_UNAVAILABLE`. After that time a client connects again, if it can to another relay.
 - If an edge has missed too many changes, it gets a new copy of the state when the link is back. Its
   clients then get the last line in the table of section 12.1, and connect again.
+- What `MONITOR` reports about a change that the client itself has made comes before the answer to
+  its command, and not after it.
 - The coordinator does not store the lists of `MONITOR`. When it has started again, those of the
   clients of its edges are empty, and nobody tells the clients.
 
@@ -973,9 +986,9 @@ The relay says why it ends a connection, and then closes it. The lines for fault
 | `ERROR :Network state resynchronization required; reconnect` | a lost link (section 10.3) |
 
 A client that has nothing more to say can close its side of the connection, with or without `QUIT`
-before it. The relay still carries out all its lines and sends the answers, and then its last line:
-that of the `QUIT`, or `ERROR :connection closed`. A WebSocket can be closed only as a whole, so
-what the relay has not sent by then is lost.
+before it. The relay still carries out all its lines and sends the answers, except for `CONV`
+([8.8](#88-conv)), and then its last line: that of the `QUIT`, or `ERROR :connection closed`. A
+WebSocket can be closed only as a whole, so what the relay has not sent by then is lost.
 
 A connection can also end without `ERROR`. A client can connect again, unless its session was
 replaced. People in common channels get `:<mask> QUIT :<reason>`. If the client gave none with its
@@ -988,7 +1001,8 @@ When 120 seconds have passed without a line from the client, the relay sends `PI
 client must send `PONG :<token>` with the same token within 30 seconds. No other command counts as
 an answer, but a `CONV` line does. The relay takes this `PONG` at once, before lines that still
 wait. As long as lines of the client wait, it needs no `PONG`: that can be behind lines that the
-relay has not read yet. A client can test the connection with its own `PING`.
+relay has not read yet. Nor does it need one as long as lines for it wait, because the `PING` can be
+among them. A client can test the connection with its own `PING`.
 
 ### 12.3 A replaced session
 

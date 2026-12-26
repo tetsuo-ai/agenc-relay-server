@@ -20,12 +20,11 @@ use super::reversal::{
 };
 use super::writing::{REPLACED_BYTES_DELETED, RedbCommitFailure, RedbWrite};
 use super::*;
-use crate::bounded::MaintenanceOutcome;
-use crate::scratch::{ScratchAdmission, ScratchLocation};
+use crate::scratch::{RoomCheck, ScratchLocation};
 use crate::{
-    AllowancePhase, BulkWrite, IntegrityManifest, IntegrityManifestTbs, IntegrityRecordMutation,
+    BulkWrite, IntegrityManifest, IntegrityManifestTbs, IntegrityRecordMutation,
     IntegrityRecordVersion, MAX_SEALED_RECORD_BYTES, MAX_STORED_KEY_BYTES, RecordReference,
-    StorageFaultBoundary, StorageFaultSite, StoredKey,
+    StorageFaultBoundary, StorageFaultCase, StorageFaultSite, StoredKey,
 };
 
 mod opening;
@@ -93,7 +92,7 @@ fn open_store(label: &str) -> Result<(TestDirectory, RedbStore), StorageError> {
     Ok((directory, store))
 }
 
-/// The whole allowance, which every ordinary test transaction fits.
+/// What an operation of the relay may take.
 fn full_allowance() -> AllocationAllowance {
     AllocationAllowance::new(crate::MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH)
 }
@@ -112,14 +111,8 @@ fn initialize(store: &RedbStore, writes: &[RedbWrite<'_>]) -> Result<(), Storage
         .map_err(certain)
 }
 
-/// Admits every scratch transaction: these tests exercise the scratch itself, not the gate.
-struct AlwaysAdmit;
-
-impl ScratchAdmission for AlwaysAdmit {
-    fn admit_scratch(&self, _allowance: AllocationAllowance) -> Result<(), StorageError> {
-        Ok(())
-    }
-}
+/// A disk that always has room.
+const ALWAYS: RoomCheck<'static> = &|| Ok(());
 
 fn scratch(directory: &TestDirectory, name: &str) -> Result<ScratchLocation, StorageError> {
     Ok(ScratchLocation::Exclusive {

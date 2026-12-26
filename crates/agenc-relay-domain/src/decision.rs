@@ -8,7 +8,8 @@
 use std::collections::BTreeSet;
 
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, DeviceId, InviteId, MessageId, Revision, UserId,
+    AccountId, ChannelInstanceId, ChannelName, DeviceId, InviteId, MessageId, Nickname, Revision,
+    UserId,
 };
 
 use crate::command::{CanonicalCommandData, MessageTarget};
@@ -16,8 +17,8 @@ use crate::federation::record::ProjectedModeChange;
 use crate::persist::DurableWrite;
 use crate::presence::PresenceChange;
 use crate::{
-    CanonicalCommand, ChannelNameValue, ChannelTopic, DomainCommandKind, DomainError, DomainState,
-    ModeCommand, NicknameValue, PresenceCommand, TopicText,
+    CanonicalCommand, ChannelTopic, DomainCommandKind, DomainError, DomainState, ModeCommand,
+    PresenceCommand, TopicText,
 };
 
 mod accounts;
@@ -33,7 +34,7 @@ mod people;
 mod requests;
 mod settings;
 
-pub use authority::{AuthorizationFailure, AuthorizedCommand};
+pub use authority::AuthorizedCommand;
 pub use charges::{RateBucket, RateCharge, is_expensive_query};
 pub(crate) use invitations::INVITE_LIFETIME_SECONDS;
 use messages::is_target_policy_failure;
@@ -75,9 +76,9 @@ impl RecipientSet {
 /// One canonical target whose target-local policy check failed.
 pub enum FailedTarget {
     /// A canonical channel name.
-    Channel(ChannelNameValue),
+    Channel(ChannelName),
     /// A canonical nickname.
-    User(NicknameValue),
+    User(Nickname),
 }
 
 impl FailedTarget {
@@ -92,7 +93,7 @@ impl FailedTarget {
 
     /// Borrows a failed channel target when this is a channel operation.
     #[must_use]
-    pub const fn channel(&self) -> Option<&ChannelNameValue> {
+    pub const fn channel(&self) -> Option<&ChannelName> {
         match self {
             Self::Channel(name) => Some(name),
             Self::User(_) => None,
@@ -101,7 +102,7 @@ impl FailedTarget {
 
     /// Borrows a failed nickname target when this is a user operation.
     #[must_use]
-    pub const fn user(&self) -> Option<&NicknameValue> {
+    pub const fn user(&self) -> Option<&Nickname> {
         match self {
             Self::Channel(_) => None,
             Self::User(nickname) => Some(nickname),
@@ -119,7 +120,7 @@ pub struct TargetFailure {
 impl TargetFailure {
     fn channel(
         target_index: usize,
-        name: ChannelNameValue,
+        name: ChannelName,
         error: DomainError,
     ) -> Result<Self, DomainError> {
         Ok(Self {
@@ -147,7 +148,7 @@ impl TargetFailure {
 
     fn user(
         target_index: usize,
-        nickname: NicknameValue,
+        nickname: Nickname,
         error: DomainError,
     ) -> Result<Self, DomainError> {
         Ok(Self {
@@ -294,7 +295,7 @@ impl MutationPlan {
 
     /// Borrows the nickname that a user takes, if the plan gives it one.
     #[must_use]
-    pub fn new_nickname(&self, user: UserId) -> Option<&NicknameValue> {
+    pub fn new_nickname(&self, user: UserId) -> Option<&Nickname> {
         self.mutations.iter().find_map(|mutation| match mutation {
             Mutation::Rename { user_id, nickname } if *user_id == user => Some(nickname),
             _ => None,
@@ -333,7 +334,6 @@ pub struct RejectedPlan {
     expected_revision: Revision,
     kind: DomainCommandKind,
     failures: Vec<TargetFailure>,
-    silent: bool,
 }
 
 impl RejectedPlan {
@@ -353,12 +353,6 @@ impl RejectedPlan {
     #[must_use]
     pub fn failures(&self) -> &[TargetFailure] {
         &self.failures
-    }
-
-    /// Reports whether NOTICE suppresses automatic failure replies.
-    #[must_use]
-    pub const fn is_silent(&self) -> bool {
-        self.silent
     }
 }
 
@@ -527,7 +521,7 @@ impl DomainState {
                 if let CanonicalCommandData::Names(channels) = &other
                     && let Some(failure) = self.unavailable_names_target(user_id, channels)?
                 {
-                    return self.rejected_plan(kind, vec![failure], false);
+                    return self.rejected_plan(kind, vec![failure]);
                 }
                 Ok(PlanDecision::Query(QueryPlan {
                     expected_revision: self.revision,
@@ -543,7 +537,7 @@ impl DomainState {
     fn unavailable_names_target(
         &self,
         user_id: UserId,
-        channels: &[ChannelNameValue],
+        channels: &[ChannelName],
     ) -> Result<Option<TargetFailure>, DomainError> {
         let session = self.sessions.get(&user_id).ok_or(DomainError::NotFound)?;
         for (index, name) in channels.iter().enumerate() {
@@ -561,7 +555,7 @@ impl DomainState {
     fn plan_topic(
         &self,
         user_id: UserId,
-        name: ChannelNameValue,
+        name: ChannelName,
         text: TopicText,
         mut inputs: ExternalInputs,
     ) -> Result<PlanDecision, DomainError> {
@@ -631,7 +625,6 @@ impl DomainState {
         &self,
         kind: DomainCommandKind,
         failures: Vec<TargetFailure>,
-        silent: bool,
     ) -> Result<PlanDecision, DomainError> {
         if failures.is_empty() {
             return Err(DomainError::InvariantViolation);
@@ -640,7 +633,6 @@ impl DomainState {
             expected_revision: self.revision,
             kind,
             failures,
-            silent,
         }))
     }
 

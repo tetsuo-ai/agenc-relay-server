@@ -482,6 +482,9 @@ pub struct Created {
 pub struct Commit {
     /// The conversation.
     pub conversation: ConversationId,
+    /// The number of the last entry that the device has read. If it joins, this is the number of
+    /// the group that it has seen.
+    pub after: u64,
     /// The commit as an `MLSMessage`.
     #[tls_codec(with = "Bytes::<1, MAX_OBJECT_BYTES>")]
     pub commit: Vec<u8>,

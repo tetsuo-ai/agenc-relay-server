@@ -13,32 +13,11 @@ use crate::federation::{LinkId, LinkSession};
 use crate::registration::session::NoSession;
 use crate::test_support::{FrameSink, negotiated_capabilities, received};
 
-const SESSION: SessionId = SessionId::from_bytes([41; 16]);
-const USER: UserId = UserId::from_bytes([42; 16]);
+/// The user that the coordinator makes of the client.
+const USER: u8 = 42;
 const CLIENT: ConnectionGeneration = ConnectionGeneration::new(1);
 /// A connection that has ended.
 const GONE: ConnectionGeneration = ConnectionGeneration::new(9);
-
-pub(super) fn complete(harness: &mut Harness, completion: EdgeCompletion) -> TestResult {
-    let context = harness.fixture.context_mut()?;
-    harness.router.apply_edge_completion(context, completion);
-    harness.router.run_held_lines(context);
-    Ok(())
-}
-
-fn registered(
-    generation: ConnectionGeneration,
-    event_generation: u64,
-    nick: &str,
-) -> EdgeCompletion {
-    EdgeCompletion::SessionRegistered {
-        generation,
-        session_id: SESSION,
-        user_id: USER,
-        event_generation,
-        nickname: nick.to_owned(),
-    }
-}
 
 /// Sends the lines up to the one that asks the coordinator for a session.
 fn await_session(harness: &mut Harness, nick: &str) -> TestResult<u64> {
@@ -51,7 +30,8 @@ fn edge_with_client(nick: &str) -> TestResult<(Harness, Arc<FrameSink>)> {
     let mut harness = Harness::new(Role::Edge)?;
     let sink = harness.open(1, true)?;
     let event_generation = await_session(&mut harness, nick)?;
-    complete(&mut harness, registered(CLIENT, event_generation, nick))?;
+    let session = harness.guest(USER, nick)?;
+    harness.session_opened(1, event_generation, session)?;
     Ok((harness, sink))
 }
 
@@ -60,8 +40,8 @@ async fn a_client_is_welcomed_with_the_session_of_the_coordinator() -> TestResul
     let (harness, sink) = edge_with_client("remote")?;
     assert!(saw(&sink, " 001 remote "), "{:?}", sink.lines());
     let state = harness.state(1)?;
-    assert_eq!(state.bound.map(|bound| bound.user_id), Some(USER));
-    assert_eq!(state.nickname.as_deref(), Some("remote"));
+    let user = UserId::from_bytes([USER; 16]);
+    assert_eq!(state.bound.map(|bound| bound.user_id), Some(user));
     assert!(matches!(state.deadline, DeadlineState::Idle));
     assert!(harness.router.leases.is_empty());
     Ok(())
@@ -87,7 +67,7 @@ async fn a_client_without_a_session_is_turned_away() -> TestResult {
             event_generation,
             why,
         };
-        complete(&mut harness, refused)?;
+        harness.complete(refused)?;
         let told = reason.into_iter().chain(["ERROR :Registration rejected"]);
         let told: Vec<String> = told.map(|line| format!(":server.example {line}")).collect();
         assert_eq!(sink.lines(), told);
@@ -111,7 +91,7 @@ async fn a_client_whose_nickname_somebody_else_has_may_choose_another() -> TestR
         event_generation,
         why: NoSession::NicknameInUse,
     };
-    complete(&mut harness, refused)?;
+    harness.complete(refused)?;
     let answers = [
         ":server.example 433 * taken :Nickname is already in use",
         ":server.example 451 * :You have not registered",
@@ -137,7 +117,8 @@ async fn a_session_for_a_connection_that_has_one_ends_the_connection() -> TestRe
     };
     let sessions = harness.fixture.context_mut()?.sessions_mut();
     sessions.bind_session(CLIENT, other, negotiated_capabilities(&[])?)?;
-    complete(&mut harness, registered(CLIENT, event_generation, "twice"))?;
+    let session = harness.guest(USER, "twice")?;
+    harness.session_opened(1, event_generation, session)?;
     assert!(harness.sink_gone(1)?);
     assert!(harness.state(1)?.bound.is_none());
     assert!(sink.lines().is_empty());
@@ -176,12 +157,26 @@ async fn a_client_whose_session_ends_reads_why() -> TestResult {
     ];
     for (completion, farewell, reason) in endings {
         let (mut harness, sink) = edge_with_client("leaver")?;
-        complete(&mut harness, completion)?;
+        harness.complete(completion)?;
         let last = sink.lines().pop();
         assert_eq!(last, Some(format!(":server.example {farewell}")));
         assert_eq!(sink.closed(), Some(reason));
         assert!(harness.sink_gone(1)?);
     }
+    Ok(())
+}
+
+/// The coordinator does not answer it any more, and its connection has to end all the same.
+#[tokio::test]
+async fn a_client_that_has_to_come_back_while_it_registers_is_forgotten() -> TestResult {
+    let mut harness = Harness::new(Role::Edge)?;
+    let _sink = harness.open(1, true)?;
+    await_session(&mut harness, "early")?;
+    let context = harness.fixture.context_mut()?;
+    assert!(harness.router.works_for(context, CLIENT));
+    harness.complete(EdgeCompletion::Resync { generation: CLIENT })?;
+    let context = harness.fixture.context_mut()?;
+    assert!(!harness.router.works_for(context, CLIENT));
     Ok(())
 }
 
@@ -231,14 +226,14 @@ async fn a_command_that_the_coordinator_cannot_carry_out_is_refused_with_one_lin
     let (mut harness, sink) = edge_with_client("asker")?;
     for line in ["PRIVMSG nobody :hello", "JOIN #nowhere", "WHO #room"] {
         let before = sink.lines().len();
-        complete(&mut harness, refused(CLIENT, line)?)?;
+        harness.complete(refused(CLIENT, line)?)?;
         let lines = sink.lines();
         let command = line.split(' ').next().unwrap_or_default();
         let busy = format!(":{NODE} 263 asker {command} :Please wait a while and try again.");
         assert_eq!(lines.get(before..), Some([busy].as_slice()));
     }
     let before = sink.lines().len();
-    complete(&mut harness, refused(CLIENT, "NOTICE nobody :hello")?)?;
+    harness.complete(refused(CLIENT, "NOTICE nobody :hello")?)?;
     assert_eq!(sink.lines().len(), before, "a NOTICE is never answered");
     assert!(!harness.sink_gone(1)?);
     Ok(())
@@ -251,7 +246,7 @@ async fn a_client_loses_its_connection_when_the_coordinator_has_failed_at_its_co
         let (mut harness, sink) = edge_with_client("asker")?;
         let before = sink.lines().len();
         let failure = DomainError::InvariantViolation;
-        complete(&mut harness, refused_because(failure, CLIENT, line)?)?;
+        harness.complete(refused_because(failure, CLIENT, line)?)?;
         assert_eq!(sink.lines().len(), before);
         assert!(harness.sink_gone(1)?, "{line}");
     }
@@ -265,10 +260,11 @@ async fn an_answer_for_a_client_that_is_gone_is_dropped() -> TestResult {
     harness.drop_transport(1)?;
     for generation in [CLIENT, GONE] {
         let answered = answer(generation, "WHO #room", vec![end_of_who()?])?;
-        complete(&mut harness, refused(generation, "PRIVMSG nobody :hello")?)?;
-        complete(&mut harness, EdgeCompletion::Answered(answered))?;
+        harness.complete(refused(generation, "PRIVMSG nobody :hello")?)?;
+        harness.complete(EdgeCompletion::Answered(answered))?;
     }
-    complete(&mut harness, registered(GONE, 1, "ghost"))?;
+    let session = harness.guest(9, "ghost")?;
+    harness.session_opened(GONE.get(), 1, session)?;
     assert_eq!(sink.lines().len(), before);
     assert!(harness.sink_gone(1)?);
     assert_eq!(harness.router.connections.len(), 1);
@@ -290,7 +286,7 @@ async fn an_answer_longer_than_one_response_batch_is_delivered_whole() -> TestRe
     });
     let answered = answer(CLIENT, "ACCT SETTINGS", lines.collect::<Result<_, _>>()?)?;
     let before = sink.lines().len();
-    complete(&mut harness, EdgeCompletion::Answered(answered))?;
+    harness.complete(EdgeCompletion::Answered(answered))?;
     assert!(!harness.sink_gone(1)?);
     let lines = sink.lines();
     let answer = lines.get(before..).ok_or("no answer")?;
@@ -318,7 +314,7 @@ async fn an_answer_whose_rest_cannot_be_asked_for_ends_with_the_reason() -> Test
     ] {
         let (mut harness, sink) = edge_with_client("asker")?;
         let before = sink.lines().len();
-        complete(&mut harness, unfinished)?;
+        harness.complete(unfinished)?;
         let lines = sink.lines();
         let [first, last] = lines.get(before..).unwrap_or_default() else {
             return Err(format!("two lines: {lines:?}").into());
@@ -340,9 +336,9 @@ async fn an_answer_ends_with_the_reason_if_the_coordinator_has_no_room_for_the_r
     let topic = numeric_reply(NODE, 331, "asker", &["#room"], Some("No topic is set"))?;
     let joined = answer(CLIENT, "JOIN #room", vec![topic])?;
     sink.set_congested(true);
-    complete(&mut harness, EdgeCompletion::Answered(joined))?;
+    harness.complete(EdgeCompletion::Answered(joined))?;
     assert!(harness.state(1)?.long_answer.is_some());
-    complete(&mut harness, refused(CLIENT, "JOIN #room")?)?;
+    harness.complete(refused(CLIENT, "JOIN #room")?)?;
     let last = sink.lines().pop();
     let missing = ":server.example 263 asker JOIN :Query snapshot expired";
     assert_eq!(last.as_deref(), Some(missing));
@@ -370,7 +366,7 @@ async fn a_client_loses_its_connection_when_the_edge_fails_at_the_rest_of_an_ans
         answer: answer(CLIENT, "WHO #room", vec![end_of_who()?])?,
         next: [4; 32],
     };
-    complete(&mut harness, part)?;
+    harness.complete(part)?;
     assert_eq!(sink.lines().len(), before + 1, "{:?}", sink.lines());
     assert!(harness.sink_gone(1)?);
     Ok(())
@@ -386,7 +382,7 @@ async fn a_join_that_enters_no_channel_is_only_refused() -> TestResult {
         let before = sink.lines().len();
         let count = lines.len();
         let answered = answer(CLIENT, "JOIN #closed", lines)?;
-        complete(&mut harness, EdgeCompletion::Answered(answered))?;
+        harness.complete(EdgeCompletion::Answered(answered))?;
         assert_eq!(sink.lines().len(), before + count, "{:?}", sink.lines());
         assert!(harness.state(1)?.long_answer.is_none());
     }
@@ -401,7 +397,7 @@ async fn an_answer_that_hides_a_channel_waits_for_the_floor() -> TestResult {
     let hidden = numeric_reply(NODE, 403, "asker", &["#secret"], Some("No such channel"))?;
     let before = sink.lines().len();
     let answered = answer(CLIENT, "TOPIC #secret", vec![hidden])?;
-    complete(&mut harness, EdgeCompletion::Answered(answered))?;
+    harness.complete(EdgeCompletion::Answered(answered))?;
     assert_eq!(sink.lines().len(), before, "{:?}", sink.lines());
     assert!(harness.fixture.context_mut()?.secret_floor_pending(CLIENT));
     Ok(())
@@ -426,7 +422,7 @@ async fn an_empty_answer_is_seen_only_under_a_label() -> TestResult {
             lines: Vec::new(),
             backing: Vec::new(),
         };
-        complete(&mut harness, EdgeCompletion::Answered(answered))?;
+        harness.complete(EdgeCompletion::Answered(answered))?;
         let lines = sink.lines();
         let heard = lines.get(before..).unwrap_or_default();
         assert_eq!(heard, Vec::from_iter(expected), "{capabilities}");

@@ -2,8 +2,12 @@
 
 use std::fmt;
 
+use toml::Table;
+
+use crate::document::unknown_keys;
+
 /// Why a configuration or one of its files was refused.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub enum ConfigError {
     /// A file or directory cannot be used.
     File(FileFault),
@@ -17,8 +21,8 @@ pub enum ConfigError {
     MissingValue,
     /// A value has the wrong form or lies outside its range.
     InvalidValue,
-    /// A table has a key that the relay does not know.
-    UnknownKey,
+    /// A table has this key, which the relay does not know.
+    UnknownKey(String),
     /// A value does not go together with the rest of the configuration. The text tells the
     /// operator what to do.
     Conflict(&'static str),
@@ -38,8 +42,11 @@ impl fmt::Display for ConfigError {
             Self::InvalidDocument => "this is not TOML of the expected shape",
             Self::MissingValue => "a required value is missing or has the wrong type",
             Self::InvalidValue => "the value is malformed or out of range",
-            Self::UnknownKey => {
-                "there is a key here that arcd does not know; look for a spelling mistake"
+            Self::UnknownKey(key) => {
+                return write!(
+                    formatter,
+                    "arcd does not know the key {key:?}; look for a spelling mistake"
+                );
             }
             Self::Conflict(instruction) => instruction,
         })
@@ -230,7 +237,7 @@ impl fmt::Display for SchemaKey {
 }
 
 /// One mistake in a configuration.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct ConfigIssue {
     /// The setting.
     pub key: SchemaKey,
@@ -325,6 +332,13 @@ impl IssueSink {
                 self.push(key, error);
                 None
             }
+        }
+    }
+
+    /// Notes every key of a table that is not one of these.
+    pub(crate) fn check_keys(&mut self, place: SchemaKey, table: &Table, known: &[&str]) {
+        for unknown in unknown_keys(table, known) {
+            self.push(place, unknown);
         }
     }
 

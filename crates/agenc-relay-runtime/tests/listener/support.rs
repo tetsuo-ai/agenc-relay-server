@@ -327,7 +327,7 @@ impl Harness {
             self.client_slot_count,
             "client slots"
         );
-        let held = self.handshakes.capacity() - self.handshakes.available();
+        let held = self.handshakes.in_use();
         assert!(held <= self.set.addresses().len(), "handshake slots");
     }
 
@@ -340,7 +340,7 @@ impl Harness {
         // The memory of a connection comes back when the relay has seen that it closed.
         drop(self.closes);
         assert_eq!(self.budget.charged(), 0, "memory");
-        assert_eq!(self.handshakes.available(), self.handshakes.capacity());
+        assert_eq!(self.handshakes.in_use(), 0);
         assert_eq!(
             self.client_slots.available_permits(),
             self.client_slot_count

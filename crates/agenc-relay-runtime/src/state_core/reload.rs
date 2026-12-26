@@ -61,8 +61,8 @@ impl StateCore {
         context.buckets.reload(next.rates());
         context.conversations.set_limits(KeepLimits::from(config));
         context.ceilings = next.storage_ceilings();
-        context.motd = next.motd_arc();
-        context.public_info = next.public_info_arc();
+        context.motd = next.motd();
+        context.public_info = next.public_info();
         let (channel_keys, passwords) = next.crypto_job_ceilings();
         context.crypto.reload_job_limits(channel_keys, passwords);
         self.storage_control.set_limits(next.storage_limits());

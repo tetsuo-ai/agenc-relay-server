@@ -2,42 +2,27 @@
 #![forbid(unsafe_code)]
 
 use agenc_relay_client_wire::MAX_HISTORY_LIMIT;
-use agenc_relay_domain::federation::{ProjectedEvent, SessionEventView, SessionRecord};
-use agenc_relay_domain::{
-    AccountLabelValue, DisplayNameValue, MAX_MASK_ENTRIES_PER_LIST, MAX_MONITORED_NICKNAMES,
-};
-use agenc_relay_types::{Generation, Revision, SessionId, UserId};
+use agenc_relay_domain::federation::SessionRecord;
+use agenc_relay_domain::{MAX_MASK_ENTRIES_PER_LIST, MAX_MONITORED_NICKNAMES};
+use agenc_relay_types::{AccountLabel, Generation, SessionId, UserId};
 
 use super::support::{Harness, Node, Options, Role, TestResult, command, commands, saw};
 use super::*;
 use crate::accounts::AcceptedLogin;
 use crate::federation::edge::EdgeCompletion;
-use crate::test_support::seed_session;
+use crate::test_support::{FrameSink, seed_session};
 
-const SESSION: SessionId = SessionId::from_bytes([43; 16]);
-const USER: UserId = UserId::from_bytes([44; 16]);
-
-/// The lines from the welcome on.
-fn welcome(lines: &[String]) -> TestResult<Vec<String>> {
-    let first = lines.iter().position(|line| command(line) == "001");
-    let first = first.ok_or_else(|| format!("no welcome: {lines:?}"))?;
-    Ok(lines.iter().skip(first).cloned().collect())
+/// Sends the lines up to the one for which an edge asks its coordinator for a session.
+fn await_session(harness: &mut Harness, nick: &str) -> TestResult<u64> {
+    harness.line(1, &format!("NICK {nick}"))?;
+    harness.commit(1, &format!("USER {nick} 0 * :Real"))
 }
 
-/// Tells an edge that its coordinator has opened the session of a client.
-fn session_registered(harness: &mut Harness, number: u64, nick: &str) -> TestResult {
-    harness.line(number, &format!("NICK {nick}"))?;
-    let event_generation = harness.commit(number, &format!("USER {nick} 0 * :Real"))?;
-    let context = harness.fixture.context_mut()?;
-    let completion = EdgeCompletion::SessionRegistered {
-        generation: ConnectionGeneration::new(number),
-        session_id: SESSION,
-        user_id: USER,
-        event_generation,
-        nickname: nick.to_owned(),
-    };
-    harness.router.apply_edge_completion(context, completion);
-    Ok(())
+/// The coordinator lets a guest of an edge in.
+fn enter(harness: &mut Harness, nick: &str) -> TestResult {
+    let event_generation = await_session(harness, nick)?;
+    let session = harness.guest(44, nick)?;
+    harness.session_opened(1, event_generation, session)
 }
 
 #[tokio::test]
@@ -146,7 +131,7 @@ async fn an_edge_begins_a_long_welcome_as_soon_as_there_is_a_session() -> TestRe
         .context_mut()?
         .set_motd_for_test(Some(&"x\n".repeat(600)));
     let sink = harness.open(1, true)?;
-    session_registered(&mut harness, 1, "reader")?;
+    enter(&mut harness, "reader")?;
     let lines = sink.lines();
     assert!(lines.iter().any(|line| command(line) == "001"), "{lines:?}");
     assert!(lines.iter().all(|line| command(line) != "376"), "{lines:?}");
@@ -210,53 +195,52 @@ async fn a_client_reads_last_as_whom_it_is_logged_in() -> TestResult {
     Ok(())
 }
 
-/// An edge knows the account from the session that its coordinator has sent before.
+/// An edge with a client that has logged in and waits for its session.
+fn edge_with_login(harness: &mut Harness) -> TestResult<(Arc<FrameSink>, u64)> {
+    let sink = harness.open(1, true)?;
+    let state = harness.router.connections.values_mut().next();
+    state.ok_or("no connection")?.login = Some(Login::AtCoordinator(LoginMechanism::Password));
+    Ok((sink, await_session(harness, "remote")?))
+}
+
 #[tokio::test]
 async fn an_edge_names_the_account_of_the_session_that_it_was_sent() -> TestResult {
-    for has_session in [true, false] {
-        let mut harness = Harness::new(Role::Edge)?;
-        let sink = harness.open(1, true)?;
-        let state = harness.router.connections.values_mut().next();
-        state.ok_or("no connection")?.login = Some(Login::AtCoordinator(LoginMechanism::Password));
-        let cloak = agenc_relay_testkit::deterministic_cloak(12)?;
-        if has_session {
-            let record = SessionRecord {
-                session_id: SESSION,
-                user_id: USER,
-                home_server_id: harness.fixture.identity.server_id,
-                session_revision: Revision::new(1),
-                account: Some((agenc_relay_testkit::account_id(46), Generation::new(1))),
-                nickname: NicknameValue::parse("remote")?,
-                display_name: DisplayNameValue::prepare("Real")?,
-                public_cloak: cloak,
-                account_label: Some(AccountLabelValue::parse("EdgeLabel")?),
-                away: None,
-            };
-            let visible = ProjectedEvent::SessionVisible(SessionEventView {
-                source: record.source_view(),
-                home_projection: Some(record),
-                channels: Vec::new(),
-            });
-            let edge = harness.router.edge.as_mut().ok_or("not an edge")?;
-            edge.replica_mut().apply(&visible, 1)?;
-        }
-        session_registered(&mut harness, 1, "remote")?;
-        assert_eq!(harness.sink_gone(1)?, !has_session);
-        let lines = sink.lines();
-        if has_session {
-            let expected = "001 002 003 004 005 005 005 251 255 422 900";
-            assert_eq!(commands(&lines).join(" "), expected, "{lines:?}");
-            let user = std::str::from_utf8(cloak.user_component())?;
-            let host = std::str::from_utf8(cloak.host_component())?;
-            let state = format!(
-                ":server.example 900 remote remote!u-{user}@h-{host}.invalid EdgeLabel \
-                 :You are now logged in"
-            );
-            assert_eq!(lines.last(), Some(&state));
-        } else {
-            assert!(welcome(&lines).is_err(), "{lines:?}");
-        }
-    }
+    let mut harness = Harness::new(Role::Edge)?;
+    let (sink, event_generation) = edge_with_login(&mut harness)?;
+    let session = SessionRecord {
+        account: Some((agenc_relay_testkit::account_id(46), Generation::new(1))),
+        account_label: Some(AccountLabel::parse("EdgeLabel")?),
+        ..harness.guest(44, "remote")?
+    };
+    let cloak = session.public_cloak;
+    harness.session_opened(1, event_generation, session)?;
+    assert!(!harness.sink_gone(1)?);
+    let lines = sink.lines();
+    let expected = "001 002 003 004 005 005 005 251 255 422 900";
+    assert_eq!(commands(&lines).join(" "), expected, "{lines:?}");
+    let user = std::str::from_utf8(cloak.user_component())?;
+    let host = std::str::from_utf8(cloak.host_component())?;
+    let state = format!(
+        ":server.example 900 remote remote!u-{user}@h-{host}.invalid EdgeLabel \
+         :You are now logged in"
+    );
+    assert_eq!(lines.last(), Some(&state));
+    Ok(())
+}
+
+/// It has not been told the session, so it cannot say who has come in.
+#[tokio::test]
+async fn an_edge_without_the_session_of_a_login_ends_the_connection() -> TestResult {
+    let mut harness = Harness::new(Role::Edge)?;
+    let (sink, event_generation) = edge_with_login(&mut harness)?;
+    harness.complete(EdgeCompletion::SessionRegistered {
+        generation: ConnectionGeneration::new(1),
+        session_id: SessionId::from_bytes([43; 16]),
+        user_id: UserId::from_bytes([44; 16]),
+        event_generation,
+    })?;
+    assert!(harness.sink_gone(1)?);
+    assert_eq!(sink.lines(), [""; 0]);
     Ok(())
 }
 
@@ -329,7 +313,7 @@ async fn a_coordinator_counts_the_clients_of_its_edges_as_well() -> TestResult {
 async fn an_edge_counts_nobody() -> TestResult {
     let mut harness = Harness::new(Role::Edge)?;
     let sink = harness.open(1, true)?;
-    session_registered(&mut harness, 1, "first")?;
+    enter(&mut harness, "first")?;
     assert_eq!(
         counters(&sink.lines()),
         [

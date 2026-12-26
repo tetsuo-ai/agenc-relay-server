@@ -3,12 +3,14 @@
 use std::collections::BTreeSet;
 
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, DeviceId, Generation, PublicCloak, Revision, ServerId, SessionId,
-    UserId, UtcSecond,
+    AccountId, BoundedUtf8, ChannelInstanceId, DeviceId, DisplayName, Generation, Nickname,
+    PublicCloak, Revision, ServerId, SessionId, UserId, UtcSecond,
 };
 
 use super::account::Principal;
-use super::names::{AwayText, DisplayNameValue, NicknameValue};
+
+/// What somebody who is away has left for the others.
+pub type AwayText = BoundedUtf8<0, 256>;
 
 /// All explicit inputs needed to introduce one registered session.
 pub struct SessionSeed {
@@ -25,9 +27,9 @@ pub struct SessionSeed {
     /// Account-session generation at the time of the login, zero for a guest.
     pub account_session_generation: Generation,
     /// Validated routing nickname.
-    pub nickname: NicknameValue,
+    pub nickname: Nickname,
     /// Prepared presentation name.
-    pub display_name: DisplayNameValue,
+    pub display_name: DisplayName,
     /// Independently random public cloak.
     pub public_cloak: PublicCloak,
     /// Explicit accepted UTC second.
@@ -47,11 +49,11 @@ pub struct SessionState {
     pub(crate) account_id: Option<AccountId>,
     pub(crate) device: Option<DeviceId>,
     pub(crate) account_session_generation: Generation,
-    pub(crate) nickname: NicknameValue,
-    pub(crate) display_name: DisplayNameValue,
+    pub(crate) nickname: Nickname,
+    pub(crate) display_name: DisplayName,
     pub(crate) public_cloak: PublicCloak,
     pub(crate) away: Option<AwayText>,
-    pub(crate) monitored_nicknames: BTreeSet<NicknameValue>,
+    pub(crate) monitored_nicknames: BTreeSet<Nickname>,
     pub(crate) joined_channels: BTreeSet<ChannelInstanceId>,
     pub(crate) created_at_utc: UtcSecond,
     pub(crate) revision: Revision,
@@ -116,7 +118,7 @@ impl SessionState {
 
     /// Borrows the routing nickname.
     #[must_use]
-    pub const fn nickname(&self) -> &NicknameValue {
+    pub const fn nickname(&self) -> &Nickname {
         &self.nickname
     }
 
@@ -128,7 +130,7 @@ impl SessionState {
 
     /// Borrows the prepared presentation name.
     #[must_use]
-    pub const fn display_name(&self) -> &DisplayNameValue {
+    pub const fn display_name(&self) -> &DisplayName {
         &self.display_name
     }
 
@@ -139,7 +141,7 @@ impl SessionState {
     }
 
     /// Iterates monitored canonical nicknames in deterministic order.
-    pub fn monitored_nicknames(&self) -> impl Iterator<Item = &NicknameValue> {
+    pub fn monitored_nicknames(&self) -> impl Iterator<Item = &Nickname> {
         self.monitored_nicknames.iter()
     }
 

@@ -8,8 +8,8 @@ use crate::budget::{BackingReservationPort, MemoryPermit, allocation_charge};
 use crate::connection::ConnectionGeneration;
 use crate::connection::sink::{QuerySnapshotPermit, QueryTotals};
 use crate::state_core::fanout::{
-    FanoutCommitReport, FanoutFrame, FanoutRefused, FanoutRequest, FanoutReservation, FanoutTarget,
-    reserve_bounded, reserve_query,
+    FanoutFrame, FanoutRefused, FanoutRequest, FanoutReservation, FanoutTarget, reserve_bounded,
+    reserve_query,
 };
 use crate::sync::Arc;
 
@@ -38,21 +38,18 @@ impl PreparedQuerySnapshot {
 }
 
 impl StateCoreContext {
-    /// Delivers frames to one connection immediately (replies, notices).
-    /// Nobody reads what is said to a client that has left.
+    /// Sends lines to one client. Nobody reads what is said to a client that has left.
     pub fn send_to(
         &mut self,
         generation: ConnectionGeneration,
         frames: Vec<WireMessage>,
-    ) -> Result<FanoutCommitReport, FanoutRefused> {
+    ) -> Result<(), FanoutRefused> {
         if self.sessions.has_left(generation) {
-            return Ok(FanoutCommitReport::retained());
+            return Ok(());
         }
-        // A connection owing a floored response sees everything the server
-        // told it afterwards in that order, not before it.
-        let frames = match self.queue_behind_secret_floor(generation, frames) {
-            Ok(report) => return Ok(report),
-            Err(frames) => frames,
+        // A client that still waits for an answer hears everything else after it.
+        let Some(frames) = self.queue_behind_secret_floor(generation, frames) else {
+            return Ok(());
         };
         let request = self.fanout_request_to(generation, frames)?;
         self.fanout_now(request)
@@ -97,15 +94,13 @@ impl StateCoreContext {
         })
     }
 
-    /// The configured ceiling of one response batch, which one logical reply
-    /// sent through the fanout may not exceed.
+    /// How many bytes a client gets at once at most.
     pub(crate) const fn response_batch_bytes(&self) -> usize {
         self.resource_limits.response_batch_bytes()
     }
 
-    /// Sends one page of a coordinator's reply. The coordinator filled it under
-    /// its own name and without tags, so here it can be longer than one
-    /// response batch and is then sent in several.
+    /// Sends a page of an answer that another relay may have written. That relay has filled it
+    /// without tags and with its own name, so here it can be more than one response batch.
     pub(crate) fn send_page_to(
         &mut self,
         generation: ConnectionGeneration,
@@ -128,20 +123,21 @@ impl StateCoreContext {
         Ok(())
     }
 
-    /// Sends a query response through the existing fanout path while moving
-    /// its snapshot lease into the final queued frame.
+    /// Sends the last part of a long answer. What the client has asked for counts as its question
+    /// until it has read this part.
     pub(crate) fn send_query_to(
         &mut self,
         generation: ConnectionGeneration,
         frames: Vec<WireMessage>,
         snapshot: QuerySnapshotPermit,
-    ) -> Result<FanoutCommitReport, FanoutRefused> {
+    ) -> Result<(), FanoutRefused> {
         let request = self.fanout_request_to(generation, frames)?;
         let reservation = self.reserve_query_fanout(&request, snapshot)?;
-        Ok(self.commit_fanout(reservation))
+        self.commit_fanout(reservation);
+        Ok(())
     }
 
-    /// Builds one generation-fenced fanout without making its frames visible.
+    /// Lines for one client.
     pub(crate) fn fanout_request_to(
         &self,
         generation: ConnectionGeneration,
@@ -164,13 +160,11 @@ impl StateCoreContext {
         )?)
     }
 
-    /// Reserves and commits a fanout with no plan behind it.
-    pub fn fanout_now(
-        &mut self,
-        request: FanoutRequest,
-    ) -> Result<FanoutCommitReport, FanoutRefused> {
+    /// Sends lines that do not belong to a change.
+    pub fn fanout_now(&mut self, request: FanoutRequest) -> Result<(), FanoutRefused> {
         let reservation = self.reserve_fanout(&request)?;
-        Ok(self.commit_fanout(reservation))
+        self.commit_fanout(reservation);
+        Ok(())
     }
 
     pub(super) fn reserve_fanout(
@@ -197,11 +191,9 @@ impl StateCoreContext {
         )
     }
 
-    pub(crate) fn commit_fanout(&mut self, reservation: FanoutReservation) -> FanoutCommitReport {
-        let report = reservation.commit();
-        for generation in report.slow_consumer_generations() {
+    pub(crate) fn commit_fanout(&mut self, reservation: FanoutReservation) {
+        for generation in reservation.commit() {
             self.sessions.mark_sink_gone(generation);
         }
-        report
     }
 }

@@ -4,8 +4,8 @@ use agenc_relay_client_wire::{
     ReplyKind, SafeReplyContext, SafeReplyDescription, StandardReplies, WireMessage,
 };
 use agenc_relay_domain::{
-    AccountState, DirectMessagePolicy, DomainState, GuestDirectMessagePolicy, NicknameValue,
-    PresencePolicy, SessionState,
+    AccountState, DirectMessagePolicy, DomainState, GuestDirectMessagePolicy, PresencePolicy,
+    SessionState,
 };
 use agenc_relay_types::{AccountId, AccountLabel, Nickname, PublicErrorCode, UserId};
 
@@ -78,7 +78,7 @@ impl Notes<'_> {
         )
     }
 
-    fn nickname(&self, nickname: &NicknameValue) -> Result<WireMessage, RuntimeError> {
+    fn nickname(&self, nickname: &Nickname) -> Result<WireMessage, RuntimeError> {
         let nickname =
             Nickname::parse(nickname.presentation()).map_err(|_| RuntimeError::InvalidValue)?;
         self.note(

@@ -6,7 +6,8 @@
 use std::collections::BTreeMap;
 
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, EntryId, Revision, TypedMask, UserId, UtcMillisecond, UtcSecond,
+    AccountId, ChannelInstanceId, ChannelName, EntryId, Nickname, Revision, TypedMask, UserId,
+    UtcMillisecond, UtcSecond,
 };
 
 use super::authority::require_role;
@@ -17,8 +18,8 @@ use super::settings::{resulting_visibility, validate_secret_visibility};
 use super::{DomainEvent, PlanDecision, TargetFailure};
 use crate::command::MaskList;
 use crate::{
-    ChannelNameValue, DomainCommandKind, DomainError, DomainState, HistoryPolicy, ModeChange,
-    ModeOperation, NicknameValue, PersistencePolicy, Principal, Role, Visibility, VisibilityMode,
+    DomainCommandKind, DomainError, DomainState, HistoryPolicy, ModeChange, ModeOperation,
+    PersistencePolicy, Principal, Role, Visibility, VisibilityMode,
 };
 
 /// One atomic mode vector with the external inputs its mask and key arms consume.
@@ -155,7 +156,7 @@ impl<'a> ModeValidationState<'a> {
         state: &DomainState,
         channel: &crate::ChannelState,
         operation: ModeOperation,
-        target: &NicknameValue,
+        target: &Nickname,
         role: Role,
     ) -> Result<(), DomainError> {
         let (subject, initial_role, grant_present) =
@@ -311,7 +312,7 @@ fn unresolved_role_target(
 pub(super) fn resolve_mode_role_subject(
     state: &DomainState,
     channel: &crate::ChannelState,
-    target: &NicknameValue,
+    target: &Nickname,
 ) -> Result<(ModeRoleSubject, Role, bool), DomainError> {
     let user_id = state
         .nicknames
@@ -361,10 +362,10 @@ pub(crate) fn resulting_role(
 }
 
 pub(super) fn apply_role_change(
-    nicknames: &BTreeMap<NicknameValue, UserId>,
+    nicknames: &BTreeMap<Nickname, UserId>,
     channel: &mut crate::ChannelState,
     operation: ModeOperation,
-    target: &NicknameValue,
+    target: &Nickname,
     role: Role,
 ) {
     let Some(user_id) = nicknames.get(target).copied() else {
@@ -468,7 +469,7 @@ impl DomainState {
         &self,
         user_id: UserId,
         principal: Principal,
-        name: ChannelNameValue,
+        name: ChannelName,
         changes: Vec<ModeChange>,
         inputs: ExternalInputs,
     ) -> Result<PlanDecision, DomainError> {
@@ -484,7 +485,7 @@ impl DomainState {
         match validate_mode_vector(self, channel, user_id, &changes, &inputs.entry_ids) {
             Err(DomainError::NotFound) => {
                 let failure = unresolved_role_target(self, channel, &changes)?;
-                return self.rejected_plan(DomainCommandKind::Mode, vec![failure], false);
+                return self.rejected_plan(DomainCommandKind::Mode, vec![failure]);
             }
             valid => valid?,
         }
@@ -545,10 +546,9 @@ impl DomainState {
         };
         match change {
             ModeChange::Visibility { operation, mode } => {
-                let before = channel.visibility;
-                let after = resulting_visibility(before, operation, mode);
-                channel.visibility = after;
-                self.count_channel(Some(before), Some(after));
+                let visibility = resulting_visibility(channel.visibility, operation, mode);
+                channel.visibility = visibility;
+                self.index_visibility(channel_id, visibility);
             }
             ModeChange::InviteOnly(value) => channel.modes.invite_only = value,
             ModeChange::Moderated(value) => channel.modes.moderated = value,

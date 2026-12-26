@@ -3,7 +3,8 @@
 #![forbid(unsafe_code)]
 
 use agenc_relay_client_wire::{FramedLine, parse_message};
-use agenc_relay_domain::{CanonicalCommand, ChannelNameValue, ChannelTarget, PlanDecision};
+use agenc_relay_domain::{CanonicalCommand, ChannelTarget, PlanDecision};
+use agenc_relay_types::ChannelName;
 
 use super::{ReplyInput, render_query};
 use crate::connection::ConnectionGeneration;
@@ -35,7 +36,7 @@ fn a_query_plan_renders_only_for_its_requester_at_its_revision() -> TestResult {
     );
 
     // A mutation advances the revision the plan was bound to.
-    let room = ChannelNameValue::parse("#advance")?;
+    let room = ChannelName::parse("#advance")?;
     let join = || CanonicalCommand::join(vec![ChannelTarget::new(room.clone(), false)]);
     let PlanDecision::Mutation(mutation) = plan_live(context, owner, &join)? else {
         return Err("JOIN was not a mutation".into());

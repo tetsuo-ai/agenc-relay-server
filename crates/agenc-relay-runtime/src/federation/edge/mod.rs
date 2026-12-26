@@ -40,7 +40,8 @@ pub(crate) use tests::{Client, start_node, talk};
 use agenc_relay_domain::federation::EdgeReplica;
 use agenc_relay_federation_wire::FederationFrame;
 use agenc_relay_types::{
-    EventId, NetworkId, RecoveryEpoch, RequestId, ServerId, ServerIncarnation, UserId,
+    AccountLabel, DisplayName, EventId, NetworkId, Nickname, RecoveryEpoch, RequestId, ServerId,
+    ServerIncarnation, UserId,
 };
 
 use crate::RuntimeError;
@@ -122,8 +123,6 @@ pub struct EdgeCounters {
 pub struct EdgeFederation {
     config: EdgeConfig,
     live: Option<LiveLink>,
-    /// The newest link that was established.
-    last_link: Option<LinkId>,
     phase: Phase,
     /// What the events of an open batch changed can be taken back.
     replica: EdgeReplica,
@@ -149,19 +148,15 @@ pub struct EdgeFederation {
 }
 
 impl EdgeFederation {
-    /// Creates an edge with no link and an empty replica at the first
-    /// projection generation, matching a coordinator that never snapshotted.
+    /// An edge without a link and without a copy.
     #[must_use]
     pub fn new(config: EdgeConfig) -> Self {
-        let mut replica = EdgeReplica::new(config.server_id);
-        let _installed = replica.install(1, Vec::new());
         Self {
-            config,
             live: None,
-            last_link: None,
             phase: Phase::Down,
-            last_generation: replica.projection_generation(),
-            replica,
+            replica: EdgeReplica::new(config.server_id),
+            last_generation: 0,
+            config,
             has_old_rows: false,
             cursor: None,
             installed: None,
@@ -268,7 +263,7 @@ impl EdgeFederation {
             label: record
                 .account_label
                 .as_ref()
-                .map_or("*", agenc_relay_domain::AccountLabelValue::as_str)
+                .map_or("*", AccountLabel::as_str)
                 .to_owned(),
         })
     }
@@ -371,10 +366,6 @@ impl EdgeFederation {
     }
 
     fn link_established(&mut self, session: LinkSession, handle: LinkHandle) {
-        if self.last_link.is_some_and(|last| session.link <= last) {
-            return;
-        }
-        self.last_link = Some(session.link);
         self.live = Some(LiveLink {
             link: session.link,
             handle,
@@ -383,17 +374,6 @@ impl EdgeFederation {
                 recovery_epoch: session.peer_recovery_epoch,
             },
         });
-        self.phase = Phase::Origins;
-        self.note_phase();
-        self.begin_link_sync();
-    }
-
-    // A replacement transport must not synchronize against the tentative
-    // projection or start another checkpoint ahead of its receipt.
-    fn begin_link_sync(&mut self) {
-        if matches!(self.commit, Some(PendingCommit::OrdinaryBatch(_))) {
-            return;
-        }
         sync::begin(self);
     }
 
@@ -417,7 +397,11 @@ impl EdgeFederation {
     /// Asks for a new copy over the next link if an event did not fit this one. The coordinator
     /// would send the event again over each link. The new copy has what the event changes.
     fn doubt_copy(&mut self, violation: Violation) -> Violation {
-        if matches!(violation, Violation::Codec | Violation::Consistency) {
+        let is_wrong = matches!(
+            violation,
+            Violation::Misaddressed | Violation::Codec | Violation::Consistency
+        );
+        if is_wrong {
             self.installed = None;
         }
         violation
@@ -445,7 +429,8 @@ impl EdgeFederation {
                 server_incarnation,
             } => {
                 self.require_self(edge_server_id)?;
-                sync::origin_ready(self, server_incarnation)?;
+                self.require_incarnation(server_incarnation)?;
+                sync::origin_ready(self)?;
                 // Notices may have been lost while there was no link.
                 Ok(vec![calls::all_changed()])
             }
@@ -457,7 +442,8 @@ impl EdgeFederation {
                 object_id,
             } => {
                 self.require_self(edge_server_id)?;
-                origin::acknowledged(self, server_incarnation, origin_id, generation, object_id)
+                self.require_incarnation(server_incarnation)?;
+                origin::acknowledged(self, origin_id, generation, object_id)
             }
             FederationFrame::ResumeOk {
                 edge_server_id,
@@ -542,6 +528,14 @@ impl EdgeFederation {
         }
     }
 
+    fn require_incarnation(&self, incarnation: ServerIncarnation) -> Result<(), Violation> {
+        if incarnation == self.config.incarnation {
+            Ok(())
+        } else {
+            Err(Violation::Misaddressed)
+        }
+    }
+
     /// A client has connected.
     pub fn connection_opened(
         &mut self,
@@ -583,8 +577,8 @@ impl EdgeFederation {
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
         event_generation: u64,
-        nickname: &str,
-        realname: &str,
+        nickname: Nickname,
+        realname: DisplayName,
         logged_in: bool,
     ) -> bool {
         self.network_available()

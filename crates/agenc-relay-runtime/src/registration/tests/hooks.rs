@@ -26,7 +26,7 @@ async fn connections_that_the_router_does_not_know_change_nothing() -> TestResul
     let unknown = ConnectionGeneration::new(8);
     harness.router.connection_opened(context, unknown);
     assert!(harness.router.connections.is_empty());
-    assert!(context.timers_mut().is_empty());
+    assert_eq!(context.timers_mut().next_deadline(), None);
 
     let sink = harness.open(1, true)?;
     harness.close(8)?;
@@ -143,6 +143,27 @@ async fn a_stop_waits_for_a_registration_that_is_being_stored() -> TestResult {
     assert!(!harness.router.is_settled());
     harness.settle().await?;
     assert!(harness.router.is_settled());
+    Ok(())
+}
+
+/// Nothing would come of the key, and many of them can take longer than a stop may.
+#[tokio::test]
+async fn a_stop_does_not_wait_for_a_channel_key() -> TestResult {
+    let mut harness = Harness::new(Role::Hosted)?;
+    let sink = harness.register(1, "owner").await?;
+    harness.line(1, "JOIN #locked")?;
+    harness.settle().await?;
+    harness.line(1, "MODE #locked +k secretkey")?;
+    assert!(!harness.router.is_settled());
+    let before = sink.lines().len();
+    let context = harness.fixture.context_mut()?;
+    harness.router.give_up_changes(context);
+    assert!(harness.router.is_settled());
+    let lines = sink.lines();
+    let [refusal] = lines.get(before..).ok_or("lines are gone")? else {
+        return Err(format!("{lines:?}").into());
+    };
+    assert!(refusal.contains(" 263 owner MODE "), "{refusal}");
     Ok(())
 }
 

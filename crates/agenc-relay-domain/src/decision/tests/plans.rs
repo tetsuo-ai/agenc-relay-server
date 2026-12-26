@@ -42,16 +42,13 @@ fn public_plan_helpers_cover_closed_variants() -> Result<(), DomainError> {
     assert!(!recipients.is_empty());
     assert_eq!(recipients.iter().collect::<Vec<_>>(), vec![guest.user_id]);
 
-    let channel_failure = TargetFailure::channel(
-        0,
-        ChannelNameValue::parse("#failed")?,
-        DomainError::Forbidden,
-    )?;
+    let channel_failure =
+        TargetFailure::channel(0, ChannelName::parse("#failed")?, DomainError::Forbidden)?;
     assert_eq!(channel_failure.target_index(), 0);
     assert_eq!(channel_failure.error(), DomainError::Forbidden);
     assert!(channel_failure.target().channel().is_some());
     assert!(channel_failure.target().user().is_none());
-    let user_target = MessageTarget::User(NicknameValue::parse("failed")?);
+    let user_target = MessageTarget::User(Nickname::parse("failed")?);
     let user_failure = TargetFailure::message(1, &user_target, DomainError::NotFound)?;
     assert!(user_failure.target().channel().is_none());
     assert!(user_failure.target().user().is_some());
@@ -112,7 +109,7 @@ fn remaining_plan_guards_cover_owner_continuity_part_scope_and_extra_entropy()
             .err(),
         Some(DomainError::BadState)
     );
-    let reserved = NicknameValue::parse("member-reserved")?;
+    let reserved = Nickname::parse("member-reserved")?;
     fixture.state.apply_account_change(
         fixture.member_account,
         AccountChange::NickReserve(reserved.clone()),
@@ -129,17 +126,16 @@ fn remaining_plan_guards_cover_owner_continuity_part_scope_and_extra_entropy()
         PlanDecision::Mutation(_)
     ));
     assert!(matches!(
-        fixture.state.plan_nick(
-            fixture.owner.user_id,
-            NicknameValue::parse("available-nick")?,
-        )?,
+        fixture
+            .state
+            .plan_nick(fixture.owner.user_id, Nickname::parse("available-nick")?,)?,
         PlanDecision::Mutation(_)
     ));
 
     assert_eq!(
         fixture
             .state
-            .rejected_plan(DomainCommandKind::Part, Vec::new(), false)
+            .rejected_plan(DomainCommandKind::Part, Vec::new())
             .err(),
         Some(DomainError::InvariantViolation)
     );
@@ -149,7 +145,7 @@ fn remaining_plan_guards_cover_owner_continuity_part_scope_and_extra_entropy()
     for (channel_id, name) in [(first_id, "#first-part"), (second_id, "#second-part")] {
         let channel = crate::ChannelState::new_ephemeral(
             channel_id,
-            ChannelNameValue::parse(name)?,
+            ChannelName::parse(name)?,
             fixture.outsider.principal(),
             Membership::new(fixture.outsider.user_id, None, Role::Owner),
             UtcSecond::from_unix_seconds(10),

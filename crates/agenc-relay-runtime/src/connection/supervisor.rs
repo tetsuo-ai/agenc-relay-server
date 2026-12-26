@@ -23,7 +23,7 @@ use crate::state_core::inbox::{
     SourceAddressKey, StateCoreMessage,
 };
 use crate::sync::Arc;
-use crate::tls::close_with_notice;
+use crate::tls::close_and_drop_the_rest;
 
 /// How long a connection waits for StateCore, once to be heard and once for the answer.
 const INBOX_NOTICE_BUDGET: Duration = Duration::from_secs(30);
@@ -172,10 +172,9 @@ where
     };
     let reason = match opened {
         Ok((queue, reader_inbox, state_permit)) => {
-            let accepted_lines = Arc::new(AtomicU64::new(0));
             lease.taken = Some(TakenConnection {
                 generation: admitted.generation,
-                accepted_lines: Arc::clone(&accepted_lines),
+                accepted_lines: Arc::clone(queue.line_counter()),
                 state_permit,
             });
             supervise_tasks(
@@ -185,14 +184,13 @@ where
                 policy,
                 reader_inbox,
                 &token,
-                accepted_lines,
             )
             .await
         }
         Err(reason) => reason,
     };
     lease.release(reason);
-    close_with_notice(&mut transport).await;
+    close_and_drop_the_rest(&mut transport, &token).await;
     drop((transport, memory, global_slot, listener_slot));
     ConnectionExit {
         generation: admitted.generation,
@@ -250,7 +248,6 @@ async fn supervise_tasks<T>(
     policy: ConnectionPolicy,
     inbox: ReaderInbox,
     token: &CancellationToken,
-    accepted_lines: Arc<AtomicU64>,
 ) -> CloseReason
 where
     T: AsyncRead + AsyncWrite + Unpin,
@@ -266,7 +263,7 @@ where
         policy.runtime_config,
         inbox,
         reader_token.clone(),
-        accepted_lines,
+        Arc::clone(queue.line_counter()),
     );
     let writer = run_writer(write_half, Arc::clone(queue), token.clone());
     tokio::pin!(reader);
@@ -536,6 +533,36 @@ mod tests {
         Ok(())
     }
 
+    /// A socket that is closed with something unread can lose the last lines of the relay.
+    #[tokio::test(start_paused = true)]
+    async fn what_a_client_still_sends_is_read_until_it_goes_or_for_a_second()
+    -> Result<(), RuntimeError> {
+        for (goes, stops, time) in [
+            (true, false, Duration::ZERO),
+            (false, true, Duration::ZERO),
+            (false, false, CLOSE_NOTIFY_GRACE),
+        ] {
+            let (transport, mut client) = tokio::io::duplex(4);
+            let token = CancellationToken::root();
+            let mut connection = opened(transport, token.clone()).await?;
+            let answered = connection.answer.send(ConnectionOpenOutcome::Accepted);
+            assert!(answered.is_ok());
+            let started = tokio::time::Instant::now();
+            connection.sink.close_after_flush(CloseReason::SessionEnded);
+            assert!(connection.closes.recv().await.is_some());
+            assert!(client.write_all(&[b'x'; 1_000]).await.is_ok());
+            if goes {
+                drop(client.shutdown().await);
+            }
+            if stops {
+                token.cancel();
+            }
+            assert!(connection.running.await.is_ok());
+            assert_eq!(started.elapsed(), time);
+        }
+        Ok(())
+    }
+
     /// The client leaves while its last line is still on its way.
     #[tokio::test]
     async fn a_connection_ends_for_the_reason_that_closed_it_first() -> Result<(), RuntimeError> {
@@ -557,7 +584,6 @@ mod tests {
             policy(),
             ReaderInbox::from(inbox),
             &token,
-            Arc::new(AtomicU64::new(0)),
         );
         let leave = async {
             tokio::task::yield_now().await;
@@ -594,7 +620,6 @@ mod tests {
                 policy(),
                 ReaderInbox::from(inbox),
                 &token,
-                Arc::new(AtomicU64::new(0)),
             );
             let connection = tokio::time::timeout(2 * WRITE_STALL_BUDGET, connection);
             let (ended, _) = tokio::join!(connection, client_side.write_all(frame));

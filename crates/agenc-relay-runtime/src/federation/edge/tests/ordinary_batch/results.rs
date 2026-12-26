@@ -174,7 +174,6 @@ async fn a_batch_ends_before_what_a_new_session_is_shown() -> TestResult {
     pending.header.opcode = FederationOpcode::SessionOpen;
     pending.kind = request::PendingKind::SessionOpen {
         event_generation: 1,
-        nickname: NicknameValue::parse("recipient")?,
     };
     fixture.receive(0)?;
     fixture.receive(1)?;
@@ -221,6 +220,49 @@ async fn an_answer_goes_with_the_batch_that_cannot_be_stored() -> TestResult {
     assert!(!fixture.edge.has_work());
     assert!(fixture.edge.pending.contains_key(&request));
     assert_outputs(&fixture.sink, 0);
+    Ok(())
+}
+
+/// The end of the session is stored, and no other event says it again.
+#[tokio::test]
+async fn a_client_hears_that_its_session_has_ended_behind_a_result_that_does_not_fit() -> TestResult
+{
+    let (mut fixture, request) = asked_by_another()?;
+    let pending = fixture.edge.pending.get_mut(&request).ok_or("request")?;
+    let kind = std::mem::replace(&mut pending.kind, request::PendingKind::Unattended);
+    let request::PendingKind::Command { message } = kind else {
+        return Err("a command".into());
+    };
+    pending.kind = request::PendingKind::History { message };
+    fixture.receive(0)?;
+    let line = numeric(315, &["#room"], "End of /WHO list")?;
+    let page = ResultArm::ReplyPage {
+        snapshot_token: [5; 32],
+        page_sequence: 0,
+        next_cursor: None,
+    };
+    let result = result_with(&fixture.edge, request, &page, &[line])?;
+    assert!(fixture.receive_read_result(result)?.is_empty());
+    let source = source(fixture.recipient, "recipient", 1)?;
+    let end = ProjectedEvent::SessionHidden {
+        source,
+        last_revision: Revision::new(1),
+        kind: SessionHideKind::OperatorRemoved,
+        channels: Vec::new(),
+        reason: "removed by operator".to_owned(),
+    };
+    fixture.receive_event(1, 12, &end)?;
+    fixture.take_up()?;
+    fixture.core.commit_staged_batch().await?;
+    let told = fixture.edge.batch_applied(fixture.core.context_mut()?);
+    fixture.assert_link_failed()?;
+    assert!(matches!(
+        told.as_slice(),
+        [EdgeCompletion::SessionEnded {
+            generation: CONNECTION,
+            ..
+        }]
+    ));
     Ok(())
 }
 
@@ -277,23 +319,26 @@ async fn a_result_that_does_not_fit_ends_the_link_after_its_batch() -> TestResul
     Ok(())
 }
 
+/// The events before it are stored, and the copy is as good as before.
 #[tokio::test]
 async fn a_result_of_another_request_ends_the_link_when_its_turn_comes() -> TestResult {
     // Another event behind it makes it a part of a batch.
     for is_between in [false, true] {
         let (mut fixture, request) = asked_by_another()?;
+        fixture.edge.installed = Some(COORDINATOR_DATABASE);
         fixture.receive(0)?;
         assert!(fixture.receive_result(request, &BUSY)?.is_empty());
         let pending = fixture.edge.pending.get_mut(&request).ok_or("request")?;
         pending.bytes.push(0);
         if is_between {
             fixture.receive(1)?;
-        } else {
-            fixture.store().await?;
         }
+        fixture.store().await?;
+        assert_outputs(&fixture.sink, 1);
         fixture.take_up()?;
         fixture.assert_link_failed()?;
-        assert_outputs(&fixture.sink, usize::from(!is_between));
+        assert_outputs(&fixture.sink, 1);
+        assert_eq!(fixture.edge.installed, Some(COORDINATOR_DATABASE));
         assert!(fixture.edge.pending.contains_key(&request));
     }
     Ok(())

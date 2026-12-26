@@ -9,10 +9,10 @@ use agenc_relay_conversations::service::{
     Acknowledge, ClaimPackages, Close, DescribeAccounts, Download, Fetch, FindAccount, FindChannel,
     GetRosters, Item, Known, Leave, LinkGet, ListChannels, PutRoster, RosterEntry, Sync,
 };
-use agenc_relay_domain::{AccountCommand, DirectMessagePolicy, NicknameValue};
+use agenc_relay_domain::{AccountCommand, DirectMessagePolicy};
 use agenc_relay_testkit::account_id;
 use agenc_relay_testkit::chats::{Heard, Phone};
-use agenc_relay_types::AccountId;
+use agenc_relay_types::{AccountId, Nickname};
 
 use super::desk::{Desk, TestResult};
 use super::people::{Member, direct, open_channel, policy};
@@ -303,7 +303,7 @@ async fn people_are_found_by_the_nicknames_that_they_use_or_reserved() -> TestRe
     let bob = desk.add_member(2, 1).await?;
     let user = desk.user_of(&bob.phones[0])?;
     desk.log_in_without(None, "guest").await?;
-    let reserve = || AccountCommand::NickReserve(NicknameValue::parse("Bobby").unwrap());
+    let reserve = || AccountCommand::NickReserve(Nickname::parse("Bobby").unwrap());
     desk.set(user, reserve).await?;
 
     let find = async |desk: &mut Desk, nickname: &str| {
@@ -358,7 +358,7 @@ async fn a_person_appears_under_one_nickname() -> TestResult {
         ("yan", "yan"),
         ("ZOE", "yan"),
     ] {
-        let reserve = || AccountCommand::NickReserve(NicknameValue::parse(reserved).unwrap());
+        let reserve = || AccountCommand::NickReserve(Nickname::parse(reserved).unwrap());
         desk.set(users[1], reserve).await?;
         assert_eq!(shown(&mut desk).await?, expected, "{reserved}");
     }

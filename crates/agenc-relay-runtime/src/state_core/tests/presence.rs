@@ -3,12 +3,12 @@
 
 use agenc_relay_client_wire::{MAX_COMMAND_BYTES, WireMessage};
 use agenc_relay_domain::{
-    AccountCommand, CanonicalCommand, ChannelNameValue, ChannelTarget, DomainError,
-    MAX_MONITORED_NICKNAMES, MutationPlan, NicknameValue, PlanDecision, PresenceChange,
-    PresenceCommand, PresencePolicy,
+    AccountCommand, CanonicalCommand, ChannelTarget, DomainError, MAX_MONITORED_NICKNAMES,
+    MutationPlan, PlanDecision, PresenceChange, PresenceCommand, PresencePolicy,
 };
 use agenc_relay_storage::CommitOutcome;
 use agenc_relay_testkit::DomainTestIdentity;
+use agenc_relay_types::{ChannelName, Nickname};
 
 use super::support::first_receipt;
 use super::*;
@@ -33,14 +33,14 @@ fn planned(
 }
 
 fn monitor(context: &mut StateCoreContext, watcher: DomainTestIdentity, name: &str) -> TestResult {
-    let nickname = NicknameValue::parse(name)?;
+    let nickname = Nickname::parse(name)?;
     let add = || CanonicalCommand::presence(PresenceCommand::MonitorAdd(vec![nickname.clone()]));
     let plan = planned(context, watcher, &add)?;
     apply_live_plan(context, plan)
 }
 
 fn join(context: &mut StateCoreContext, member: DomainTestIdentity) -> TestResult {
-    let name = ChannelNameValue::parse("#room")?;
+    let name = ChannelName::parse("#room")?;
     let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
     let plan = planned(context, member, &join)?;
     apply_live_plan(context, plan)
@@ -179,7 +179,7 @@ async fn a_watcher_hears_of_a_change_after_the_change_itself() -> TestResult {
 #[test]
 fn one_line_holds_every_nickname_of_a_full_list() -> TestResult {
     let nicknames = (0..MAX_MONITORED_NICKNAMES)
-        .map(|n| NicknameValue::parse(&format!("n{n:0>31}")))
+        .map(|n| Nickname::parse(&format!("n{n:0>31}")))
         .collect::<Result<Vec<_>, _>>()?;
     let server = format!("{0}.{0}.{0}.{1}", "s".repeat(63), "s".repeat(61));
     let change = PresenceChange {

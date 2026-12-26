@@ -3,7 +3,7 @@
 use toml::Table;
 
 use crate::bounds::{RATE_BURST, RATE_REFILL_SECONDS, RATE_REFILL_TOKENS};
-use crate::document::{check_keys, optional_unsigned, table as sub_table, unsigned};
+use crate::document::{optional_unsigned, table as sub_table, unsigned};
 use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::scalar::Bound;
 
@@ -506,7 +506,7 @@ const TABLE: &str = "limits";
 const RATE_TABLE: &str = "limits.rate";
 
 pub(crate) fn parse(table: &Table, sink: &mut IssueSink) -> Option<LimitsConfig> {
-    sink.field(SchemaKey::new(TABLE, ""), check_keys(table, LIMIT_KEYS))?;
+    sink.check_keys(SchemaKey::new(TABLE, ""), table, LIMIT_KEYS);
     let mut values = LimitValues::defaults();
     let mut complete = true;
     for row in &LIMIT_ROWS {
@@ -534,10 +534,7 @@ fn parse_rates(table: &Table, sink: &mut IssueSink) -> Option<RateTable> {
         None => return Some(RateTable::defaults()),
         Some(_) => sink.field(SchemaKey::new(TABLE, "rate"), sub_table(table, "rate"))?,
     };
-    sink.field(
-        SchemaKey::new(RATE_TABLE, ""),
-        check_keys(rate_table, RATE_NAMES),
-    )?;
+    sink.check_keys(SchemaKey::new(RATE_TABLE, ""), rate_table, RATE_NAMES);
     let mut rates = RateTable::defaults();
     let mut complete = true;
     for row in &RATE_ROWS {

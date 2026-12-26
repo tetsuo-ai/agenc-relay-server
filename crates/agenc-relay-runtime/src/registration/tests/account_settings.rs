@@ -2,8 +2,9 @@
 //! fits one response batch, otherwise in pages that share one labeled batch.
 #![forbid(unsafe_code)]
 
-use agenc_relay_domain::{AccountCommand, MAX_CONTACTS_PER_ACCOUNT, NicknameValue};
+use agenc_relay_domain::{AccountCommand, MAX_CONTACTS_PER_ACCOUNT};
 use agenc_relay_testkit::DomainTestIdentity;
+use agenc_relay_types::Nickname;
 
 use super::support::{Node, TestResult, batched, lines_through, saw};
 use super::*;
@@ -42,7 +43,7 @@ async fn settings_that_fit_one_response_batch_are_sent_whole() -> TestResult {
     );
 
     change_account(node.context()?, alice, &|| {
-        NicknameValue::parse("Alice").map(AccountCommand::NickReserve)
+        Ok(AccountCommand::NickReserve(Nickname::parse("Alice")?))
     })?;
     let before = sink.lines().len();
     node.line(1, "@label=named ACCT SETTINGS")?;

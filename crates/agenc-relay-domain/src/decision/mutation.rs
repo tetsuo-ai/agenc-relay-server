@@ -3,7 +3,8 @@
 use std::collections::BTreeSet;
 
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, ControlPolicy, EntryId, InviteId, Revision, UserId, UtcSecond,
+    AccountId, ChannelInstanceId, ControlPolicy, DisplayName, EntryId, InviteId, Nickname,
+    Revision, UserId, UtcSecond,
 };
 
 use super::accounts::AccountChange;
@@ -18,8 +19,8 @@ use crate::persist::{
 };
 use crate::presence::{PlannedState, presence_changes};
 use crate::{
-    AccountState, ChannelCommand, ChannelTopic, DisplayNameValue, DomainError, DomainState,
-    Membership, ModeChange, NicknameValue, PersistencePolicy, Principal, SessionState,
+    AccountState, ChannelCommand, ChannelTopic, DomainError, DomainState, Membership, ModeChange,
+    PersistencePolicy, Principal, SessionState,
 };
 
 pub(super) enum Mutation {
@@ -32,7 +33,7 @@ pub(super) enum Mutation {
     DeleteAccount(AccountId),
     Rename {
         user_id: UserId,
-        nickname: NicknameValue,
+        nickname: Nickname,
     },
     SetAway {
         user_id: UserId,
@@ -44,7 +45,7 @@ pub(super) enum Mutation {
     },
     SetDisplayName {
         user_id: UserId,
-        display_name: DisplayNameValue,
+        display_name: DisplayName,
     },
     JoinNew(crate::ChannelState),
     JoinExisting {
@@ -175,8 +176,8 @@ impl Mutation {
 }
 
 pub(super) enum MonitorChange {
-    Add(Vec<NicknameValue>),
-    Remove(Vec<NicknameValue>),
+    Add(Vec<Nickname>),
+    Remove(Vec<Nickname>),
     Clear,
 }
 
@@ -185,7 +186,7 @@ struct TouchedEntities {
     accounts: BTreeSet<AccountId>,
     sessions: BTreeSet<UserId>,
     channels: BTreeSet<ChannelInstanceId>,
-    role_targets: Vec<NicknameValue>,
+    role_targets: Vec<Nickname>,
 }
 
 impl TouchedEntities {
@@ -671,12 +672,7 @@ impl DomainState {
         }
     }
 
-    pub(super) fn apply_nick(
-        &mut self,
-        user_id: UserId,
-        nickname: NicknameValue,
-        revision: Revision,
-    ) {
+    pub(super) fn apply_nick(&mut self, user_id: UserId, nickname: Nickname, revision: Revision) {
         let Some(session) = self.sessions.get_mut(&user_id) else {
             return;
         };
@@ -731,7 +727,7 @@ impl DomainState {
     pub(super) fn apply_display_name(
         &mut self,
         user_id: UserId,
-        display_name: DisplayNameValue,
+        display_name: DisplayName,
         revision: Revision,
     ) {
         if let Some(session) = self.sessions.get_mut(&user_id) {
@@ -797,7 +793,7 @@ impl DomainState {
     pub(super) fn destroy_channel(&mut self, channel_id: ChannelInstanceId) {
         if let Some(channel) = self.channels.remove(&channel_id) {
             self.channel_names.remove(&channel.name);
-            self.count_channel(Some(channel.visibility), None);
+            self.listed_channels.remove(&channel_id);
         }
     }
 

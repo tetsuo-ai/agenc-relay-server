@@ -5,85 +5,87 @@ use std::fmt;
 /// Why the state owner stopped.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StateCoreExit {
-    /// The owning token was cancelled.
+    /// Its token was cancelled.
     Cancelled,
-    /// Every inbox sender was dropped.
+    /// Nobody can send it anything any more.
     InboxClosed,
-    /// The lifecycle driver completed the ordered stop request.
+    /// It was asked to stop, and has done so.
     Stopped,
-    /// Durable state may or may not have changed; the supervisor restarts
-    /// into offline recovery.
+    /// Nobody can tell whether the last change is stored. The next start finds out.
     Indeterminate(IndeterminateCause),
-    /// Applying an already committed plan failed; the process terminates
-    /// and startup reconstructs authoritative state.
+    /// A fault in the program: the memory may not fit the database any more. The next start reads
+    /// everything back.
     Corrupt(CorruptionCause),
+}
+
+impl StateCoreExit {
+    /// Whether the state owner has ended because it was told to.
+    #[must_use]
+    pub const fn is_in_order(self) -> bool {
+        matches!(self, Self::Cancelled | Self::Stopped)
+    }
 }
 
 impl fmt::Display for StateCoreExit {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cancelled => formatter.write_str("state core cancelled"),
-            Self::InboxClosed => formatter.write_str("state core inbox closed"),
-            Self::Stopped => formatter.write_str("state core stopped"),
+            Self::Cancelled | Self::Stopped => formatter.write_str("it was told to"),
+            Self::InboxClosed => formatter.write_str("nobody can send it anything any more"),
             Self::Indeterminate(cause) => write!(
                 formatter,
-                "state core durable outcome indeterminate: {}",
+                "the last change is perhaps not stored: {}",
                 cause.label()
             ),
             Self::Corrupt(cause) => write!(
                 formatter,
-                "state core committed state unusable: {}",
+                "a fault in the program, please report it: {}",
                 cause.label()
             ),
         }
     }
 }
 
-/// The exact reason a durable outcome is unknowable.
+/// Why nobody can tell whether a change is stored.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IndeterminateCause {
-    /// The storage owner reported `Indeterminate`.
+    /// The storage cannot tell either.
     StorageIndeterminate,
-    /// The receipt named a different transaction than the one in flight.
+    /// The storage has answered about another change than the one that it has.
     TransactionMismatch,
-    /// A receipt arrived while nothing was in flight.
+    /// The storage has answered although it had nothing to store.
     UnexpectedCompletion,
-    /// The completion channel closed while a batch was pending.
+    /// The storage has ended without an answer.
     CompletionChannelClosed,
 }
 
 impl IndeterminateCause {
-    /// The closed label an operator sees for this cause.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
-            Self::StorageIndeterminate => "storage reported an indeterminate commit",
-            Self::TransactionMismatch => "a receipt named another transaction",
-            Self::UnexpectedCompletion => "a receipt arrived with nothing in flight",
-            Self::CompletionChannelClosed => "the completion channel closed with a batch pending",
+            Self::StorageIndeterminate => "the disk has failed",
+            Self::TransactionMismatch => "the storage has answered about another change",
+            Self::UnexpectedCompletion => "the storage has answered without being asked",
+            Self::CompletionChannelClosed => "the storage has ended without an answer",
         }
     }
 }
 
-/// The exact reason committed state could not be applied.
+/// Why the state owner cannot go on with what it has in memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CorruptionCause {
-    /// A plan could not be applied after the storage owner had committed it.
+    /// A change was stored, but does not fit what is in memory.
     ApplyFailed,
-    /// A plan projection failed for a reason other than a storage ceiling.
+    /// The rows of a change could not be written, and no limit of the storage was the reason.
     ProjectionFailed,
-    /// A physical close named a generation StateCore had not admitted.
+    /// A connection has ended that the state owner does not know.
     ConnectionStateFailed,
 }
 
 impl CorruptionCause {
-    /// The closed label an operator sees for this cause.
-    #[must_use]
-    pub const fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
-            Self::ApplyFailed => "committed rows could not be applied",
-            Self::ProjectionFailed => "a plan projection failed",
-            Self::ConnectionStateFailed => "a physical close named an unknown connection",
+            Self::ApplyFailed => "a stored change does not fit the memory",
+            Self::ProjectionFailed => "a change cannot be written for the storage",
+            Self::ConnectionStateFailed => "an unknown connection has ended",
         }
     }
 }

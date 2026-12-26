@@ -191,7 +191,7 @@ impl Hub {
         else {
             return Err("expected a request for a session".into());
         };
-        Ok((header, bytes, nickname, logged_in))
+        Ok((header, bytes, nickname.presentation().to_owned(), logged_in))
     }
 
     /// Tells the edge that the session of its client has ended.
@@ -353,9 +353,7 @@ async fn a_client_that_logs_in_is_answered_when_the_link_ends() -> TestResult {
 
         // The coordinator counts the requests of a connection, so the lost one is sent again.
         // Its answer is for a login that is over.
-        hub.establish().await?;
-        hub.synchronize().await?;
-        hub.ack_origin().await?;
+        hub.relink().await?;
         let again = hub.question().await?;
         assert_eq!(again.bytes, lost.bytes);
         hub.reply(&again, LoginOutcome::Continue, &ANSWER).await?;

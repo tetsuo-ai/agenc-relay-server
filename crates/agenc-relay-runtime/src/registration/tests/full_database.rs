@@ -3,9 +3,8 @@
 #![forbid(unsafe_code)]
 
 use agenc_relay_auth::{AccountAnswer, LoginAction};
-use agenc_relay_domain::ChannelNameValue;
 use agenc_relay_storage::TableId;
-use agenc_relay_types::ChannelInstanceId;
+use agenc_relay_types::{ChannelInstanceId, ChannelName};
 
 use super::conversations::{CAPABILITIES, NOW, add_member, create, join, node};
 use super::support::{NODE, Node, TestResult, saw};
@@ -35,7 +34,7 @@ async fn keeper() -> TestResult<(Node, Arc<FrameSink>, ChannelInstanceId)> {
     }
     // The message, and what the relay knows of the history.
     assert_eq!(rows(&mut node, TableId::History)?, 2);
-    let name = ChannelNameValue::parse("#room")?;
+    let name = ChannelName::parse("#room")?;
     let room = node.context()?.domain().resolve_channel(&name);
     Ok((node, sink, room.ok_or("no channel")?))
 }

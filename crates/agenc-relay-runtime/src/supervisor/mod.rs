@@ -1,86 +1,61 @@
 //! The tasks that run as long as the relay, the signals, the end after a panic, and the four
-//! phases of a shutdown.
+//! phases of a stop.
 //!
-//! The supervisor starts the owners, tells them to end, and joins them. While they run, the daemon
-//! watches them. The tasks of connections belong to the listeners, and those of links to the owner
-//! of the links.
+//! The supervisor starts the owners, tells them to end, and waits until they have. While they run,
+//! the daemon watches them. The tasks of connections belong to the listeners, and those of links to
+//! the owner of the links.
 
 pub mod panic;
 pub mod shutdown;
 pub mod signal;
 
-use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
-use std::time::Duration;
 
-use tokio::task::{Id, JoinSet};
+use tokio::task::JoinHandle;
 
 pub(crate) use panic::contain;
 pub use panic::{CRASH_EXIT_CODE, CrashReporter, exit_process};
-pub use shutdown::{
-    DEFAULT_DRAIN, DEFAULT_FLUSH, DEFAULT_QUIESCE, DEFAULT_STOP, MAX_DRAIN, MAX_FLUSH, MAX_QUIESCE,
-    MAX_STOP, MAX_TOTAL, PhaseOutcome, ShutdownFailure, ShutdownHooks, ShutdownPhase, ShutdownPlan,
-    ShutdownProblem, ShutdownProblemKind, ShutdownReport, run_shutdown,
-};
-pub use signal::{
-    ReceivedSignal, SIGNAL_EVENT_CAPACITY, SignalClassifier, SignalEvent, collect_hangups,
-    run_signal_task,
-};
+pub use shutdown::{ShutdownHooks, ShutdownPhase, ShutdownProblem, ShutdownReport, run_shutdown};
+pub use signal::{SIGNAL_EVENT_CAPACITY, SignalEvent, collect_hangups, run_signal_task};
 
 use crate::RuntimeError;
 use crate::cancel::CancellationToken;
 
-/// The owners that have a task of their own.
+/// The parts of the relay that have a task of their own.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ChildName {
-    /// Hands on the signals.
-    SignalTask,
-    /// The state owner.
-    StateCoreTask,
-    /// The listeners with their connections.
-    ListenerSet,
-    /// The timers.
-    MaintenanceTask,
-    /// The administration.
-    AdminOwner,
+pub enum Part {
+    /// Carries out the commands of the operators.
+    Administration,
+    /// Has all state and decides about every change.
+    StateOwner,
     /// The links to other relays.
-    FederationLinks,
+    Links,
+    /// Hands on the signals.
+    Signals,
+    /// Wakes the others for the work that comes with time.
+    Maintenance,
+    /// The listeners with their connections.
+    Listeners,
 }
 
-/// Why a child did not complete normally.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ChildFailure {
-    /// The child returned a runtime error.
-    Failed(RuntimeError),
-    /// The child panicked; the panic hook has already reported it.
-    Panicked,
-    /// The child was cancelled by the runtime before it finished.
-    Cancelled,
+impl fmt::Display for Part {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Administration => "the administration",
+            Self::StateOwner => "the state owner",
+            Self::Links => "the links to other relays",
+            Self::Signals => "the handling of signals",
+            Self::Maintenance => "the maintenance",
+            Self::Listeners => "the listeners",
+        })
+    }
 }
 
-/// One joined child.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ChildExit {
-    /// The child's name.
-    pub name: ChildName,
-    /// How it ended.
-    pub outcome: Result<(), ChildFailure>,
-}
-
-/// The record of a bounded join.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct JoinReport {
-    /// Children joined within the deadline, in completion order.
-    pub exits: Vec<ChildExit>,
-    /// Children still running when the deadline expired.
-    pub unfinished: usize,
-}
-
-/// Starts the owners and joins them.
+/// Starts the owners and waits for their ends.
 pub struct Supervisor {
     root: CancellationToken,
-    children: JoinSet<Result<(), RuntimeError>>,
-    names: BTreeMap<Id, ChildName>,
+    tasks: Vec<(Part, JoinHandle<Result<(), RuntimeError>>)>,
 }
 
 impl Default for Supervisor {
@@ -90,135 +65,101 @@ impl Default for Supervisor {
 }
 
 impl Supervisor {
-    /// Creates a supervisor with a fresh root token.
+    /// A supervisor without a task.
     #[must_use]
     pub fn new() -> Self {
         Self {
             root: CancellationToken::root(),
-            children: JoinSet::new(),
-            names: BTreeMap::new(),
+            tasks: Vec::new(),
         }
     }
 
-    /// Returns a handle to the root token.
+    /// The token that tells all owners to end.
     #[must_use]
     pub fn root_token(&self) -> CancellationToken {
         self.root.clone()
     }
 
     /// Starts an owner. `make` gets the token that tells it to end, and returns its task.
-    pub fn spawn<F, Fut>(&mut self, name: ChildName, make: F) -> Result<(), RuntimeError>
+    pub fn spawn<F, Fut>(&mut self, part: Part, make: F) -> Result<(), RuntimeError>
     where
         F: FnOnce(CancellationToken) -> Fut,
         Fut: Future<Output = Result<(), RuntimeError>> + Send + 'static,
     {
         let task = make(self.root.child()?);
-        let handle = self.children.spawn(task);
-        self.names.insert(handle.id(), name);
+        self.tasks.push((part, tokio::spawn(task)));
         Ok(())
     }
 
-    /// Returns how many children have not been joined.
-    #[must_use]
-    pub fn live_children(&self) -> usize {
-        self.children.len()
-    }
-
-    /// Cancels every child through the root token.
+    /// Tells all owners to end.
     pub fn cancel(&self) {
         self.root.cancel();
     }
 
-    /// Aborts every child that did not honor cooperative cancellation.
-    pub fn abort_all(&mut self) {
-        self.children.abort_all();
-    }
-
-    /// Joins the next child that ends. `None` means that none is left.
-    pub async fn next_exit(&mut self) -> Option<ChildExit> {
-        let (id, outcome) = match self.children.join_next_with_id().await? {
-            Ok((id, outcome)) => (id, outcome.map_err(ChildFailure::Failed)),
-            Err(error) if error.is_cancelled() => (error.id(), Err(ChildFailure::Cancelled)),
-            Err(error) => (error.id(), Err(ChildFailure::Panicked)),
-        };
-        // Every child got its name when it was started.
-        let name = self.names.remove(&id)?;
-        Some(ChildExit { name, outcome })
-    }
-
-    /// Joins every child within `deadline`, reporting how many remain.
-    pub async fn join_all(&mut self, deadline: Duration) -> JoinReport {
-        let mut report = JoinReport::default();
-        let collect = async {
-            while let Some(exit) = self.next_exit().await {
-                report.exits.push(exit);
+    /// Waits until all owners have ended, and names the first of them that failed.
+    pub async fn join_all(&mut self) -> Result<(), Part> {
+        let mut ended = Ok(());
+        for (part, task) in self.tasks.drain(..) {
+            if !matches!(task.await, Ok(Ok(()))) {
+                ended = ended.and(Err(part));
             }
-        };
-        let _ = tokio::time::timeout(deadline, collect).await;
-        report.unfinished = self.children.len();
-        report
+        }
+        ended
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::future::ready;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
+    use crate::sync::Arc;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-    /// Joins every child and says how it ended.
-    async fn ends(supervisor: &mut Supervisor) -> Vec<(ChildName, Result<(), ChildFailure>)> {
-        let report = supervisor.join_all(Duration::from_secs(10)).await;
-        assert_eq!(report.unfinished, 0);
-        assert!(supervisor.next_exit().await.is_none());
-        let exits = report.exits.iter();
-        exits.map(|exit| (exit.name, exit.outcome)).collect()
-    }
-
     #[tokio::test]
-    async fn every_child_is_told_to_end() -> TestResult {
+    async fn every_owner_is_told_to_end_and_waited_for() -> TestResult {
         let mut supervisor = Supervisor::new();
-        for name in [ChildName::ListenerSet, ChildName::AdminOwner] {
-            supervisor.spawn(name, |token| async move {
+        let mut ends = Vec::new();
+        for part in [Part::Listeners, Part::Administration] {
+            let has_ended = Arc::new(AtomicBool::new(false));
+            ends.push(Arc::clone(&has_ended));
+            supervisor.spawn(part, |token| async move {
                 token.cancelled().await;
+                tokio::task::yield_now().await;
+                has_ended.store(true, Ordering::Release);
                 Ok(())
             })?;
         }
-        let waiting = supervisor.join_all(Duration::from_millis(50)).await;
-        assert_eq!((waiting.exits.len(), waiting.unfinished), (0, 2));
-
         supervisor.cancel();
-        let mut names: Vec<_> = Vec::new();
-        for (name, outcome) in ends(&mut supervisor).await {
-            assert_eq!(outcome, Ok(()));
-            names.push(name);
-        }
-        assert_eq!(names.len(), 2);
-        assert!(names.contains(&ChildName::ListenerSet) && names.contains(&ChildName::AdminOwner));
+        assert_eq!(supervisor.join_all().await, Ok(()));
+        assert!(
+            ends.iter()
+                .all(|has_ended| has_ended.load(Ordering::Acquire))
+        );
         Ok(())
     }
 
     #[tokio::test]
-    async fn the_end_of_a_child_has_its_name_and_its_cause() -> TestResult {
+    async fn the_first_owner_that_failed_is_named() -> TestResult {
         let mut supervisor = Supervisor::new();
-        let failure = RuntimeError::InvalidValue;
-        supervisor.spawn(ChildName::StateCoreTask, |_| async move { Err(failure) })?;
-        let failed = (ChildName::StateCoreTask, Err(ChildFailure::Failed(failure)));
-        assert_eq!(ends(&mut supervisor).await, [failed]);
+        let failed = || ready(Err(RuntimeError::InvalidValue));
+        supervisor.spawn(Part::Maintenance, |_| ready(Ok(())))?;
+        supervisor.spawn(Part::StateOwner, |_| failed())?;
+        supervisor.spawn(Part::Links, |_| failed())?;
+        assert_eq!(supervisor.join_all().await, Err(Part::StateOwner));
+        Ok(())
+    }
 
-        supervisor.spawn(ChildName::SignalTask, |token| async move {
-            assert!(token.is_cancelled(), "this child panics");
+    #[tokio::test]
+    async fn an_owner_that_panics_has_failed() -> TestResult {
+        let mut supervisor = Supervisor::new();
+        supervisor.spawn(Part::Signals, |token| async move {
+            assert!(token.is_cancelled(), "this task panics");
             Ok(())
         })?;
-        let panicked = (ChildName::SignalTask, Err(ChildFailure::Panicked));
-        assert_eq!(ends(&mut supervisor).await, [panicked]);
-
-        supervisor.spawn(ChildName::MaintenanceTask, |_| std::future::pending())?;
-        supervisor.abort_all();
-        let aborted = (ChildName::MaintenanceTask, Err(ChildFailure::Cancelled));
-        assert_eq!(ends(&mut supervisor).await, [aborted]);
-        assert_eq!(supervisor.live_children(), 0);
-        assert_eq!(supervisor.root_token().live_children(), 0);
+        assert_eq!(supervisor.join_all().await, Err(Part::Signals));
         Ok(())
     }
 }

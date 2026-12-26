@@ -28,9 +28,9 @@ use agenc_relay_client_wire::{
     RegistrationPhase, RegistrationState, WireMessage, numeric_reply,
 };
 use agenc_relay_domain::federation::EdgeReplica;
-use agenc_relay_domain::{DomainError, NicknameValue};
+use agenc_relay_domain::{DomainError, SessionState};
 use agenc_relay_storage::{StorageError, StoragePort};
-use agenc_relay_types::{LoginMechanism, MonotonicTick, NetworkId, ServerId, UserId};
+use agenc_relay_types::{LoginMechanism, MonotonicTick, NetworkId, Nickname, ServerId, UserId};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
@@ -94,12 +94,11 @@ struct ConnectionState {
     /// What the relay offered when the connection was opened.
     advertised: Arc<CapabilityProfile>,
     /// The nickname that is kept for the client until it has a session.
-    lease: Option<NicknameValue>,
+    lease: Option<Nickname>,
     login: Option<Login>,
     /// The lines that wait for the account service, by the attempt to log in that they belong to.
     unanswered_logins: BTreeMap<u8, (LoginMechanism, CommandObservation)>,
     bound: Option<BoundSession>,
-    nickname: Option<String>,
     /// Why the registration has closed the connection.
     end: Option<ConnectionEnd>,
     deadline: DeadlineState,
@@ -148,7 +147,7 @@ pub(crate) struct RegistrationRouter {
     connections: BTreeMap<ConnectionGeneration, ConnectionState>,
     /// The clients whose next line may be able to run.
     ready: VecDeque<ConnectionGeneration>,
-    leases: BTreeMap<NicknameValue, ConnectionGeneration>,
+    leases: BTreeMap<Nickname, ConnectionGeneration>,
     pending_registrations: BTreeMap<ConnectionGeneration, PendingRegistration>,
     ended: EndedSessions,
     /// Whether there may be invitations that have run out.
@@ -309,7 +308,8 @@ impl RegistrationRouter {
         let command = message.command().to_owned();
         if !is_admitted {
             line.record(ResultClass::Busy);
-            let refusal = || self.refusal(state, &message, DomainError::ServerBusy);
+            let refusal =
+                |context: &_| self.refusal(context, state, &message, DomainError::ServerBusy);
             return refuse_line(context, generation, line, &command, refusal);
         }
         let now = context.now().get();
@@ -322,14 +322,16 @@ impl RegistrationRouter {
             Ok(actions) => self.drive_actions(context, generation, state, actions, line),
             Err(error) => {
                 line.record(ResultClass::Rejected);
-                let refusal = || self.registration_refusal(state, &command, error);
+                let refusal =
+                    |context: &_| self.registration_refusal(context, state, &command, error);
                 refuse_line(context, generation, line, &command, refusal)
             }
         }
     }
 
-    /// The time that a connection has been given for something is over. While the relay works for a
-    /// client, the `PONG` may be behind lines that have not been read yet.
+    /// The time that a connection has been given for something is over. While lines of the client
+    /// wait, its `PONG` may be among them or behind them. While lines for it wait, it may not have
+    /// had the `PING`.
     fn deadline_passed(
         &mut self,
         context: &mut StateCoreContext,
@@ -349,7 +351,9 @@ impl RegistrationRouter {
         };
         let ping = ping.map(|token| encode_base64url(&token));
         let now = context.now().get();
-        let heard_at = if self.works_for(context, generation) {
+        let lines_wait =
+            self.works_for(context, generation) || context.sessions().has_waiting_lines(generation);
+        let heard_at = if lines_wait {
             Some(now)
         } else {
             requests_heard_at(context, generation)
@@ -420,17 +424,17 @@ impl RegistrationRouter {
     ) -> Result<ActionStep, RuntimeError> {
         match action {
             RegistrationAction::CapabilityLs { tokens, multiline } => {
-                line.say_all(self.capability_lines(state, "LS", multiline, &tokens)?);
+                line.say_all(self.capability_lines(context, state, "LS", multiline, &tokens)?);
             }
             RegistrationAction::CapabilityRequest(CapRequestReply::Ack(tokens)) => {
-                line.say_all(self.capability_lines(state, "ACK", false, &tokens)?);
+                line.say_all(self.capability_lines(context, state, "ACK", false, &tokens)?);
             }
             RegistrationAction::CapabilityRequest(CapRequestReply::Nak(tokens)) => {
                 line.record(ResultClass::Rejected);
-                line.say_all(self.capability_lines(state, "NAK", false, &tokens)?);
+                line.say_all(self.capability_lines(context, state, "NAK", false, &tokens)?);
             }
             RegistrationAction::CapabilityList { tokens } => {
-                line.say_all(self.capability_lines(state, "LIST", false, &tokens)?);
+                line.say_all(self.capability_lines(context, state, "LIST", false, &tokens)?);
             }
             RegistrationAction::ReserveNickname(nickname) => {
                 return self.reserve_nickname(context, generation, state, nickname, line);
@@ -453,8 +457,8 @@ impl RegistrationRouter {
             } => {
                 let commit = RegistrationCommit {
                     event_generation,
-                    nickname: &nickname,
-                    realname: &realname,
+                    nickname,
+                    realname,
                 };
                 return self.commit_registration(context, generation, state, commit, line);
             }
@@ -471,26 +475,32 @@ impl RegistrationRouter {
             }
             RegistrationAction::NicknameInUse(nickname) => {
                 line.record(ResultClass::Rejected);
-                line.say(self.numeric(state, 433, &[&nickname], "Nickname is already in use")?);
+                line.say(self.numeric(
+                    context,
+                    state,
+                    433,
+                    &[nickname.presentation()],
+                    "Nickname is already in use",
+                )?);
             }
             RegistrationAction::NicknameErroneous(nickname) => {
                 line.record(ResultClass::Rejected);
-                line.say(self.numeric(state, 432, &[&nickname], "Erroneous nickname")?);
+                line.say(self.numeric(context, state, 432, &[&nickname], "Erroneous nickname")?);
             }
             RegistrationAction::NotRegistered => {
                 line.record(ResultClass::Rejected);
-                line.say(self.numeric(state, 451, &[], "You have not registered")?);
+                line.say(self.numeric(context, state, 451, &[], "You have not registered")?);
             }
             RegistrationAction::AlreadyRegistered => {
                 line.record(ResultClass::Rejected);
-                line.say(self.numeric(state, 462, &[], "You may not reregister")?);
+                line.say(self.numeric(context, state, 462, &[], "You may not reregister")?);
             }
             RegistrationAction::Pong(token) => line.say(self.server_line("PONG", &token)?),
             RegistrationAction::Ping(token) => line.say(self.server_line("PING", &token)?),
             RegistrationAction::Close(end) => {
                 if end == ConnectionEnd::WrongAccessToken {
                     line.record(ResultClass::Rejected);
-                    line.say(self.numeric(state, 464, &[], "Password incorrect")?);
+                    line.say(self.numeric(context, state, 464, &[], "Password incorrect")?);
                 }
                 line.say(self.server_line("ERROR", end.reason())?);
                 let reason = CloseReason::of_end(&end);
@@ -519,7 +529,6 @@ impl RegistrationRouter {
             generation,
             state.bound,
             state.registration.capability_state(),
-            &mut state.nickname,
             handoff,
             observation,
         )
@@ -528,6 +537,7 @@ impl RegistrationRouter {
     /// The line that refuses a command as a whole.
     fn refusal(
         &self,
+        context: &StateCoreContext,
         state: &ConnectionState,
         message: &ParsedMessage,
         error: DomainError,
@@ -535,7 +545,7 @@ impl RegistrationRouter {
         crate::client_render::failure_frame(
             state.registration.capability_state(),
             &self.config.server_prefix,
-            self.target(state),
+            self.target(context, state),
             message,
             error,
             None,
@@ -545,24 +555,27 @@ impl RegistrationRouter {
     /// The line that says why a command has no answer, if the command reports errors.
     fn unanswered(
         &self,
+        context: &StateCoreContext,
         state: &ConnectionState,
         command: &str,
         reason: Unanswered,
     ) -> Result<Vec<WireMessage>, RuntimeError> {
         let capabilities = state.registration.capability_state();
         let prefix = &self.config.server_prefix;
-        reason.lines(capabilities, prefix, self.target(state), command)
+        reason.lines(capabilities, prefix, self.target(context, state), command)
     }
 
     fn numeric(
         &self,
+        context: &StateCoreContext,
         state: &ConnectionState,
         code: u16,
         middle: &[&str],
         description: &str,
     ) -> Result<WireMessage, RuntimeError> {
         let prefix = &self.config.server_prefix;
-        numeric_reply(prefix, code, self.target(state), middle, Some(description))
+        let target = self.target(context, state);
+        numeric_reply(prefix, code, target, middle, Some(description))
             .map_err(|_| RuntimeError::InvalidValue)
     }
 
@@ -574,6 +587,7 @@ impl RegistrationRouter {
     /// The refusal of a line that no command came of.
     fn registration_refusal(
         &self,
+        context: &StateCoreContext,
         state: &ConnectionState,
         command: &str,
         error: RegistrationError,
@@ -587,25 +601,27 @@ impl RegistrationRouter {
         crate::client_render::grammar_failure(
             state.registration.capability_state(),
             &self.config.server_prefix,
-            self.target(state),
+            self.target(context, state),
             command,
             error,
         )
     }
 
-    /// The nickname that a reply is addressed to. An edge knows the current
-    /// one from the coordinator.
-    fn target<'a>(&'a self, state: &'a ConnectionState) -> &'a str {
-        let session = self
-            .edge
-            .as_ref()
-            .zip(state.bound)
-            .and_then(|(edge, bound)| edge.replica().session(bound.user_id));
-        if let Some(session) = session {
-            return session.nickname.presentation();
-        }
-        let leased = || state.lease.as_ref().map(NicknameValue::presentation);
-        state.nickname.as_deref().or_else(leased).unwrap_or("*")
+    /// The nickname that a reply is addressed to: the one of the session, and before there is one
+    /// the nickname that is kept for the client.
+    fn target<'a>(&'a self, context: &'a StateCoreContext, state: &'a ConnectionState) -> &'a str {
+        let of_session = state.bound.and_then(|bound| match self.edge.as_ref() {
+            Some(edge) => {
+                let session = edge.replica().session(bound.user_id);
+                session.map(|session| &session.nickname)
+            }
+            None => {
+                let session = context.domain().session(bound.user_id);
+                session.map(SessionState::nickname)
+            }
+        });
+        let nickname = of_session.or(state.lease.as_ref());
+        nickname.map_or("*", Nickname::presentation)
     }
 
     /// The timers of the parts that this router consists of: the response floor, the long answers,
@@ -740,7 +756,6 @@ impl CommandRouter for RegistrationRouter {
                 login: None,
                 unanswered_logins: BTreeMap::new(),
                 bound: None,
-                nickname: None,
                 end: None,
                 deadline: DeadlineState::Registration,
                 allow_guests: self.config.policy.allow_guests,
@@ -951,6 +966,12 @@ impl CommandRouter for RegistrationRouter {
             && self.edge.as_ref().is_none_or(EdgeFederation::is_settled)
             && self.pending_registrations.is_empty()
             && self.commands.is_settled()
+    }
+
+    fn give_up_changes(&mut self, context: &mut StateCoreContext) {
+        for (generation, error) in self.commands.refuse_waiting(context) {
+            context.abandon_connection(generation, error);
+        }
     }
 
     fn maintenance(&mut self, context: &mut StateCoreContext, event: MaintenanceEvent) {
@@ -1190,10 +1211,10 @@ fn refuse_line(
     generation: ConnectionGeneration,
     mut line: ClientLine,
     command: &str,
-    refusal: impl FnOnce() -> Result<WireMessage, RuntimeError>,
+    refusal: impl FnOnce(&StateCoreContext) -> Result<WireMessage, RuntimeError>,
 ) -> RouteOutcome {
     let said = if crate::client_render::reports_errors(command) {
-        refusal().map(|frame| line.say(frame))
+        refusal(context).map(|frame| line.say(frame))
     } else {
         Ok(())
     };

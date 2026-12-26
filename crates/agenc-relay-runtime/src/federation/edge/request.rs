@@ -10,7 +10,7 @@ use agenc_relay_federation_wire::{
     CanonicalEncode, CodecError, FederationFrame, OperationDescriptor, ReplayKey, RequestHeader,
     federation_object_id,
 };
-use agenc_relay_types::{FederationOpcode, RequestId, SessionId, UserId};
+use agenc_relay_types::{DisplayName, FederationOpcode, Nickname, RequestId, SessionId, UserId};
 
 use super::echo::HeldLine;
 use super::indexed::Entry;
@@ -53,8 +53,6 @@ pub enum EdgeCompletion {
         user_id: UserId,
         /// The registration event generation the state machine expects.
         event_generation: u64,
-        /// The registered nickname.
-        nickname: String,
     },
     /// The client gets no session.
     RegistrationRefused {
@@ -131,10 +129,7 @@ pub struct EdgeAnswer {
 /// Why a request was sent.
 pub(crate) enum PendingKind {
     /// A client registers.
-    SessionOpen {
-        event_generation: u64,
-        nickname: agenc_relay_domain::NicknameValue,
-    },
+    SessionOpen { event_generation: u64 },
     /// A message of the client's login.
     Login { attempt: u8 },
     /// The line of a client that waits for the answer.
@@ -363,16 +358,14 @@ pub(super) fn send_session_open(
     context: &mut StateCoreContext,
     generation: ConnectionGeneration,
     event_generation: u64,
-    nickname: &str,
-    realname: &str,
+    nickname: Nickname,
+    realname: DisplayName,
     logged_in: bool,
 ) -> Result<(), Violation> {
-    let parsed =
-        agenc_relay_domain::NicknameValue::parse(nickname).map_err(|_| Violation::Codec)?;
     let operation = FederatedOperation::SessionOpen {
         logged_in,
-        nickname: nickname.to_owned(),
-        realname: realname.to_owned(),
+        nickname,
+        realname,
     };
     let prepared = prepare_request(edge, context, generation, &operation)?;
     register_request(
@@ -380,10 +373,7 @@ pub(super) fn send_session_open(
         context,
         generation,
         prepared,
-        PendingKind::SessionOpen {
-            event_generation,
-            nickname: parsed,
-        },
+        PendingKind::SessionOpen { event_generation },
     );
     Ok(())
 }

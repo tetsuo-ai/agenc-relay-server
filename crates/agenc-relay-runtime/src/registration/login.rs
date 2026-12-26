@@ -5,8 +5,8 @@
 //! cases the answer comes later, and the client may have given up or be gone by then.
 
 use agenc_relay_client_wire::{
-    LoginAnswer, RegistrationAction, RegistrationEvent, ReplyKind, SaslAction, SaslNumeric,
-    WireMessage, standard_reply,
+    LoginAnswer, RegistrationAction, RegistrationEvent, SaslAction, SaslNumeric, StandardReplies,
+    WireMessage,
 };
 use agenc_relay_config::{RateKey, RegistrationPolicy};
 use agenc_relay_types::{LoginMechanism, PublicErrorCode};
@@ -15,7 +15,7 @@ use super::line::ClientLine;
 use super::{ActionStep, ConnectionState, RegistrationRouter};
 use crate::RuntimeError;
 use crate::accounts::{AcceptedLogin, Asker, LoginReply, Question};
-use crate::client_render::description;
+use crate::client_render::fail_line;
 use crate::connection::ConnectionGeneration;
 use crate::observe::events::AccountRefusalReason;
 use crate::observe::metrics::ResultClass;
@@ -59,7 +59,7 @@ impl RegistrationRouter {
                 if numeric != SaslNumeric::Success {
                     line.record(ResultClass::Rejected);
                 }
-                line.say(self.login_numeric(state, numeric)?);
+                line.say(self.login_numeric(context, state, numeric)?);
             }
             SaslAction::Unavailable => {
                 line.record(ResultClass::Busy);
@@ -216,6 +216,7 @@ impl RegistrationRouter {
 
     fn login_numeric(
         &self,
+        context: &StateCoreContext,
         state: &ConnectionState,
         numeric: SaslNumeric,
     ) -> Result<WireMessage, RuntimeError> {
@@ -232,7 +233,7 @@ impl RegistrationRouter {
             SaslNumeric::Already => (&[], "You have already authenticated using SASL"),
             SaslNumeric::Mechanisms => (&[offered], "are available SASL mechanisms"),
         };
-        self.numeric(state, numeric as u16, middle, text)
+        self.numeric(context, state, numeric as u16, middle, text)
     }
 
     /// Only a client that understands standard replies hears why its login fails.
@@ -240,20 +241,13 @@ impl RegistrationRouter {
         &self,
         state: &ConnectionState,
     ) -> Result<Option<WireMessage>, RuntimeError> {
-        if !state.has("standard-replies") {
+        let replies = StandardReplies::negotiated(state.registration.capability_state());
+        if !replies.enabled() {
             return Ok(None);
         }
-        standard_reply(
-            state.registration.capability_state(),
-            &self.config.server_prefix,
-            ReplyKind::Fail,
-            "AUTHENTICATE",
-            PublicErrorCode::UNAVAILABLE,
-            &[],
-            description("The account service cannot answer now")?,
-        )
-        .map(Some)
-        .map_err(|_| RuntimeError::InvalidValue)
+        let (prefix, code) = (&self.config.server_prefix, PublicErrorCode::UNAVAILABLE);
+        let text = "The account service cannot answer now";
+        fail_line(replies, prefix, "AUTHENTICATE", code, text).map(Some)
     }
 }
 

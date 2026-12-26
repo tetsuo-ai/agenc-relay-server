@@ -107,15 +107,9 @@ fn outcome(
 ) -> Option<EdgeCompletion> {
     let generation = request.generation;
     match std::mem::replace(&mut request.kind, PendingKind::Unattended) {
-        PendingKind::SessionOpen {
-            event_generation,
-            nickname,
-        } => Some(session_opened(
-            edge,
-            generation,
-            (event_generation, nickname.presentation()),
-            result,
-        )),
+        PendingKind::SessionOpen { event_generation } => {
+            Some(session_opened(edge, generation, event_generation, result))
+        }
         PendingKind::Login { attempt } => Some(EdgeCompletion::LoginAnswered {
             generation,
             attempt,
@@ -138,7 +132,7 @@ fn outcome(
 fn session_opened(
     edge: &mut EdgeFederation,
     generation: ConnectionGeneration,
-    (event_generation, nickname): (u64, &str),
+    event_generation: u64,
     result: ResultArm,
 ) -> EdgeCompletion {
     let registered = match result {
@@ -164,7 +158,6 @@ fn session_opened(
         session_id: registered.session_id,
         user_id: registered.user_id,
         event_generation,
-        nickname: nickname.to_owned(),
     }
 }
 

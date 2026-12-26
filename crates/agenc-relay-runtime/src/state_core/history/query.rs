@@ -4,8 +4,8 @@ use std::collections::btree_map;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agenc_relay_domain::{
-    AccountState, ChannelNameValue, ChannelState, HistoryError, HistoryPolicy, HistoryPosition,
-    HistoryQuery, HistorySelection, PersistencePolicy, Visibility, select_history_iter,
+    AccountState, ChannelState, HistoryError, HistoryPolicy, HistoryPosition, HistoryQuery,
+    HistorySelection, PersistencePolicy, Visibility, select_history,
 };
 use agenc_relay_storage::history_records::{
     HISTORY_MESSAGE_KIND, HistoryAuthorizationBinding, HistoryMessageRecord, HistoryRowReference,
@@ -14,7 +14,7 @@ use agenc_relay_storage::history_records::{
 use agenc_relay_storage::{
     PersistentRecordValue, ReadPlan, ReadRecord, ReadResult, TableId, validate_record_plaintext,
 };
-use agenc_relay_types::{ChannelInstanceId, SessionId, UserId};
+use agenc_relay_types::{ChannelInstanceId, ChannelName, SessionId, UserId};
 
 use crate::RuntimeError;
 use crate::bridge::StorageReadId;
@@ -35,7 +35,7 @@ pub(crate) struct HistorySnapshot {
     pub(crate) authorization: HistoryAuthorizationBinding,
     pub(crate) selection: HistorySelection,
     pub(crate) channel_id: ChannelInstanceId,
-    pub(crate) channel_name: ChannelNameValue,
+    pub(crate) channel_name: ChannelName,
     pub(crate) snapshot_state_generation: u64,
     references: Vec<HistoryRowReference>,
     _permit: MemoryPermit,
@@ -73,7 +73,7 @@ struct SnapshotRequest {
     channel_id: ChannelInstanceId,
     authorization: HistoryAuthorizationBinding,
     selection: HistorySelection,
-    channel_name: ChannelNameValue,
+    channel_name: ChannelName,
     snapshot_state_generation: u64,
 }
 
@@ -165,7 +165,7 @@ impl StateCoreContext {
             cutoff: channel.control.purged_through,
             remaining,
         };
-        let selection = match select_history_iter(&query, positions) {
+        let selection = match select_history(&query, positions) {
             Ok(selection) => selection,
             Err(HistoryError::UnknownReference) => HistorySelection::empty(),
             Err(_) => return Err(corrupt()),
@@ -195,7 +195,7 @@ impl StateCoreContext {
         channel_id: ChannelInstanceId,
         authorization: HistoryAuthorizationBinding,
         selection: HistorySelection,
-        channel_name: ChannelNameValue,
+        channel_name: ChannelName,
         snapshot_state_generation: u64,
     ) -> Result<HistorySnapshot, RuntimeError> {
         let history = self.history.as_ref().ok_or_else(corrupt)?;

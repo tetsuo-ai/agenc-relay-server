@@ -27,7 +27,8 @@ fn a_check_tells_a_wrong_configuration_from_an_unprotected_host() -> TestResult 
 
     node.replace_in_config("max_contacts = ", "most_contacts = ")?;
     let refused = refusal(check(&node)?, 1)?;
-    assert!(refused.contains("accounts: there is a key"), "{refused}");
+    let unknown = "accounts: arcd does not know the key \"most_contacts\"";
+    assert!(refused.contains(unknown), "{refused}");
     Ok(())
 }
 

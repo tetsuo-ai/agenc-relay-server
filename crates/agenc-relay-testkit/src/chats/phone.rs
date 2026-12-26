@@ -357,7 +357,7 @@ impl Phone {
     /// Prepares a commit. It counts when it comes back in the log.
     pub fn commit(&mut self, id: ConversationId, edit: Edit, now: u64) -> Result<Commit, Error> {
         let (client, chat) = self.chat(id);
-        client.commit(&mut chat.group, edit, now)
+        client.commit(&mut chat.group, edit, chat.position, now)
     }
 
     /// Drops a commit that the relay refused.

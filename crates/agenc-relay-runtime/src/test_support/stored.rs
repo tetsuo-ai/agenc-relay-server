@@ -2,9 +2,9 @@
 #![forbid(unsafe_code)]
 
 use agenc_relay_domain::{
-    AccountState, CanonicalCommand, DisplayNameValue, DomainError, MutationPlan, NicknameValue,
-    PlanDecision, SessionSeed,
+    AccountState, CanonicalCommand, DomainError, MutationPlan, PlanDecision, SessionSeed,
 };
+use agenc_relay_types::{DisplayName, Nickname};
 
 use super::*;
 use crate::state_core::durable::RecordWrite;
@@ -44,8 +44,8 @@ impl StateCoreFixture {
             account_id: user.account_id,
             device: None,
             account_session_generation: account.map_or(guest, |(_, generation)| generation),
-            nickname: NicknameValue::parse(nickname)?,
-            display_name: DisplayNameValue::prepare(nickname)?,
+            nickname: Nickname::parse(nickname)?,
+            display_name: DisplayName::prepare(nickname)?,
             public_cloak: agenc_relay_testkit::deterministic_cloak(seed)?,
             created_at_utc: UtcSecond::from_unix_seconds(1_000),
             revision: domain.revision(),

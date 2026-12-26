@@ -34,7 +34,6 @@ pub(super) fn stage(
     if context.is_storing() || edge.commit.is_some() {
         return Err(Refused::Busy);
     }
-    let link = edge.live.as_ref().ok_or(Violation::Phase)?.link;
     let permit = backing::reserve(edge, context, count)?;
     let mut arrivals = std::mem::take(&mut edge.arrivals);
     let result = prepare_and_stage(edge, context, &arrivals, count);
@@ -51,10 +50,10 @@ pub(super) fn stage(
         }
     };
     edge.commit = Some(PendingCommit::OrdinaryBatch(Box::new(Pending {
-        link,
         cursor: draft.cursor.ok_or(Violation::Consistency)?,
         events: draft.events,
         following,
+        held: draft.fanout.held,
         _backing: permit,
     })));
     Ok(())
@@ -83,14 +82,18 @@ fn prepare_and_stage(
                 draft.taken = index.saturating_add(1);
             }
             Arrival::Result(result) => {
-                let result = answer::read(edge, result)?;
+                // The link ends when the turn of a wrong result comes. The events ahead of it are
+                // right.
+                let Ok(result) = answer::read(edge, result) else {
+                    return Err(Refused::EndsBefore(draft.events));
+                };
                 let user = result.and_then(|result| request::answered_user(edge, &result));
                 draft.answered.extend(user);
             }
         }
     }
     draft.final_rows(edge, context, revision)?;
-    let fanout = std::mem::take(&mut draft.fanout).finish()?;
+    let fanout = draft.fanout.finish()?;
     let writes = std::mem::take(&mut draft.writes);
     context.stage_edge_checkpoint(revision, fanout, writes)?;
     Ok(draft)
@@ -113,24 +116,15 @@ impl Draft {
         {
             return Err(Violation::Consistency.into());
         }
-        let label = render::event_channel_label(edge, projected);
         let outcome = edge
             .replica
             .apply(projected, header.coordinator_state_generation)
             .map_err(|_| Violation::Consistency)?;
+        // The client reads the answer first, and answers follow the batch.
         if self.answers_one_of(projected, &outcome.local_recipients) {
             return Err(Refused::EndsBefore(self.events));
         }
-        render::render_event_strict(
-            edge,
-            context,
-            header,
-            projected,
-            &outcome,
-            label.as_deref(),
-            &mut self.fanout,
-        )
-        .map_err(render_refusal)?;
+        render::render_event(edge, context, projected, &outcome, &mut self.fanout)?;
         self.recipients = self
             .recipients
             .saturating_add(outcome.local_recipients.len());
@@ -179,12 +173,5 @@ impl Draft {
         }
         self.writes.push(edge.peer_row(self.cursor, revision)?);
         Ok(())
-    }
-}
-
-fn render_refusal(error: render::EventRenderRefused) -> Refused {
-    match error {
-        render::EventRenderRefused::Runtime(error) => error.into(),
-        render::EventRenderRefused::Protocol(violation) => violation.into(),
     }
 }

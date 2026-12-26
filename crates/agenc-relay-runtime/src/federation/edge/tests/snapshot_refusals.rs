@@ -190,7 +190,7 @@ async fn frames_outside_their_phase_are_refused_and_leave_the_phase_alone() -> T
         edge_server_id: EDGE,
         server_incarnation: EDGE_INCARNATION,
     };
-    assert_eq!(scene.frame(ready)?, Some(Violation::Consistency));
+    assert_eq!(scene.frame(ready)?, Some(Violation::Phase));
     let active = FederationFrame::SnapshotActive {
         edge_server_id: EDGE,
         identity: scene.identity,
@@ -202,9 +202,12 @@ async fn frames_outside_their_phase_are_refused_and_leave_the_phase_alone() -> T
         edge_server_id: EDGE,
         identity: scene.identity,
     };
-    assert_eq!(scene.frame(early)?, Some(Violation::Consistency));
+    assert_eq!(scene.frame(early)?, Some(Violation::Phase));
     assert!(scene.edge.replica.projection_generation() < GENERATION);
-    scene.finishes_from(0)
+    scene.finishes_from(0)?;
+    let token = scene.identity.snapshot_token;
+    assert_eq!(scene.end(token)?, Some(Violation::Phase), "a second end");
+    Ok(())
 }
 
 #[tokio::test]
@@ -228,7 +231,7 @@ async fn a_resume_answer_must_name_the_edges_own_generation_and_cursor() -> Test
         };
         assert_eq!(
             scene.frame(wrong_incarnation)?,
-            Some(Violation::Consistency)
+            Some(Violation::Misaddressed)
         );
         assert_eq!(scene.edge.phase, Phase::Resuming);
     }
@@ -245,18 +248,20 @@ async fn an_entry_outside_the_announced_snapshot_is_refused_and_the_honest_one_s
     let token = scene.identity.snapshot_token;
     let other = FederationHash32::from_bytes([1; 32]);
     let refused = Some(Violation::Consistency);
+    let misaddressed = Some(Violation::Misaddressed);
     assert_eq!(scene.entry(other, 0, id, &first)?, refused);
     assert_eq!(scene.entry(token, 1, id, &first)?, refused);
-    assert_eq!(scene.entry(token, 0, other, &first)?, refused);
-    for (network, target, generation) in [
-        (NetworkId::from_bytes([1; 32]), EDGE, GENERATION),
-        (NETWORK, HUB, GENERATION),
-        (NETWORK, EDGE, GENERATION + 1),
+    assert_eq!(scene.entry(token, 0, other, &first)?, misaddressed);
+    let other_network = NetworkId::from_bytes([1; 32]);
+    for (network, target, generation, violation) in [
+        (other_network, EDGE, GENERATION, misaddressed),
+        (NETWORK, HUB, GENERATION, misaddressed),
+        (NETWORK, EDGE, GENERATION + 1, refused),
     ] {
         let forged = entries(network, target, generation)?;
         let bytes = forged.first().ok_or("forged")?;
         let claimed = federation_object_id(bytes);
-        assert_eq!(scene.entry(token, 0, claimed, bytes)?, refused);
+        assert_eq!(scene.entry(token, 0, claimed, bytes)?, violation);
     }
     assert_eq!(scene.honest_entry(0)?, None);
     // The same key again is not strictly after the entry already held.

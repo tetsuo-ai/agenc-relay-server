@@ -8,12 +8,12 @@ use super::{DomainEvent, PlanDecision, PlanParts, RecipientSet, TargetFailure};
 use crate::command::MessageTarget;
 use crate::{DomainCommandKind, DomainError, DomainState, MessageKind, SessionState};
 
-/// One immutable message route resolved at the command revision.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+/// Whom a target of a message names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResolvedMessageTarget {
-    /// One immutable channel creation.
+    /// A channel.
     Channel(ChannelInstanceId),
-    /// One live user identity, unaffected by later nickname reuse.
+    /// A person, whatever name they take afterwards.
     User(UserId),
 }
 
@@ -61,7 +61,7 @@ pub struct MessageBatch {
 }
 
 impl MessageBatch {
-    /// Returns ordinary, silent, or tag-only routing behavior.
+    /// What kind of message it is.
     #[must_use]
     pub const fn kind(&self) -> MessageKind {
         self.kind
@@ -79,7 +79,7 @@ impl MessageBatch {
         self.body.as_ref().map(crate::MessageText::as_str)
     }
 
-    /// Borrows accepted routes in canonical target order.
+    /// The targets that take the message: channels first, and all in the order of their names.
     #[must_use]
     pub fn routes(&self) -> &[MessageRoute] {
         &self.routes
@@ -119,7 +119,7 @@ impl DomainState {
         let mut accepted = Vec::new();
         let mut failures = Vec::new();
         for (index, target) in message.targets().iter().enumerate() {
-            match self.authorize_message_target(sender, target, message, now) {
+            match self.authorize_message_target(sender, target, now) {
                 Ok(()) => accepted.push(self.resolve_message_target(target)?),
                 Err(error) if is_target_policy_failure(error) => {
                     failures.push(TargetFailure::message(index, target, error)?);
@@ -127,7 +127,6 @@ impl DomainState {
                 Err(error) => return Err(error),
             }
         }
-        accepted.sort_by_key(|route| route.target);
         Ok((accepted, failures))
     }
 
@@ -135,21 +134,10 @@ impl DomainState {
         &self,
         sender: &SessionState,
         target: &MessageTarget,
-        message: &crate::MessageCommand,
         now: UtcSecond,
     ) -> Result<(), DomainError> {
-        if let MessageTarget::Channel(name) = target
-            && self
-                .channel_names
-                .get(name)
-                .is_some_and(|channel_id| self.channel_is_quarantined(*channel_id))
-        {
-            return Err(DomainError::Forbidden);
-        }
         match target {
-            MessageTarget::Channel(name) => {
-                self.authorize_channel_message(sender, name, message.kind())
-            }
+            MessageTarget::Channel(name) => self.authorize_channel_message(sender, name),
             MessageTarget::User(nickname) => self.authorize_direct_message(sender, nickname, now),
         }
     }
@@ -178,7 +166,7 @@ impl DomainState {
             MessageKind::Tagmsg => DomainCommandKind::Tagmsg,
         };
         if resolved_routes.is_empty() {
-            return self.rejected_plan(kind, failures, message.kind() == MessageKind::Notice);
+            return self.rejected_plan(kind, failures);
         }
         let mut events = Vec::new();
         let mut recipients = RecipientSet::new();

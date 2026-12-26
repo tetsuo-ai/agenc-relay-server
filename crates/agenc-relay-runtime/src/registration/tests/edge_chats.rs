@@ -5,12 +5,10 @@
 use agenc_relay_conversations::Encoded as _;
 use agenc_relay_conversations::limits::{MAX_GUEST_REQUEST_BYTES, MAX_OBJECT_BYTES};
 use agenc_relay_conversations::service::{Failure, Notice};
-use agenc_relay_domain::federation::{ProjectedEvent, SessionEventView, SessionRecord};
-use agenc_relay_domain::{DisplayNameValue, NicknameValue};
-use agenc_relay_testkit::{account_id, deterministic_cloak};
-use agenc_relay_types::{Generation, LoginMechanism, Revision, SessionId, UserId};
+use agenc_relay_domain::federation::SessionRecord;
+use agenc_relay_testkit::account_id;
+use agenc_relay_types::{Generation, LoginMechanism, UserId};
 
-use super::edge_completions::complete;
 use super::support::{Harness, Role, TestResult};
 use super::*;
 use crate::connection::{ClientRequest, ServiceObject, ServiceRequest};
@@ -48,42 +46,19 @@ fn log_in(
     Ok(sink)
 }
 
-/// The coordinator gives the client a session. The edge hears first of what others see of it.
+/// The coordinator gives the client a session.
 fn register(harness: &mut Harness, connection: u8) -> TestResult {
     let number = connection.into();
     let nickname = format!("client-{connection}");
     harness.line(number, &format!("NICK {nickname}"))?;
     harness.line(number, "USER client 0 * :Real")?;
     let event_generation = harness.commit(number, "CAP END")?;
-    let session_id = SessionId::from_bytes([connection; 16]);
     let is_logged_in = harness.state(number)?.login.is_some();
-    let record = SessionRecord {
-        session_id,
-        user_id: user(connection),
-        home_server_id: harness.fixture.identity.server_id,
-        session_revision: Revision::new(1),
+    let session = SessionRecord {
         account: is_logged_in.then_some((account_id(connection), Generation::new(1))),
-        nickname: NicknameValue::parse(&nickname)?,
-        display_name: DisplayNameValue::prepare("Real")?,
-        public_cloak: deterministic_cloak(connection)?,
-        account_label: None,
-        away: None,
+        ..harness.guest(connection, &nickname)?
     };
-    let visible = ProjectedEvent::SessionVisible(SessionEventView {
-        source: record.source_view(),
-        home_projection: Some(record),
-        channels: Vec::new(),
-    });
-    let edge = harness.router.edge.as_mut().ok_or("not an edge")?;
-    edge.replica_mut().apply(&visible, number)?;
-    let registered = EdgeCompletion::SessionRegistered {
-        generation: ConnectionGeneration::new(number),
-        session_id,
-        user_id: user(connection),
-        event_generation,
-        nickname,
-    };
-    complete(harness, registered)?;
+    harness.session_opened(number, event_generation, session)?;
     assert!(!harness.sink_gone(number)?);
     Ok(())
 }
@@ -151,7 +126,7 @@ async fn an_answer_of_the_coordinator_goes_to_the_client_that_asked() -> TestRes
     for request in [request(2, 7), request(9, 1)] {
         let answer = ServiceObject::new(*b"answer", None);
         let answered = EdgeCompletion::ServiceAnswered { request, answer };
-        complete(&mut harness, answered)?;
+        harness.complete(answered)?;
     }
     assert_eq!(first.objects().answers, []);
     let answers = [(7, Arc::from(*b"answer"))];
@@ -174,10 +149,7 @@ async fn a_notice_goes_to_the_sessions_that_it_names_or_to_all_devices() -> Test
     let notice: Arc<[u8]> = Notice::Changed.encode()?.into();
     let mut tell = |users: Vec<UserId>| {
         let notice = Arc::clone(&notice);
-        complete(
-            &mut harness,
-            EdgeCompletion::ServiceNotice { users, notice },
-        )
+        harness.complete(EdgeCompletion::ServiceNotice { users, notice })
     };
     let sinks = [&named, &other, &without_capability, &guest, &not_registered];
     let heard = || sinks.map(|sink| sink.objects().notices.len());

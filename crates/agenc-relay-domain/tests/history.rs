@@ -1,14 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Deterministic history selector, ordering, and command-boundary regressions.
+//! Which messages of the history a query returns.
 
 use agenc_relay_domain::{
     CanonicalCommand, CanonicalCommandView, ChannelCommand, HistoryError, HistoryPolicy,
     HistoryPosition, HistoryQuery, HistoryReference, HistorySelection, HistorySelector,
-    HistoryTimestamp, select_history,
+    select_history,
 };
 use agenc_relay_types::{ChannelInstanceId, MessageId};
 
+/// Eight messages, one in each second. Their IDs fall while their numbers rise.
 fn positions() -> Result<Vec<HistoryPosition>, HistoryError> {
     (1_u8..=8)
         .map(|sequence| {
@@ -21,209 +22,159 @@ fn positions() -> Result<Vec<HistoryPosition>, HistoryError> {
         .collect()
 }
 
-fn message(sequence: u8) -> HistoryReference {
+const fn message(sequence: u8) -> HistoryReference {
     HistoryReference::Message(MessageId::from_bytes([9 - sequence; 16]))
 }
 
-fn timestamp(milliseconds: u64) -> Result<HistoryReference, HistoryError> {
-    Ok(HistoryReference::Timestamp(HistoryTimestamp::new(
-        milliseconds,
-    )?))
+const fn time(milliseconds: u64) -> HistoryReference {
+    HistoryReference::Timestamp(milliseconds)
+}
+
+/// The numbers of the messages that a query returns.
+fn numbers(
+    positions: &[HistoryPosition],
+    selector: HistorySelector,
+    limit: u16,
+) -> Result<Vec<u64>, HistoryError> {
+    let query = HistoryQuery::new(selector, limit)?;
+    let selection = select_history(&query, positions.iter().copied())?;
+    let numbers = selection.positions().iter();
+    Ok(numbers
+        .map(|position| position.channel_sequence())
+        .collect())
 }
 
 fn selected(selector: HistorySelector, limit: u16) -> Result<Vec<u64>, HistoryError> {
-    Ok(
-        select_history(&HistoryQuery::new(selector, limit)?, &positions()?)?
-            .positions()
-            .iter()
-            .map(|position| position.channel_sequence())
-            .collect(),
-    )
+    numbers(&positions()?, selector, limit)
 }
 
 #[test]
-fn exclusive_selectors_resolve_message_ids_by_event_position() -> Result<(), HistoryError> {
-    assert_eq!(selected(HistorySelector::Latest(None), 3)?, vec![6, 7, 8]);
-    assert_eq!(
-        selected(HistorySelector::Latest(Some(message(3))), 3)?,
-        vec![6, 7, 8]
-    );
-    assert_eq!(
-        selected(HistorySelector::Latest(Some(message(7))), 3)?,
-        vec![8]
-    );
-    assert_eq!(
-        selected(HistorySelector::Before(message(5)), 3)?,
-        vec![2, 3, 4]
-    );
-    assert_eq!(
-        selected(HistorySelector::After(message(3)), 3)?,
-        vec![4, 5, 6]
-    );
-    assert_eq!(
-        selected(HistorySelector::Between(message(2), message(7)), 2)?,
-        vec![3, 4]
-    );
-    assert_eq!(
-        selected(HistorySelector::Between(message(7), message(2)), 2)?,
-        vec![5, 6]
-    );
+fn a_query_returns_the_nearest_messages_without_the_reference_itself() -> Result<(), HistoryError> {
+    let queries = [
+        (HistorySelector::Latest(None), [6, 7, 8].as_slice()),
+        (HistorySelector::Latest(Some(message(3))), &[6, 7, 8]),
+        (HistorySelector::Latest(Some(message(7))), &[8]),
+        (HistorySelector::Before(message(5)), &[2, 3, 4]),
+        (HistorySelector::After(message(3)), &[4, 5, 6]),
+        (HistorySelector::After(time(0)), &[1, 2, 3]),
+        (HistorySelector::Before(time(99_000)), &[6, 7, 8]),
+    ];
+    for (selector, expected) in queries {
+        assert_eq!(selected(selector, 3)?, expected, "{selector:?}");
+    }
     Ok(())
 }
 
 #[test]
-fn mixed_between_keeps_direction_but_renders_chronologically() -> Result<(), HistoryError> {
-    assert_eq!(
-        selected(HistorySelector::Between(timestamp(2_000)?, message(7)), 2)?,
-        vec![3, 4]
-    );
-    assert_eq!(
-        selected(HistorySelector::Between(message(7), timestamp(2_000)?), 2)?,
-        vec![5, 6]
-    );
-    assert_eq!(
-        selected(
-            HistorySelector::Between(timestamp(7_000)?, timestamp(2_000)?),
-            100
-        )?,
-        vec![3, 4, 5, 6]
-    );
-    assert!(selected(HistorySelector::Between(message(3), timestamp(3_000)?), 100)?.is_empty());
-    assert!(
-        selected(
-            HistorySelector::Between(timestamp(3_000)?, timestamp(3_000)?),
-            100
-        )?
-        .is_empty()
-    );
+fn between_begins_next_to_the_first_reference() -> Result<(), HistoryError> {
+    let between = HistorySelector::Between;
+    let queries = [
+        (between(message(2), message(7)), 2, [3, 4].as_slice()),
+        (between(message(7), message(2)), 2, &[5, 6]),
+        (between(time(2_000), message(7)), 2, &[3, 4]),
+        (between(message(7), time(2_000)), 2, &[5, 6]),
+        (between(time(7_000), time(2_000)), 100, &[3, 4, 5, 6]),
+        (between(message(3), time(3_000)), 100, &[]),
+        (between(time(3_000), time(3_000)), 100, &[]),
+    ];
+    for (selector, limit, expected) in queries {
+        assert_eq!(selected(selector, limit)?, expected, "{selector:?}");
+    }
+    Ok(())
+}
+
+/// If there are too few messages on one side, there are more from the other.
+#[test]
+fn around_returns_the_reference_and_what_is_nearest_to_it() -> Result<(), HistoryError> {
+    let queries = [
+        (message(5), 1, [5].as_slice()),
+        (message(5), 4, &[4, 5, 6, 7]),
+        (message(1), 4, &[1, 2, 3, 4]),
+        (message(8), 4, &[5, 6, 7, 8]),
+        (time(4_001), 3, &[4, 5, 6]),
+        (time(99_000), 3, &[6, 7, 8]),
+    ];
+    for (reference, limit, expected) in queries {
+        let selector = HistorySelector::Around(reference);
+        assert_eq!(selected(selector, limit)?, expected, "{selector:?}");
+    }
     Ok(())
 }
 
 #[test]
-fn around_includes_the_pivot_and_backfills_at_either_boundary() -> Result<(), HistoryError> {
-    assert_eq!(selected(HistorySelector::Around(message(5)), 1)?, vec![5]);
-    assert_eq!(
-        selected(HistorySelector::Around(message(5)), 4)?,
-        vec![4, 5, 6, 7]
-    );
-    assert_eq!(
-        selected(HistorySelector::Around(message(1)), 4)?,
-        vec![1, 2, 3, 4]
-    );
-    assert_eq!(
-        selected(HistorySelector::Around(message(8)), 4)?,
-        vec![5, 6, 7, 8]
-    );
-    assert_eq!(
-        selected(HistorySelector::Around(timestamp(4_001)?), 3)?,
-        vec![4, 5, 6]
-    );
-    assert_eq!(
-        selected(HistorySelector::Around(timestamp(99_000)?), 3)?,
-        vec![6, 7, 8]
-    );
-    Ok(())
-}
-
-#[test]
-fn timestamp_exclusion_removes_all_rows_at_the_boundary_time() -> Result<(), HistoryError> {
-    let rows = vec![
+fn a_time_leaves_out_every_message_of_this_time() -> Result<(), HistoryError> {
+    let rows = [
         HistoryPosition::new(1, MessageId::from_bytes([4; 16]), 1_000)?,
         HistoryPosition::new(2, MessageId::from_bytes([3; 16]), 2_000)?,
         HistoryPosition::new(3, MessageId::from_bytes([2; 16]), 2_000)?,
         HistoryPosition::new(4, MessageId::from_bytes([1; 16]), 3_000)?,
     ];
-    let before = HistoryQuery::new(HistorySelector::Before(timestamp(2_000)?), 100)?;
-    let after = HistoryQuery::new(HistorySelector::After(timestamp(2_000)?), 100)?;
-    assert_eq!(
-        select_history(&before, &rows)?.positions(),
-        rows.get(..1).ok_or(HistoryError::InvalidPosition)?
-    );
-    assert_eq!(
-        select_history(&after, &rows)?.positions(),
-        rows.get(3..).ok_or(HistoryError::InvalidPosition)?
-    );
-    let around = HistoryQuery::new(HistorySelector::Around(timestamp(2_000)?), 1)?;
-    assert_eq!(
-        select_history(&around, &rows)?.positions(),
-        rows.get(1..2).ok_or(HistoryError::InvalidPosition)?
-    );
+    let before = HistorySelector::Before(time(2_000));
+    assert_eq!(numbers(&rows, before, 100)?, [1]);
+    let after = HistorySelector::After(time(2_000));
+    assert_eq!(numbers(&rows, after, 100)?, [4]);
+    let around = HistorySelector::Around(time(2_000));
+    assert_eq!(numbers(&rows, around, 1)?, [2]);
     Ok(())
 }
 
 #[test]
-fn empty_and_unknown_references_are_distinct_for_the_replay_owner() -> Result<(), HistoryError> {
-    let latest = HistoryQuery::new(HistorySelector::Latest(None), 100)?;
-    assert_eq!(select_history(&latest, &[])?, HistorySelection::empty());
-    let around = HistoryQuery::new(HistorySelector::Around(timestamp(1)?), 100)?;
-    assert_eq!(select_history(&around, &[])?, HistorySelection::empty());
+fn an_empty_history_is_no_error_and_an_unknown_message_is_one() -> Result<(), HistoryError> {
+    for selector in [
+        HistorySelector::Latest(None),
+        HistorySelector::Around(time(1)),
+    ] {
+        assert_eq!(numbers(&[], selector, 100)?, [0; 0]);
+    }
     let unknown = HistoryReference::Message(MessageId::from_bytes([99; 16]));
-    assert_eq!(
-        selected(HistorySelector::After(unknown), 1),
-        Err(HistoryError::UnknownReference)
-    );
-    assert_eq!(
-        selected(HistorySelector::Between(message(2), unknown), 1),
-        Err(HistoryError::UnknownReference)
-    );
+    for selector in [
+        HistorySelector::After(unknown),
+        HistorySelector::Between(message(2), unknown),
+    ] {
+        let refused = selected(selector, 1);
+        assert_eq!(refused, Err(HistoryError::UnknownReference));
+    }
     Ok(())
 }
 
 #[test]
-fn constructors_and_selection_reject_invalid_metadata() -> Result<(), HistoryError> {
-    assert_eq!(
-        HistoryQuery::new(HistorySelector::Latest(None), 0),
-        Err(HistoryError::InvalidLimit)
-    );
-    assert_eq!(
-        HistoryQuery::new(HistorySelector::Latest(None), 101),
-        Err(HistoryError::InvalidLimit)
-    );
-    assert_eq!(
-        HistoryTimestamp::new(0),
-        Err(HistoryError::InvalidTimestamp)
-    );
-    assert_eq!(
-        HistoryPosition::new(0, MessageId::from_bytes([1; 16]), 1),
-        Err(HistoryError::InvalidPosition)
-    );
-    assert_eq!(
-        HistoryPosition::new(1, MessageId::from_bytes([1; 16]), 0),
-        Err(HistoryError::InvalidPosition)
-    );
-    let mut rows = positions()?;
-    rows.reverse();
-    assert_eq!(HistorySelection::new(rows), Err(HistoryError::InvalidOrder));
-    let one = HistoryPosition::new(1, MessageId::from_bytes([1; 16]), 1)?;
-    assert_eq!(
-        HistorySelection::new(vec![one; 101]),
-        Err(HistoryError::InvalidLimit)
-    );
-    assert_eq!(
-        HistorySelection::new(vec![one; 2]),
-        Err(HistoryError::InvalidOrder)
-    );
+fn a_query_is_for_1_to_100_messages() {
+    for (limit, is_valid) in [(0, false), (1, true), (100, true), (101, false)] {
+        let query = HistoryQuery::new(HistorySelector::Latest(None), limit);
+        assert_eq!(query.is_ok(), is_valid, "{limit}");
+    }
+}
+
+#[test]
+fn a_selection_of_another_relay_is_checked() -> Result<(), HistoryError> {
+    let id = MessageId::from_bytes([1; 16]);
+    for (number, milliseconds) in [(0, 1), (1, 0)] {
+        let position = HistoryPosition::new(number, id, milliseconds);
+        assert_eq!(position, Err(HistoryError::InvalidPosition));
+    }
+    let mut backwards = positions()?;
+    backwards.reverse();
+    let one = HistoryPosition::new(1, id, 1)?;
+    for (positions, error) in [
+        (backwards, HistoryError::InvalidOrder),
+        (vec![one; 2], HistoryError::InvalidOrder),
+        (vec![one; 101], HistoryError::InvalidLimit),
+    ] {
+        assert_eq!(HistorySelection::new(positions), Err(error));
+    }
     Ok(())
 }
 
 #[test]
-fn command_retains_selector_and_on_requires_an_authoritative_default()
--> Result<(), Box<dyn std::error::Error>> {
+fn on_stands_for_the_time_of_the_network() -> Result<(), Box<dyn std::error::Error>> {
     let channel = ChannelInstanceId::from_bytes([1; 16]);
-    let query = HistoryQuery::new(HistorySelector::Between(message(7), message(2)), 3)?;
-    let command = CanonicalCommand::history_query(channel, query);
-    assert!(
-        matches!(command.view(), CanonicalCommandView::Chathistory(id, actual) if id == channel && actual == query)
-    );
-    let command = CanonicalCommand::channel(ChannelCommand::HistoryDefault(channel))
-        .resolve_history_default(HistoryPolicy::SevenDays)?;
-    assert!(
-        matches!(command.view(), CanonicalCommandView::Channel(ChannelCommand::History(id, HistoryPolicy::SevenDays)) if id == channel)
-    );
-    assert!(
-        CanonicalCommand::channel(ChannelCommand::HistoryDefault(channel))
-            .resolve_history_default(HistoryPolicy::Off)
-            .is_err()
-    );
+    let on = || CanonicalCommand::channel(ChannelCommand::HistoryDefault(channel));
+    let command = on().resolve_history_default(HistoryPolicy::SevenDays)?;
+    let CanonicalCommandView::Channel(command) = command.view() else {
+        return Err("not a command for a channel".into());
+    };
+    let expected = ChannelCommand::History(channel, HistoryPolicy::SevenDays);
+    assert_eq!(command, expected);
+    assert!(on().resolve_history_default(HistoryPolicy::Off).is_err());
     Ok(())
 }

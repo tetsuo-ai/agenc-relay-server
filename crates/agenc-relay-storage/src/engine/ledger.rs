@@ -1,34 +1,21 @@
 //! The check of the integrity checkpoint: undoing the manifests behind it leads from the rows that
 //! are there to the number and the digest that it holds.
 
-use std::sync::atomic::Ordering;
-
 use agenc_relay_crypto::StorageDigest;
 
 use super::StorageEngine;
 use super::limits::{MAX_RETAINED_MANIFEST_BYTES, MAX_RETAINED_MANIFESTS, MAX_STORAGE_BYTES};
 use super::steps::EngineCommitFailure;
 use crate::redb_store::RecoveryScratch;
-use crate::scratch::ScratchUsage;
 use crate::{
     IntegrityCheckpoint, IntegrityManifest, SealedRecord, StorageError, StoredKey, TableId,
 };
 
-/// The read-only half of the ledger verification: what the control chain proves without any
-/// scratch, and which manifests the record-set reconstruction has to reverse.
+/// What the checkpoint says about the tracked rows, and the manifests that have to be undone to get
+/// there.
 struct LedgerChain {
-    tracked_record_count: u64,
-    tracked_state_digest: StorageDigest,
-    replay: Option<std::ops::RangeInclusive<u64>>,
-}
-
-/// One tracked-state reconstruction from the current records back to a cut, with the metered
-/// scratch that produced it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct TrackedStateReconstruction {
-    pub(super) record_count: u64,
-    pub(super) digest: StorageDigest,
-    scratch: ScratchUsage,
+    tracked_rows: (u64, StorageDigest),
+    replay: std::ops::RangeInclusive<u64>,
 }
 
 pub(super) fn tracked_commitment_tuple(
@@ -56,55 +43,36 @@ pub(super) fn tracked_commitment_tuple(
     Ok(encoded)
 }
 
-/// Classifies a failure of the verification that a start has put off. A resource refusal is a
-/// determinate rejection: the scratch was refused its admission or its allowance, or it failed,
-/// and the caller may retry once the resource is back. Anything else means that the rows are not
-/// the ones that the ledger names, a state this owner cannot vouch for, and closes it.
+/// Sorts a failure of the verification that a start has put off. If the scratch files got no room,
+/// the change is refused, and the next one tries again. Any other failure means that the rows are
+/// not the ones that the ledger names, and ends the owner.
 pub(super) fn verification_failure(error: StorageError) -> EngineCommitFailure {
     match error {
         StorageError::AllocationFailed
-        | StorageError::AllowanceRefused(_)
-        | StorageError::UnboundedRegion(_)
+        | StorageError::GrowthRefused
         | StorageError::FilesystemRejected(_)
         | StorageError::DatabaseRejected
-        | StorageError::QueueFull
         | StorageError::Unavailable => EngineCommitFailure::Rejected(error),
-        StorageError::InvalidEncoding
-        | StorageError::UnsupportedVersion
-        | StorageError::LimitExceeded
-        | StorageError::Overflow
-        | StorageError::AuthenticationFailed
-        | StorageError::StaleState
-        | StorageError::WriterLocked
-        | StorageError::DatabaseNotClosed
-        | StorageError::ResumeMismatch => EngineCommitFailure::Indeterminate,
+        _ => EngineCommitFailure::Indeterminate,
     }
 }
 
 impl StorageEngine {
-    #[cfg(test)]
-    pub(super) fn verify_integrity_ledger(&self) -> Result<(), StorageError> {
-        self.verify_integrity_ledger_metered().map(|_usage| ())
-    }
-
-    /// Whether the scratch half of the startup verification is still owed.
+    /// Reports whether a start had too little room on the disk for a part of its checks.
     pub(crate) fn verification_is_deferred(&self) -> bool {
-        self.verification_deferred.load(Ordering::Acquire)
+        self.verification_deferred.get()
     }
 
-    /// Pays a deferred startup verification before a durable write is accepted: the bounded
-    /// ledger reconstruction and the complete reference validation, exactly what the open would
-    /// have run. While the filesystem still cannot admit the scratch this refuses with the same
-    /// capacity rejection the write itself would get; a verification that fails is the fatal
-    /// ledger mismatch it would have been at startup. Nothing is ever written on unverified
-    /// state and nothing is skipped.
+    /// Makes up for the checks that the start has left out. Every change comes here first, so
+    /// nothing is stored in a database that has not been checked completely. As long as there is
+    /// too little room, the change is refused.
     pub(super) fn ensure_verified(&self) -> Result<(), StorageError> {
         if !self.verification_is_deferred() {
             return Ok(());
         }
-        let _ledger = self.verify_integrity_ledger_metered()?;
-        let _references = self.verify_references()?;
-        self.verification_deferred.store(false, Ordering::Release);
+        self.verify_integrity_ledger()?;
+        self.verify_references()?;
+        self.verification_deferred.set(false);
         Ok(())
     }
 
@@ -115,48 +83,34 @@ impl StorageEngine {
         self.ensure_verified()
     }
 
-    /// Verifies the complete ledger: the control chain, then the tracked record set
-    /// reconstructed in bounded scratch back to the checkpoint cut. Reports the metered scratch
-    /// that the reconstruction used.
-    pub(super) fn verify_integrity_ledger_metered(&self) -> Result<ScratchUsage, StorageError> {
+    /// Checks that the manifests follow each other up to the present state, and that they lead from
+    /// the checkpoint to the rows that are there.
+    pub(super) fn verify_integrity_ledger(&self) -> Result<(), StorageError> {
         let chain = self.verify_integrity_chain()?;
-        let reconstruction = self.reconstruct_tracked_state(chain.replay)?;
-        if (reconstruction.record_count, reconstruction.digest)
-            != (chain.tracked_record_count, chain.tracked_state_digest)
-        {
-            return Err(StorageError::StaleState);
+        if self.tracked_rows_before(chain.replay)? == chain.tracked_rows {
+            Ok(())
+        } else {
+            Err(StorageError::StaleState)
         }
-        Ok(reconstruction.scratch)
     }
 
-    /// Rebuilds the tracked record set in bounded scratch: every current tracked row in
-    /// admitted slices, then every manifest of `replay` reversed newest first, then the
-    /// canonical count and digest. The scratch is removed before this returns; nothing of it
-    /// is trusted afterwards except the count, the digest and the metered usage.
-    pub(super) fn reconstruct_tracked_state(
+    /// Returns the number and the digest of the tracked rows as they were before these manifests.
+    pub(super) fn tracked_rows_before(
         &self,
-        replay: Option<std::ops::RangeInclusive<u64>>,
-    ) -> Result<TrackedStateReconstruction, StorageError> {
-        let gate = self.scratch_gate();
-        let mut scratch = RecoveryScratch::create(self.state_directory.scratch_location()?, &gate)?;
+        manifests: std::ops::RangeInclusive<u64>,
+    ) -> Result<(u64, StorageDigest), StorageError> {
+        let require_room = || self.require_room();
+        let mut scratch =
+            RecoveryScratch::create(self.state_directory.scratch_location()?, &require_room)?;
         self.index_current_tracked_records(&mut scratch)?;
-        if let Some(replay) = replay {
-            let mut reversal = scratch.begin_reversal();
-            for sequence in replay.rev() {
-                reversal.undo(&self.read_manifest(sequence)?)?;
-            }
-            reversal.finish()?;
+        let mut reversal = scratch.begin_reversal();
+        for sequence in manifests.rev() {
+            reversal.undo(&self.read_manifest(sequence)?)?;
         }
-        let (record_count, digest) = scratch.digest()?;
-        Ok(TrackedStateReconstruction {
-            record_count,
-            digest,
-            scratch: scratch.close(),
-        })
+        reversal.finish()?;
+        scratch.digest()
     }
 
-    /// Indexes every current tracked row: table by table in canonical order, published in
-    /// bounded slices as the writer fills.
     fn index_current_tracked_records(
         &self,
         scratch: &mut RecoveryScratch<'_>,
@@ -307,10 +261,11 @@ impl StorageEngine {
         }
         let first_manifest = cut.checked_add(1).ok_or(StorageError::Overflow)?;
         Ok(LedgerChain {
-            tracked_record_count: checkpoint.tbs().tracked_record_count,
-            tracked_state_digest: checkpoint.tbs().tracked_state_digest,
-            replay: (expected_manifest_count > 0)
-                .then_some(first_manifest..=state.manifest_sequence),
+            tracked_rows: (
+                checkpoint.tbs().tracked_record_count,
+                checkpoint.tbs().tracked_state_digest,
+            ),
+            replay: first_manifest..=state.manifest_sequence,
         })
     }
 

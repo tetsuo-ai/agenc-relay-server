@@ -5,8 +5,10 @@ use super::declared_together::{many, send_declaration};
 use super::*;
 use crate::federation::edge::Client;
 
-/// So many that their end takes ten batches.
 const CONNECTIONS: u16 = 1_280;
+
+/// So many batches does their end take.
+const BATCHES: u64 = 10;
 
 /// Links an edge that has many connections.
 async fn crowded(mut edge: Edge) -> TestResult<Edge> {
@@ -54,8 +56,18 @@ async fn the_requests_of_an_edge_and_the_end_of_another_one_take_turns() -> Test
             let batch = enter(&mut staying, &mut guest, &format!("#c{number}")).await?;
             answered.push(batch - before);
         }
-        // The first batch stores the command. Then one of the long work comes before each answer.
-        assert_eq!(answered, [3, 5, 7, 9, 11]);
+        // The first batch stores the command, and each answer has one of its own. The others are
+        // those of the long work. It has at least one turn before each answer, as long as it lasts.
+        let long: Vec<u64> = answered
+            .iter()
+            .zip(2..)
+            .map(|(all, rest)| all - rest)
+            .collect();
+        let is_fair = |two: &[u64]| two[1] > two[0] || two[0] == BATCHES;
+        assert!(
+            long[0] < BATCHES && long.windows(2).all(is_fair),
+            "{long:?}"
+        );
         Ok(())
     })
     .await

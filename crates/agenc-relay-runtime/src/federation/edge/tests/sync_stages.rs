@@ -3,11 +3,11 @@
 //! The stages of link synchronization the edge refuses, abandons or resumes.
 
 use agenc_relay_domain::federation::{ProjectionRecord, SessionRecord};
-use agenc_relay_domain::{DisplayNameValue, NicknameValue};
 use agenc_relay_federation_wire::CanonicalEncode;
 use agenc_relay_storage::federation_records::{ProjectionGenerationState, ProjectionMarkerRecord};
 use agenc_relay_types::{
-    EventId, NetworkId, RecoveryEpoch, Revision, ServerId, ServerIncarnation, SessionId, UserId,
+    DisplayName, EventId, NetworkId, Nickname, RecoveryEpoch, Revision, ServerId,
+    ServerIncarnation, SessionId, UserId,
 };
 
 use super::*;
@@ -32,7 +32,7 @@ const DATABASE: CoordinatorDatabase = CoordinatorDatabase {
 };
 const CONNECTION: ConnectionGeneration = ConnectionGeneration::new(1);
 
-fn edge() -> EdgeFederation {
+fn new_edge() -> EdgeFederation {
     EdgeFederation::new(EdgeConfig {
         network_id: NETWORK,
         server_id: EDGE,
@@ -40,6 +40,14 @@ fn edge() -> EdgeFederation {
         incarnation: EDGE_INCARNATION,
         coordinator: PeerIdentity::new(HUB, "coordinator.example", [6; 32], [7; 32]),
     })
+}
+
+/// An edge whose copy is empty and has generation 1. Nothing says what it is a copy of.
+fn edge() -> EdgeFederation {
+    let mut edge = new_edge();
+    assert_eq!(edge.replica.install(1, Vec::new()), Ok(()));
+    edge.last_generation = 1;
+    edge
 }
 
 fn link(edge: &mut EdgeFederation, coordinator: CoordinatorDatabase) -> LinkQueue {
@@ -86,8 +94,8 @@ fn session(seed: u8) -> TestResult<SessionRecord> {
         home_server_id: EDGE,
         session_revision: Revision::new(1),
         account: None,
-        nickname: NicknameValue::parse(&format!("member{seed}"))?,
-        display_name: DisplayNameValue::prepare("Real Name")?,
+        nickname: Nickname::parse(&format!("member{seed}"))?,
+        display_name: DisplayName::prepare("Real Name")?,
         public_cloak: agenc_relay_testkit::deterministic_cloak(seed)?,
         account_label: None,
         away: None,
@@ -198,6 +206,23 @@ async fn resume_offers_a_cursor_only_to_the_database_that_produced_it() -> TestR
 }
 
 #[tokio::test]
+async fn a_new_edge_says_that_it_has_nothing() -> TestResult {
+    let mut edge = new_edge();
+    let mut queue = link(&mut edge, DATABASE);
+    begin(&mut edge);
+    let frame = FederationFrame::Resume {
+        coordinator_server_id: HUB,
+        projection_generation: 0,
+        cursor: DeliveryCursor::At {
+            delivery_sequence: u64::MAX,
+            event_id: EventId::from_bytes([0; 16]),
+        },
+    };
+    assert_eq!(next_line(&mut queue).await?, rendered(&frame)?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn resume_ok_must_continue_the_exact_generation_and_sequence() -> TestResult {
     let mut edge = edge();
     let _queue = link(&mut edge, DATABASE);
@@ -252,8 +277,8 @@ async fn the_coordinator_is_ready_only_after_it_has_heard_of_every_connection() 
     let mut edge = edge();
     edge.connection_opened(context, CONNECTION);
     assert_eq!(
-        origin_ready(&mut edge, EDGE_INCARNATION),
-        Err(Violation::Consistency),
+        origin_ready(&mut edge),
+        Err(Violation::Phase),
         "nothing has been declared"
     );
     let mut queue = link(&mut edge, DATABASE);
@@ -269,20 +294,16 @@ async fn the_coordinator_is_ready_only_after_it_has_heard_of_every_connection() 
     edge.phase = Phase::Resuming;
     assert_eq!(resume_ok(&mut edge, 1, 0), Ok(()));
     assert_eq!(
-        origin_ready(&mut edge, EDGE_INCARNATION),
-        Err(Violation::Consistency),
+        origin_ready(&mut edge),
+        Err(Violation::Phase),
         "the declarations wait for room on the link"
     );
     while !next_line(&mut queue).await?.contains("FORIGIN RESET") {}
     outgoing::continue_sending(&mut edge);
-    assert_eq!(
-        origin_ready(&mut edge, DATABASE.incarnation),
-        Err(Violation::Consistency)
-    );
     assert_eq!(edge.phase, Phase::Origins);
     assert!(!queue.is_up());
     assert_eq!(edge.links(), [(HUB, PeerLink::Down)].into());
-    assert_eq!(origin_ready(&mut edge, EDGE_INCARNATION), Ok(()));
+    assert_eq!(origin_ready(&mut edge), Ok(()));
     assert_eq!(edge.phase, Phase::Active);
     assert!(queue.is_up());
     assert_eq!(edge.links(), [(HUB, PeerLink::Up)].into());
@@ -472,7 +493,7 @@ async fn the_last_install_batch_sends_ready() -> TestResult {
 }
 
 #[tokio::test]
-async fn active_is_refused_before_ready_for_another_cut_or_over_an_open_batch() -> TestResult {
+async fn active_is_refused_before_ready_and_for_another_snapshot() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![1; 256])?;
     let context = fixture.context_mut()?;
     let mut edge = edge();
@@ -483,20 +504,14 @@ async fn active_is_refused_before_ready_for_another_cut_or_over_an_open_batch() 
     edge.snapshot = Some(installing(Vec::new()));
     assert_eq!(
         snapshot_active(&mut edge, context, identity(2)),
-        Err(Violation::Consistency)
+        Err(Violation::Phase)
     );
     edge.snapshot = Some(ready(Vec::new()));
     assert_eq!(
         snapshot_active(&mut edge, context, identity(3)),
         Err(Violation::Consistency)
     );
-    edge.commit = Some(PendingCommit::SnapshotInstalled);
-    assert_eq!(
-        snapshot_active(&mut edge, context, identity(2)),
-        Err(Violation::Ceiling)
-    );
     assert!(!context.is_storing());
-    edge.commit = None;
     assert_eq!(snapshot_active(&mut edge, context, identity(2)), Ok(()));
     assert!(matches!(
         edge.commit,

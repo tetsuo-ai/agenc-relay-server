@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! A history page is consistent in itself.
+//! The fields of a page of history go together.
 
 use agenc_relay_federation_wire::access::opaque;
 use agenc_relay_federation_wire::{
@@ -12,27 +12,21 @@ use agenc_relay_types::{
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn auth(account: &[u8], account_generation: u64) -> Result<SchemaObject, CodecError> {
+fn authorization() -> Result<SchemaObject, CodecError> {
     SchemaObject::new(
         "FederationHistoryAuthorization",
         vec![
             opaque(&[1; 16])?,
             opaque(&[2; 16])?,
-            opaque(account)?,
-            WireValue::Unsigned(account_generation),
+            opaque(b"")?,
+            WireValue::Unsigned(0),
             WireValue::Unsigned(1),
             WireValue::Unsigned(1),
         ],
     )
 }
 
-fn message(
-    sequence: u64,
-    kind: u64,
-    received: u64,
-    expires: u64,
-    body: &[u8],
-) -> Result<SchemaObject, CodecError> {
+fn message(sequence: u64, kind: u64, body: &[u8]) -> Result<SchemaObject, CodecError> {
     let nickname = SchemaObject::new("FederationNickname", vec![opaque(b"sam")?])?;
     let cloak = SchemaObject::new(
         "FederationPublicCloak",
@@ -52,8 +46,8 @@ fn message(
         vec![
             opaque(&[3; 16])?,
             WireValue::Unsigned(sequence),
-            WireValue::Unsigned(received),
-            WireValue::Unsigned(expires),
+            WireValue::Unsigned(1),
+            WireValue::Unsigned(3_600_001),
             WireValue::Unsigned(kind),
             WireValue::Structure(source),
             WireValue::Vector(Vec::new()),
@@ -62,19 +56,19 @@ fn message(
     )
 }
 
-fn page(cut: u64, rows: Vec<SchemaObject>, cursor: &[u8]) -> Result<HistoryPage, CodecError> {
+fn page(newest: u64, messages: Vec<SchemaObject>) -> Result<HistoryPage, CodecError> {
     let channel = SchemaObject::new("FederationChannelName", vec![opaque(b"#room")?])?;
     HistoryPage::new(SchemaObject::new(
         "result.history_page",
         vec![
             opaque(&[4; 16])?,
             WireValue::Structure(channel),
-            WireValue::Structure(auth(b"", 0)?),
+            WireValue::Structure(authorization()?),
             opaque(&[5; 32])?,
-            WireValue::Unsigned(cut),
+            WireValue::Unsigned(newest),
             WireValue::Unsigned(0),
-            opaque(cursor)?,
-            WireValue::Vector(rows),
+            opaque(b"")?,
+            WireValue::Vector(messages),
         ],
     )?)
 }
@@ -96,46 +90,38 @@ fn header(kind: FederationResultKind) -> ResultHeader {
 }
 
 #[test]
-fn history_messages_reject_wrong_kind_body_and_expiry() {
-    assert!(message(1, 1, 1, 2, b"hello").is_ok());
-    assert!(message(1, 2, 1, 2, b"").is_ok());
-    for (sequence, kind, received, expires, body) in [
-        (0, 1, 1, 2, &b"hello"[..]),
-        (1, 3, 1, 2, b"hello"),
-        (1, 1, 0, 2, b"hello"),
-        (1, 1, 2, 2, b"hello"),
-        (1, 1, 1, 2, b""),
-        (1, 1, 1, 2, b"a\nb"),
-    ] {
-        assert!(message(sequence, kind, received, expires, body).is_err());
+fn a_kept_message_has_a_text_of_one_line() {
+    const PRIVMSG: u64 = 1;
+    const NOTICE: u64 = 2;
+    const TAGMSG: u64 = 3;
+    assert!(message(1, PRIVMSG, b"hello").is_ok());
+    assert!(message(1, NOTICE, b"").is_ok());
+    assert!(message(1, TAGMSG, b"").is_err());
+    assert!(message(1, PRIVMSG, b"a\nb").is_err());
+    assert!(message(1, PRIVMSG, &[0xff]).is_err());
+}
+
+#[test]
+fn the_messages_of_a_page_are_in_order_and_none_is_later_than_the_answer() {
+    let page_with = |newest, sequences: &[u64]| {
+        let messages = sequences
+            .iter()
+            .map(|sequence| message(*sequence, 1, b"hello"));
+        page(newest, messages.collect::<Result<_, _>>()?).map(|_| ())
+    };
+    assert_eq!(page_with(7, &[]), Ok(()));
+    assert_eq!(page_with(7, &[7]), Ok(()));
+    assert_eq!(page_with(7, &[1, 2, 7]), Ok(()));
+    for sequences in [&[8][..], &[2, 1], &[2, 2]] {
+        let refused = page_with(7, sequences);
+        assert_eq!(refused, Err(CodecError::CrossReference), "{sequences:?}");
     }
 }
 
 #[test]
-fn an_authorization_and_a_page_have_to_be_consistent() -> TestResult {
-    assert!(auth(b"", 1).is_err());
-    assert!(auth(b"a_AAECAwQFBgcICQoLDA0ODw", 1).is_ok());
-    assert!(page(0, Vec::new(), b"").is_err());
-    assert!(page(1, Vec::new(), &[1; 32]).is_err());
-    assert!(page(1, vec![message(2, 1, 1, 2, b"hello")?], b"").is_err());
-    assert!(
-        page(
-            3,
-            vec![
-                message(2, 1, 1, 2, b"hello")?,
-                message(1, 1, 1, 2, b"hello")?
-            ],
-            b""
-        )
-        .is_err()
-    );
-    Ok(())
-}
-
-#[test]
 fn history_results_with_and_without_messages_are_read_back() -> TestResult {
-    for rows in [Vec::new(), vec![message(1, 1, 1, 3_600_001, b"hello")?]] {
-        let page = page(1, rows, b"")?;
+    for rows in [Vec::new(), vec![message(1, 1, b"hello")?]] {
+        let page = page(1, rows)?;
         let object =
             header(FederationResultKind::HistoryPage).build(page.as_object(), Vec::new())?;
         let bytes = object.encode_canonical()?;

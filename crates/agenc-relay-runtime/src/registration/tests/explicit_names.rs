@@ -5,12 +5,9 @@
 
 use std::collections::BTreeSet;
 
-use agenc_relay_domain::{
-    CanonicalCommand, ChannelNameValue, ChannelTarget, DomainError, NicknameValue, PlanDecision,
-    TopicText,
-};
+use agenc_relay_domain::{CanonicalCommand, ChannelTarget, DomainError, PlanDecision, TopicText};
 use agenc_relay_testkit::DomainTestIdentity;
-use agenc_relay_types::ControlPolicy;
+use agenc_relay_types::{ChannelName, ControlPolicy, Nickname};
 
 use super::support::{Node, TestResult, batch_opened_with, batched, lines_through, saw};
 use super::*;
@@ -155,7 +152,7 @@ async fn independently_seeded_names_channels_have_distinct_live_identities() -> 
     let context = node.context()?;
     let mut ids = BTreeSet::new();
     for index in 1..=33 {
-        let name = ChannelNameValue::parse(&format!("#independent{index:02}"))?;
+        let name = ChannelName::parse(&format!("#independent{index:02}"))?;
         seed_member(context, index, std::slice::from_ref(&name))?;
         assert!(
             ids.insert(
@@ -290,7 +287,7 @@ fn seed_topics(context: &mut StateCoreContext, count: usize) -> TestResult<Vec<S
         let founder = seed_session(context, seed, &format!("f{seed}"), None)?;
         for index in 0..count {
             let name = format!("#topics{seed}-{index:02}");
-            let channel = ChannelNameValue::parse(&name)?;
+            let channel = ChannelName::parse(&name)?;
             names.push(name);
             change(context, founder, &|| {
                 CanonicalCommand::join(vec![ChannelTarget::new(channel.clone(), false)])
@@ -357,7 +354,7 @@ async fn a_paged_who_without_a_free_query_snapshot_is_refused_as_busy() -> TestR
     let context = node.context()?;
     let alice = context
         .domain()
-        .resolve_nickname(&NicknameValue::parse("alice")?)
+        .resolve_nickname(&Nickname::parse("alice")?)
         .ok_or("no user")?;
     let reservations = context.query_reservations(alice);
     let held: Vec<_> = (0..64)

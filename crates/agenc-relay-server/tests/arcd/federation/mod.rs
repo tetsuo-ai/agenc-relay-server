@@ -9,5 +9,6 @@ mod links;
 mod monitor;
 mod people;
 mod quarantine;
+mod random;
 mod relay;
 mod session_changes;

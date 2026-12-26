@@ -3,10 +3,9 @@
 
 use agenc_relay_auth::LoginAction;
 use agenc_relay_config::RegistrationPolicy;
-use agenc_relay_domain::{
-    CanonicalCommand, ChannelCommand, ChannelNameValue, ChannelTarget, PlanDecision,
-};
+use agenc_relay_domain::{CanonicalCommand, ChannelCommand, ChannelTarget, PlanDecision};
 use agenc_relay_storage::{PersistentRecordValue, TableId};
+use agenc_relay_types::ChannelName;
 
 use super::support::{Desk, PASSWORD, TestResult};
 use super::*;
@@ -232,7 +231,7 @@ async fn the_only_owner_of_a_channel_cannot_delete_the_account() -> TestResult {
     let context = desk.context()?;
     let owner = Some((account, Generation::new(1)));
     let owner = seed_session(context, 21, "quinn", owner)?;
-    let name = || ChannelNameValue::parse("#garden");
+    let name = || ChannelName::parse("#garden");
     let join = || CanonicalCommand::join(vec![ChannelTarget::new(name()?, false)]);
     let PlanDecision::Mutation(plan) = plan_live(context, owner, &join)? else {
         return Err("the channel is not created".into());

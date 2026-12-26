@@ -6,20 +6,21 @@ use super::fixtures::{account, channel, session};
 use super::{AccountRecordBody, ChannelRecordBody, SessionRecordBody};
 use crate::StorageError;
 use agenc_relay_domain::{
-    DurableChannel, DurableInvite, DurableListEntry, DurableMembership, NicknameValue,
-    PersistencePolicy, Principal, Role,
+    DurableChannel, DurableInvite, DurableListEntry, DurableMembership, PersistencePolicy,
+    Principal, Role,
 };
 use agenc_relay_domain::{
     MAX_CHANNELS_PER_SESSION, MAX_INVITES_PER_CHANNEL, MAX_MASK_ENTRIES_PER_LIST,
     MAX_MEMBERS_PER_CHANNEL, MAX_ROLE_GRANTS_PER_CHANNEL,
 };
 use agenc_relay_types::{
-    AccountDevice, AccountId, AccountRandomId, ChannelInstanceId, DeviceId, DeviceList, EntryId,
-    Generation, InviteId, MAX_DEVICES_PER_ACCOUNT, Revision, UserId, UtcSecond,
+    AccountDevice, AccountId, AccountRandomId, ChannelInstanceId, DeviceId, DeviceList,
+    DisplayName, EntryId, Generation, InviteId, MAX_DEVICES_PER_ACCOUNT, Nickname, Revision,
+    UserId, UtcSecond,
 };
 
-fn nickname(text: &str) -> Result<NicknameValue, StorageError> {
-    NicknameValue::parse(text).map_err(|_| StorageError::InvalidEncoding)
+fn nickname(text: &str) -> Result<Nickname, StorageError> {
+    Nickname::parse(text).map_err(|_| StorageError::InvalidEncoding)
 }
 
 fn account_id(seed: u8) -> AccountId {
@@ -205,8 +206,8 @@ fn session_bodies_reject_a_device_of_a_guest_and_too_many_channels() -> Result<(
 #[test]
 fn a_session_display_name_must_already_be_prepared() -> Result<(), StorageError> {
     let mut named = session(1)?;
-    named.display_name = agenc_relay_domain::DisplayNameValue::prepare("Fixtures")
-        .map_err(|_| StorageError::InvalidEncoding)?;
+    named.display_name =
+        DisplayName::prepare("Fixtures").map_err(|_| StorageError::InvalidEncoding)?;
     let body = SessionRecordBody::encode(&named)?;
     let unprepared = "Fixtue\u{301}";
     assert_eq!(unprepared.len(), "Fixtures".len());

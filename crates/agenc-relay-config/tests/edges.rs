@@ -33,7 +33,7 @@ fn has_field(text: &str, field: &str) -> bool {
 fn first_issue(text: &str) -> Option<(String, ConfigError)> {
     let report = parse(text).err()?;
     let issue = report.issues().first()?;
-    Some((issue.key.to_string(), issue.error))
+    Some((issue.key.to_string(), issue.error.clone()))
 }
 
 #[test]

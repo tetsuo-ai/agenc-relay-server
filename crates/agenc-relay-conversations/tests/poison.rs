@@ -60,10 +60,11 @@ fn talk(relay: &mut Relay, phones: &mut [Phone]) {
 
 /// The commit with fresh keys that a phone makes while it cheats.
 fn poisoned(phone: &mut Phone, attack: fn(&Attack) -> &AtomicBool) -> Commit {
+    let after = phone.position;
     let (client, group) = phone.both();
     client
         .provider
-        .cheat(attack, || client.commit(group, Edit::default(), NOW))
+        .cheat(attack, || client.commit(group, Edit::default(), after, NOW))
         .unwrap()
 }
 
@@ -258,6 +259,7 @@ fn a_poisoned_welcome() {
     let mut laptop = Phone::new(person(3), &rosters);
     let add = vec![phones[1].check(&relay, &laptop)];
     let commit = {
+        let after = phones[1].position;
         let (client, group) = phones[1].both();
         let edit = Edit {
             add,
@@ -267,7 +269,7 @@ fn a_poisoned_welcome() {
             .provider
             .cheat(
                 |attack| &attack.garble_ciphertexts,
-                || client.commit(group, edit, NOW),
+                || client.commit(group, edit, after, NOW),
             )
             .unwrap()
     };

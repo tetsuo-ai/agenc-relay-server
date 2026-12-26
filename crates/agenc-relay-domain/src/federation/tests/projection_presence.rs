@@ -7,11 +7,9 @@ use super::*;
 use crate::{AccountCommand, MAX_MONITORED_NICKNAMES, PresenceCommand, PresencePolicy};
 use agenc_relay_types::FederationEventKind as K;
 
-fn nicknames(names: &[&str]) -> Result<Vec<NicknameValue>, DomainError> {
-    names
-        .iter()
-        .map(|name| NicknameValue::parse(name))
-        .collect()
+fn nicknames(names: &[&str]) -> Result<Vec<Nickname>, DomainError> {
+    let names = names.iter().map(|name| Nickname::parse(name));
+    Ok(names.collect::<Result<_, _>>()?)
 }
 
 fn monitor(harness: &mut Harness, watcher: UserId, names: &[&str]) -> Result<(), DomainError> {
@@ -23,7 +21,7 @@ fn monitor(harness: &mut Harness, watcher: UserId, names: &[&str]) -> Result<(),
 }
 
 fn join(harness: &mut Harness, user: UserId) -> Result<MutationProjection, DomainError> {
-    let name = ChannelNameValue::parse("#room")?;
+    let name = ChannelName::parse("#room")?;
     let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
     harness.run(user, join, &MutationContext::default())
 }
@@ -90,7 +88,7 @@ fn a_change_reaches_the_edges_of_the_watchers_it_concerns() -> Result<(), Domain
     assert!(last_change(&joined, EDGE_B).is_err());
     assert!(events_for(&joined, LOCAL).is_empty());
 
-    let nickname = NicknameValue::parse("renamed")?;
+    let nickname = Nickname::parse("renamed")?;
     let rename = || Ok(CanonicalCommand::nick(nickname.clone()));
     let renamed = harness.run(bob, rename, &MutationContext::default())?;
     assert_eq!(

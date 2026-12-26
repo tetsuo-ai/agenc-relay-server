@@ -14,6 +14,7 @@ pub mod hello;
 pub mod line;
 pub mod link;
 pub mod owner;
+mod strangers;
 
 use std::sync::Arc;
 
@@ -31,6 +32,8 @@ use rustls::ServerConfig;
 use tokio::net::TcpStream;
 use tokio::sync::OwnedSemaphorePermit;
 
+use self::strangers::Stranger;
+pub(crate) use self::strangers::Strangers;
 use crate::RuntimeError;
 use crate::connection::Joined;
 
@@ -39,13 +42,14 @@ pub const MAX_FEDERATION_PEERS: usize = 64;
 /// The most bytes that the entries of an edge's copy can have.
 pub(crate) const MAX_COPY_BYTES: usize = 536_870_912;
 
-/// One TCP socket accepted on the federation listener, handed to the link
-/// owner before TLS with the listener and handshake slots it already holds.
+/// What a connection holds until the other side has shown the key of a relay.
+type Handshake = (OwnedSemaphorePermit, Stranger);
+
+/// A connection of the listener for relays, before TLS, with the places that it holds.
 pub struct AcceptedFederationSocket {
     stream: TcpStream,
     tls: Arc<ServerConfig>,
-    _listener_slot: OwnedSemaphorePermit,
-    _handshake_slot: Option<OwnedSemaphorePermit>,
+    slots: FederationSocketSlots,
 }
 
 impl AcceptedFederationSocket {
@@ -53,40 +57,35 @@ impl AcceptedFederationSocket {
         stream: TcpStream,
         tls: Arc<ServerConfig>,
         listener_slot: OwnedSemaphorePermit,
-        handshake_slot: Option<OwnedSemaphorePermit>,
+        handshake: Option<Handshake>,
     ) -> Self {
         Self {
             stream,
             tls,
-            _listener_slot: listener_slot,
-            _handshake_slot: handshake_slot,
+            slots: FederationSocketSlots {
+                _listener_slot: listener_slot,
+                _handshake: handshake,
+            },
         }
     }
 
-    /// Splits the socket from its TLS configuration; the slots stay held by
-    /// the returned guard until the link owner drops it.
+    /// The socket, its TLS configuration and the places, which are free again when they are
+    /// dropped.
     pub fn into_parts(self) -> (TcpStream, Arc<ServerConfig>, FederationSocketSlots) {
-        (
-            self.stream,
-            self.tls,
-            FederationSocketSlots {
-                _listener_slot: self._listener_slot,
-                _handshake_slot: self._handshake_slot,
-            },
-        )
+        (self.stream, self.tls, self.slots)
     }
 }
 
-/// The listener and handshake permits of one accepted federation socket.
+/// The places of a connection of the listener for relays.
 pub struct FederationSocketSlots {
     _listener_slot: OwnedSemaphorePermit,
-    _handshake_slot: Option<OwnedSemaphorePermit>,
+    _handshake: Option<Handshake>,
 }
 
 impl FederationSocketSlots {
-    /// Releases the handshake slot once TLS finished, keeping the listener slot.
+    /// Gives back what only the handshake needs. The place at the listener stays.
     pub fn handshake_finished(&mut self) {
-        self._handshake_slot = None;
+        self._handshake = None;
     }
 }
 

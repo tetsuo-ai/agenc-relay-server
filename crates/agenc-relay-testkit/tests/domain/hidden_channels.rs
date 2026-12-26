@@ -1,8 +1,6 @@
 //! A secret or unlisted channel does not betray that it exists.
 
-use agenc_relay_domain::{
-    DomainError, OperationalLimits, PresenceProjection, ProjectionDecision, Role,
-};
+use agenc_relay_domain::{CanonicalCommand, ChannelCommand, DomainError, OperationalLimits, Role};
 use agenc_relay_testkit::{DomainTestIdentity, channel_id};
 
 use crate::world::World;
@@ -190,6 +188,27 @@ fn every_command_answers_for_a_secret_channel_as_for_an_absent_one() {
 }
 
 #[test]
+fn a_hidden_channel_that_an_operator_has_closed_stays_hidden() {
+    let Hidden {
+        mut world,
+        owner,
+        guest,
+        ..
+    } = Hidden::new();
+    let secret = world.channel_id("#secret");
+    world.run(owner, || {
+        CanonicalCommand::channel(ChannelCommand::Register(secret))
+    });
+    world.state.admin_quarantine_channel(secret).unwrap();
+    let message = "PRIVMSG #secret :text";
+    assert_eq!(world.refusal(owner, message), DomainError::Forbidden);
+    assert_eq!(
+        world.refusal(guest, message),
+        DomainError::SecretUnavailable
+    );
+}
+
+#[test]
 fn a_secret_channel_and_its_members_are_visible_only_from_inside() {
     let mut world = World::new();
     let owner = world.person("Owner");
@@ -202,25 +221,16 @@ fn a_secret_channel_and_its_members_are_visible_only_from_inside() {
 
     let state = &world.state;
     for channel in [secret, channel_id(99)] {
-        assert!(matches!(
-            state.project_channel(outsider.user_id, channel),
-            Ok(ProjectionDecision::Hidden)
-        ));
+        assert!(state.channel_seen_by(outsider.user_id, channel).is_none());
     }
-    assert!(state.select_channel_list(&[]).unwrap().rows().is_empty());
-    assert_eq!(
-        state.project_presence(outsider.user_id, owner.user_id),
-        PresenceProjection::Absent
-    );
-    assert_eq!(
-        state.project_presence(member.user_id, owner.user_id),
-        PresenceProjection::Present
-    );
-    let view = state.project_channel(member.user_id, secret).unwrap();
-    let ProjectionDecision::Visible(view) = view else {
-        panic!("a member does not see the channel");
+    assert!(state.select_channel_list(&[]).is_empty());
+    let seen = state.channel_seen_by(member.user_id, secret).unwrap();
+    assert_eq!(seen.member_count(), 2);
+    let sees_owner = |who: DomainTestIdentity| {
+        let seen = state.project_session(who.user_id, owner.user_id);
+        seen.is_some()
     };
-    assert_eq!(view.members().len(), 2);
+    assert_eq!([member, outsider].map(sees_owner), [true, false]);
 }
 
 #[test]

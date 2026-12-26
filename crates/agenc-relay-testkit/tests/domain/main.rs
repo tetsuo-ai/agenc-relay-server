@@ -19,4 +19,5 @@ mod messages;
 mod model;
 mod sessions;
 mod stored_rows;
+mod visibility;
 mod world;

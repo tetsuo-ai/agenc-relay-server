@@ -2,7 +2,6 @@
 //! row names has to be there.
 
 use std::ops::Bound::{Excluded, Unbounded};
-use std::sync::atomic::Ordering;
 
 use subtle::ConstantTimeEq as _;
 
@@ -14,11 +13,10 @@ use super::steps::scratch_unadmitted;
 use crate::construction::StorageOperation;
 use crate::records::hashed_row_key;
 use crate::redb_store::ReferenceScratch;
-use crate::scratch::ScratchUsage;
 use crate::{
-    BACKUP_FIXED_STREAM_BYTES, IntegrityCheckpoint, IntegrityManifest, LoginIndexKeyState,
-    LoginIndexStoredKey, LoginIndexValueKind, RecordReference, SealedRecord, StorageError,
-    StorageSealContext, StoredKey, TableId, logical_record_charge,
+    BACKUP_FIXED_STREAM_BYTES, LoginIndexKeyState, LoginIndexStoredKey, LoginIndexValueKind,
+    RecordReference, SealedRecord, StorageError, StorageSealContext, StoredKey, TableId,
+    logical_record_charge,
 };
 
 pub(super) fn record_references(
@@ -69,14 +67,11 @@ pub(super) fn validate_recovered_domain_record(
     table: TableId,
     value: &crate::PersistentRecordValue,
 ) -> Result<(), StorageError> {
-    if (
-        value.table() != table,
-        value
-            .references()
-            .iter()
-            .any(|reference| !reference_is_legal(table, reference.table())),
-    ) != (false, false)
-    {
+    let names_a_wrong_table = value
+        .references()
+        .iter()
+        .any(|reference| !reference_is_legal(table, reference.table()));
+    if value.table() != table || names_a_wrong_table {
         return Err(StorageError::StaleState);
     }
     let required_reference = match (table, value.record_kind()) {
@@ -144,44 +139,30 @@ pub(super) const fn reference_is_legal(source: TableId, target: TableId) -> bool
 }
 
 impl StorageEngine {
+    /// Checks the whole database but the bulk rows, and returns what it says about itself.
+    ///
+    /// Two of the checks need a scratch: that of the ledger and that of the references. If a relay
+    /// that starts has no room for them on the disk, it starts all the same and makes up for them
+    /// before it stores anything, see [`Self::ensure_verified`].
     pub(crate) fn startup_scan(&self) -> Result<RecoveredStorageState, StorageError> {
         self.store.validate_inventory()?;
         self.store.validate_meta_membership()?;
-        // Below the reserve durable mutation is disabled, the node is not. A
-        // scratch the filesystem cannot admit never refuses the open of a writer: the control
-        // chain and the complete domain scan below still run, the scratch half is owed, and
-        // `ensure_verified` pays it before the first durable write is accepted. An inspection
-        // has no later write to gate, so it is refused instead of skipping verification.
-        let may_defer = self.state_directory.installs_repairable_guard();
-        let mut deferred = false;
-        let verification_scratch = match self.verify_integrity_ledger_metered() {
-            Ok(usage) => usage,
-            Err(error) if may_defer && scratch_unadmitted(error) => {
-                deferred = true;
-                ScratchUsage::default()
-            }
-            Err(error) => return Err(error),
-        };
-        let gate = self.scratch_gate();
-        let mut reference_scratch = if deferred {
-            None
-        } else {
-            match ReferenceScratch::create(self.state_directory.scratch_location()?, &gate) {
-                Ok(scratch) => Some(scratch),
-                Err(error) if may_defer && scratch_unadmitted(error) => {
-                    deferred = true;
-                    None
-                }
-                Err(error) => return Err(error),
-            }
-        };
+        let require_room = || self.require_room();
+        let mut reference_scratch = None;
+        if self
+            .unless_deferred(self.verify_integrity_ledger())?
+            .is_some()
+        {
+            let created = self
+                .state_directory
+                .scratch_location()
+                .and_then(|location| ReferenceScratch::create(location, &require_room));
+            reference_scratch = self.unless_deferred(created)?;
+        }
+        // It is there as long as there was room for everything.
         let mut reference_writer = reference_scratch.as_mut().map(ReferenceScratch::begin);
         let mut logical_bytes = meta_records_charge()?;
         let mut backup_bytes = BACKUP_FIXED_STREAM_BYTES;
-        let mut key_check_count = 0_u64;
-        let mut state_meta_count = 0_u64;
-        let mut login_key_state_count = 0_u64;
-        let mut construction_count = 0_u64;
         let login_key_state = self.read_login_index_key_state()?;
         login_key_state.validate_configured_keys(
             self.header.tbs().network_id,
@@ -246,22 +227,17 @@ impl StorageEngine {
                         validate_recovered_domain_record(table, &value)?;
                         verify_hashed_key(&stored_key, &value, &seal_context)?;
                     }
-                    if table.is_integrity_tracked() {
+                    if let Some(writer) = &mut reference_writer
+                        && table.is_integrity_tracked()
+                    {
                         let references = record_references(
                             table,
                             &stored_key,
                             plaintext.expose_for_storage_codec(),
                         )?;
-                        let inserted = reference_writer.as_mut().map_or(Ok(()), |writer| {
-                            writer.insert(table, &stored_key, &references)
-                        });
-                        match inserted {
-                            Ok(()) => {}
-                            Err(error) if may_defer && scratch_unadmitted(error) => {
-                                reference_writer = None;
-                                deferred = true;
-                            }
-                            Err(error) => return Err(error),
+                        let inserted = writer.insert(table, &stored_key, &references);
+                        if self.unless_deferred(inserted)?.is_none() {
+                            reference_writer = None;
                         }
                     }
                     logical_bytes = logical_bytes
@@ -275,24 +251,6 @@ impl StorageEngine {
                         )
                         .ok_or(StorageError::Overflow)?;
                     match table {
-                        TableId::KeyCheck => {
-                            key_check_count = key_check_count
-                                .checked_add(1)
-                                .ok_or(StorageError::Overflow)?;
-                        }
-                        TableId::StateMeta => {
-                            state_meta_count = state_meta_count
-                                .checked_add(1)
-                                .ok_or(StorageError::Overflow)?;
-                        }
-                        TableId::IntegrityManifest => {
-                            let _manifest =
-                                IntegrityManifest::decode(plaintext.expose_for_storage_codec())?;
-                        }
-                        TableId::IntegrityCheckpoint => {
-                            let _checkpoint =
-                                IntegrityCheckpoint::decode(plaintext.expose_for_storage_codec())?;
-                        }
                         TableId::LoginIndex => {
                             let login_key = LoginIndexStoredKey::decode(key)?;
                             if login_key.generation() != current_login_generation {
@@ -306,22 +264,6 @@ impl StorageEngine {
                                     return Err(StorageError::StaleState);
                                 }
                             }
-                            let _value = crate::LoginIndexValue::decode(
-                                plaintext.expose_for_storage_codec(),
-                                &login_key,
-                            )?;
-                        }
-                        TableId::LoginIndexKeyState => {
-                            login_key_state_count = login_key_state_count
-                                .checked_add(1)
-                                .ok_or(StorageError::Overflow)?;
-                            let _key_state =
-                                LoginIndexKeyState::decode(plaintext.expose_for_storage_codec())?;
-                        }
-                        TableId::StorageConstruction => {
-                            construction_count = construction_count
-                                .checked_add(1)
-                                .ok_or(StorageError::Overflow)?;
                         }
                         TableId::StorageOperation => {
                             let restore =
@@ -338,49 +280,15 @@ impl StorageEngine {
                 })?;
         }
         history_inventory.finish()?;
-        match reference_writer
-            .take()
-            .map_or(Ok(()), |writer| writer.finish())
-        {
-            Ok(()) => {}
-            Err(error) if may_defer && scratch_unadmitted(error) => deferred = true,
-            Err(error) => return Err(error),
-        }
-        let reference_scratch = match reference_scratch {
-            Some(scratch) if !deferred => {
-                scratch.validate()?;
-                scratch.close()
-            }
-            _ => ScratchUsage::default(),
+        let has_all_references = match reference_writer {
+            Some(writer) => self.unless_deferred(writer.finish())?.is_some(),
+            None => false,
         };
-        if deferred {
-            self.verification_deferred.store(true, Ordering::Release);
+        match reference_scratch {
+            Some(scratch) if has_all_references => scratch.validate()?,
+            _ => self.verification_deferred.set(true),
         }
-        let expected_previous_login_entries =
-            previous_login_generation.map_or(0, |(_, count)| count);
-        if (
-            key_check_count,
-            state_meta_count,
-            login_key_state_count,
-            construction_count,
-            previous_login_entries,
-            logical_bytes,
-            backup_bytes,
-        ) != (
-            1,
-            1,
-            1,
-            0,
-            expected_previous_login_entries,
-            self.state_meta.tbs().logical_database_bytes,
-            self.state_meta.tbs().backup_stream_bytes,
-        ) {
-            return Err(StorageError::StaleState);
-        }
-        let capacity = self
-            .state_directory
-            .capacity(self.limits.fixed_reserve_bytes, self.limits.reserve_percent)?;
-        Ok(RecoveredStorageState {
+        let recovered = RecoveredStorageState {
             table_record_counts,
             state_generation: self.state_meta.tbs().state_generation,
             storage_commit_sequence: self.state_meta.tbs().storage_commit_sequence,
@@ -392,11 +300,35 @@ impl StorageEngine {
             storage_key_generation: self.header.tbs().storage_key_generation,
             recovery_epoch: self.header.tbs().recovery_epoch,
             restored_backup_time,
-            capacity,
             database_repaired: self.store.opened_after_repair(),
-            verification_scratch,
-            reference_scratch,
-        })
+        };
+        let has_single_rows = recovered.table_record_count(TableId::KeyCheck) == 1
+            && recovered.table_record_count(TableId::StateMeta) == 1
+            && recovered.table_record_count(TableId::LoginIndexKeyState) == 1
+            && recovered.table_record_count(TableId::StorageConstruction) == 0;
+        let has_right_sums = logical_bytes == recovered.logical_database_bytes
+            && backup_bytes == recovered.backup_stream_bytes
+            && previous_login_entries == previous_login_generation.map_or(0, |(_, count)| count);
+        if has_single_rows && has_right_sums {
+            Ok(recovered)
+        } else {
+            Err(StorageError::StaleState)
+        }
+    }
+
+    /// Passes on what came of a check, or nothing if the disk has no room for it and a change can
+    /// make up for it later. Without the right to write there is no later change.
+    fn unless_deferred<T>(
+        &self,
+        check: Result<T, StorageError>,
+    ) -> Result<Option<T>, StorageError> {
+        match check {
+            Ok(value) => Ok(Some(value)),
+            Err(error) if scratch_unadmitted(error) && self.state_directory.writable().is_ok() => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     fn read_login_index_key_state(&self) -> Result<LoginIndexKeyState, StorageError> {
@@ -417,12 +349,11 @@ impl StorageEngine {
         LoginIndexKeyState::decode(plaintext.expose_for_storage_codec())
     }
 
-    /// Validates every record reference in a bounded scratch of its own, as the startup scan
-    /// does while it walks the tables.
-    pub(super) fn verify_references(&self) -> Result<ScratchUsage, StorageError> {
-        let gate = self.scratch_gate();
+    /// Checks that everything that a row names is there, as a start does when it has the room.
+    pub(super) fn verify_references(&self) -> Result<(), StorageError> {
+        let require_room = || self.require_room();
         let mut scratch =
-            ReferenceScratch::create(self.state_directory.scratch_location()?, &gate)?;
+            ReferenceScratch::create(self.state_directory.scratch_location()?, &require_room)?;
         let mut writer = scratch.begin();
         for table in TableId::ALL {
             if !table.is_integrity_tracked() {
@@ -449,7 +380,6 @@ impl StorageEngine {
                 })?;
         }
         writer.finish()?;
-        scratch.validate()?;
-        Ok(scratch.close())
+        scratch.validate()
     }
 }

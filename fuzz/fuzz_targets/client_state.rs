@@ -22,6 +22,7 @@ use agenc_relay_client_wire::{
     RegistrationEvent, RegistrationOutcome, RegistrationState, SaslAction, parse_message,
     split_capability_lines,
 };
+use agenc_relay_types::Nickname;
 use libfuzzer_sys::fuzz_target;
 
 const CAPABILITIES: [(&str, Option<&str>); 9] = [
@@ -88,7 +89,7 @@ struct Connection {
     /// The lines that wait while the relay registers the client.
     waiting: VecDeque<ParsedMessage>,
     /// The nickname that the relay keeps for the client.
-    nickname: Option<String>,
+    nickname: Option<Nickname>,
     is_registered: bool,
     is_welcome: bool,
     is_closed: bool,
@@ -185,7 +186,7 @@ impl Connection {
                 nickname,
                 ..
             } => {
-                assert_eq!(self.nickname, Some(nickname));
+                assert!(self.nickname == Some(nickname));
                 return Some(self.commit(generation, relay));
             }
             RegistrationAction::Login(action) => return login(action, relay),

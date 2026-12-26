@@ -8,9 +8,8 @@ use crate::client_render::ReplyInput;
 use crate::connection::{ConnectionGeneration, sink::QuerySnapshotPermit};
 use crate::query_pages::{BATCH_TAG_BYTES, ReplySize, page_count, people_named};
 use agenc_relay_client_wire::{ParsedMessage, WireMessage};
-use agenc_relay_domain::{
-    CanonicalCommand, CanonicalCommandView, ChannelNameValue, DomainEvent, MutationPlan,
-};
+use agenc_relay_domain::{CanonicalCommand, CanonicalCommandView, DomainEvent, MutationPlan};
+use agenc_relay_types::ChannelName;
 use zeroize::Zeroizing;
 
 const MAX_JOIN_CHANNELS: usize = 20;
@@ -38,7 +37,7 @@ pub(crate) struct PreparedLocalJoin {
     revision: agenc_relay_types::Revision,
     committed: bool,
     bound: BoundSession,
-    channels: Vec<ChannelNameValue>,
+    channels: Vec<ChannelName>,
     include_userhost: bool,
     request: Option<Box<ParsedMessage>>,
     pub(crate) frames: Vec<WireMessage>,
@@ -131,7 +130,7 @@ impl StateCoreContext {
         }
         let rows = maximum_rows(self, &channels)?;
         let max_frames = rows / MIN_FULL_CHUNK_ROWS + channels.len() * 2;
-        let backing = backing_bytes(rows, max_frames)?;
+        let backing = backing_bytes(max_frames)?;
         let permit = self
             .prepare_query_snapshot(reply.generation, rows, backing)?
             .finish(rows, backing)?;
@@ -318,7 +317,7 @@ fn accepted_channels(
     command: &CanonicalCommand,
     plan: &MutationPlan,
     bound: BoundSession,
-) -> Result<Vec<ChannelNameValue>, RuntimeError> {
+) -> Result<Vec<ChannelName>, RuntimeError> {
     let CanonicalCommandView::Join(targets) = command.view() else {
         return Ok(Vec::new());
     };
@@ -351,7 +350,7 @@ fn accepted_channels(
 
 fn maximum_rows(
     context: &StateCoreContext,
-    channels: &[ChannelNameValue],
+    channels: &[ChannelName],
 ) -> Result<usize, RuntimeError> {
     channels.iter().try_fold(0_usize, |sum, name| {
         let members = context
@@ -377,20 +376,15 @@ pub(crate) fn kept_bytes(frames: &[WireMessage]) -> Result<usize, RuntimeError> 
     })
 }
 
-/// The most that the NAMES after a JOIN can take, of at most `rows` rows in `frames` frames: the
-/// retained frames, the membership projection that renders them, and the fixed request and
+/// The most that the NAMES after a JOIN can take in `frames` frames, with the fixed request and
 /// scratch allowance.
-fn backing_bytes(rows: usize, frames: usize) -> Result<usize, RuntimeError> {
+fn backing_bytes(frames: usize) -> Result<usize, RuntimeError> {
     let frame_bytes = agenc_relay_client_wire::MAX_COMMAND_BYTES
         + 2 * std::mem::size_of::<WireMessage>()
         + 3 * std::mem::size_of::<String>()
         + std::mem::size_of::<ReplySize>();
-    let projection_bytes = rows
-        .checked_mul(2 * std::mem::size_of::<agenc_relay_domain::MemberProjection<'static>>())
-        .ok_or(RuntimeError::Overflow)?;
     frames
         .checked_mul(frame_bytes)
-        .and_then(|bytes| bytes.checked_add(projection_bytes))
         .and_then(|bytes| bytes.checked_add(FIXED_BACKING_BYTES))
         .ok_or(RuntimeError::Overflow)
 }
@@ -427,6 +421,7 @@ mod tests {
     use crate::test_support::{self, StateCoreFixture, TestResult};
     use agenc_relay_client_wire::{FramedLine, parse_message};
     use agenc_relay_domain::{ChannelTarget, PlanDecision};
+    use agenc_relay_types::Nickname;
 
     struct JoinFixture {
         fixture: StateCoreFixture,
@@ -447,7 +442,7 @@ mod tests {
         let context = fixture.context_mut()?;
         let owner = test_support::seed_session(context, 1, "NamesOwner", None)?;
         let peer = test_support::seed_session(context, 2, "NamesPeer", None)?;
-        let channel = ChannelNameValue::parse("#local-names")?;
+        let channel = ChannelName::parse("#local-names")?;
         let command = || CanonicalCommand::join(vec![ChannelTarget::new(channel.clone(), false)]);
         let PlanDecision::Mutation(plan) = test_support::plan_live(context, peer, &command)? else {
             return Err("peer JOIN plan".into());
@@ -552,9 +547,7 @@ mod tests {
         let parameters = seed.request.parameters();
         assert_eq!(parameters.get(1).map(String::as_str), Some(""));
         let PlanDecision::Mutation(rename) = test_support::plan_live(context, peer, &|| {
-            Ok(CanonicalCommand::nick(
-                agenc_relay_domain::NicknameValue::parse("RenamedPeer")?,
-            ))
+            Ok(CanonicalCommand::nick(Nickname::parse("RenamedPeer")?))
         })?
         else {
             return Err("rename plan".into());
@@ -657,12 +650,7 @@ mod tests {
         let context = fixture.context_mut()?;
         let prepared = context.local_joins.pending.pop().ok_or("committed seed")?;
         assert!(prepared.committed);
-        assert!(matches!(
-            context
-                .domain()
-                .project_session(prepared.bound.user_id, prepared.bound.user_id),
-            agenc_relay_domain::ProjectionDecision::Visible(_)
-        ));
+        assert!(context.domain().session(prepared.bound.user_id).is_some());
         let _closed = context.sessions.close(generation).ok_or("old connection")?;
         let replacement = if replace {
             let stranger = test_support::seed_session(context, 3, "NamesStranger", None)?;
@@ -733,7 +721,7 @@ mod tests {
             request,
         };
         let command = CanonicalCommand::join(vec![ChannelTarget::new(
-            ChannelNameValue::parse("#local-names")?,
+            ChannelName::parse("#local-names")?,
             false,
         )])?;
         context
@@ -800,7 +788,7 @@ mod tests {
             .collect();
         let mut fixture = StateCoreFixture::new(entropy)?;
         let context = fixture.context_mut()?;
-        let channel = ChannelNameValue::parse("#longest-tokens")?;
+        let channel = ChannelName::parse("#longest-tokens")?;
         let command = || CanonicalCommand::join(vec![ChannelTarget::new(channel.clone(), false)]);
         for seed in 1..=218_u8 {
             let member = test_support::seed_session(context, seed, &format!("M{seed:031}"), None)?;
@@ -885,7 +873,7 @@ mod tests {
             .collect();
         let mut fixture = StateCoreFixture::new(entropy)?;
         let context = fixture.context_mut()?;
-        let channel = ChannelNameValue::parse("#voiced-tokens")?;
+        let channel = ChannelName::parse("#voiced-tokens")?;
         let command = || CanonicalCommand::join(vec![ChannelTarget::new(channel.clone(), false)]);
         let mut founder = None;
         for seed in 1..=216_u8 {
@@ -900,7 +888,7 @@ mod tests {
                 founder = Some(member);
                 continue;
             };
-            let target = agenc_relay_domain::NicknameValue::parse(&nickname)?;
+            let target = Nickname::parse(&nickname)?;
             let voice = || {
                 CanonicalCommand::mode(
                     channel.clone(),

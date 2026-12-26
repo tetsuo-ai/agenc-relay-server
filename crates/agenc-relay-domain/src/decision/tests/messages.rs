@@ -7,7 +7,7 @@ use super::*;
 fn message_kick_history_and_join_policy_errors_are_closed() -> Result<(), DomainError> {
     let mut fixture = fixture()?;
     let state = &mut fixture.state;
-    let missing_name = ChannelNameValue::parse("#missing")?;
+    let missing_name = ChannelName::parse("#missing")?;
     let missing_message = MessageCommand::new(
         MessageKind::Privmsg,
         vec![MessageTarget::Channel(missing_name)],

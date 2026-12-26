@@ -1,78 +1,78 @@
-//! Closed table registry, stored keys and the size limits of the store.
+//! The tables of the database, the keys of their rows, and the limits of one change.
 
 use crate::StorageError;
 
-/// Database format implemented by this crate.
+/// The version of the header of the database.
 pub(crate) const DATABASE_FORMAT: u16 = 1;
-/// The only storage format generation this crate writes and opens.
+/// The version of what the tables hold. The relay opens no other one.
 pub const SCHEMA_GENERATION: u64 = 1;
-/// Maximum stored key length.
+/// The largest length of a key.
 pub const MAX_STORED_KEY_BYTES: usize = 4_096;
-/// Maximum key length in the tables whose keys and contents the runtime defines.
+/// The largest length of a key in the tables whose rows only the runtime understands.
 pub const MAX_OPAQUE_KEY_BYTES: usize = 64;
-/// Maximum integrity-tracked mutations in one manifest.
+/// How many rows of tracked tables one batch may change.
 pub const MAX_TRACKED_MUTATIONS: usize = 65_535;
-/// Maximum number of rows that the bulk writes of one batch may touch: one for every row to
-/// store or delete, and for a range as many as its limit. So many rows fit the physical growth
-/// of one transaction wherever they lie, although each may rewrite the whole path to its page.
+/// How many rows of bulk tables one batch may change: one for every row to store or delete, and for
+/// a range as many as its limit. So many have room in the growth of one operation wherever they lie,
+/// although each of them may change every page on the way to its own.
 pub const MAX_BULK_ROWS: usize = 4_096;
-/// Maximum number of nonce draws under one storage key generation.
+/// How many nonces may be drawn for one key.
 pub const MAX_NONCE_DRAWS: u64 = 1_u64 << 40;
-/// Maximum combined growth admitted for one transaction and guard replacement.
+/// How much the files may grow by one operation: 256 MiB.
 pub const MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH: u64 = 268_435_456;
 
-/// Closed numeric registry of every encrypted database table.
+/// The tables, with their numbers in the seal of each row.
 ///
 /// A table is a control table (the key check, the counters and the integrity ledger), a tracked
 /// table ([`Self::is_integrity_tracked`]) or a bulk table ([`Self::is_bulk`]).
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[repr(u16)]
 pub enum TableId {
-    /// Database key-check object.
+    /// A known value that shows whether the master key is the right one.
     KeyCheck = 0,
-    /// Account authority and policy.
+    /// Accounts.
     Account = 1,
-    /// Private keyed login lookup.
+    /// Which account a login name belongs to.
     LoginIndex = 2,
-    /// OPAQUE registration records.
+    /// The records with which a password is checked.
     OpaqueRecord = 3,
-    /// Private nickname reservations.
+    /// Nicknames that belong to accounts.
     NicknameReservation = 4,
     /// Invitations that have created an account, until they could not be used any more anyway.
     SpentInvite = 5,
     /// Sessions, until they end.
     Session = 6,
-    /// Channel instance state.
+    /// Channels.
     Channel = 7,
-    /// Private keyed channel-name lookup.
+    /// Which channel a name belongs to.
     ChannelName = 8,
-    /// Federation peer state.
+    /// Other relays, and how far the exchange with them has come.
     FederationPeer = 9,
-    /// Federation origin state.
+    /// Client connections of edges.
     FederationOrigin = 10,
-    /// Idempotent request results.
+    /// Requests of edges with their results, so that each is carried out once.
     RequestResult = 11,
-    /// Authenticated global storage counters.
+    /// The commit number and the byte sums of the database.
     StateMeta = 12,
-    /// Mutation integrity ledger.
+    /// Which tracked rows each batch has changed.
     IntegrityManifest = 13,
-    /// Compact record-set checkpoints.
+    /// Number and digest of all tracked rows at one moment.
     IntegrityCheckpoint = 14,
-    /// Durable edge delivery outbox.
+    /// Events that an edge has not confirmed yet.
     EdgeOutbox = 15,
-    /// Edge projection generations.
+    /// What the clients of an edge may know.
     EdgeProjection = 16,
-    /// Optional channel message history.
+    /// Kept messages of channels, and the state of the history of each channel.
     History = 17,
-    /// Signed security audit events.
+    /// Events of the audit log.
     Audit = 18,
-    /// Signed audit deletion checkpoints.
+    /// Signed summaries in the place of old events of the audit log.
     AuditCheckpoint = 19,
-    /// Current and previous login-index key state.
+    /// Which keys the login index uses.
     LoginIndexKeyState = 20,
-    /// Marker of an unfinished restore.
+    /// The mark of an unfinished restore.
     StorageConstruction = 21,
-    /// Completed storage operation provenance.
+    /// Finished restores: from what the database was made.
     StorageOperation = 22,
     /// Signed device list of an account.
     Roster = 23,
@@ -89,7 +89,7 @@ pub enum TableId {
 }
 
 impl TableId {
-    /// Every table in numeric order; the numbers run from zero without a gap.
+    /// All tables. The place of each one is its number.
     pub const ALL: [Self; 29] = [
         Self::KeyCheck,
         Self::Account,
@@ -122,43 +122,15 @@ impl TableId {
         Self::OneTimeKeyPackage,
     ];
 
-    /// Parses one registered table number.
-    pub const fn from_u16(value: u16) -> Result<Self, StorageError> {
-        match value {
-            0 => Ok(Self::KeyCheck),
-            1 => Ok(Self::Account),
-            2 => Ok(Self::LoginIndex),
-            3 => Ok(Self::OpaqueRecord),
-            4 => Ok(Self::NicknameReservation),
-            5 => Ok(Self::SpentInvite),
-            6 => Ok(Self::Session),
-            7 => Ok(Self::Channel),
-            8 => Ok(Self::ChannelName),
-            9 => Ok(Self::FederationPeer),
-            10 => Ok(Self::FederationOrigin),
-            11 => Ok(Self::RequestResult),
-            12 => Ok(Self::StateMeta),
-            13 => Ok(Self::IntegrityManifest),
-            14 => Ok(Self::IntegrityCheckpoint),
-            15 => Ok(Self::EdgeOutbox),
-            16 => Ok(Self::EdgeProjection),
-            17 => Ok(Self::History),
-            18 => Ok(Self::Audit),
-            19 => Ok(Self::AuditCheckpoint),
-            20 => Ok(Self::LoginIndexKeyState),
-            21 => Ok(Self::StorageConstruction),
-            22 => Ok(Self::StorageOperation),
-            23 => Ok(Self::Roster),
-            24 => Ok(Self::Conversation),
-            25 => Ok(Self::KeyPackage),
-            26 => Ok(Self::ConversationState),
-            27 => Ok(Self::ConversationData),
-            28 => Ok(Self::OneTimeKeyPackage),
-            _ => Err(StorageError::UnsupportedVersion),
-        }
+    /// Finds a table by its number.
+    pub fn from_u16(value: u16) -> Result<Self, StorageError> {
+        Self::ALL
+            .get(usize::from(value))
+            .copied()
+            .ok_or(StorageError::UnsupportedVersion)
     }
 
-    /// Returns the stable numeric table identifier.
+    /// Returns the number of the table.
     #[must_use]
     pub const fn as_u16(self) -> u16 {
         self as u16
@@ -182,7 +154,7 @@ impl TableId {
         matches!(self.as_u16(), 26..=28)
     }
 
-    /// Returns the fixed redb table name.
+    /// Returns the name of the table in the file.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -219,12 +191,12 @@ impl TableId {
     }
 }
 
-/// A nonempty bounded canonical redb key.
+/// The key of a row: at least one byte, and at most [`MAX_STORED_KEY_BYTES`].
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub struct StoredKey(Vec<u8>);
 
 impl StoredKey {
-    /// Validates and owns one complete stored key.
+    /// Takes a key.
     pub fn new(bytes: Vec<u8>) -> Result<Self, StorageError> {
         if bytes.is_empty() || bytes.len() > MAX_STORED_KEY_BYTES {
             return Err(StorageError::LimitExceeded);
@@ -232,7 +204,7 @@ impl StoredKey {
         Ok(Self(bytes))
     }
 
-    /// Borrows the canonical key bytes.
+    /// Returns the bytes of the key.
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0

@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 
 use agenc_relay_types::{
-    AccountDevice, AccountRandomId, DeviceList, EntryId, Generation, InviteId, MessageId,
-    MonotonicTick, TypedMask, UtcSecond,
+    AccountDevice, AccountRandomId, ChannelName, DeviceList, DisplayName, EntryId, Generation,
+    InviteId, MessageId, MonotonicTick, Nickname, TypedMask, UtcSecond,
 };
 
 use super::account::{AccountState, Principal};
@@ -18,7 +18,6 @@ use super::limits::{
     MAX_MONITORED_NICKNAMES, MAX_RESERVED_NICKNAMES, MAX_ROLE_GRANTS_PER_CHANNEL,
     MAX_SESSIONS_PER_ACCOUNT, OperationalLimitValues, OperationalLimits,
 };
-use super::names::{AwayText, ChannelNameValue, DisplayNameValue, NicknameValue, TopicText};
 use super::session::{SessionSeed, SessionState};
 use super::*;
 use crate::persist::{DurableAccount, DurableChannel};
@@ -47,8 +46,8 @@ fn session(seed: u8, account_id: Option<AccountId>) -> Result<SessionState, Doma
         account_id,
         device: None,
         account_session_generation: Generation::new(u64::from(account_id.is_some())),
-        nickname: NicknameValue::parse(&format!("user{seed}"))?,
-        display_name: DisplayNameValue::prepare(&format!("User {seed}"))?,
+        nickname: Nickname::parse(&format!("user{seed}"))?,
+        display_name: DisplayName::prepare(&format!("User {seed}"))?,
         public_cloak: test_public_cloak(seed)?,
         created_at_utc: UtcSecond::from_unix_seconds(10),
         revision: Revision::new(1),
@@ -66,7 +65,7 @@ fn channel(seed: u8, name: &str) -> Result<ChannelState, DomainError> {
     let user_id = UserId::from_bytes(id(seed.wrapping_add(64)));
     Ok(ChannelState::new_ephemeral(
         ChannelInstanceId::from_bytes(id(seed)),
-        ChannelNameValue::parse(name)?,
+        ChannelName::parse(name)?,
         Principal::Guest(user_id),
         Membership::new(user_id, None, Role::Owner),
         UtcSecond::from_unix_seconds(10),

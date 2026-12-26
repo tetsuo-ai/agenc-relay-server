@@ -8,7 +8,7 @@ use crate::bounds::{
     BACKUP_MAX_BYTES, DATABASE_MAX_BYTES, DISK_RESERVE_BYTES, DISK_RESERVE_PERCENT,
     INTEGRITY_CHECKPOINT_MANIFESTS,
 };
-use crate::document::{check_keys, optional_unsigned};
+use crate::document::optional_unsigned;
 use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::paths::{PathResolver, optional_path, path};
 
@@ -67,7 +67,7 @@ pub(crate) fn parse(
     sink: &mut IssueSink,
 ) -> Option<StorageConfig> {
     let key = |field| SchemaKey::new(TABLE, field);
-    sink.field(key(""), check_keys(table, STORAGE_KEYS))?;
+    sink.check_keys(key(""), table, STORAGE_KEYS);
     let paths = parse_paths(table, resolver, sink);
     let database_max_bytes = bounded(table, "database_max_bytes", DATABASE_MAX_BYTES, sink);
     let backup_max_bytes = bounded(table, "backup_max_bytes", BACKUP_MAX_BYTES, sink);

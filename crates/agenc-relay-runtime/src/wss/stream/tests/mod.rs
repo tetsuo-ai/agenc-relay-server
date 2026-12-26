@@ -269,3 +269,33 @@ async fn a_frame_that_has_begun_is_finished_before_the_stream_closes() -> TestRe
     assert_eq!(received, b"\x8a\x04ping\x88\x02\x03\xe8");
     Ok(())
 }
+
+/// Otherwise the socket is closed with something unread, and the client can lose the last lines.
+#[tokio::test(start_paused = true)]
+async fn what_a_client_sends_after_the_close_is_read_up_to_its_end() -> TestResult {
+    let budget = MemoryBudget::new(1_048_576);
+    let patience = std::time::Duration::from_secs(1);
+    let begins = b"\x81\x86";
+    let breaks_the_rules = b"\x81\x06";
+    for frame in [begins, breaks_the_rules] {
+        let (mut peer, transport) = tokio::io::duplex(4);
+        let mut stream = WssStream::new(
+            transport,
+            WssBuffers::reserve(WebSocketSubprotocol::TextIrcv3, &budget)?,
+        );
+        peer.write_all(frame).await?;
+        let read = tokio::time::timeout(patience, stream.read(&mut [0; 8])).await;
+        assert!(!matches!(read, Ok(Ok(_))), "it is no line");
+        stream.shutdown().await?;
+        let send = async {
+            peer.write_all(&[0; 1_000]).await?;
+            peer.shutdown().await
+        };
+        let mut rest = [0; 8];
+        let both = async { tokio::join!(send, stream.read(&mut rest)) };
+        let (sent, read) = tokio::time::timeout(patience, both).await?;
+        sent?;
+        assert_eq!(read?, 0);
+    }
+    Ok(())
+}

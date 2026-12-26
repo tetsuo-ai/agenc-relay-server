@@ -11,11 +11,12 @@ use agenc_relay_client_wire::{CapabilityState, FramedLine, parse_message};
 use agenc_relay_domain::federation::{
     ChannelDetailRecord, MembershipRecord, ProjectionRecord, SessionRecord, SourceView,
 };
-use agenc_relay_domain::{MessageKind, NicknameValue, Role};
+use agenc_relay_domain::{MessageKind, Role};
 use agenc_relay_federation_wire::{CanonicalEncode, ReplayKey, RequestHeader};
 use agenc_relay_storage::history_records::{HistoryPageMetadata, HistoryRowReference};
 use agenc_relay_types::{
-    FederationOpcode, MessageId, NetworkId, Revision, ServerId, ServerIncarnation, UtcSecond,
+    DisplayName, FederationOpcode, MessageId, NetworkId, Nickname, Revision, ServerId,
+    ServerIncarnation, UtcSecond,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -78,13 +79,13 @@ fn fixture() -> TestResult<(StateCoreFixture, EdgeFederation, HistoryPage)> {
         home_server_id: server,
         session_revision: Revision::new(1),
         account: None,
-        nickname: NicknameValue::parse("reader")?,
-        display_name: agenc_relay_domain::DisplayNameValue::prepare("reader")?,
+        nickname: Nickname::parse("reader")?,
+        display_name: DisplayName::prepare("reader")?,
         public_cloak,
         account_label: None,
         away: None,
     };
-    let channel = ChannelNameValue::parse("#room")?;
+    let channel = ChannelName::parse("#room")?;
     edge.replica.install(
         1,
         vec![
@@ -162,7 +163,7 @@ fn fixture() -> TestResult<(StateCoreFixture, EdgeFederation, HistoryPage)> {
         retention_seconds: 3_600,
         sender: SourceView {
             user_id: UserId::from_bytes([13; 16]),
-            nickname: NicknameValue::parse("old-sender")?,
+            nickname: Nickname::parse("old-sender")?,
             public_cloak,
             account_label: None,
         },

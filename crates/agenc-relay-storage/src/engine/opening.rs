@@ -1,6 +1,6 @@
 //! Opening a database: whether it is the right one, and whether its files fit together.
 
-use std::sync::atomic::AtomicBool;
+use std::cell::Cell;
 
 use agenc_relay_crypto::{
     DatabaseBinding, LoginIndexKey, RollbackGuardRootKey, StorageDigest, StorageIntegrityContext,
@@ -8,17 +8,14 @@ use agenc_relay_crypto::{
 };
 use agenc_relay_types::{NetworkId, ServerId};
 
-use super::directory::{EngineStateDirectory, ScratchGate};
+use super::directory::EngineStateDirectory;
 use super::figures::RecoveredStorageState;
 use super::limits::{
     EngineControl, MAX_RETAINED_MANIFEST_BYTES, MAX_RETAINED_MANIFESTS, StorageEngineLimits,
     StorageRuntimeLimits,
 };
-use super::steps::DeferredCleanup;
 use super::{KEY_CHECK_KEY, STATE_META_KEY, StorageEngine};
 use crate::redb_store::{HEADER_META_KEY, RESERVATION_META_KEY, RedbStore};
-use crate::scratch::SCRATCH_TRANSACTION_ALLOWANCE;
-use crate::scratch::ScratchAdmission as _;
 use crate::{
     DatabaseHeader, InspectionStateDirectory, NonceReservationState, ROLLBACK_GUARD_BYTES,
     ReadPlan, ReadResult, RecoveryDisposition, RollbackGuard, SealedRecord, StateDirectory,
@@ -300,12 +297,7 @@ impl StorageEngine {
         let state_directory = EngineStateDirectory::Inspection(config.state_directory);
         // The scan of a closed database asks for this room too. A database that was not closed is
         // not scanned.
-        ScratchGate {
-            directory: &state_directory,
-            fixed_reserve_bytes: config.limits.fixed_reserve_bytes,
-            reserve_percent: config.limits.reserve_percent,
-        }
-        .admit_scratch(SCRATCH_TRANSACTION_ALLOWANCE)?;
+        state_directory.capacity(&config.limits)?.require_growth()?;
         Self::open_authenticated(EngineOpenConfig {
             expected_network_id: config.expected_network_id,
             expected_server_id: config.expected_server_id,
@@ -347,13 +339,17 @@ impl StorageEngine {
             checkpoint_due_at: (0, 0),
             checkpoint_job: None,
             backup_job: None,
-            verification_deferred: AtomicBool::new(false),
-            cleanup: DeferredCleanup::default(),
-            last_operation_charged_bytes: 0,
+            verification_deferred: Cell::new(false),
+            // The last run may have left freed pages.
+            operations_before_cleanup: 0,
             close_handled: false,
+            #[cfg(test)]
+            allowance_left: None,
+            #[cfg(test)]
+            collected_pages: 0,
         };
         if authenticated.disposition == RecoveryDisposition::InstallGuard
-            && engine.state_directory.installs_repairable_guard()
+            && engine.state_directory.writable().is_ok()
         {
             engine.replace_guard()?;
         }

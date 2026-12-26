@@ -96,7 +96,7 @@ async fn delivery_before_commit(quiesce: bool) -> TestResult {
     let event = ProjectedEvent::MessageDelivered(DeliveredMessageRecord {
         message_id: MessageId::from_bytes([18; 16]),
         kind: agenc_relay_domain::MessageKind::Privmsg,
-        target: DeliveryTarget::User(identity.user_id, NicknameValue::parse("recipient")?),
+        target: DeliveryTarget::User(identity.user_id, Nickname::parse("recipient")?),
         sender: source(UserId::from_bytes([19; 16]), "sender", 2)?,
         target_revision: Revision::new(1),
         received_unix_milliseconds: 1_000,
@@ -177,7 +177,7 @@ fn projection_changes() -> TestResult<Vec<ProjectedEvent>> {
             channels: Vec::new(),
         }),
         ProjectedEvent::NicknameChanged {
-            old_nickname: NicknameValue::parse("before")?,
+            old_nickname: Nickname::parse("before")?,
             view: SessionEventView {
                 source: source(renamed.user_id, "after", 1)?,
                 home_projection: Some(renamed),

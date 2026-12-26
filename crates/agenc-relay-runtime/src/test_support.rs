@@ -53,8 +53,9 @@ use agenc_relay_testkit::{
     DeterministicMonotonicClock, DeterministicWallClock, DomainTestIdentity, ScriptedEntropy,
 };
 use agenc_relay_types::{
-    AccountId, DatabaseId, Generation, MonotonicTick, NetworkId, OpaqueCredentialId, RecoveryEpoch,
-    Revision, ServerId, ServerIncarnation, SessionId, UserId, UtcMillisecond, UtcSecond,
+    AccountId, DatabaseId, DisplayName, Generation, MonotonicTick, NetworkId, Nickname,
+    OpaqueCredentialId, RecoveryEpoch, Revision, ServerId, ServerIncarnation, SessionId, UserId,
+    UtcMillisecond, UtcSecond,
 };
 
 use crate::RuntimeError;
@@ -80,7 +81,8 @@ use crate::runtime_config::{AccountRuntimePolicy, RuntimeResourceLimits};
 use crate::state_core::durable::{AccountingCeilings, KeyDeriver, RecordWrite};
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::inbox::{
-    CloseReason, ConnectionClosePort, PhysicalCloseNotice, SourceAddressKey,
+    CloseReason, ConnectionClosePort, LifecycleControl, LifecyclePhase, PhysicalCloseNotice,
+    SourceAddressKey,
 };
 use crate::state_core::projector::FederationProjector;
 use crate::state_core::reconstruct::{AccountServiceReconstruction, reconstruct};
@@ -110,6 +112,29 @@ pub(crate) async fn begun<T>(future: impl Future<Output = T>) -> Pin<Box<impl Fu
         poll_fn(|context| Poll::Ready(future.as_mut().poll(context).is_pending())).await;
     assert!(is_waiting);
     future
+}
+
+/// The phases of a stop, for a state owner.
+pub(crate) const STOP: [LifecyclePhase; 4] = [
+    LifecyclePhase::Quiesce,
+    LifecyclePhase::Drain,
+    LifecyclePhase::Flush,
+    LifecyclePhase::Stop,
+];
+
+/// Asks the state owner for these phases, each when the one before is over.
+pub(crate) async fn go_through(
+    lifecycle: &LifecycleControl,
+    phases: &[LifecyclePhase],
+) -> TestResult {
+    // Longer than a phase takes, however much the computer has to do.
+    let patience = Duration::from_secs(120);
+    for phase in phases {
+        let ended = tokio::time::timeout(patience, lifecycle.request(*phase)).await;
+        let ended = ended.map_err(|_| format!("{phase:?} does not end"))?;
+        ended.map_err(|gone| format!("{phase:?}: {gone:?}"))?;
+    }
+    Ok(())
 }
 
 static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1147,10 +1172,11 @@ pub(crate) fn fill_account(
     context: &mut StateCoreContext,
     identity: DomainTestIdentity,
 ) -> TestResult {
-    use agenc_relay_domain::{AccountCommand, NicknameValue};
+    use agenc_relay_domain::AccountCommand;
     for index in 0..agenc_relay_domain::MAX_RESERVED_NICKNAMES {
         change_account(context, identity, &|| {
-            NicknameValue::parse(&format!("held{index}")).map(AccountCommand::NickReserve)
+            let held = Nickname::parse(&format!("held{index}"))?;
+            Ok(AccountCommand::NickReserve(held))
         })?;
     }
     for index in 0..u32::try_from(agenc_relay_domain::MAX_CONTACTS_PER_ACCOUNT)? {
@@ -1190,8 +1216,8 @@ pub(crate) fn seed_session(
             account_id,
             device: None,
             account_session_generation,
-            nickname: agenc_relay_domain::NicknameValue::parse(nickname)?,
-            display_name: agenc_relay_domain::DisplayNameValue::prepare(nickname)?,
+            nickname: Nickname::parse(nickname)?,
+            display_name: DisplayName::prepare(nickname)?,
             public_cloak: agenc_relay_testkit::deterministic_cloak(seed)?,
             created_at_utc: UtcSecond::from_unix_seconds(1_700_000_000 + u64::from(seed)),
             revision: context.domain().revision(),
@@ -1206,7 +1232,7 @@ pub(crate) fn presence_event(
 ) -> TestResult<agenc_relay_domain::federation::ProjectedEvent> {
     let change = agenc_relay_domain::PresenceChange {
         watchers: vec![watcher],
-        offline: vec![agenc_relay_domain::NicknameValue::parse("gone")?],
+        offline: vec![Nickname::parse("gone")?],
         online: Vec::new(),
     };
     Ok(agenc_relay_domain::federation::ProjectedEvent::PresenceChanged(change))
@@ -1226,8 +1252,8 @@ pub(crate) fn remote_session_seed(
         account_id: None,
         device: None,
         account_session_generation: agenc_relay_types::Generation::new(0),
-        nickname: agenc_relay_domain::NicknameValue::parse(nickname)?,
-        display_name: agenc_relay_domain::DisplayNameValue::prepare(nickname)?,
+        nickname: Nickname::parse(nickname)?,
+        display_name: DisplayName::prepare(nickname)?,
         public_cloak: agenc_relay_testkit::deterministic_cloak(seed)?,
         created_at_utc: UtcSecond::from_unix_seconds(1_700_000_000 + u64::from(seed)),
         revision: context.domain().revision(),
@@ -1364,6 +1390,7 @@ pub(crate) struct FrameSink {
     channel_binding: std::sync::OnceLock<ChannelBinding>,
     closed: std::sync::OnceLock<CloseReason>,
     request_silence: std::sync::Mutex<Option<Duration>>,
+    unread_lines: AtomicU64,
     objects: std::sync::Mutex<SentObjects>,
 }
 
@@ -1388,6 +1415,7 @@ impl FrameSink {
             channel_binding: std::sync::OnceLock::new(),
             closed: std::sync::OnceLock::new(),
             request_silence: std::sync::Mutex::new(None),
+            unread_lines: AtomicU64::new(0),
             objects: std::sync::Mutex::default(),
         })
     }
@@ -1409,6 +1437,11 @@ impl FrameSink {
         if let Ok(mut request_silence) = self.request_silence.lock() {
             *request_silence = Some(silence);
         }
+    }
+
+    /// Says how many lines of the client the state owner has not taken yet.
+    pub(crate) fn set_unread_lines(&self, unread_lines: u64) {
+        self.unread_lines.store(unread_lines, Ordering::SeqCst);
     }
 
     /// Why the relay has asked for the end of the connection, if it has.
@@ -1507,7 +1540,12 @@ impl ClientSink for FrameSink {
     }
 
     fn queue_snapshot(&self) -> ClientQueueSnapshot {
-        ClientQueueSnapshot::new(0, 1_048_576)
+        let queued = if self.is_below_half() { 0 } else { 524_288 };
+        ClientQueueSnapshot::new(queued, 1_048_576)
+    }
+
+    fn accepted_lines(&self) -> u64 {
+        self.unread_lines.load(Ordering::SeqCst)
     }
 
     fn request_silence(&self) -> Option<Duration> {
@@ -1606,13 +1644,11 @@ pub(crate) fn bind_live_session(
 ) -> TestResult<Arc<FrameSink>> {
     let generation = ConnectionGeneration::new(generation);
     let sink = FrameSink::new(generation, admit);
-    let now = context.now();
     context.sessions_mut().open(
         generation,
         crate::purpose::ListenerPurpose::ClientOnion,
         SourceAddressKey::onion_listener(),
         Arc::clone(&sink) as Arc<dyn ClientSink>,
-        now,
     )?;
     context
         .sessions_mut()
@@ -1706,7 +1742,6 @@ pub(crate) fn golden_parts(
         })?,
         connection_limits: crate::connection::ConnectionLimits::DEFAULT,
         storage_limits: agenc_relay_storage::StorageRuntimeLimits::new(1 << 30, 1 << 31, 10_000)?,
-        shutdown: crate::supervisor::ShutdownPlan::DEFAULT,
     })
 }
 

@@ -431,7 +431,10 @@ impl<'a> Loader<'a> {
         {
             self.sink.push(
                 key,
-                ConfigError::Conflict("this key does not belong to account_service_public_key"),
+                ConfigError::Conflict(
+                    "this key does not belong to account_service_public_key; \
+                     `arcd identity --key-file` prints the right value",
+                ),
             );
             return None;
         }

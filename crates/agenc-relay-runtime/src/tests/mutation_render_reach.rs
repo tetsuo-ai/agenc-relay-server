@@ -10,10 +10,10 @@ use crate::test_support::{
 };
 use agenc_relay_domain::{
     ChannelCommand, ChannelTarget, DomainError, MessageCommand, MessageKind, MessageTarget,
-    MessageText, NicknameValue, PlanDecision, TopicText,
+    MessageText, PlanDecision, TopicText,
 };
 use agenc_relay_testkit::DomainTestIdentity;
-use agenc_relay_types::{AccountId, ControlPolicy};
+use agenc_relay_types::{AccountId, ControlPolicy, Nickname};
 
 type TestResult<T = ()> = Result<T, Box<dyn core::error::Error>>;
 
@@ -29,7 +29,7 @@ fn mutation(decision: PlanDecision) -> TestResult<MutationPlan> {
     }
 }
 
-fn join_of(name: &ChannelNameValue) -> impl Fn() -> Result<CanonicalCommand, DomainError> {
+fn join_of(name: &ChannelName) -> impl Fn() -> Result<CanonicalCommand, DomainError> {
     let name = name.clone();
     move || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)])
 }
@@ -37,7 +37,7 @@ fn join_of(name: &ChannelNameValue) -> impl Fn() -> Result<CanonicalCommand, Dom
 fn joined(
     context: &mut StateCoreContext,
     identity: DomainTestIdentity,
-    name: &ChannelNameValue,
+    name: &ChannelName,
 ) -> TestResult {
     let plan = mutation(plan_live(context, identity, &join_of(name))?)?;
     apply_live_plan(context, plan)?;
@@ -51,13 +51,13 @@ fn live(
     DomainTestIdentity,
     DomainTestIdentity,
     (AccountId, agenc_relay_types::Generation),
-    ChannelNameValue,
+    ChannelName,
 )> {
     let context = fixture.context_mut()?;
     let account = seed_account(context, 1, 1)?;
     let owner = seed_session(context, 1, "LiveOwner", Some(account))?;
     let member = seed_session(context, 2, "LiveMember", None)?;
-    let name = ChannelNameValue::parse("#live")?;
+    let name = ChannelName::parse("#live")?;
     joined(context, owner, &name)?;
     joined(context, member, &name)?;
     Ok((owner, member, account, name))
@@ -85,9 +85,9 @@ fn stale_plans_are_refused_by_every_renderer() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let (owner, member, _, _) = live(&mut fixture)?;
     let context = fixture.context_mut()?;
-    let other = ChannelNameValue::parse("#other")?;
+    let other = ChannelName::parse("#other")?;
     let stale = mutation(plan_live(context, owner, &join_of(&other))?)?;
-    joined(context, member, &ChannelNameValue::parse("#third")?)?;
+    joined(context, member, &ChannelName::parse("#third")?)?;
     let command = join_of(&other)();
     assert!(misfits(context, owner, &command?, &stale)?);
     let shown = render_ended_sessions(context, &stale, &MutationContext::default());
@@ -100,8 +100,8 @@ fn join_renderings_bind_each_target_to_one_planned_channel() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let (owner, member, _, name) = live(&mut fixture)?;
     let context = fixture.context_mut()?;
-    let first = ChannelNameValue::parse("#first")?;
-    let second = ChannelNameValue::parse("#second")?;
+    let first = ChannelName::parse("#first")?;
+    let second = ChannelName::parse("#second")?;
     let both = mutation(plan_live(context, member, &|| {
         CanonicalCommand::join(vec![
             ChannelTarget::new(first.clone(), false),
@@ -122,7 +122,7 @@ fn parts_kicks_topics_invites_and_messages_must_match_their_plan() -> TestResult
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let (owner, member, _, name) = live(&mut fixture)?;
     let context = fixture.context_mut()?;
-    let other = ChannelNameValue::parse("#other")?;
+    let other = ChannelName::parse("#other")?;
     joined(context, owner, &other)?;
 
     let part = mutation(plan_live(context, member, &|| {
@@ -134,28 +134,21 @@ fn parts_kicks_topics_invites_and_messages_must_match_their_plan() -> TestResult
     let join = mutation(plan_live(
         context,
         owner,
-        &join_of(&ChannelNameValue::parse("#fresh")?),
+        &join_of(&ChannelName::parse("#fresh")?),
     )?)?;
     let topic = CanonicalCommand::topic_set(
         name.clone(),
         TopicText::try_from_str("hello", ControlPolicy::RejectAll)?,
     );
     assert!(misfits(context, owner, &topic, &join)?);
-    let invite = CanonicalCommand::invite(NicknameValue::parse("LiveMember")?, other.clone());
+    let invite = CanonicalCommand::invite(Nickname::parse("LiveMember")?, other.clone());
     assert!(misfits(context, owner, &invite, &join)?);
 
     let kick = mutation(plan_live(context, owner, &|| {
-        CanonicalCommand::kick(
-            name.clone(),
-            vec![NicknameValue::parse("LiveMember")?],
-            None,
-        )
+        CanonicalCommand::kick(name.clone(), vec![Nickname::parse("LiveMember")?], None)
     })?)?;
-    let elsewhere = CanonicalCommand::kick(
-        other.clone(),
-        vec![NicknameValue::parse("LiveMember")?],
-        None,
-    )?;
+    let elsewhere =
+        CanonicalCommand::kick(other.clone(), vec![Nickname::parse("LiveMember")?], None)?;
     assert!(misfits(context, owner, &elsewhere, &kick)?);
 
     let message = || {

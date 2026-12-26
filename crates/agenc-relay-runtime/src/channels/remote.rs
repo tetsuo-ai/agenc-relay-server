@@ -18,7 +18,7 @@ use super::plan::{
     Metered, PlannedCommand, SessionCommandError, TypedCommand, plan_session_command,
 };
 use crate::RuntimeError;
-use crate::client_render::{Asker, refusal, refusals};
+use crate::client_render::{Asker, refusal_of_command, refused_targets};
 use crate::state_core::StateCoreContext;
 use crate::state_core::session::BoundSession;
 use crate::sync::Arc;
@@ -183,7 +183,7 @@ impl RemoteCommand {
                 Ok(RemoteDecision::Change(Box::new(change)))
             }
             PlanDecision::Rejected(plan) => {
-                refusals(context, self.asker(), &plan).map(RemoteDecision::Refused)
+                refused_targets(context, self.asker(), plan.failures()).map(RemoteDecision::Refused)
             }
             PlanDecision::Query(_) | PlanDecision::NeedsExternal(_) => {
                 Err(RuntimeError::InvalidValue)
@@ -197,13 +197,11 @@ impl RemoteCommand {
         context: &StateCoreContext,
         error: SessionCommandError,
     ) -> Result<RemoteDecision, RuntimeError> {
-        let lines = match error {
-            SessionCommandError::Internal(error) => return Err(error),
-            SessionCommandError::Public { silent: true, .. } => Vec::new(),
-            SessionCommandError::Public { error, .. } => {
-                vec![refusal(context, self.asker(), error, None)?]
+        match error {
+            SessionCommandError::Internal(error) => Err(error),
+            SessionCommandError::Public(error) => {
+                refusal_of_command(context, self.asker(), error).map(RemoteDecision::Refused)
             }
-        };
-        Ok(RemoteDecision::Refused(lines))
+        }
     }
 }

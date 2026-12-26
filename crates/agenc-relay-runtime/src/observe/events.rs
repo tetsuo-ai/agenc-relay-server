@@ -281,12 +281,12 @@ impl PublicErrorCode {
             | StorageError::AllocationFailed
             | StorageError::QueueFull
             | StorageError::Unavailable
+            | StorageError::NoThread
             | StorageError::WriterLocked
             | StorageError::DatabaseNotClosed
             | StorageError::DatabaseRejected
             | StorageError::ResumeMismatch
-            | StorageError::AllowanceRefused(_)
-            | StorageError::UnboundedRegion(_) => Self::StorageUnavailable,
+            | StorageError::GrowthRefused => Self::StorageUnavailable,
         }
     }
 

@@ -5,13 +5,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_types::{
-    ChannelInstanceId, EntryId, InviteId, MessageId, MonotonicTick, UtcMillisecond,
+    ChannelInstanceId, ChannelName, EntryId, InviteId, MessageId, MonotonicTick, UtcMillisecond,
 };
 
 use crate::command::CanonicalCommandData;
-use crate::{
-    CanonicalCommand, ChannelNameValue, DomainError, DomainState, ModeChange, ModeCommand,
-};
+use crate::{CanonicalCommand, DomainError, DomainState, ModeChange, ModeCommand};
 
 /// Purpose bound to one fresh random identifier request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -107,7 +105,7 @@ pub struct ExternalInputs {
     /// Derived channel-key verifiers in mode-change order.
     pub key_verifiers: Vec<crate::ChannelKeyVerifier>,
     /// The names that encrypted channels have, of those that a JOIN names.
-    pub encrypted_channels: BTreeSet<ChannelNameValue>,
+    pub encrypted_channels: BTreeSet<ChannelName>,
     /// The time of the last message that a channel keeps.
     pub last_messages: BTreeMap<ChannelInstanceId, UtcMillisecond>,
 }

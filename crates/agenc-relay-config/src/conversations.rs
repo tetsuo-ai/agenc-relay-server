@@ -5,7 +5,7 @@ use toml::Table;
 use crate::bounds::{
     CONVERSATION_MAX_BYTES, CONVERSATION_RETENTION_DAYS, CONVERSATIONS_TOTAL_MAX_BYTES,
 };
-use crate::document::{check_keys, optional_unsigned};
+use crate::document::optional_unsigned;
 use crate::error::{IssueSink, SchemaKey};
 use crate::scalar::Bound;
 
@@ -29,10 +29,7 @@ pub struct ConversationsConfig {
 const TABLE: &str = "conversations";
 
 pub(crate) fn parse(table: &Table, sink: &mut IssueSink) -> Option<ConversationsConfig> {
-    sink.field(
-        SchemaKey::new(TABLE, ""),
-        check_keys(table, CONVERSATIONS_KEYS),
-    )?;
+    sink.check_keys(SchemaKey::new(TABLE, ""), table, CONVERSATIONS_KEYS);
     let mut bounded = |field: &'static str, bound: Bound| {
         sink.field(
             SchemaKey::new(TABLE, field),

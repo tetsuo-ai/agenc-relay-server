@@ -375,9 +375,9 @@ impl StateCoreContext {
         self.public_info.as_deref()
     }
 
-    /// Returns the head counters the next batch is fenced against.
-    #[must_use]
-    pub const fn head(&self) -> HeadCounters {
+    /// What storage has counted so far.
+    #[cfg(test)]
+    pub(crate) const fn head(&self) -> HeadCounters {
         self.head
     }
 
@@ -487,7 +487,7 @@ impl StateCore {
                 history: inputs.history,
                 whowas: whowas::WhowasHistory::new(inputs.config.whowas_records),
                 local_joins: local_join::LocalJoins::default(),
-                sessions: SessionTable::new(),
+                sessions: SessionTable::default(),
                 buckets: BucketTable::new(inputs.config.rate_limits, bucket_budget),
                 timers: TimerHeap::new(),
                 drift: DriftMonitor::new(now, wall),

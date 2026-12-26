@@ -1,8 +1,6 @@
 //! What a change of an account means for its conversations.
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
-
 use agenc_relay_conversations::client::Edit;
 use agenc_relay_conversations::identity::{Device, Principal};
 use agenc_relay_conversations::limits::{
@@ -315,7 +313,7 @@ async fn fill(
                 ..channel.clone()
             });
             let creator = device.principal.account;
-            let mut record = StoredConversation::new(channel, creator, BTreeSet::new());
+            let mut record = StoredConversation::new(channel, creator, None);
             record.phase = phase;
             let mut log = StoredLog::new(desk.now(), 100);
             log.append(desk.now(), Event::Left(account_id(9)), u64::MAX)?;

@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, DeviceId, PublicCloak, Revision, ServerId, SessionId, UserId,
+    AccountId, ChannelInstanceId, ChannelName, DeviceId, Nickname, PublicCloak, Revision, ServerId,
+    SessionId, UserId,
 };
 
 use crate::DomainError;
@@ -15,7 +16,6 @@ mod account;
 mod channel;
 mod checks;
 mod limits;
-mod names;
 mod operators;
 mod session;
 mod stored;
@@ -26,7 +26,7 @@ pub use account::{
 pub(crate) use channel::Invite;
 pub use channel::{
     ChannelKeyVerifier, ChannelModes, ChannelState, ChannelTopic, HistoryPolicy, ListEntry,
-    Membership, PersistencePolicy, Role, Visibility,
+    Membership, PersistencePolicy, Role, TopicText, Visibility,
 };
 pub use limits::{
     MAX_CHANNELS, MAX_CHANNELS_PER_SESSION, MAX_CONTACTS_PER_ACCOUNT, MAX_INVITES_PER_CHANNEL,
@@ -36,10 +36,7 @@ pub use limits::{
 };
 #[cfg(test)]
 pub(crate) use limits::{MAX_INVITES_NETWORK_WIDE, MAX_INVITES_PER_PRINCIPAL};
-pub use names::{
-    AccountLabelValue, AwayText, ChannelNameValue, DisplayNameValue, NicknameValue, TopicText,
-};
-pub use session::{SessionSeed, SessionState};
+pub use session::{AwayText, SessionSeed, SessionState};
 
 /// Everything that the relay knows of its network.
 pub struct DomainState {
@@ -47,18 +44,18 @@ pub struct DomainState {
     pub(crate) suspended_federation_peers: BTreeSet<ServerId>,
     pub(crate) accounts: BTreeMap<AccountId, AccountState>,
     /// Which account reserves a nickname. This follows from `accounts`.
-    pub(crate) reserved_nicknames: BTreeMap<NicknameValue, AccountId>,
+    pub(crate) reserved_nicknames: BTreeMap<Nickname, AccountId>,
     pub(crate) sessions: BTreeMap<UserId, SessionState>,
     /// The sessions of each account that has any. This follows from `sessions`.
     pub(crate) account_sessions: BTreeMap<AccountId, BTreeSet<UserId>>,
     pub(crate) session_ids: BTreeMap<SessionId, UserId>,
-    pub(crate) nicknames: BTreeMap<NicknameValue, UserId>,
+    pub(crate) nicknames: BTreeMap<Nickname, UserId>,
     pub(crate) watchers: NicknameWatchers,
     pub(crate) public_cloaks: BTreeMap<PublicCloak, UserId>,
     pub(crate) channels: BTreeMap<ChannelInstanceId, ChannelState>,
-    pub(crate) channel_names: BTreeMap<ChannelNameValue, ChannelInstanceId>,
-    /// How many channels are not hidden. This follows from `channels`.
-    pub(crate) listed_channels: usize,
+    pub(crate) channel_names: BTreeMap<ChannelName, ChannelInstanceId>,
+    /// The channels that are not hidden. This follows from `channels`.
+    pub(crate) listed_channels: BTreeSet<ChannelInstanceId>,
     pub(crate) operational_limits: OperationalLimits,
 }
 
@@ -90,7 +87,7 @@ impl DomainState {
             public_cloaks: BTreeMap::new(),
             channels: BTreeMap::new(),
             channel_names: BTreeMap::new(),
-            listed_channels: 0,
+            listed_channels: BTreeSet::new(),
             operational_limits: OperationalLimits::HARD_MAX,
         }
     }
@@ -226,19 +223,19 @@ impl DomainState {
 
     /// Returns the number of channels that are not hidden.
     #[must_use]
-    pub const fn listed_channel_count(&self) -> usize {
-        self.listed_channels
+    pub fn listed_channel_count(&self) -> usize {
+        self.listed_channels.len()
     }
 
     /// Resolves one canonical nickname to the current live user.
     #[must_use]
-    pub fn resolve_nickname(&self, nickname: &NicknameValue) -> Option<UserId> {
+    pub fn resolve_nickname(&self, nickname: &Nickname) -> Option<UserId> {
         self.nicknames.get(nickname).copied()
     }
 
     /// Resolves one canonical channel name to its current channel creation.
     #[must_use]
-    pub fn resolve_channel(&self, name: &ChannelNameValue) -> Option<ChannelInstanceId> {
+    pub fn resolve_channel(&self, name: &ChannelName) -> Option<ChannelInstanceId> {
         self.channel_names.get(name).copied()
     }
 
@@ -251,17 +248,19 @@ impl DomainState {
         self.accounts.insert(account.account_id, account)
     }
 
-    /// Adds a channel and counts it if it is not hidden.
+    /// Adds a channel and its entry in the index of the listed ones.
     pub(crate) fn insert_channel(&mut self, channel: ChannelState) -> Option<ChannelState> {
-        self.count_channel(None, Some(channel.visibility));
+        self.index_visibility(channel.channel_id, channel.visibility);
         self.channels.insert(channel.channel_id, channel)
     }
 
-    /// Counts a channel whose visibility changes. `None` stands for a channel that is not there.
-    pub(crate) fn count_channel(&mut self, before: Option<Visibility>, after: Option<Visibility>) {
-        let listed = |visibility| usize::from(visibility == Some(Visibility::Listed));
-        let others = self.listed_channels.saturating_sub(listed(before));
-        self.listed_channels = others.saturating_add(listed(after));
+    /// Keeps the index of the listed channels right for a channel with this visibility.
+    pub(crate) fn index_visibility(&mut self, channel: ChannelInstanceId, visibility: Visibility) {
+        if visibility == Visibility::Listed {
+            self.listed_channels.insert(channel);
+        } else {
+            self.listed_channels.remove(&channel);
+        }
     }
 
     /// Iterates live user identities in canonical order.
@@ -284,7 +283,7 @@ impl DomainState {
 
     /// Finds the account holding a durable reservation for one canonical nickname.
     #[must_use]
-    pub fn nickname_reserved_by(&self, nickname: &NicknameValue) -> Option<AccountId> {
+    pub fn nickname_reserved_by(&self, nickname: &Nickname) -> Option<AccountId> {
         self.reserved_nicknames.get(nickname).copied()
     }
 }

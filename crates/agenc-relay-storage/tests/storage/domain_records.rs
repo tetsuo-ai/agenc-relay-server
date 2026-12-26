@@ -3,12 +3,11 @@
 use std::error::Error;
 
 use agenc_relay_domain::{
-    ChannelKeyVerifier, ChannelModes, ChannelNameValue, DirectMessagePolicy, DisplayNameValue,
-    DomainError, DurableAccount, DurableChannel, DurableInvite, DurableListEntry,
-    DurableMembership, DurableSession, DurableTopic, GuestDirectMessagePolicy, HistoryPolicy,
-    MAX_CHANNELS_PER_SESSION, MAX_CONTACTS_PER_ACCOUNT, MAX_MASK_ENTRIES_PER_LIST,
-    MAX_RESERVED_NICKNAMES, NicknameValue, PersistencePolicy, PresencePolicy, Principal, Role,
-    Visibility,
+    ChannelKeyVerifier, ChannelModes, DirectMessagePolicy, DomainError, DurableAccount,
+    DurableChannel, DurableInvite, DurableListEntry, DurableMembership, DurableSession,
+    DurableTopic, GuestDirectMessagePolicy, HistoryPolicy, MAX_CHANNELS_PER_SESSION,
+    MAX_CONTACTS_PER_ACCOUNT, MAX_MASK_ENTRIES_PER_LIST, MAX_RESERVED_NICKNAMES, PersistencePolicy,
+    PresencePolicy, Principal, Role, Visibility,
 };
 use agenc_relay_storage::{
     AccountRecordBody, ChannelNameRecordBody, ChannelRecordBody, LIVE_RECORD_KIND,
@@ -17,9 +16,9 @@ use agenc_relay_storage::{
     SessionRecordBody, StorageError, TableId,
 };
 use agenc_relay_types::{
-    AccountDevice, AccountId, AccountRandomId, ChannelInstanceId, DeviceId, DeviceList, EntryId,
-    Generation, InviteId, MAX_DEVICES_PER_ACCOUNT, MessageId, PublicCloak, Revision, ServerId,
-    SessionId, UserId, UtcSecond,
+    AccountDevice, AccountId, AccountLabel, AccountRandomId, ChannelInstanceId, ChannelName,
+    DeviceId, DeviceList, DisplayName, EntryId, Generation, InviteId, MAX_DEVICES_PER_ACCOUNT,
+    MessageId, Nickname, PublicCloak, Revision, ServerId, SessionId, UserId, UtcSecond,
 };
 
 /// Returns the smallest valid live body for a strict domain table, or an empty body for
@@ -34,7 +33,7 @@ pub(crate) fn live_body(table: TableId, seed: u8) -> Result<Vec<u8>, StorageErro
 }
 
 pub(crate) fn channel_name_body(seed: u8, spelling: &str) -> Result<Vec<u8>, StorageError> {
-    let name = ChannelNameValue::parse(spelling).map_err(|_| StorageError::InvalidEncoding)?;
+    let name = ChannelName::parse(spelling).map_err(|_| StorageError::InvalidEncoding)?;
     ChannelNameRecordBody::encode(ChannelInstanceId::from_bytes([seed; 16]), &name)
 }
 
@@ -46,9 +45,8 @@ fn minimal_session(seed: u8) -> Result<DurableSession, StorageError> {
         account_id: Some(account_id(seed)),
         device: None,
         account_session_generation: Generation::new(1),
-        nickname: NicknameValue::parse("fixture").map_err(|_| StorageError::InvalidEncoding)?,
-        display_name: DisplayNameValue::prepare("Fixture")
-            .map_err(|_| StorageError::InvalidEncoding)?,
+        nickname: Nickname::parse("fixture").map_err(|_| StorageError::InvalidEncoding)?,
+        display_name: DisplayName::prepare("Fixture").map_err(|_| StorageError::InvalidEncoding)?,
         public_cloak: PublicCloak::parse("aaaaaaaaaa", "bbbbbbbbbbbbbbbb")
             .map_err(|_| StorageError::InvalidEncoding)?,
         away: None,
@@ -88,7 +86,7 @@ fn minimal_account(seed: u8) -> DurableAccount {
 fn minimal_channel(seed: u8) -> Result<DurableChannel, StorageError> {
     Ok(DurableChannel {
         channel_id: ChannelInstanceId::from_bytes([seed; 16]),
-        name: ChannelNameValue::parse("#fixture").map_err(|_| StorageError::InvalidEncoding)?,
+        name: ChannelName::parse("#fixture").map_err(|_| StorageError::InvalidEncoding)?,
         visibility: Visibility::Listed,
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(account_id(seed)),
@@ -282,12 +280,12 @@ fn full_account() -> Result<DurableAccount, Box<dyn Error>> {
         root: [45; 32],
         roster_number: 6,
         devices: DeviceList::new(vec![device(46), device(47)])?,
-        label: Some(agenc_relay_domain::AccountLabelValue::parse("Alice.9")?),
+        label: Some(AccountLabel::parse("Alice.9")?),
         presence: PresencePolicy::Public,
         guest_direct_messages: GuestDirectMessagePolicy::Deny,
         direct_messages: DirectMessagePolicy::Contacts,
         contacts,
-        reserved_nicknames: vec![NicknameValue::parse("Alice")?, NicknameValue::parse("bob")?],
+        reserved_nicknames: vec![Nickname::parse("Alice")?, Nickname::parse("bob")?],
         session_generation: Generation::new(7),
         revision: Revision::new(42),
         admin_suspension_expires_at: Some(UtcSecond::from_unix_seconds(1_700_000_100)),
@@ -305,7 +303,7 @@ fn full_channel() -> Result<DurableChannel, Box<dyn Error>> {
     };
     Ok(DurableChannel {
         channel_id: ChannelInstanceId::from_bytes([3; 16]),
-        name: ChannelNameValue::parse("#Full-Channel")?,
+        name: ChannelName::parse("#Full-Channel")?,
         visibility: Visibility::Secret,
         persistence: PersistencePolicy::Registered,
         creator: Principal::Account(account_id(1)),
@@ -374,8 +372,8 @@ fn full_session() -> Result<DurableSession, Box<dyn Error>> {
         account_id: Some(account_id(1)),
         device: Some(DeviceId::from_bytes([43; 16])),
         account_session_generation: Generation::new(7),
-        nickname: NicknameValue::parse("Alice")?,
-        display_name: DisplayNameValue::prepare("Alice Example")?,
+        nickname: Nickname::parse("Alice")?,
+        display_name: DisplayName::prepare("Alice Example")?,
         public_cloak: PublicCloak::parse("abcdefghij", "abcdefghijklmnop")?,
         away: Some("reviewing storage".to_owned()),
         joined_channels: vec![
@@ -532,7 +530,7 @@ fn channel_body_carries_a_key_verifier_exactly_with_the_join_key_mode() -> Resul
 #[test]
 fn channel_name_body_requires_an_explicit_channel_identity() -> Result<(), Box<dyn Error>> {
     let channel_id = ChannelInstanceId::from_bytes([70; 16]);
-    let name = ChannelNameValue::parse("#Stable-Name")?;
+    let name = ChannelName::parse("#Stable-Name")?;
     let encoded = ChannelNameRecordBody::encode(channel_id, &name)?;
     let decoded = ChannelNameRecordBody::decode(&encoded)?;
     assert_eq!(decoded.channel_id, channel_id);
@@ -627,7 +625,7 @@ fn decoders_reject_each_closed_enum_ordering_and_ceiling_violation() -> Result<(
     );
     let mut too_many_nicknames = full_account()?;
     too_many_nicknames.reserved_nicknames = (0..=MAX_RESERVED_NICKNAMES)
-        .map(|index| NicknameValue::parse(&format!("nick{index}")))
+        .map(|index| Nickname::parse(&format!("nick{index}")))
         .collect::<Result<Vec<_>, _>>()?;
     assert_eq!(
         AccountRecordBody::encode(&too_many_nicknames),
@@ -749,9 +747,7 @@ fn many_ids(count: usize) -> impl Iterator<Item = [u8; 16]> {
 #[test]
 fn the_largest_account_and_session_fit_their_ceilings_exactly() -> Result<(), Box<dyn Error>> {
     let mut account = full_account()?;
-    account.label = Some(agenc_relay_domain::AccountLabelValue::parse(
-        &"a".repeat(32),
-    )?);
+    account.label = Some(AccountLabel::parse(&"a".repeat(32))?);
     account.devices = DeviceList::new(
         (0..MAX_DEVICES_PER_ACCOUNT)
             .map(|index| {
@@ -767,15 +763,15 @@ fn the_largest_account_and_session_fit_their_ceilings_exactly() -> Result<(), Bo
         .map(|id| AccountRandomId::from_bytes(id).to_account_id())
         .collect();
     account.reserved_nicknames = (0..MAX_RESERVED_NICKNAMES)
-        .map(|index| NicknameValue::parse(&format!("{}{index}", "n".repeat(31))))
+        .map(|index| Nickname::parse(&format!("{}{index}", "n".repeat(31))))
         .collect::<Result<_, _>>()?;
     let encoded = AccountRecordBody::encode(&account)?;
     assert_eq!(encoded.len(), MAX_ACCOUNT_RECORD_BODY_BYTES);
     assert!(AccountRecordBody::decode(&encoded)? == account);
 
     let mut session = full_session()?;
-    session.nickname = NicknameValue::parse(&"n".repeat(32))?;
-    session.display_name = DisplayNameValue::prepare(&"d".repeat(64))?;
+    session.nickname = Nickname::parse(&"n".repeat(32))?;
+    session.display_name = DisplayName::prepare(&"d".repeat(64))?;
     session.away = Some("a".repeat(256));
     session.joined_channels = many_ids(MAX_CHANNELS_PER_SESSION)
         .map(ChannelInstanceId::from_bytes)

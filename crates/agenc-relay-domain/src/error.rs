@@ -54,7 +54,7 @@ pub enum DomainError {
     TooManyContacts,
     /// The account has reserved as many nicknames as it can.
     TooManyNicknames,
-    /// An encrypted channel has the name. The base chat has no such channel.
+    /// An encrypted channel has the name. Plain chat has no such channel.
     EncryptedChannel,
     /// A required UTC input was unavailable or untrusted.
     WallClockUnavailable,

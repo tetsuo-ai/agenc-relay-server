@@ -482,7 +482,7 @@ impl ConversationService {
         self.staged = Some(staged);
         match stage(context, change) {
             Ok(StageAccepted::Staged) => {}
-            Ok(StageAccepted::AppliedInStep(_)) => self.batch_applied(context),
+            Ok(StageAccepted::AppliedInStep) => self.batch_applied(context),
             Err(StageRefused::Busy | StageRefused::Fanout(_)) => self.not_stored(context, &BUSY),
             Err(StageRefused::Quiescing | StageRefused::Domain(_)) => {
                 self.not_stored(context, &Failure::Unavailable);

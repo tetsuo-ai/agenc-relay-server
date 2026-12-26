@@ -9,7 +9,7 @@ use crate::bounds::{
     ALLOWED_UIDS, LISTENER_COUNT, LISTENER_NAME_BYTES, MAX_ALLOWED_GIDS, MAX_ALLOWED_ORIGINS,
 };
 use crate::document::{
-    boolean, check_keys, id_array, optional_boolean, string, string_array, table_array, unsigned,
+    boolean, id_array, optional_boolean, string, string_array, table_array, unsigned,
 };
 use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::paths::{PathResolver, index_u16, optional_path, path};
@@ -189,10 +189,7 @@ pub(crate) fn parse(
     resolver: &PathResolver,
     sink: &mut IssueSink,
 ) -> Option<Vec<ListenerConfig>> {
-    sink.field(
-        SchemaKey::new("listeners", ""),
-        check_keys(table, LISTENERS_KEYS),
-    )?;
+    sink.check_keys(SchemaKey::new("listeners", ""), table, LISTENERS_KEYS);
     let rows = sink.field(
         SchemaKey::new("listeners", "endpoint"),
         table_array(table, "endpoint", LISTENER_COUNT.0, LISTENER_COUNT.1),
@@ -215,7 +212,7 @@ fn parse_endpoint(
     sink: &mut IssueSink,
 ) -> Option<ListenerConfig> {
     let key = |field| SchemaKey::indexed(TABLE, index, field);
-    sink.field(key(""), check_keys(row, LISTENER_KEYS))?;
+    sink.check_keys(key(""), row, LISTENER_KEYS);
     // The purpose decides which of the other keys belong to the row.
     let purpose = sink.field(key("purpose"), parse_purpose(row))?;
     refuse_unused_keys(row, purpose, index, sink);

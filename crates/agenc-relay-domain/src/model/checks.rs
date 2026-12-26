@@ -117,8 +117,8 @@ impl DomainState {
     fn validate_channels(&self) -> Result<(), DomainError> {
         let all = self.channels.values();
         let listed = all.filter(|channel| channel.visibility == Visibility::Listed);
-        if self.channels.len() != self.channel_names.len() || self.listed_channels != listed.count()
-        {
+        let listed = listed.map(|channel| &channel.channel_id);
+        if self.channels.len() != self.channel_names.len() || !listed.eq(&self.listed_channels) {
             return Err(DomainError::InvariantViolation);
         }
         validate_network_invite_count(self.channels.values().map(|channel| channel.invites.len()))?;

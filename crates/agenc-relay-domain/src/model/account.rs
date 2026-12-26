@@ -2,9 +2,9 @@
 
 use std::collections::BTreeSet;
 
-use agenc_relay_types::{AccountId, DeviceList, Generation, Revision, UserId, UtcSecond};
-
-use super::names::{AccountLabelValue, NicknameValue};
+use agenc_relay_types::{
+    AccountId, AccountLabel, DeviceList, Generation, Nickname, Revision, UserId, UtcSecond,
+};
 
 /// Domain authority carried by one session or durable channel creator.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -62,12 +62,12 @@ pub struct AccountState {
     pub(crate) root: [u8; 32],
     pub(crate) roster_number: u64,
     pub(crate) devices: DeviceList,
-    pub(crate) label: Option<AccountLabelValue>,
+    pub(crate) label: Option<AccountLabel>,
     pub(crate) presence: PresencePolicy,
     pub(crate) guest_direct_messages: GuestDirectMessagePolicy,
     pub(crate) direct_messages: DirectMessagePolicy,
     pub(crate) contacts: BTreeSet<AccountId>,
-    pub(crate) reserved_nicknames: BTreeSet<NicknameValue>,
+    pub(crate) reserved_nicknames: BTreeSet<Nickname>,
     pub(crate) session_generation: Generation,
     pub(crate) revision: Revision,
     pub(crate) admin_suspension_expires_at: Option<UtcSecond>,
@@ -149,7 +149,7 @@ impl AccountState {
 
     /// Borrows the optional public label.
     #[must_use]
-    pub const fn label(&self) -> Option<&AccountLabelValue> {
+    pub const fn label(&self) -> Option<&AccountLabel> {
         self.label.as_ref()
     }
 
@@ -198,7 +198,7 @@ impl AccountState {
 
 impl AccountState {
     /// Iterates reserved nicknames in canonical order.
-    pub fn reserved_nicknames(&self) -> impl Iterator<Item = &NicknameValue> {
+    pub fn reserved_nicknames(&self) -> impl Iterator<Item = &Nickname> {
         self.reserved_nicknames.iter()
     }
 

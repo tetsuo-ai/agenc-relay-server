@@ -413,6 +413,12 @@ pub trait ClientSink: Send + Sync {
         0
     }
 
+    /// How many lines of the client have been passed on to the state owner, which may not have
+    /// taken all of them yet.
+    fn accepted_lines(&self) -> u64 {
+        0
+    }
+
     /// Returns how long the client has been silent since the last line of a
     /// request, or `None` if it never sent one. Nobody else gets to know of
     /// these lines, though they show as well as others that it is there.

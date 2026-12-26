@@ -6,7 +6,6 @@ mod admission;
 mod echo;
 mod projection;
 mod refusals;
-mod replacement;
 mod resources;
 mod results;
 
@@ -200,7 +199,7 @@ fn ordinary_message(
     let projected = ProjectedEvent::MessageDelivered(DeliveredMessageRecord {
         message_id: MessageId::from_bytes(*event_identity(sequence)?.as_bytes()),
         kind: agenc_relay_domain::MessageKind::Privmsg,
-        target: DeliveryTarget::User(recipient, NicknameValue::parse("recipient")?),
+        target: DeliveryTarget::User(recipient, Nickname::parse("recipient")?),
         sender: source(UserId::from_bytes([19; 16]), "sender", 2)?,
         target_revision: Revision::new(1),
         received_unix_milliseconds: 1_000,

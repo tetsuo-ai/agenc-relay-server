@@ -1,7 +1,7 @@
 //! What a `CHATHISTORY` asks for, in the terms of the domain.
 
 use agenc_relay_client_wire::{ParsedMessage, parse_time};
-use agenc_relay_domain::{HistoryQuery, HistoryReference, HistorySelector, HistoryTimestamp};
+use agenc_relay_domain::{HistoryQuery, HistoryReference, HistorySelector};
 use agenc_relay_types::MessageId;
 
 use crate::RuntimeError;
@@ -38,7 +38,26 @@ fn reference(value: &str) -> Result<HistoryReference, RuntimeError> {
         return Ok(HistoryReference::Message(message_id));
     }
     let time = value.strip_prefix("timestamp=").and_then(parse_time);
-    let time = HistoryTimestamp::new(time.ok_or(RuntimeError::InvalidValue)?);
     time.map(HistoryReference::Timestamp)
-        .map_err(|_| RuntimeError::InvalidValue)
+        .ok_or(RuntimeError::InvalidValue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{TestResult, received};
+
+    #[test]
+    fn a_time_from_1970_on_is_a_reference() -> TestResult {
+        for (time, milliseconds) in [
+            ("1970-01-01T00:00:00.000Z", 0),
+            ("2024-03-09T16:00:00.250Z", 1_710_000_000_250),
+        ] {
+            let line = format!("CHATHISTORY AFTER #room timestamp={time} 5");
+            let query = query(&received(line.as_bytes())?)?;
+            let from = HistoryReference::Timestamp(milliseconds);
+            assert_eq!(query, HistoryQuery::new(HistorySelector::After(from), 5)?);
+        }
+        Ok(())
+    }
 }

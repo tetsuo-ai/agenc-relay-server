@@ -4,7 +4,7 @@
 use agenc_relay_crypto::{OsEntropy, StorageDigest};
 
 use super::StorageEngine;
-use crate::bounded::{MaintenanceOutcome, OperationAllowance};
+use crate::bounded::OperationAllowance;
 use crate::redb_store::{RESERVATION_META_KEY, RedbCommitFailure};
 use crate::{
     MAX_NONCE_DRAWS, NonceReservationState, NonceReservationTbs, RollbackGuard, RollbackGuardTbs,
@@ -25,18 +25,11 @@ pub(super) const STEPS_PER_GUARD: u64 = 64;
 /// disk of its own. In between the file grows by the pages that these few operations replace.
 pub(super) const OPERATIONS_PER_CLEANUP: u32 = 16;
 
-/// Progress of the deferred freed-page reclamation across the operations of one open.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) struct DeferredCleanup {
-    /// Operations that still come before the one that cleans up. After an open there are none,
-    /// because the last run may have left freed pages.
-    pub(super) operations_before: u32,
-    /// Pages returned to the allocator since the open.
-    pub(super) reclaimed_pages: u64,
-}
-
+/// Why an operation has not been done, or may not have been.
 pub(crate) enum EngineCommitFailure {
+    /// It has changed nothing.
     Rejected(StorageError),
+    /// Nobody knows what of it is on the disk. The next start finds out.
     Indeterminate,
 }
 
@@ -57,9 +50,8 @@ pub(super) fn indeterminate(_error: StorageError) -> EngineCommitFailure {
     EngineCommitFailure::Indeterminate
 }
 
-/// Whether a scratch was refused because the filesystem is below `R(F)` plus its allowance:
-/// the one condition answered with disabled durable mutation rather than a closed
-/// owner. A failed sample, a refused allowance or a scratch I/O failure is not low disk.
+/// Whether a check could not be made only because the disk has too little room for it. Then the
+/// relay starts all the same, and stores nothing before the check is made up for.
 pub(super) fn scratch_unadmitted(error: StorageError) -> bool {
     error == StorageError::FilesystemRejected(crate::FilesystemCause::InsufficientCapacity)
 }
@@ -171,82 +163,74 @@ impl StorageEngine {
             RollbackGuardTbs::new(&self.header, &self.reservation)?,
             &self.integrity_keys,
         )?;
-        self.state_directory.replace_guard(&guard.encode()?)?;
+        let directory = self.state_directory.writable()?;
+        directory.replace_guard(&guard.encode()?)?;
         self.steps_since_guard = 0;
         Ok(())
     }
 
-    /// Derives one durable operation's allowance from `G`, with a new guard charged first and any
-    /// test cap applied. An operation takes at most two steps, so at most one of them comes to a
-    /// new guard.
+    /// Returns what one operation may take. It has two steps at the most, so at most one of them
+    /// comes to a new guard.
     pub(super) fn operation_allowance(&self) -> Result<OperationAllowance, StorageError> {
-        Ok(OperationAllowance::new(self.state_directory.block_size())?
-            .capped(self.state_directory.faults().growth_cap()))
+        let directory = self.state_directory.writable()?;
+        Ok(
+            OperationAllowance::new(directory.block_size())?
+                .capped(directory.faults().growth_cap()),
+        )
     }
 
-    /// Completes one durable operation: records the bytes it charged against `G` and, if a cleanup
-    /// is due, runs it with what remains.
-    ///
-    /// The operation is already durable here, so nothing determinate can be reported any more:
-    /// a refused cleanup is left to the next operation, and an uncertain one is indeterminate.
+    /// Ends an operation that is on the disk. If it is time for it, freed pages are collected with
+    /// what the operation has left of its allowance. If that does not suffice, the next operation
+    /// tries it again.
     pub(super) fn finish_operation(
         &mut self,
         allowance: OperationAllowance,
     ) -> Result<(), EngineCommitFailure> {
-        self.last_operation_charged_bytes = allowance.charged();
-        if self.cleanup.operations_before > 0 {
-            self.cleanup.operations_before -= 1;
+        #[cfg(test)]
+        {
+            self.allowance_left = Some(allowance.allowance().bytes());
+        }
+        if self.operations_before_cleanup > 0 {
+            self.operations_before_cleanup -= 1;
             return Ok(());
         }
-        match self.store.reclaim_deferred(allowance.allowance()) {
-            Ok(MaintenanceOutcome::Completed(progress)) => {
-                // The next operation goes on if eligible records are left.
-                if !progress.remaining {
-                    self.cleanup.operations_before = OPERATIONS_PER_CLEANUP - 1;
-                }
-                self.cleanup.reclaimed_pages = self
-                    .cleanup
-                    .reclaimed_pages
-                    .saturating_add(u64::try_from(progress.pages).unwrap_or(u64::MAX));
-                Ok(())
+        let collected = self
+            .store
+            .reclaim_deferred(allowance.allowance())
+            .map_err(|_| EngineCommitFailure::Indeterminate)?;
+        if let Some(progress) = collected {
+            // The next operation goes on if there is more to collect.
+            if !progress.remaining {
+                self.operations_before_cleanup = OPERATIONS_PER_CLEANUP - 1;
             }
-            Ok(MaintenanceOutcome::Refused(_)) => Ok(()),
-            Err(_) => Err(EngineCommitFailure::Indeterminate),
+            #[cfg(test)]
+            {
+                self.collected_pages += progress.pages;
+            }
         }
+        Ok(())
     }
 
-    /// Reports whether the bounded close already ran for this engine.
+    /// Reports whether [`Self::close_bounded`] has run.
     pub(crate) const fn close_handled(&self) -> bool {
         self.close_handled
     }
 
-    /// Persists the allocator state within one admitted allowance and takes the close duty
-    /// from the drop path, so that no database close allocates outside `G`.
-    ///
-    /// Whatever the outcome, the next open repairs exactly as after a crash: a refused
-    /// admission or allowance persists nothing, and a refused admission still hands the close
-    /// an empty allowance so the drop path cannot run its own unmetered transaction. A database
-    /// already latched by an earlier uncertain failure cannot persist either, and that failure
-    /// was reported when it happened, so the close itself never fails a shutdown.
+    /// Prepares the file for its close: stores which pages are free, so that the next opening need
+    /// not look at all of them. That is an operation like others and needs room on the disk. If it
+    /// fails, the next opening is like the one after a crash; it never makes a stop fail.
     ///
     /// A clean stop first makes the guard name the last step, so that no older copy of the
-    /// database goes unnoticed afterwards. If that fails, the next start does it. Then the stop
-    /// reclaims. The persisting transaction frees the pages of the state it replaces and, being
-    /// bounded, never reclaims them itself, so a close that only persisted grew an idle database
-    /// by six pages at every open and close. The reclamation and the persistence each receive
-    /// half of the close's one allowance, because the fork does not report what a reclamation
-    /// charged. An owner stopped by an uncertain outcome only persists; the guard and the freed
-    /// pages wait for the next start and its first operation.
+    /// database goes unnoticed afterwards. If that fails, the next start does it. Then it collects
+    /// freed pages. Without that, each opening and close would make the file a few pages longer: the
+    /// pages of the list before would stay taken. The collection and the storing get half of the
+    /// allowance each, because redb does not say what a collection has taken.
     pub(crate) fn close_bounded(&mut self, is_clean: bool) {
         self.close_handled = true;
-        let admitted = self
-            .state_directory
-            .admit_transaction(self.limits.fixed_reserve_bytes, self.limits.reserve_percent)
-            .is_ok();
-        let bytes = match self.operation_allowance() {
-            Ok(allowance) if admitted => allowance.allowance().bytes(),
-            _ => 0,
-        };
+        let allowance = self
+            .require_room()
+            .and_then(|()| self.operation_allowance());
+        let bytes = allowance.map_or(0, |allowance| allowance.allowance().bytes());
         let half = redb::AllocationAllowance::new(bytes / 2);
         if is_clean {
             if self.steps_since_guard != 0 {
@@ -254,6 +238,6 @@ impl StorageEngine {
             }
             let _reclaimed = self.store.reclaim_deferred(half);
         }
-        let _persisted = self.store.persist_for_close(half);
+        self.store.persist_for_close(half);
     }
 }

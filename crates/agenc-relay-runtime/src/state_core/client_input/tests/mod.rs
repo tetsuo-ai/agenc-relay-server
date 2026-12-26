@@ -181,7 +181,7 @@ async fn input_overflow_is_charged_on_demand_and_released_when_drained() -> Test
     let fixed = budget.charged();
     let port = inputs.open(ConnectionGeneration::new(3))?;
     assert_eq!(FIRST_OVERFLOW_SLOTS, 68);
-    assert_eq!(MAX_OVERFLOW_SLOTS, 127);
+    assert_eq!(MAX_OVERFLOW_SLOTS, 128);
     port.send(line(3, 1)?)?;
     assert_eq!(budget.charged(), fixed, "one line waits inline");
     port.send(line(3, 2)?)?;
@@ -249,6 +249,22 @@ async fn inline_and_overflow_lines_keep_arrival_order() -> TestResult {
         assert_line(inputs.recv().await, 4, sequence)?;
     }
     assert_eq!(budget.charged(), fixed);
+    Ok(())
+}
+
+/// Otherwise a client whose lines wait would be cut off, although it has no more than it may.
+#[tokio::test]
+async fn a_full_queue_has_room_for_a_line_whenever_one_was_taken() -> TestResult {
+    let (inputs, _) = inputs(1)?;
+    let port = inputs.open(ConnectionGeneration::new(1))?;
+    for sequence in 1..=128 {
+        port.send(line(1, sequence)?)?;
+    }
+    for sequence in 1..=300 {
+        assert_line(inputs.recv().await, 1, sequence)?;
+        port.send(line(1, sequence + 128)?)?;
+    }
+    assert_eq!(inputs.len(), 128);
     Ok(())
 }
 

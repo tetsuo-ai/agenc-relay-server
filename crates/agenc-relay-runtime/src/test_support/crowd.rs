@@ -1,12 +1,12 @@
 //! Channels with more members than anybody wants to connect.
 #![forbid(unsafe_code)]
 
-use agenc_relay_domain::{
-    CanonicalCommand, ChannelNameValue, ChannelTarget, DisplayNameValue, NicknameValue,
-    PlanDecision, SessionSeed,
-};
+use agenc_relay_domain::{CanonicalCommand, ChannelTarget, PlanDecision, SessionSeed};
 use agenc_relay_testkit::DomainTestIdentity;
-use agenc_relay_types::{Generation, PublicCloak, ServerId, SessionId, UserId, UtcSecond};
+use agenc_relay_types::{
+    ChannelName, DisplayName, Generation, Nickname, PublicCloak, ServerId, SessionId, UserId,
+    UtcSecond,
+};
 
 use super::{TestResult, apply_live_plan, plan_live};
 use crate::state_core::StateCoreContext;
@@ -19,7 +19,7 @@ pub(crate) fn seed_channels(
 ) -> TestResult {
     let channels = names
         .iter()
-        .map(|name| ChannelNameValue::parse(name))
+        .map(|name| ChannelName::parse(name))
         .collect::<Result<Vec<_>, _>>()?;
     for index in 1..=members {
         seed_member(context, index, &channels)?;
@@ -31,7 +31,7 @@ pub(crate) fn seed_channels(
 pub(crate) fn seed_member(
     context: &mut StateCoreContext,
     index: u16,
-    channels: &[ChannelNameValue],
+    channels: &[ChannelName],
 ) -> TestResult {
     let mut identity_bytes = [0; 16];
     identity_bytes[..2].copy_from_slice(&index.to_be_bytes());
@@ -49,8 +49,8 @@ pub(crate) fn seed_member(
         account_id: None,
         device: None,
         account_session_generation: Generation::new(0),
-        nickname: NicknameValue::parse(&nickname)?,
-        display_name: DisplayNameValue::prepare(&nickname)?,
+        nickname: Nickname::parse(&nickname)?,
+        display_name: DisplayName::prepare(&nickname)?,
         public_cloak: cloak(index)?,
         created_at_utc: UtcSecond::from_unix_seconds(1_720_000_000),
         revision: context.domain().revision(),

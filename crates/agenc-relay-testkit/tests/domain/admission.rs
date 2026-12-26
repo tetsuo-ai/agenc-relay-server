@@ -1,29 +1,13 @@
 //! What a command costs, and what a plan asks for before it decides.
 
 use agenc_relay_domain::{
-    CanonicalCommand, CommandEnvelope, DomainError, ExternalInputRequest, ExternalInputs,
-    PlanDecision, RateBucket,
+    CanonicalCommand, DomainError, ExternalInputRequest, ExternalInputs, PlanDecision, RateBucket,
 };
 use agenc_relay_testkit::{bytes, plan};
 use agenc_relay_types::MessageId;
 
 use crate::commands::{Command, channel};
 use crate::world::{KEY_VERIFIER, MILLISECOND, World, reasons};
-
-#[test]
-fn a_notice_that_is_not_authorized_gets_no_answer() {
-    let mut world = World::new();
-    let guest = world.guest("Guest");
-    let other = world.guest("Other");
-    for (command, silent) in [("NOTICE Other :a", true), ("PRIVMSG Other :a", false)] {
-        let revision = world.state.revision();
-        let envelope =
-            CommandEnvelope::new(other.session_id, guest.user_id, revision, command.make());
-        let refused = world.state.authorize(envelope).err().unwrap();
-        assert_eq!(refused.error(), DomainError::StaleGeneration);
-        assert_eq!(refused.is_silent(), silent);
-    }
-}
 
 #[test]
 fn reading_the_own_settings_costs_a_query_token_and_needs_an_account() {

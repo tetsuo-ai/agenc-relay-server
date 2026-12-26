@@ -210,10 +210,11 @@ fn stage(
     context.stage_session_ends(plan, fanout).is_ok()
 }
 
-/// What others read of a client's last words. It may say something that nobody should read.
+/// What others read when a client has left with these words. They are held back if they could not
+/// be the reason of a `PART`.
 pub(crate) fn last_words(words: &str) -> String {
-    let is_readable = DepartureReason::try_from_str(words, ControlPolicy::RejectAll).is_ok();
-    let words = if is_readable {
+    let reason = DepartureReason::try_from_str(words, ControlPolicy::PermitHorizontalTab);
+    let words = if reason.is_ok() {
         words
     } else {
         "connection closed"

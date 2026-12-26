@@ -33,7 +33,7 @@ pub const BACKUP_FIXED_STREAM_BYTES: u64 = BACKUP_RECORDS_OFFSET + BACKUP_TRAILE
 pub(crate) const MAX_BACKUP_RECORD_BYTES: usize =
     2 + 4 + crate::MAX_STORED_KEY_BYTES + 4 + 4 + crate::MAX_SEALED_RECORD_BYTES;
 /// Greatest number of trusted signing keys one verification accepts.
-pub const MAX_BACKUP_TRUST_KEYS: usize = 1_024;
+pub(crate) const MAX_BACKUP_TRUST_KEYS: usize = 1_024;
 /// Bytes a stream adds over the logical record charge: the 4-byte frame length prefix
 /// and the 4-byte record-schema field.
 pub(crate) const BACKUP_RECORD_OVERHEAD_BYTES: u64 = 8;

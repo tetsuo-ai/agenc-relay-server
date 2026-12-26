@@ -200,7 +200,7 @@ impl StorageEngine {
         match self.commit(batch) {
             CommitOutcome::Committed(_) => Ok(()),
             CommitOutcome::Rejected(error) => Err(error),
-            CommitOutcome::Indeterminate => Err(StorageError::Unavailable),
+            CommitOutcome::Indeterminate => Err(StorageError::DatabaseRejected),
         }
     }
 
@@ -216,10 +216,7 @@ impl StorageEngine {
                 .map_err(rejected)?;
         }
         self.ensure_verified().map_err(verification_failure)?;
-        let _capacity = self
-            .state_directory
-            .admit_transaction(self.limits.fixed_reserve_bytes, self.limits.reserve_percent)
-            .map_err(rejected)?;
+        self.require_room().map_err(rejected)?;
         let mut allowance = self.operation_allowance().map_err(rejected)?;
         self.validate_existing_records(batch).map_err(rejected)?;
         let mut nonces = self

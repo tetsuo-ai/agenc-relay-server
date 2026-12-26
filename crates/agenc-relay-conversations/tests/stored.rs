@@ -61,9 +61,11 @@ fn known<T: Encoded + PartialEq + Debug>(row: &T, parts: &[&[u8]]) {
 
 #[test]
 fn a_conversation_has_this_row() {
-    let mut row = StoredConversation::new(direct(), account(1), accounts([3, 4]));
+    let mut row = StoredConversation::new(direct(), account(1), None);
+    row.before = accounts([3, 4]);
     row.phase = Phase::Frozen;
     row.left = accounts([2]);
+    row.left_at = 5;
     let id = |number| *account(number).random().as_bytes();
     known(
         &row,
@@ -74,6 +76,7 @@ fn a_conversation_has_this_row() {
             &id(1),
             &[16],
             &id(2),
+            &[0, 0, 0, 0, 0, 0, 0, 5],
             &[32],
             &id(3),
             &id(4),
@@ -83,7 +86,8 @@ fn a_conversation_has_this_row() {
 
 #[test]
 fn a_conversation_needs_a_valid_policy_and_sorted_accounts() {
-    let row = StoredConversation::new(direct(), account(1), accounts([3, 4]));
+    let mut row = StoredConversation::new(direct(), account(1), None);
+    row.before = accounts([3, 4]);
     let bytes = row.encode().unwrap();
     // The two accounts of the policy follow the version, the network and the kind.
     let mut swapped = bytes.clone();
@@ -304,17 +308,22 @@ fn a_log_needs_numbers_that_fit_together() {
 
 #[test]
 fn who_has_left_is_remembered_as_long_as_it_matters() {
-    let mut row = StoredConversation::new(direct(), account(1), accounts([4, 5]));
+    let before_next =
+        |row: &StoredConversation| StoredConversation::new(direct(), account(1), Some(row)).before;
+    let mut row = StoredConversation::new(direct(), account(1), None);
+    row.before = accounts([4, 5]);
     row.present = accounts([1, 3, 4]);
     assert_eq!(row.accounts(), accounts([1, 2, 3, 4]));
-    for number in 2..=4 {
+    // The last one leaves without an entry.
+    for (number, entry) in [(2, Some(7)), (3, Some(9)), (4, None)] {
         assert!(row.has(account(number)));
-        row.leave(account(number));
+        row.leave(account(number), entry);
         assert!(!row.has(account(number)));
     }
+    assert_eq!(row.left_at, 9);
     assert!(row.has(account(1)) && !row.has(account(5)));
     assert_eq!(row.accounts(), accounts([1]));
-    assert_eq!(row.accounts_before_next(), accounts([1, 5]));
+    assert_eq!(before_next(&row), accounts([1, 5]));
 
     // Now the first one is named, the second one is in the group, and nothing is there of the third.
     row.go_on(direct(), accounts([1, 3]), []);
@@ -322,7 +331,7 @@ fn who_has_left_is_remembered_as_long_as_it_matters() {
     row.go_on(direct(), accounts([1]), [account(2)]);
     assert_eq!(row.left, accounts([]));
     assert_eq!(row.accounts(), accounts([1, 2]));
-    assert_eq!(row.accounts_before_next(), accounts([1, 2, 5]));
+    assert_eq!(before_next(&row), accounts([1, 2, 5]));
 
     let network = NetworkId::from_bytes([7; 32]);
     let next = ConversationPolicy::direct(network, principal(1), principal(6));
@@ -332,16 +341,30 @@ fn who_has_left_is_remembered_as_long_as_it_matters() {
 }
 
 #[test]
+fn who_has_left_a_conversation_stays_away_from_the_next_one() {
+    let mut old = StoredConversation::new(direct(), account(1), None);
+    old.present = accounts([1, 3, 4]);
+    for number in [1, 2, 3] {
+        old.leave(account(number), Some(8));
+    }
+    // The creator comes back by itself.
+    let new = StoredConversation::new(direct(), account(1), Some(&old));
+    assert_eq!(new.left, accounts([2, 3]));
+    assert_eq!(new.left_at, 0);
+    assert_eq!(new.accounts(), accounts([1]));
+    assert_eq!(new.before, accounts([4]));
+}
+
+#[test]
 fn a_conversation_remembers_only_so_many_earlier_accounts() {
     let limit = u16::try_from(MAX_EARLIER_ACCOUNTS).unwrap();
-    let many = accounts(1_000..1_000 + limit);
-    let row = StoredConversation::new(direct(), account(1), many.clone());
+    let mut row = StoredConversation::new(direct(), account(1), None);
+    row.before = accounts(1_000..1_000 + limit);
     row.encode().unwrap();
-    let next = row.accounts_before_next();
+    let next = StoredConversation::new(direct(), account(1), Some(&row)).before;
     assert_eq!(next.len(), MAX_EARLIER_ACCOUNTS);
     // Those that take part now come first.
     assert!(next.is_superset(&accounts([1, 2])));
-    let mut row = StoredConversation::new(direct(), account(1), many);
     row.before.insert(account(1));
     assert_eq!(row.encode(), Err(EncodingError::Limit));
 }

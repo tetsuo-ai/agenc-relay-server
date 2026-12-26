@@ -443,18 +443,20 @@ fn operators(config: &Config, rules: &mut Rules<'_>) {
             );
         }
     }
+    // A disabled operator counts too: whose key was stolen has to be locked out at once, but the
+    // listener can only be disabled with a restart.
     let remote_operator = config
         .moderation
         .operators
         .iter()
-        .any(|operator| operator.enabled && operator.tls_spki_sha256.is_some());
+        .any(|operator| operator.tls_spki_sha256.is_some());
     rules.require(
         remote_operator
             || !config
                 .enabled_purposes()
                 .contains(&ListenerPurpose::AdminTls),
         SchemaKey::new("moderation", "operator"),
-        "set tls_spki_sha256 of an enabled operator, or disable the admin_tls listener",
+        "set tls_spki_sha256 of an operator, or disable the admin_tls listener",
     );
 }
 
@@ -499,6 +501,12 @@ fn limits(config: &Config, rules: &mut Rules<'_>) {
         get(LimitKey::MembersPerChannel) < get(LimitKey::QuerySnapshotRows),
         SchemaKey::new("limits", "members_per_channel"),
         "use less than query_snapshot_rows; otherwise nobody can list the members of a full channel",
+    );
+    // A client that is still reading an answer needs room for the next ones.
+    rules.require(
+        get(LimitKey::ResponseBatchBytes) <= get(LimitKey::ClientOutputBytes) / 4,
+        SchemaKey::new("limits", "response_batch_bytes"),
+        "use at most a quarter of client_output_bytes; otherwise long answers cut off clients that read",
     );
     rules.require(
         storage.database_max_bytes <= storage.backup_max_bytes,

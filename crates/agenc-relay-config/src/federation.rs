@@ -7,8 +7,8 @@ use toml::Table;
 
 use crate::bounds::{CONNECT_TIMEOUT_SECONDS, MAX_PEER_ENDPOINTS, MAX_PEER_RECORDS};
 use crate::document::{
-    boolean, check_keys, optional_boolean, optional_string, optional_unsigned, string,
-    string_array, table_array,
+    boolean, optional_boolean, optional_string, optional_unsigned, string, string_array,
+    table_array,
 };
 use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::network::NodeRole;
@@ -79,7 +79,7 @@ pub(crate) fn parse(
     sink: &mut IssueSink,
 ) -> Option<FederationConfig> {
     let key = |field| SchemaKey::new(TABLE, field);
-    sink.field(key(""), check_keys(table, FEDERATION_KEYS))?;
+    sink.check_keys(key(""), table, FEDERATION_KEYS);
     let enabled = sink.field(
         key("enabled"),
         optional_boolean(table, "enabled").map(|value| value.unwrap_or(true)),
@@ -131,7 +131,7 @@ fn parse_peers(table: &Table, sink: &mut IssueSink) -> Option<Vec<PeerConfig>> {
 
 fn parse_peer(row: &Table, index: u16, sink: &mut IssueSink) -> Option<PeerConfig> {
     let key = |field| SchemaKey::indexed(PEER_TABLE, index, field);
-    sink.field(key(""), check_keys(row, FEDERATION_PEER_KEYS))?;
+    sink.check_keys(key(""), row, FEDERATION_PEER_KEYS);
     let server_id = sink.field(
         key("server_id"),
         string(row, "server_id")

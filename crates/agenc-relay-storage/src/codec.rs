@@ -1,4 +1,4 @@
-//! Small canonical network-order codec used by every persistent object.
+//! Writes and reads the parts of everything that is stored. Numbers are in network order.
 
 use crate::StorageError;
 
@@ -99,7 +99,7 @@ impl<'a> Decoder<'a> {
     pub(crate) fn vector_u32(&mut self, maximum: usize) -> Result<&'a [u8], StorageError> {
         let length = usize::try_from(self.u32()?).map_err(|_| StorageError::Overflow)?;
         if length > maximum {
-            return Err(StorageError::LimitExceeded);
+            return Err(StorageError::InvalidEncoding);
         }
         self.take(length)
     }

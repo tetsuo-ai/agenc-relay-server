@@ -7,10 +7,8 @@
 use std::collections::LinkedList;
 
 use agenc_relay_config::{Config, NodeRole};
-use agenc_relay_domain::{
-    AccountLabelValue, DomainEvent, DomainState, MutationPlan, NicknameValue, ProjectionDecision,
-};
-use agenc_relay_types::{MonotonicTick, PublicCloak, UserId, UtcSecond};
+use agenc_relay_domain::{DomainEvent, DomainState, MutationPlan};
+use agenc_relay_types::{AccountLabel, MonotonicTick, Nickname, PublicCloak, UserId, UtcSecond};
 
 use crate::budget::{MemoryBudget, MemoryPermit, allocation_charge};
 
@@ -28,9 +26,9 @@ pub(crate) fn records_of(config: &Config) -> usize {
 }
 
 pub(crate) struct WhowasRecord {
-    pub(crate) nickname: NicknameValue,
+    pub(crate) nickname: Nickname,
     pub(crate) cloak: PublicCloak,
-    pub(crate) label: Option<AccountLabelValue>,
+    pub(crate) label: Option<AccountLabel>,
     pub(crate) given_up_at: UtcSecond,
     expires_at: MonotonicTick,
     _permit: MemoryPermit,
@@ -113,7 +111,7 @@ impl WhowasHistory {
         &'a self,
         domain: &'a DomainState,
         requester: UserId,
-        nickname: &'a NicknameValue,
+        nickname: &'a Nickname,
         now: MonotonicTick,
     ) -> impl Iterator<Item = &'a WhowasRecord> {
         self.records.iter().rev().filter(move |record| {
@@ -121,12 +119,7 @@ impl WhowasHistory {
                 && record.nickname == *nickname
                 && domain
                     .user_for_public_cloak(record.cloak)
-                    .is_some_and(|user| {
-                        matches!(
-                            domain.project_session(requester, user),
-                            ProjectionDecision::Visible(_)
-                        )
-                    })
+                    .is_some_and(|user| domain.project_session(requester, user).is_some())
         })
     }
 }
@@ -147,9 +140,7 @@ fn prepare_record(
     given_up_at: UtcSecond,
     budget: &MemoryBudget,
 ) -> Option<WhowasRecord> {
-    let ProjectionDecision::Visible(session) = domain.project_session(user, user) else {
-        return None;
-    };
+    let session = domain.project_session(user, user)?;
     let nickname = session.nickname();
     let label = session.account_label();
     let allocations = [
@@ -181,9 +172,10 @@ mod tests {
     };
     use agenc_relay_client_wire::{FramedLine, parse_message};
     use agenc_relay_domain::{
-        CanonicalCommand, ChannelNameValue, ChannelTarget, DomainError, PlanDecision, UserQuery,
+        CanonicalCommand, ChannelTarget, DomainError, PlanDecision, UserQuery,
     };
     use agenc_relay_testkit::{DeterministicMonotonicClock, DomainTestIdentity};
+    use agenc_relay_types::ChannelName;
 
     fn mutation(
         context: &mut StateCoreContext,
@@ -202,14 +194,14 @@ mod tests {
         name: &str,
     ) -> TestResult {
         mutation(context, identity, &|| {
-            Ok(CanonicalCommand::nick(NicknameValue::parse(name)?))
+            Ok(CanonicalCommand::nick(Nickname::parse(name)?))
         })
     }
 
     fn join(context: &mut StateCoreContext, identity: DomainTestIdentity) -> TestResult {
         mutation(context, identity, &|| {
             CanonicalCommand::join(vec![ChannelTarget::new(
-                ChannelNameValue::parse("#whowas")?,
+                ChannelName::parse("#whowas")?,
                 false,
             )])
         })
@@ -222,7 +214,7 @@ mod tests {
         count: u8,
     ) -> TestResult<Vec<agenc_relay_client_wire::WireMessage>> {
         let PlanDecision::Query(plan) = plan_live(context, requester, &|| {
-            CanonicalCommand::user_query(UserQuery::Whowas(NicknameValue::parse(name)?, count))
+            CanonicalCommand::user_query(UserQuery::Whowas(Nickname::parse(name)?, count))
         })?
         else {
             return Err("expected query".into());
@@ -382,7 +374,7 @@ mod tests {
         let context = fixture.context_mut()?;
         let owner = seed_session(context, 7, "Before", None)?;
         let PlanDecision::Mutation(stale) = plan_live(context, owner, &|| {
-            Ok(CanonicalCommand::nick(NicknameValue::parse("Stale")?))
+            Ok(CanonicalCommand::nick(Nickname::parse("Stale")?))
         })?
         else {
             return Err("expected mutation".into());
@@ -394,7 +386,7 @@ mod tests {
         ));
         assert!(context.whowas.records.is_empty());
         let PlanDecision::Mutation(committed) = plan_live(context, owner, &|| {
-            Ok(CanonicalCommand::nick(NicknameValue::parse("After")?))
+            Ok(CanonicalCommand::nick(Nickname::parse("After")?))
         })?
         else {
             return Err("expected mutation".into());
@@ -426,7 +418,7 @@ mod tests {
         let owner = seed_session(context, 9, "Before", Some(account))?;
         mutation(context, owner, &|| {
             Ok(CanonicalCommand::account(
-                agenc_relay_domain::AccountCommand::Label(Some(AccountLabelValue::parse(
+                agenc_relay_domain::AccountCommand::Label(Some(AccountLabel::parse(
                     "PublicLabel",
                 )?)),
             ))

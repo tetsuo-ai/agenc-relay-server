@@ -5,11 +5,10 @@
 use agenc_relay_domain::federation::{
     ChannelDetailRecord, InviteRecord, MembershipRecord, ProjectionRecord, SessionRecord,
 };
-use agenc_relay_domain::{
-    ChannelNameValue, DisplayNameValue, HistoryPolicy, NicknameValue, PersistencePolicy,
-    PresenceChange, Principal, Visibility,
+use agenc_relay_domain::{HistoryPolicy, PersistencePolicy, PresenceChange, Principal, Visibility};
+use agenc_relay_types::{
+    ChannelName, DisplayName, InviteId, Nickname, Revision, SessionId, UtcSecond,
 };
-use agenc_relay_types::{InviteId, Revision, SessionId, UtcSecond};
 
 use super::*;
 use crate::test_support::negotiated_capabilities;
@@ -27,8 +26,8 @@ fn session(edge: &EdgeFederation, n: u8) -> TestResult<SessionRecord> {
         home_server_id: edge.config.server_id,
         session_revision: Revision::new(1),
         account: None,
-        nickname: NicknameValue::parse(&format!("user{n}"))?,
-        display_name: DisplayNameValue::prepare("User")?,
+        nickname: Nickname::parse(&format!("user{n}"))?,
+        display_name: DisplayName::prepare("User")?,
         public_cloak: agenc_relay_testkit::deterministic_cloak(n)?,
         account_label: None,
         away: None,
@@ -43,7 +42,7 @@ fn told(
     capabilities: &[&str],
 ) -> TestResult<Vec<String>> {
     let capabilities = negotiated_capabilities(capabilities)?;
-    let frames = frames_for(edge, event, recipient, Some(&capabilities), None)?;
+    let frames = frames_for(edge, event, recipient, Some(&capabilities))?;
     let lines = frames.iter().map(|frame| {
         let parameters: Vec<&str> = frame
             .middle()
@@ -61,8 +60,8 @@ fn a_presence_change_is_told_to_every_watcher() -> TestResult {
     let edge = edge();
     let event = ProjectedEvent::PresenceChanged(PresenceChange {
         watchers: vec![user(1)],
-        offline: vec![NicknameValue::parse("Gone")?],
-        online: vec![NicknameValue::parse("bob")?, NicknameValue::parse("Carol")?],
+        offline: vec![Nickname::parse("Gone")?],
+        online: vec![Nickname::parse("bob")?, Nickname::parse("Carol")?],
     });
     assert_eq!(
         told(&edge, &event, user(1), &[])?,
@@ -78,7 +77,7 @@ fn an_invitation_is_told_to_the_operators_who_asked() -> TestResult {
     let mut edge = edge();
     let mut records = vec![ProjectionRecord::ChannelDetail(ChannelDetailRecord {
         channel_id: ROOM,
-        name: ChannelNameValue::parse("#room")?,
+        name: ChannelName::parse("#room")?,
         channel_revision: Revision::new(2),
         visibility: Visibility::Listed,
         persistence: PersistencePolicy::Ephemeral,

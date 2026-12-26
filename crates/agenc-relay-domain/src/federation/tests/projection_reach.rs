@@ -7,8 +7,8 @@ use super::*;
 use crate::ModeChange;
 use agenc_relay_types::FederationEventKind as K;
 
-fn room() -> Result<ChannelNameValue, DomainError> {
-    ChannelNameValue::parse("#room")
+fn room() -> Result<ChannelName, DomainError> {
+    Ok(ChannelName::parse("#room")?)
 }
 
 fn join(harness: &mut Harness, user: UserId) -> Result<MutationProjection, DomainError> {
@@ -26,7 +26,7 @@ fn channel_of(harness: &Harness) -> Result<ChannelInstanceId, DomainError> {
 
 fn invite(harness: &mut Harness, inviter: UserId, target: u8) -> Result<(), DomainError> {
     let name = room()?;
-    let nickname = NicknameValue::parse(&format!("user{target}"))?;
+    let nickname = Nickname::parse(&format!("user{target}"))?;
     let build = || Ok(CanonicalCommand::invite(nickname.clone(), name.clone()));
     harness.run(inviter, build, &MutationContext::default())?;
     Ok(())
@@ -216,7 +216,7 @@ fn another_spelling_of_a_nickname_reaches_the_edges() -> Result<(), DomainError>
     let bob = harness.open(2, EDGE_B)?;
     join(&mut harness, alice)?;
     join(&mut harness, bob)?;
-    let nick = || Ok(CanonicalCommand::nick(NicknameValue::parse("USER1")?));
+    let nick = || Ok(CanonicalCommand::nick(Nickname::parse("USER1")?));
     let projection = harness.run(alice, nick, &MutationContext::default())?;
     for edge in [EDGE_A, EDGE_B] {
         let events = events_for(&projection, edge);

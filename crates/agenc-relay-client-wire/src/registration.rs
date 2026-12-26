@@ -6,12 +6,13 @@
 use std::error::Error;
 use std::fmt;
 
+use agenc_relay_types::{DisplayName, Nickname};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use zeroize::Zeroizing;
 
 use crate::message::needs_colon;
-use crate::registration_command::{is_302_or_later, real_name};
+use crate::registration_command::{is_302_or_later, nickname, real_name};
 use crate::sasl::{LoginAnswer, SaslAction, SaslExchange, SaslNumeric};
 use crate::{
     CapError, CapRequestReply, CapabilityProfile, CapabilitySpec, CapabilityState, FramingError,
@@ -127,7 +128,7 @@ pub enum RegistrationAction {
     },
     /// Keep this nickname for the client, in place of the one that is kept for it already.
     /// A client that cannot have it still has the other one.
-    ReserveNickname(String),
+    ReserveNickname(Nickname),
     /// The nickname that is kept for the client is somebody else's by now.
     ReleaseNickname,
     /// Compare this access token with the one of the relay.
@@ -137,9 +138,9 @@ pub enum RegistrationAction {
         /// Belongs to the answer too.
         generation: u64,
         /// The nickname that is kept for the client.
-        nickname: String,
-        /// The real name without control characters.
-        realname: String,
+        nickname: Nickname,
+        /// The real name.
+        realname: DisplayName,
     },
     /// Send the welcome.
     WelcomeBurst,
@@ -148,7 +149,7 @@ pub enum RegistrationAction {
     /// Carry out a command of a registered client.
     ForwardRegisteredCommand(RegisteredCommandHandoff),
     /// Send `433`: the client cannot have this nickname.
-    NicknameInUse(String),
+    NicknameInUse(Nickname),
     /// Send `432`: this is no nickname.
     NicknameErroneous(String),
     /// Send `451`: the client is not registered yet.
@@ -193,12 +194,11 @@ impl fmt::Debug for RegistrationAction {
 
 /// What became of a [`RegistrationAction`]. The answers about a nickname and an access token come
 /// before the next line of the client.
-#[derive(Debug, Eq, PartialEq)]
 pub enum RegistrationEvent {
     /// [`RegistrationAction::ReserveNickname`] is done.
     NicknameReserved {
         /// The nickname that the action named.
-        nickname: String,
+        nickname: Nickname,
         /// Whether the client can have it.
         accepted: bool,
     },
@@ -300,8 +300,8 @@ pub struct RegistrationState {
     pass_seen: bool,
     access_token_accepted: bool,
     /// The nickname that the relay keeps for the client.
-    nickname: Option<String>,
-    realname: Option<String>,
+    nickname: Option<Nickname>,
+    realname: Option<DisplayName>,
     /// The number of the last [`RegistrationAction::CommitRegistration`].
     last_commit: u64,
     commit_pending: bool,
@@ -394,7 +394,9 @@ impl RegistrationState {
         let command = match parse_registration_command(&message, self.access_policy) {
             Err(
                 RegistrationGrammarError::InvalidArgument | RegistrationGrammarError::InputTooLong,
-            ) if message.command() == "NICK" => return Ok(vec![erroneous_nickname(&message)]),
+            ) if message.command() == "NICK" && message.parameters().len() == 1 => {
+                return Ok(vec![erroneous_nickname(&message)]);
+            }
             command => command?,
         };
         if command == RegistrationCommand::Quit {
@@ -518,8 +520,7 @@ impl RegistrationState {
             RegistrationCommand::Cap(command) => self.cap_message(command, &message, advertised)?,
             RegistrationCommand::Pass => self.pass_message(&mut message),
             RegistrationCommand::Nick => {
-                let nickname = only_parameter(&message).to_owned();
-                vec![RegistrationAction::ReserveNickname(nickname)]
+                vec![RegistrationAction::ReserveNickname(nickname(&message)?)]
             }
             RegistrationCommand::User => self.user_message(&message)?,
             RegistrationCommand::Authenticate => {

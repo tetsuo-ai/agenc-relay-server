@@ -1,209 +1,79 @@
-//! Recipient-authorized projections with no transport or credential fields.
+//! What one user may see of the others and of the channels.
 
-use agenc_relay_types::{AccountId, ChannelInstanceId, PublicCloak, UserId};
-
-use crate::{
-    AccountLabelValue, AccountState, ChannelNameValue, DisplayNameValue, DomainError, DomainState,
-    NicknameValue, PresencePolicy, Role, SessionState, Visibility,
+use agenc_relay_types::{
+    AccountId, AccountLabel, ChannelInstanceId, ChannelName, DisplayName, Nickname, PublicCloak,
+    UserId,
 };
 
+use crate::{AccountState, ChannelState, DomainState, PresencePolicy, SessionState, Visibility};
+
+/// How many channels a `LIST` without names shows at most.
 const MAX_LIST_RESULTS: usize = 200;
-/// Channel records one `LIST` request examines at most: the
-/// result ceiling doubles as the scan ceiling, so an unselected request never
-/// reads past the records that could fill its 200 rows.
-pub const MAX_LIST_SCAN_RECORDS: usize = MAX_LIST_RESULTS;
-/// Records one expensive-query token funds.
-pub const LIST_RECORDS_PER_QUERY_TOKEN: usize = 20;
+/// How many channels a `LIST` looks up for one token of the expensive queries.
+const LIST_CHANNELS_PER_TOKEN: usize = 20;
 
-/// The rows one bounded `LIST` scan produced and the records it examined.
-pub struct ChannelListScan<'a> {
-    rows: Vec<ChannelListProjection<'a>>,
-    scanned_records: usize,
-}
-
-impl<'a> ChannelListScan<'a> {
-    /// The listed rows, in the scan's stable order, at most 200.
-    #[must_use]
-    pub fn rows(&self) -> &[ChannelListProjection<'a>] {
-        &self.rows
-    }
-
-    /// Channel records examined, hidden and nonmatching ones included; never
-    /// above the bound the request was charged for.
-    #[must_use]
-    pub const fn scanned_records(&self) -> usize {
-        self.scanned_records
-    }
-}
-
-/// A visibility decision that never distinguishes hidden from absent targets.
-pub enum ProjectionDecision<Visible> {
-    /// The requester may receive the bounded projection.
-    Visible(Visible),
-    /// The requester receives the same result for hidden and absent state.
-    Hidden,
-}
-
-/// Client-visible session identity with transport and private account state omitted.
+/// What a user sees of somebody.
 pub struct SessionProjection<'a> {
-    user_id: UserId,
-    nickname: &'a NicknameValue,
-    display_name: &'a DisplayNameValue,
+    nickname: &'a Nickname,
+    display_name: &'a DisplayName,
     public_cloak: PublicCloak,
-    account_label: Option<&'a AccountLabelValue>,
+    account_label: Option<&'a AccountLabel>,
     away_text: Option<&'a str>,
 }
 
 impl SessionProjection<'_> {
-    /// Returns the ephemeral per-connection identity.
+    /// The nickname.
     #[must_use]
-    pub const fn user_id(&self) -> UserId {
-        self.user_id
-    }
-
-    /// Borrows the mutable routing nickname.
-    #[must_use]
-    pub const fn nickname(&self) -> &NicknameValue {
+    pub const fn nickname(&self) -> &Nickname {
         self.nickname
     }
 
-    /// Borrows the prepared display name.
+    /// The real name.
     #[must_use]
-    pub const fn display_name(&self) -> &DisplayNameValue {
+    pub const fn display_name(&self) -> &DisplayName {
         self.display_name
     }
 
-    /// Returns the independently random visible cloak.
+    /// The part of the mask that is random for each connection.
     #[must_use]
     pub const fn public_cloak(&self) -> PublicCloak {
         self.public_cloak
     }
 
-    /// Borrows the public account label, never a login identifier.
+    /// What the account calls itself.
     #[must_use]
-    pub const fn account_label(&self) -> Option<&AccountLabelValue> {
+    pub const fn account_label(&self) -> Option<&AccountLabel> {
         self.account_label
     }
 
-    /// Borrows the policy-visible away text.
+    /// Why the person is away. Only those in a common channel see it.
     #[must_use]
     pub const fn away_text(&self) -> Option<&str> {
         self.away_text
     }
 }
 
-/// Presence result with idle time and transport state deliberately absent.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PresenceProjection {
-    /// The authorized target has one or more visible live sessions.
-    Present,
-    /// Hidden and offline targets share this result.
-    Absent,
-}
-
-/// One member row visible inside an authorized channel projection.
-pub struct MemberProjection<'a> {
-    user_id: UserId,
-    nickname: &'a NicknameValue,
-    display_name: &'a DisplayNameValue,
-    role: Role,
-}
-
-impl MemberProjection<'_> {
-    /// Returns the live user identity.
-    #[must_use]
-    pub const fn user_id(&self) -> UserId {
-        self.user_id
-    }
-
-    /// Borrows the routing nickname.
-    #[must_use]
-    pub const fn nickname(&self) -> &NicknameValue {
-        self.nickname
-    }
-
-    /// Borrows the prepared display name.
-    #[must_use]
-    pub const fn display_name(&self) -> &DisplayNameValue {
-        self.display_name
-    }
-
-    /// Returns the highest effective role.
-    #[must_use]
-    pub const fn role(&self) -> Role {
-        self.role
-    }
-}
-
-/// Full channel view available only after exact visibility authorization.
-pub struct ChannelProjection<'a> {
-    channel_id: ChannelInstanceId,
-    name: &'a ChannelNameValue,
-    visibility: Visibility,
-    topic: Option<&'a str>,
-    members: Vec<MemberProjection<'a>>,
-}
-
-impl<'a> ChannelProjection<'a> {
-    /// Returns the channel creation identity.
-    #[must_use]
-    pub const fn channel_id(&self) -> ChannelInstanceId {
-        self.channel_id
-    }
-
-    /// Borrows the stable channel name.
-    #[must_use]
-    pub const fn name(&self) -> &'a ChannelNameValue {
-        self.name
-    }
-
-    /// Returns the discovery policy.
-    #[must_use]
-    pub const fn visibility(&self) -> Visibility {
-        self.visibility
-    }
-
-    /// Borrows the topic text, when one is set.
-    #[must_use]
-    pub const fn topic(&self) -> Option<&'a str> {
-        self.topic
-    }
-
-    /// Borrows members in deterministic User-ID order.
-    #[must_use]
-    pub fn members(&self) -> &[MemberProjection<'a>] {
-        &self.members
-    }
-}
-
-/// One privacy-bucketed LIST row.
+/// What a `LIST` shows of a channel.
 pub struct ChannelListProjection<'a> {
-    channel_id: ChannelInstanceId,
-    name: &'a ChannelNameValue,
+    name: &'a ChannelName,
     member_count_lower_bound: u16,
     topic: Option<&'a str>,
 }
 
 impl<'a> ChannelListProjection<'a> {
-    /// Returns the current channel creation identity.
+    /// The name of the channel.
     #[must_use]
-    pub const fn channel_id(&self) -> ChannelInstanceId {
-        self.channel_id
-    }
-
-    /// Borrows the stable channel name.
-    #[must_use]
-    pub const fn name(&self) -> &'a ChannelNameValue {
+    pub const fn name(&self) -> &'a ChannelName {
         self.name
     }
 
-    /// Returns the lower bound of the documented privacy bucket.
+    /// So many members the channel has at least. How many there are exactly is not told.
     #[must_use]
     pub const fn member_count_lower_bound(&self) -> u16 {
         self.member_count_lower_bound
     }
 
-    /// Borrows the topic text, when one is set.
+    /// The topic.
     #[must_use]
     pub const fn topic(&self) -> Option<&'a str> {
         self.topic
@@ -211,187 +81,77 @@ impl<'a> ChannelListProjection<'a> {
 }
 
 impl DomainState {
-    /// Projects one session only through self, shared-channel, or mutual-contact context.
+    /// What a user sees of somebody. `None` if there is nobody or the user may not know of them.
     #[must_use]
     pub fn project_session(
         &self,
         requester: UserId,
         target: UserId,
-    ) -> ProjectionDecision<SessionProjection<'_>> {
-        let Some(target_session) = self.session(target) else {
-            return ProjectionDecision::Hidden;
-        };
-        if !self.session_is_visible(requester, target_session) {
-            return ProjectionDecision::Hidden;
+    ) -> Option<SessionProjection<'_>> {
+        let watcher = self.session(requester);
+        let person = self.session(target)?;
+        if !may_see(watcher, person, |account| self.accounts.get(&account)) {
+            return None;
         }
-        ProjectionDecision::Visible(self.session_projection(requester, target_session))
+        let account = person.account_id.and_then(|id| self.accounts.get(&id));
+        let is_near =
+            requester == target || watcher.is_some_and(|watcher| share_a_channel(watcher, person));
+        let away = person.away.as_ref().filter(|_| is_near);
+        Some(SessionProjection {
+            nickname: &person.nickname,
+            display_name: &person.display_name,
+            public_cloak: person.public_cloak,
+            account_label: account.and_then(|account| account.label.as_ref()),
+            away_text: away.map(|away| away.as_str()),
+        })
     }
 
-    /// Returns presence without distinguishing an offline target from a hidden one.
+    /// A channel that this user may see: one that is not hidden, or in which the user is.
     #[must_use]
-    pub fn project_presence(&self, requester: UserId, target: UserId) -> PresenceProjection {
-        match self.session(target) {
-            Some(session) if self.session_is_visible(requester, session) => {
-                PresenceProjection::Present
-            }
-            _ => PresenceProjection::Absent,
-        }
-    }
-
-    /// Builds one exact channel view after applying secret-channel rules.
-    pub fn project_channel(
+    pub fn channel_seen_by(
         &self,
-        requester: UserId,
+        user_id: UserId,
         channel_id: ChannelInstanceId,
-    ) -> Result<ProjectionDecision<ChannelProjection<'_>>, DomainError> {
-        let Some(channel) = self.channels.get(&channel_id) else {
-            return Ok(ProjectionDecision::Hidden);
-        };
-        if channel.visibility != Visibility::Listed && !channel.memberships.contains_key(&requester)
-        {
-            return Ok(ProjectionDecision::Hidden);
-        }
-        let mut members = Vec::new();
-        members
-            .try_reserve_exact(channel.memberships.len())
-            .map_err(|_| DomainError::AllocationFailed)?;
-        for membership in channel.memberships.values() {
-            let Some(session) = self.session(membership.user_id) else {
-                return Err(DomainError::InvariantViolation);
-            };
-            members.push(MemberProjection {
-                user_id: membership.user_id,
-                nickname: &session.nickname,
-                display_name: &session.display_name,
-                role: membership.effective_role,
-            });
-        }
-        Ok(ProjectionDecision::Visible(ChannelProjection {
-            channel_id,
-            name: &channel.name,
-            visibility: channel.visibility,
-            topic: topic_text(channel),
-            members,
-        }))
+    ) -> Option<&ChannelState> {
+        self.channels.get(&channel_id).filter(|channel| {
+            channel.visibility == Visibility::Listed || channel.memberships.contains_key(&user_id)
+        })
     }
 
-    /// The channel records a `LIST` request with `selected` names examines,
-    /// computed before any scan so the query tokens that fund it can be
-    /// charged first: one record per explicit name, otherwise the
-    /// bounded prefix of the channel table that an unselected request reads.
-    #[must_use]
-    pub fn list_scan_bound(&self, selected: &[ChannelNameValue]) -> usize {
-        if selected.is_empty() {
-            self.channels.len().min(MAX_LIST_SCAN_RECORDS)
+    /// How many tokens of the expensive queries a `LIST` costs. Hidden channels do not count, so
+    /// nobody learns from it how many there are.
+    pub(crate) fn list_query_tokens(&self, selected: &[ChannelName]) -> u64 {
+        let channels = if selected.is_empty() {
+            self.listed_channels.len().min(MAX_LIST_RESULTS)
         } else {
             selected.len()
-        }
-    }
-
-    /// Expensive-query tokens one `LIST` request owes for its scan bound: one
-    /// per 20 records examined, rounded up, and never below one.
-    #[must_use]
-    pub fn list_query_tokens(&self, selected: &[ChannelNameValue]) -> u64 {
-        let tokens = self
-            .list_scan_bound(selected)
-            .div_ceil(LIST_RECORDS_PER_QUERY_TOKEN)
-            .max(1);
+        };
+        let tokens = channels.div_ceil(LIST_CHANNELS_PER_TOKEN).max(1);
         u64::try_from(tokens).unwrap_or(u64::MAX)
     }
 
-    /// Selects `LIST` rows before the result ceiling: an explicit vector of at most 20 names resolves each name
-    /// directly, so a listed channel is returned wherever it sorts, and an
-    /// empty vector scans the bounded table prefix. Absent, secret, and
-    /// unlisted names produce the same omission as each other and never a
-    /// row, a count, or a distinct shape. The scan examines no more records
-    /// than [`Self::list_scan_bound`] promised for the same selection.
-    pub fn select_channel_list(
-        &self,
-        selected: &[ChannelNameValue],
-    ) -> Result<ChannelListScan<'_>, DomainError> {
-        let bound = self.list_scan_bound(selected);
-        let mut rows = Vec::new();
-        rows.try_reserve_exact(bound.min(MAX_LIST_RESULTS))
-            .map_err(|_| DomainError::AllocationFailed)?;
-        let mut scanned_records = 0_usize;
+    /// The channels that a `LIST` shows: the listed ones among those that it names, or the first
+    /// ones of all. It leaves a hidden channel out like one that does not exist.
+    #[must_use]
+    pub fn select_channel_list(&self, selected: &[ChannelName]) -> Vec<ChannelListProjection<'_>> {
+        let row = |id| self.channels.get(id).map(list_row);
         if selected.is_empty() {
-            for channel in self.channels.values().take(bound) {
-                scanned_records = scanned_records
-                    .checked_add(1)
-                    .ok_or(DomainError::Overflow)?;
-                if channel.visibility == Visibility::Listed {
-                    rows.push(self.list_row(channel));
-                }
-                if rows.len() >= MAX_LIST_RESULTS {
-                    break;
-                }
-            }
-        } else {
-            for name in selected.iter().take(bound) {
-                scanned_records = scanned_records
-                    .checked_add(1)
-                    .ok_or(DomainError::Overflow)?;
-                let Some(channel) = self
-                    .channel_names
-                    .get(name)
-                    .and_then(|channel_id| self.channels.get(channel_id))
-                else {
-                    continue;
-                };
-                if channel.visibility == Visibility::Listed
-                    && !rows.iter().any(|row| row.channel_id == channel.channel_id)
-                {
-                    rows.push(self.list_row(channel));
-                }
-            }
+            let shown = self.listed_channels.iter().take(MAX_LIST_RESULTS);
+            return shown.filter_map(row).collect();
         }
-        Ok(ChannelListScan {
-            rows,
-            scanned_records,
-        })
+        let named = selected
+            .iter()
+            .filter_map(|name| self.channel_names.get(name));
+        let shown = named.filter(|id| self.listed_channels.contains(id));
+        shown.filter_map(row).collect()
     }
+}
 
-    fn list_row<'a>(&'a self, channel: &'a crate::ChannelState) -> ChannelListProjection<'a> {
-        ChannelListProjection {
-            channel_id: channel.channel_id,
-            name: &channel.name,
-            member_count_lower_bound: member_bucket(channel.memberships.len()),
-            topic: topic_text(channel),
-        }
-    }
-
-    fn session_projection<'a>(
-        &'a self,
-        requester: UserId,
-        session: &'a SessionState,
-    ) -> SessionProjection<'a> {
-        let account_label = session
-            .account_id
-            .and_then(|account_id| self.accounts.get(&account_id))
-            .and_then(|account| account.label.as_ref());
-        SessionProjection {
-            user_id: session.user_id,
-            nickname: &session.nickname,
-            display_name: &session.display_name,
-            public_cloak: session.public_cloak,
-            account_label,
-            away_text: (requester == session.user_id
-                || self.shares_channel(requester, session.user_id))
-            .then(|| session.away.as_ref().map(|away| away.as_str()))
-            .flatten(),
-        }
-    }
-
-    fn session_is_visible(&self, requester: UserId, target: &SessionState) -> bool {
-        may_see(self.session(requester), target, |account_id| {
-            self.accounts.get(&account_id)
-        })
-    }
-
-    fn shares_channel(&self, left: UserId, right: UserId) -> bool {
-        self.session(left)
-            .zip(self.session(right))
-            .is_some_and(|(left, right)| share_a_channel(left, right))
+fn list_row(channel: &ChannelState) -> ChannelListProjection<'_> {
+    ChannelListProjection {
+        name: &channel.name,
+        member_count_lower_bound: member_bucket(channel.memberships.len()),
+        topic: channel.topic.as_ref().map(|topic| topic.text.as_str()),
     }
 }
 
@@ -425,10 +185,7 @@ fn share_a_channel(left: &SessionState, right: &SessionState) -> bool {
     !left.joined_channels.is_disjoint(&right.joined_channels)
 }
 
-fn topic_text(channel: &crate::ChannelState) -> Option<&str> {
-    channel.topic.as_ref().map(|topic| topic.text.as_str())
-}
-
+/// The number of members as a `LIST` tells it.
 fn member_bucket(count: usize) -> u16 {
     match count {
         0 => 0,
@@ -445,133 +202,10 @@ fn member_bucket(count: usize) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        AccountLabelValue, AwayText, ChannelState, ChannelTopic, DirectMessagePolicy,
-        GuestDirectMessagePolicy, Membership, Principal, SessionSeed, TopicText,
-    };
-    use agenc_relay_types::{
-        AccountRandomId, ControlPolicy, Generation, MessageId, Revision, ServerId, SessionId,
-        UtcSecond,
-    };
-
-    fn bytes(seed: u8) -> [u8; 16] {
-        [seed; 16]
-    }
-
-    fn account_id(seed: u8) -> AccountId {
-        AccountId::from_random(AccountRandomId::from_bytes(bytes(seed)))
-    }
-
-    fn session(seed: u8, account_id: Option<AccountId>) -> Result<SessionState, DomainError> {
-        Ok(SessionState::from_seed(SessionSeed {
-            session_id: SessionId::from_bytes(bytes(seed)),
-            user_id: UserId::from_bytes(bytes(seed.wrapping_add(64))),
-            home_server_id: ServerId::from_bytes(bytes(240)),
-            account_id,
-            device: None,
-            account_session_generation: Generation::new(u64::from(account_id.is_some())),
-            nickname: NicknameValue::parse(&format!("project{seed}"))?,
-            display_name: DisplayNameValue::prepare(&format!("Project {seed}"))?,
-            public_cloak: crate::model::test_public_cloak(seed)?,
-            created_at_utc: UtcSecond::from_unix_seconds(10),
-            revision: Revision::new(1),
-        }))
-    }
 
     #[test]
-    fn account_and_session_projections_cover_hidden_public_and_contact_contexts()
-    -> Result<(), DomainError> {
-        let mut state = DomainState::new();
-        let requester_account = account_id(1);
-        let target_account = account_id(2);
-        let requester = session(1, Some(requester_account))?;
-        let target = session(2, Some(target_account))?;
-        let guest = session(3, None)?;
-        let requester_id = requester.user_id;
-        let target_id = target.user_id;
-        let guest_id = guest.user_id;
-
-        state.insert_session(requester);
-        let mut requester_state = AccountState::new(
-            requester_account,
-            [1; 32],
-            Generation::new(1),
-            Revision::new(1),
-        );
-        requester_state.guest_direct_messages = GuestDirectMessagePolicy::Deny;
-        requester_state.direct_messages = DirectMessagePolicy::Contacts;
-        state.accounts.insert(requester_account, requester_state);
-        state.insert_session(target);
-        state.insert_session(guest);
-        assert!(matches!(
-            state.project_session(requester_id, UserId::from_bytes(bytes(250))),
-            ProjectionDecision::Hidden
-        ));
-        assert!(matches!(
-            state.project_session(requester_id, guest_id),
-            ProjectionDecision::Hidden
-        ));
-        assert_eq!(
-            state.project_presence(requester_id, target_id),
-            PresenceProjection::Absent
-        );
-
-        let mut target_state = AccountState::new(
-            target_account,
-            [1; 32],
-            Generation::new(1),
-            Revision::new(1),
-        );
-        target_state.presence = PresencePolicy::Public;
-        state.accounts.insert(target_account, target_state);
-        let ProjectionDecision::Visible(projected) = state.project_session(requester_id, target_id)
-        else {
-            return Err(DomainError::InvariantViolation);
-        };
-        assert_eq!(projected.user_id(), target_id);
-        assert!(projected.account_label().is_none());
-        assert_eq!(projected.away_text(), None);
-        assert_eq!(
-            state.project_presence(requester_id, target_id),
-            PresenceProjection::Present
-        );
-
-        state
-            .accounts
-            .get_mut(&target_account)
-            .ok_or(DomainError::InvariantViolation)?
-            .presence = PresencePolicy::Private;
-        assert_eq!(
-            state.project_presence(guest_id, target_id),
-            PresenceProjection::Absent
-        );
-        state
-            .accounts
-            .get_mut(&requester_account)
-            .ok_or(DomainError::InvariantViolation)?
-            .contacts
-            .insert(target_account);
-        state
-            .accounts
-            .get_mut(&target_account)
-            .ok_or(DomainError::InvariantViolation)?
-            .contacts
-            .insert(requester_account);
-        assert_eq!(
-            state.project_presence(requester_id, target_id),
-            PresenceProjection::Present
-        );
-        assert!(matches!(
-            state.project_session(requester_id, target_id),
-            ProjectionDecision::Visible(_)
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn channel_projection_and_member_buckets_fail_closed_at_every_boundary()
-    -> Result<(), DomainError> {
-        for (count, expected) in [
+    fn a_list_rounds_the_number_of_members_down() {
+        for (members, shown) in [
             (0, 0),
             (1, 1),
             (2, 2),
@@ -585,267 +219,9 @@ mod tests {
             (50, 50),
             (99, 50),
             (100, 100),
+            (4_096, 100),
         ] {
-            assert_eq!(member_bucket(count), expected);
+            assert_eq!(member_bucket(members), shown);
         }
-
-        let mut state = DomainState::new();
-        let requester = session(4, None)?;
-        let requester_id = requester.user_id;
-        state.insert_session(requester);
-        let channel_id = ChannelInstanceId::from_bytes(bytes(4));
-        assert!(matches!(
-            state.project_channel(requester_id, channel_id)?,
-            ProjectionDecision::Hidden
-        ));
-
-        let missing_user = UserId::from_bytes(bytes(200));
-        let mut channel = ChannelState::new_ephemeral(
-            channel_id,
-            ChannelNameValue::parse("#projection")?,
-            Principal::Guest(missing_user),
-            Membership::new(missing_user, None, Role::Owner),
-            UtcSecond::from_unix_seconds(10),
-            Revision::new(1),
-        );
-        channel.visibility = Visibility::Secret;
-        state.channel_names.insert(channel.name.clone(), channel_id);
-        state.insert_channel(channel);
-        assert!(matches!(
-            state.project_channel(requester_id, channel_id)?,
-            ProjectionDecision::Hidden
-        ));
-
-        state
-            .channels
-            .get_mut(&channel_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .visibility = Visibility::Listed;
-        assert_eq!(
-            state.project_channel(requester_id, channel_id).err(),
-            Some(DomainError::InvariantViolation)
-        );
-        let missing = session(136, None)?;
-        let missing_id = missing.user_id;
-        state.insert_session(missing);
-        let ProjectionDecision::Visible(projected) =
-            state.project_channel(requester_id, channel_id)?
-        else {
-            return Err(DomainError::InvariantViolation);
-        };
-        assert_eq!(projected.channel_id(), channel_id);
-        assert_eq!(projected.name().canonical(), "#projection");
-        assert_eq!(projected.visibility(), Visibility::Listed);
-        assert_eq!(projected.topic(), None);
-        assert_eq!(projected.members().len(), 1);
-        let member = projected
-            .members()
-            .first()
-            .ok_or(DomainError::InvariantViolation)?;
-        assert_eq!(member.user_id(), missing_id);
-        assert_eq!(member.role(), Role::Owner);
-        assert!(!state.shares_channel(UserId::from_bytes(bytes(251)), missing_id));
-        Ok(())
-    }
-
-    #[test]
-    fn session_context_and_topic_projection_cover_each_visibility_path() -> Result<(), DomainError>
-    {
-        let requester_account = account_id(20);
-        let target_account = account_id(21);
-        let requester = session(20, Some(requester_account))?;
-        let mut target = session(21, Some(target_account))?;
-        let requester_id = requester.user_id;
-        let target_id = target.user_id;
-        target.away = Some(AwayText::try_from_str("away", ControlPolicy::RejectAll)?);
-
-        let mut state = DomainState::new();
-        state.insert_session(requester);
-        state.insert_session(target);
-        assert!(matches!(
-            state.project_session(requester_id, requester_id),
-            ProjectionDecision::Visible(_)
-        ));
-        assert!(matches!(
-            state.project_session(requester_id, target_id),
-            ProjectionDecision::Hidden
-        ));
-        assert_eq!(
-            state.project_presence(requester_id, target_id),
-            PresenceProjection::Absent
-        );
-
-        let mut target_state = AccountState::new(
-            target_account,
-            [1; 32],
-            Generation::new(1),
-            Revision::new(1),
-        );
-        target_state.label = Some(AccountLabelValue::parse("Target")?);
-        state.accounts.insert(target_account, target_state);
-        assert_eq!(
-            state.project_presence(requester_id, target_id),
-            PresenceProjection::Absent
-        );
-
-        let mut requester_state = AccountState::new(
-            requester_account,
-            [1; 32],
-            Generation::new(1),
-            Revision::new(1),
-        );
-        requester_state.contacts.insert(target_account);
-        state.accounts.insert(requester_account, requester_state);
-        assert_eq!(
-            state.project_presence(requester_id, target_id),
-            PresenceProjection::Absent
-        );
-        state
-            .accounts
-            .get_mut(&target_account)
-            .ok_or(DomainError::InvariantViolation)?
-            .contacts
-            .insert(requester_account);
-        assert_eq!(
-            state.project_presence(requester_id, target_id),
-            PresenceProjection::Present
-        );
-        let ProjectionDecision::Visible(projected) = state.project_session(requester_id, target_id)
-        else {
-            return Err(DomainError::InvariantViolation);
-        };
-        assert_eq!(
-            projected.account_label().map(AccountLabelValue::as_str),
-            Some("Target")
-        );
-        assert_eq!(projected.away_text(), None);
-
-        let shared_id = ChannelInstanceId::from_bytes(bytes(30));
-        state
-            .sessions
-            .get_mut(&requester_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .joined_channels
-            .insert(shared_id);
-        state
-            .sessions
-            .get_mut(&target_id)
-            .ok_or(DomainError::InvariantViolation)?
-            .joined_channels
-            .insert(shared_id);
-        assert!(state.shares_channel(requester_id, target_id));
-        let ProjectionDecision::Visible(projected) = state.project_session(requester_id, target_id)
-        else {
-            return Err(DomainError::InvariantViolation);
-        };
-        assert_eq!(projected.away_text(), Some("away"));
-
-        let mut channel = ChannelState::new_ephemeral(
-            shared_id,
-            ChannelNameValue::parse("#visible-secret")?,
-            Principal::Account(requester_account),
-            Membership::new(requester_id, Some(requester_account), Role::Owner),
-            UtcSecond::from_unix_seconds(10),
-            Revision::new(1),
-        );
-        channel.visibility = Visibility::Secret;
-        channel.topic = Some(ChannelTopic {
-            text: TopicText::try_from_str("topic", ControlPolicy::RejectAll)?,
-            message_id: MessageId::from_bytes(bytes(30)),
-            setter: requester_id,
-            set_at: UtcSecond::from_unix_seconds(10),
-        });
-        state.channel_names.insert(channel.name.clone(), shared_id);
-        state.insert_channel(channel);
-        let ProjectionDecision::Visible(projected) =
-            state.project_channel(requester_id, shared_id)?
-        else {
-            return Err(DomainError::InvariantViolation);
-        };
-        assert_eq!(projected.topic(), Some("topic"));
-
-        let channel = state
-            .channels
-            .get_mut(&shared_id)
-            .ok_or(DomainError::InvariantViolation)?;
-        channel.visibility = Visibility::Listed;
-        channel.topic = None;
-        assert_eq!(
-            state
-                .select_channel_list(&[])?
-                .rows()
-                .first()
-                .map(ChannelListProjection::topic),
-            Some(None)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn mutual_contact_guard_matrix_hides_every_incomplete_authority_chain()
-    -> Result<(), DomainError> {
-        let requester_account = account_id(40);
-        let target_account = account_id(41);
-        let requester = session(40, Some(requester_account))?;
-        let guest = session(42, None)?;
-        let target = session(41, Some(target_account))?;
-        let requester_id = requester.user_id;
-        let guest_id = guest.user_id;
-        let target_id = target.user_id;
-
-        let mut state = DomainState::new();
-        state.insert_session(target);
-        state.accounts.insert(
-            target_account,
-            AccountState::new(
-                target_account,
-                [1; 32],
-                Generation::new(1),
-                Revision::new(1),
-            ),
-        );
-        assert!(
-            !state.session_is_visible(
-                UserId::from_bytes(bytes(250)),
-                state
-                    .sessions
-                    .get(&target_id)
-                    .ok_or(DomainError::InvariantViolation)?,
-            )
-        );
-
-        state.insert_session(guest);
-        assert_eq!(
-            state.project_presence(guest_id, target_id),
-            PresenceProjection::Absent
-        );
-        state.insert_session(requester);
-        assert_eq!(
-            state.project_presence(requester_id, target_id),
-            PresenceProjection::Absent
-        );
-        state.accounts.insert(
-            requester_account,
-            AccountState::new(
-                requester_account,
-                [1; 32],
-                Generation::new(1),
-                Revision::new(1),
-            ),
-        );
-        let orphan = session(43, Some(account_id(99)))?;
-        let orphan_id = orphan.user_id;
-        state.insert_session(orphan);
-        assert_eq!(
-            state.project_presence(requester_id, orphan_id),
-            PresenceProjection::Absent
-        );
-        assert_eq!(
-            state.project_presence(requester_id, target_id),
-            PresenceProjection::Absent
-        );
-        assert!(!state.shares_channel(requester_id, target_id));
-        assert!(!state.shares_channel(requester_id, UserId::from_bytes(bytes(251)),));
-        Ok(())
     }
 }

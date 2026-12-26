@@ -9,7 +9,7 @@ use crate::bounds::{
     CRYPTO_WORKER_THREADS, DRAIN_SECONDS, FLUSH_SECONDS, MAX_SHUTDOWN_SECONDS, MEMORY_BUDGET_BYTES,
     QUIESCE_SECONDS, STOP_SECONDS, TOKIO_WORKER_THREADS,
 };
-use crate::document::{check_keys, optional_boolean, optional_unsigned, string};
+use crate::document::{optional_boolean, optional_unsigned, string};
 use crate::error::{ConfigError, IssueSink, SchemaKey};
 use crate::paths::{PathResolver, path};
 use crate::scalar::server_name;
@@ -103,7 +103,7 @@ pub(crate) fn parse(
     sink: &mut IssueSink,
 ) -> Option<ServerConfig> {
     let key = |field| SchemaKey::new(TABLE, field);
-    sink.field(key(""), check_keys(table, SERVER_KEYS))?;
+    sink.check_keys(key(""), table, SERVER_KEYS);
     let server_id = sink.field(
         key("server_id"),
         string(table, "server_id")

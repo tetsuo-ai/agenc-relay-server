@@ -275,7 +275,7 @@ fn restore_refuses_devices_that_do_not_fit_their_account() -> Result<(), DomainE
 
 #[test]
 fn restore_rebuilds_the_index_of_reserved_nicknames() -> Result<(), DomainError> {
-    let nickname = NicknameValue::parse("reserved")?;
+    let nickname = Nickname::parse("reserved")?;
     let mut owner = account_row(1);
     owner.reserved_nicknames = vec![nickname.clone()];
     let state = restore_sessions(vec![owner.clone(), account_row(2)], Vec::new())?;

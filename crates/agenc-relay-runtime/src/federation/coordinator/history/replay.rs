@@ -1,14 +1,14 @@
 //! A page of the history that an edge asks for again. It is the same as before, byte for byte. If
 //! that is no longer possible, the edge is told so, and the stored result says it from then on.
 
+use agenc_relay_domain::HistorySelection;
 use agenc_relay_domain::federation::MutationContext;
-use agenc_relay_domain::{ChannelNameValue, HistorySelection};
 use agenc_relay_federation_wire::{
     DecodeBudget, FederationHash32, OperationDescriptor, RequestHeader, SchemaObject,
     federation_object_id,
 };
 use agenc_relay_storage::history_records::{HistoryCoordinatorResultRecord, HistoryResultStatus};
-use agenc_relay_types::{ChannelInstanceId, ServerId, SessionId, UserId};
+use agenc_relay_types::{ChannelInstanceId, ChannelName, ServerId, SessionId, UserId};
 
 use super::{
     FederationCoordinator, FreshRequest, LinkId, Prepared, Reading, ResultArm, StateCoreContext,
@@ -106,8 +106,7 @@ fn restore_snapshot(
             ChannelInstanceId::from_bytes(reading.record.page.channel_id),
             auth,
             selection,
-            ChannelNameValue::parse(&reading.record.page.channel_name)
-                .map_err(|_| Violation::Codec)?,
+            ChannelName::parse(&reading.record.page.channel_name).map_err(|_| Violation::Codec)?,
             reading.record.page.state_cut,
         )
         .map_err(|_| Violation::Origin)

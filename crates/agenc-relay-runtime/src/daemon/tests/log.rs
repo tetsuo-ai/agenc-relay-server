@@ -44,9 +44,8 @@ impl Log {
         })
     }
 
-    /// The names of the events so far.
-    pub(super) async fn events(&self) -> TestResult<Vec<String>> {
-        self.owner.control().flush().await?;
+    /// The names of the events that are written so far.
+    pub(super) fn events(&self) -> TestResult<Vec<String>> {
         event_names(&lines_in(&self.directory)?)
     }
 }

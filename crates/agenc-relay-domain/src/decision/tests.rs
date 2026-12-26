@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use agenc_relay_types::{
-    AccountRandomId, ControlPolicy, EntryId, MonotonicTick, ServerId, SessionId, TypedMask,
-    UtcMillisecond, UtcSecond,
+    AccountRandomId, ControlPolicy, DisplayName, EntryId, MonotonicTick, ServerId, SessionId,
+    TypedMask, UtcMillisecond, UtcSecond,
 };
 
 use super::accounts::AccountChange;
@@ -27,10 +27,9 @@ use super::*;
 use crate::command::MaskList;
 use crate::model::{Invite, next_revision};
 use crate::{
-    AccountCommand, AccountState, ChannelCommand, CommandEnvelope, DisplayNameValue, HistoryPolicy,
-    Membership, MessageCommand, MessageKind, MessageText, ModeChange, ModeOperation,
-    PersistencePolicy, PresencePolicy, Principal, Role, SessionSeed, SessionState, Visibility,
-    VisibilityMode,
+    AccountCommand, AccountState, ChannelCommand, CommandEnvelope, HistoryPolicy, Membership,
+    MessageCommand, MessageKind, MessageText, ModeChange, ModeOperation, PersistencePolicy,
+    PresencePolicy, Principal, Role, SessionSeed, SessionState, Visibility, VisibilityMode,
 };
 
 mod accounts;
@@ -76,7 +75,7 @@ struct Fixture {
     owner_account: AccountId,
     member_account: AccountId,
     channel_id: ChannelInstanceId,
-    name: ChannelNameValue,
+    name: ChannelName,
 }
 
 fn bytes(seed: u8) -> [u8; 16] {
@@ -107,8 +106,8 @@ fn session_seed(
         account_id,
         device: None,
         account_session_generation: agenc_relay_types::Generation::new(account_generation),
-        nickname: NicknameValue::parse(&format!("test{seed}"))?,
-        display_name: DisplayNameValue::prepare(&format!("Test {seed}"))?,
+        nickname: Nickname::parse(&format!("test{seed}"))?,
+        display_name: DisplayName::prepare(&format!("Test {seed}"))?,
         public_cloak: crate::model::test_public_cloak(seed)?,
         created_at_utc: UtcSecond::from_unix_seconds(10),
         revision: Revision::new(1),
@@ -122,7 +121,7 @@ fn fixture() -> Result<Fixture, DomainError> {
     let member = session(2, Some(member_account))?;
     let outsider = session(3, None)?;
     let channel_id = ChannelInstanceId::from_bytes(bytes(20));
-    let name = ChannelNameValue::parse("#test")?;
+    let name = ChannelName::parse("#test")?;
     let mut state = DomainState::at_revision(Revision::new(1));
     state.apply_account(
         AccountState::new(
@@ -212,13 +211,11 @@ fn account_command_plan(
     session: &SessionState,
     command: AccountCommand,
 ) -> Result<PlanDecision, DomainError> {
-    let authorized = state
-        .authorize(envelope(
-            session,
-            state.revision,
-            CanonicalCommand::account(command),
-        ))
-        .map_err(|failure| failure.error())?;
+    let authorized = state.authorize(envelope(
+        session,
+        state.revision,
+        CanonicalCommand::account(command),
+    ))?;
     state.plan_authorized(authorized, None)
 }
 
@@ -247,9 +244,7 @@ fn rejected_message_error(
     session: &SessionState,
     command: CanonicalCommand,
 ) -> Result<DomainError, DomainError> {
-    let authorized = state
-        .authorize(envelope(session, state.revision, command))
-        .map_err(|failure| failure.error())?;
+    let authorized = state.authorize(envelope(session, state.revision, command))?;
     let rejected = rejected_of(state.plan_authorized(authorized, Some(message_inputs(1)))?)?;
     rejected
         .failures()

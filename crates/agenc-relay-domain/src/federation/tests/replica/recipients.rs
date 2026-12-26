@@ -34,7 +34,7 @@ fn a_presence_change_is_for_the_watchers_it_names() -> TestResult {
         Ok::<_, DomainError>(ProjectedEvent::PresenceChanged(crate::PresenceChange {
             watchers,
             offline: Vec::new(),
-            online: vec![NicknameValue::parse("user3")?],
+            online: vec![Nickname::parse("user3")?],
         }))
     };
     let outcome = replica.apply(&change(vec![alice.user_id])?, 4)?;

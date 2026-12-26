@@ -9,7 +9,7 @@ use crate::accounts::{self, AccountsConfig};
 use crate::bounds::MAX_CONFIG_BYTES;
 use crate::conversations::{self, ConversationsConfig};
 use crate::cross;
-use crate::document::{check_keys, parse_document, table, unsigned};
+use crate::document::{parse_document, table, unsigned};
 use crate::error::{ConfigError, ConfigReport, IssueSink, SchemaKey};
 use crate::federation::{self, FederationConfig};
 use crate::limits::{self, LimitsConfig};
@@ -318,7 +318,7 @@ pub fn load_config(path: &Path, depth: ValidationDepth) -> Result<Config, Config
 
 fn parse_tables(root: &Table, resolver: &PathResolver, sink: &mut IssueSink) -> Option<Config> {
     let root_key = |field| SchemaKey::new("", field);
-    sink.field(root_key(""), check_keys(root, ROOT_KEYS))?;
+    sink.check_keys(root_key(""), root, ROOT_KEYS);
     sink.field(root_key("config_version"), parse_version(root))?;
     let mut sub = |name: &'static str| sink.field(SchemaKey::new(name, ""), table(root, name));
     let tables = [

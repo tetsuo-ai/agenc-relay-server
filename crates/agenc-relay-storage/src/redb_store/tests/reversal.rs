@@ -69,7 +69,7 @@ fn version_and_scratch_key_codecs_reject_invalid_forms() -> Result<(), StorageEr
 #[test]
 fn recovery_scratch_validates_versions_and_reverse_transitions() -> Result<(), StorageError> {
     let directory = TestDirectory::create("recovery")?;
-    let mut scratch = RecoveryScratch::create(scratch(&directory, "recovery.redb")?, &AlwaysAdmit)?;
+    let mut scratch = RecoveryScratch::create(scratch(&directory, "recovery.redb")?, ALWAYS)?;
     let stored_key = StoredKey::new(vec![3_u8; 32])?;
     let digest = StorageDigest::from_bytes([4_u8; 32]);
     let present = IntegrityRecordVersion::Present {
@@ -109,16 +109,13 @@ fn recovery_scratch_validates_versions_and_reverse_transitions() -> Result<(), S
     reversal.undo(&manifest(1, vec![mutation(absent, present)?])?)?;
     reversal.finish()?;
     assert_eq!(scratch.digest()?.0, 0);
-    let usage = scratch.close();
-    assert_eq!(usage.transactions, 4);
-    assert!(!directory.path().join("recovery.redb").exists());
     Ok(())
 }
 
 #[test]
 fn manifests_are_undone_in_slices_that_do_not_end_with_a_manifest() -> Result<(), StorageError> {
     let directory = TestDirectory::create("reversal")?;
-    let mut scratch = RecoveryScratch::create(scratch(&directory, "recovery.redb")?, &AlwaysAdmit)?;
+    let mut scratch = RecoveryScratch::create(scratch(&directory, "recovery.redb")?, ALWAYS)?;
     let digest = StorageDigest::from_bytes([4_u8; 32]);
     let manifests = 5_u64;
     let rows = SCRATCH_SLICE_ROWS / 4;
@@ -154,14 +151,14 @@ fn manifests_are_undone_in_slices_that_do_not_end_with_a_manifest() -> Result<()
     reversal.finish()?;
     assert_eq!(scratch.digest()?.0, 0);
     // The creation, two slices of rows and two of undone manifests.
-    assert_eq!(scratch.close().transactions, 5);
+    assert_eq!(scratch.inner.charges.len(), 5);
     Ok(())
 }
 
 #[test]
 fn recovery_digest_rejects_malformed_scratch_rows() -> Result<(), StorageError> {
     let directory = TestDirectory::create("malformed-recovery")?;
-    let mut scratch = RecoveryScratch::create(scratch(&directory, "recovery.redb")?, &AlwaysAdmit)?;
+    let mut scratch = RecoveryScratch::create(scratch(&directory, "recovery.redb")?, ALWAYS)?;
     let transaction = scratch.inner.begin()?;
     {
         let mut table = transaction

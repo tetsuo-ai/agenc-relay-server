@@ -4,24 +4,25 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::sync::atomic::Ordering;
 
-use redb::{AllocationAllowance, BoundedWriteTransaction, ReclaimProgress, WriteTransaction};
+use redb::{
+    AllocationAllowance, BoundedWriteTransaction, CommitError, ReclaimProgress, WriteTransaction,
+};
 
 use super::reading::require_next_key;
 use super::{
-    HEADER_META_KEY, META_TABLE, RESERVATION_META_KEY, RedbStore, rejected_storage, rejected_table,
-    table_definition,
+    HEADER_META_KEY, META_TABLE, RESERVATION_META_KEY, RedbStore, rejected, table_definition,
 };
-use crate::bounded::{
-    MAX_DEFERRED_RECLAIM_RECORDS, MaintenanceOutcome, map_maintenance, map_preparation_error,
-    map_publication_error,
-};
+use crate::bounded::MAX_DEFERRED_RECLAIM_RECORDS;
 use crate::{
     BulkWrite, BulkWriteKind, StorageError, StorageFaultBoundary, StorageFaultSite, StoredKey,
     TableId,
 };
 
+/// Why a transaction has not been committed, or may not have been.
 pub(crate) enum RedbCommitFailure {
+    /// Nothing of it takes effect.
     Rejected(StorageError),
+    /// Nobody knows what of it is on the disk. The next start finds out.
     Indeterminate,
 }
 
@@ -81,7 +82,7 @@ impl BatchTransaction<'_> {
                 Entry::Vacant(closed) => closed.insert(
                     self.transaction
                         .open_table(table_definition(write.table()))
-                        .map_err(rejected_table)?,
+                        .map_err(rejected)?,
                 ),
             };
             match write.kind() {
@@ -95,20 +96,20 @@ impl BatchTransaction<'_> {
                     } else {
                         sealed_record.as_slice()
                     };
-                    if let Some(replaced) = table.insert(key, first).map_err(rejected_storage)? {
+                    if let Some(replaced) = table.insert(key, first).map_err(rejected)? {
                         change.removed(key, replaced.value());
                     }
                     if is_large {
                         table
                             .insert(key, sealed_record.as_slice())
-                            .map_err(rejected_storage)?;
+                            .map_err(rejected)?;
                     }
                     change.stored_bytes = change
                         .stored_bytes
                         .saturating_add(bulk_row_bytes(key, &sealed_record));
                 }
                 BulkWriteKind::Delete { key } => {
-                    let deleted = table.remove(key.as_bytes()).map_err(rejected_storage)?;
+                    let deleted = table.remove(key.as_bytes()).map_err(rejected)?;
                     if let Some(deleted) = deleted {
                         change.removed(key.as_bytes(), deleted.value());
                     }
@@ -118,17 +119,17 @@ impl BatchTransaction<'_> {
                     let mut previous = None;
                     let mut rows = table
                         .extract_from_if(start.as_bytes()..end.as_bytes(), |_, _| true)
-                        .map_err(rejected_storage)?;
+                        .map_err(rejected)?;
                     // Only the rows that are taken from the iterator are deleted.
                     for row in rows.by_ref().take(usize::from(*limit)) {
-                        let (key, deleted) = row.map_err(rejected_storage)?;
+                        let (key, deleted) = row.map_err(rejected)?;
                         require_next_key(start.as_bytes(), previous.as_deref(), key.value())
                             .map_err(RedbCommitFailure::Rejected)?;
                         change.removed(key.value(), deleted.value());
                         deletions = deletions.saturating_add(1);
                         previous = Some(key.value().to_vec());
                     }
-                    rows.close().map_err(rejected_storage)?;
+                    rows.close().map_err(rejected)?;
                     change.range_deletions.push(deletions);
                 }
             }
@@ -146,13 +147,13 @@ impl BatchTransaction<'_> {
         let mut checkpoints = self
             .transaction
             .open_table(table_definition(TableId::IntegrityCheckpoint))
-            .map_err(rejected_table)?;
+            .map_err(rejected)?;
         checkpoints
             .insert(key.as_slice(), record)
-            .map_err(rejected_storage)?;
+            .map_err(rejected)?;
         checkpoints
             .retain(|stored, _| stored == key.as_slice() || stored == previous_key.as_slice())
-            .map_err(rejected_storage)
+            .map_err(rejected)
     }
 
     /// Deletes some of the manifests that the checkpoint has replaced, and returns whether more may
@@ -164,10 +165,10 @@ impl BatchTransaction<'_> {
         let mut manifests = self
             .transaction
             .open_table(table_definition(TableId::IntegrityManifest))
-            .map_err(rejected_table)?;
+            .map_err(rejected)?;
         let mut replaced = manifests
             .extract_from_if(..=manifest_cut.to_be_bytes().as_slice(), |_, _| true)
-            .map_err(rejected_storage)?;
+            .map_err(rejected)?;
         let mut deleted = 0_usize;
         let mut bytes = 0_usize;
         let mut more = true;
@@ -175,26 +176,23 @@ impl BatchTransaction<'_> {
         while more && deleted < REPLACED_MANIFESTS_DELETED && bytes < REPLACED_BYTES_DELETED {
             match replaced.next() {
                 Some(row) => {
-                    let (_key, record) = row.map_err(rejected_storage)?;
+                    let (_key, record) = row.map_err(rejected)?;
                     deleted += 1;
                     bytes = bytes.saturating_add(record.value().len());
                 }
                 None => more = false,
             }
         }
-        replaced.close().map_err(rejected_storage)?;
+        replaced.close().map_err(rejected)?;
         Ok(more)
     }
 
-    /// Adds the control record, commits, and returns the bytes charged.
+    /// Adds the control record, commits, and returns what the transaction has taken.
     pub(crate) fn commit(self, reservation: &[u8]) -> Result<u64, RedbCommitFailure> {
         {
-            let mut meta = self
-                .transaction
-                .open_table(META_TABLE)
-                .map_err(rejected_table)?;
+            let mut meta = self.transaction.open_table(META_TABLE).map_err(rejected)?;
             meta.insert(RESERVATION_META_KEY, reservation)
-                .map_err(rejected_storage)?;
+                .map_err(rejected)?;
         }
         self.store.finish_transaction(self.transaction)
     }
@@ -226,24 +224,17 @@ fn bulk_row_bytes(key: &[u8], sealed_record: &[u8]) -> u64 {
     u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
-/// Applies writes with one open table handle per run of same-table writes, each run in
-/// descending key order.
+/// Stores and deletes rows, which come sorted by table and key. Each table is opened once, and its
+/// rows are written in descending order.
 ///
-/// Reopening a redb table for every row copies the table tree and the row's leaf path again on
-/// each open, which multiplied the physical growth of a maximum-count transaction by more than
-/// ten times the row bytes. Batches arrive sorted by table and key, so one handle covers a whole
-/// table.
+/// If the table were opened for every row, each time the pages on the way to the row would be
+/// copied. A batch with many rows would take more than ten times as much.
 ///
-/// The order inside a run is load-bearing. redb 4.2.0 never rebuilds a leaf that holds a single
-/// value of at least one page: an insert that lands in such a leaf becomes a new sibling leaf
-/// holding that one row. With ascending keys the sibling's separator is the key just inserted, so
-/// the next greater key is routed to the large leaf again, and every row of the run receives a
-/// page of its own and a rewritten branch. Measured through the production workload, 65,535
-/// rows of 134 bytes inserted below one 8 MiB row charged 825,901,056 bytes and grew the file by
-/// 257,761,280, which no allowance of `G` can admit. With descending keys the first sibling's
-/// separator bounds every later key of the run, the rows share ordinary leaves, and the same
-/// transaction charges 71,286,784 bytes and grows the file by 16,625,664. Keys are distinct
-/// within one batch, so the order inside the transaction changes nothing a reader can observe.
+/// redb never divides a page with one large value: a row that belongs there gets a new page beside
+/// it. In ascending order the next row belongs to the large value again, so every row gets a page
+/// of its own. 65,535 rows of 134 bytes below a row of 8 MiB took 826 MB that way, more than any
+/// operation may. In descending order they share the new pages and take 71 MB. No key occurs twice
+/// in a batch, so the order makes no other difference.
 fn apply_writes(
     transaction: &WriteTransaction,
     writes: &[RedbWrite<'_>],
@@ -254,12 +245,12 @@ fn apply_writes(
         };
         let mut table = transaction
             .open_table(table_definition(first.table))
-            .map_err(rejected_table)?;
+            .map_err(rejected)?;
         for write in run.iter().rev() {
             if let Some(value) = write.value {
-                table.insert(write.key, value).map_err(rejected_storage)?;
+                table.insert(write.key, value).map_err(rejected)?;
             } else {
-                table.remove(write.key).map_err(rejected_storage)?;
+                table.remove(write.key).map_err(rejected)?;
             }
         }
     }
@@ -267,7 +258,7 @@ fn apply_writes(
 }
 
 impl RedbStore {
-    /// Writes one control record within `allowance` and returns the bytes charged.
+    /// Stores one control record and returns what the transaction has taken.
     pub(crate) fn write_meta(
         &self,
         key: &[u8],
@@ -276,14 +267,13 @@ impl RedbStore {
     ) -> Result<u64, RedbCommitFailure> {
         let transaction = self.begin_bounded_write(allowance)?;
         {
-            let mut table = transaction.open_table(META_TABLE).map_err(rejected_table)?;
-            table.insert(key, value).map_err(rejected_storage)?;
+            let mut table = transaction.open_table(META_TABLE).map_err(rejected)?;
+            table.insert(key, value).map_err(rejected)?;
         }
         self.finish_transaction(transaction)
     }
 
-    /// Creates every table and the first control records within `allowance` and returns the
-    /// bytes charged.
+    /// Makes all tables, stores the first rows and returns what the transaction has taken.
     pub(crate) fn initialize_database(
         &self,
         header: &[u8],
@@ -293,16 +283,15 @@ impl RedbStore {
     ) -> Result<u64, RedbCommitFailure> {
         let transaction = self.begin_bounded_write(allowance)?;
         {
-            let mut meta = transaction.open_table(META_TABLE).map_err(rejected_table)?;
-            meta.insert(HEADER_META_KEY, header)
-                .map_err(rejected_storage)?;
+            let mut meta = transaction.open_table(META_TABLE).map_err(rejected)?;
+            meta.insert(HEADER_META_KEY, header).map_err(rejected)?;
             meta.insert(RESERVATION_META_KEY, reservation)
-                .map_err(rejected_storage)?;
+                .map_err(rejected)?;
         }
         for table in TableId::ALL {
             let _created = transaction
                 .open_table(table_definition(table))
-                .map_err(rejected_table)?;
+                .map_err(rejected)?;
         }
         if writes.iter().any(|write| write.value.is_none()) {
             return Err(RedbCommitFailure::Rejected(StorageError::InvalidEncoding));
@@ -311,7 +300,7 @@ impl RedbStore {
         self.finish_transaction(transaction)
     }
 
-    /// Begins the transaction of one batch within `allowance`.
+    /// Begins the transaction of one batch.
     pub(crate) fn begin_batch(
         &self,
         allowance: AllocationAllowance,
@@ -335,7 +324,7 @@ impl RedbStore {
         batch.commit(reservation)
     }
 
-    /// Begins one bounded write transaction charged to `allowance`.
+    /// Begins a transaction that may take no more than its allowance.
     fn begin_bounded_write(
         &self,
         allowance: AllocationAllowance,
@@ -351,7 +340,7 @@ impl RedbStore {
             .writable()
             .map_err(RedbCommitFailure::Rejected)?
             .begin_write_bounded(allowance)
-            .map_err(|_| RedbCommitFailure::Rejected(StorageError::DatabaseRejected))?;
+            .map_err(rejected)?;
         self.faults
             .check(
                 StorageFaultSite::TransactionBegin,
@@ -361,59 +350,55 @@ impl RedbStore {
         Ok(transaction)
     }
 
-    /// Reclaims freed-page records of earlier transactions in one bounded publication of at
-    /// most [`MAX_DEFERRED_RECLAIM_RECORDS`] records.
-    ///
-    /// Bounded transactions never reclaim in their own commit, so this is the deferred cleanup
-    /// of the operation that owns `allowance`. Progress is durable and monotonic: a refusal
-    /// reclaims nothing and leaves the database usable, and a later call resumes where the
-    /// last publication stopped, including after a restart.
+    /// Collects pages that earlier transactions have freed, in a transaction of its own. No other
+    /// transaction does it. Returns nothing if the allowance does not suffice; then a later
+    /// collection does the work.
     pub(crate) fn reclaim_deferred(
         &self,
         allowance: AllocationAllowance,
-    ) -> Result<MaintenanceOutcome<ReclaimProgress>, RedbCommitFailure> {
+    ) -> Result<Option<ReclaimProgress>, RedbCommitFailure> {
         let database = self
             .database
             .writable()
             .map_err(RedbCommitFailure::Rejected)?;
-        map_maintenance(database.reclaim_bounded(allowance, MAX_DEFERRED_RECLAIM_RECORDS))
+        match database.reclaim_bounded(allowance, MAX_DEFERRED_RECLAIM_RECORDS) {
+            Ok(progress) => Ok(Some(progress)),
+            Err(redb::Error::Allowance(_)) => Ok(None),
+            Err(_) => Err(RedbCommitFailure::Indeterminate),
+        }
     }
 
-    /// Persists the allocator state within `allowance` so that the next open needs no repair,
-    /// and takes that duty from the close path whatever the outcome: after a refusal the drop
-    /// only flushes and closes the file, and the next open repairs it exactly as after a crash.
-    pub(crate) fn persist_for_close(
-        &self,
-        allowance: AllocationAllowance,
-    ) -> Result<MaintenanceOutcome<()>, RedbCommitFailure> {
-        let database = self
-            .database
-            .writable()
-            .map_err(RedbCommitFailure::Rejected)?;
-        map_maintenance(database.persist_allocator_state_bounded(allowance))
+    /// Stores which pages are free, so that the next opening need not look at all of them. If that
+    /// fails or the allowance does not suffice, the next opening is like the one after a crash.
+    /// redb would do the same when it closes the file, but without a limit, so it does not do it
+    /// any more after this.
+    pub(crate) fn persist_for_close(&self, allowance: AllocationAllowance) {
+        if let Ok(database) = self.database.writable() {
+            let _persisted = database.persist_allocator_state_bounded(allowance);
+        }
     }
 
-    /// Prepares and publishes one bounded transaction and returns the bytes it charged.
+    /// Commits a transaction and returns what it has taken.
     ///
     /// One flush brings the pages and the header to the disk. If the power fails before it is
     /// done, any part of them may be there. The checksums show that at the next opening, and redb
     /// takes the state before this transaction, whose pages are all still as they were.
     ///
-    /// A refusal during preparation aborted the transaction cleanly: no root changed, every page
-    /// it freed is allocated again, and the next writer is unaffected. Any other preparation or
-    /// publication failure is uncertain and is reported as indeterminate.
+    /// If the allowance does not suffice, the transaction is taken back before anything of it
+    /// counts.
     fn finish_transaction(
         &self,
         transaction: BoundedWriteTransaction,
     ) -> Result<u64, RedbCommitFailure> {
-        let prepared = transaction.prepare().map_err(map_preparation_error)?;
-        let charged = prepared
-            .allowance_charged()
-            .map_err(|_| RedbCommitFailure::Rejected(StorageError::DatabaseRejected))?;
+        let prepared = transaction.prepare().map_err(|error| match error {
+            CommitError::Allowance(_) | CommitError::TransactionPoisoned => rejected(error),
+            _ => RedbCommitFailure::Indeterminate,
+        })?;
+        let charged = prepared.allowance_charged().map_err(rejected)?;
         self.publishing.store(true, Ordering::Release);
         let published = prepared.publish();
         self.publishing.store(false, Ordering::Release);
-        published.map_err(map_publication_error)?;
+        published.map_err(|_| RedbCommitFailure::Indeterminate)?;
         Ok(charged)
     }
 }

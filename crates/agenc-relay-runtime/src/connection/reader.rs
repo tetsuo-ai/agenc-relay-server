@@ -30,6 +30,7 @@ use crate::cancel::CancellationToken;
 use crate::runtime_config::RuntimeConfigHandle;
 use crate::state_core::inbox::{CloseReason, StateCoreMessage};
 use crate::sync::Arc;
+use crate::tls::drop_the_rest;
 use admission::Admission;
 pub(crate) use admission::ClientLinePermit;
 use inbox::ReaderInbox;
@@ -263,8 +264,7 @@ impl Reader {
     }
 
     /// Waits until StateCore closes the connection, which it does when it has answered everything.
-    /// What still comes is dropped: a socket that is closed with something unread can lose the
-    /// last lines that were sent to the client.
+    /// What still comes is dropped.
     async fn finish<R: AsyncRead + Unpin>(
         &self,
         end: End,
@@ -289,11 +289,9 @@ impl Reader {
         {
             return reason;
         }
-        let drop_the_rest =
-            async { while transport.read(buffer).await.is_ok_and(|read| read > 0) {} };
         tokio::select! {
             () = self.token.cancelled() => {}
-            () = drop_the_rest => self.token.cancelled().await,
+            () = drop_the_rest(&mut transport, buffer) => self.token.cancelled().await,
         }
         reason
     }

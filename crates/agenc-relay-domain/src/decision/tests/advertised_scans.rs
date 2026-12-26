@@ -117,7 +117,7 @@ fn channel(index: usize) -> Result<ChannelState, DomainError> {
     let owner = user(index)?;
     Ok(ChannelState::new_ephemeral(
         channel_instance(index)?,
-        ChannelNameValue::parse(&format!("#channel{index:07}"))?,
+        ChannelName::parse(&format!("#channel{index:07}"))?,
         Principal::Guest(owner),
         Membership::new(owner, None, Role::Owner),
         UtcSecond::from_unix_seconds(1_000),
@@ -149,8 +149,8 @@ fn session(index: usize) -> Result<SessionState, DomainError> {
         account_id,
         device: None,
         account_session_generation: Generation::new(u64::from(account_id.is_some())),
-        nickname: NicknameValue::parse(&format!("user{index:06}"))?,
-        display_name: DisplayNameValue::prepare(&format!("User {index}"))?,
+        nickname: Nickname::parse(&format!("user{index:06}"))?,
+        display_name: DisplayName::prepare(&format!("User {index}"))?,
         public_cloak: cloak,
         created_at_utc: UtcSecond::from_unix_seconds(10),
         revision: Revision::new(1),

@@ -4,10 +4,9 @@
 
 use std::error::Error;
 
-use agenc_relay_domain::NicknameValue;
 use agenc_relay_domain::federation::{ProjectedEvent, SessionEventView, SourceView};
 use agenc_relay_federation_wire::{CodecError, DecodeBudget};
-use agenc_relay_types::{ChannelInstanceId, FederationEventKind, UserId};
+use agenc_relay_types::{ChannelInstanceId, FederationEventKind, Nickname, UserId};
 
 use crate::federation::codec::events::{event_arm_object, projected_event_of};
 
@@ -15,11 +14,11 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 fn rename(channels: Vec<ChannelInstanceId>) -> Result<ProjectedEvent, Box<dyn Error>> {
     Ok(ProjectedEvent::NicknameChanged {
-        old_nickname: NicknameValue::parse("alice")?,
+        old_nickname: Nickname::parse("alice")?,
         view: SessionEventView {
             source: SourceView {
                 user_id: UserId::from_bytes([5; 16]),
-                nickname: NicknameValue::parse("alice2")?,
+                nickname: Nickname::parse("alice2")?,
                 public_cloak: agenc_relay_testkit::deterministic_cloak(5)?,
                 account_label: None,
             },

@@ -557,7 +557,7 @@ of the two principals, and binds the conversation:
 For a direct conversation the server also checks that the two principals carry the current root
 fingerprints of their accounts. Every other account that the first policy names has to accept the
 account of the creator (section 7.2). As with a commit, an account that took part in a conversation
-which this one replaces is exempt.
+which this one replaces is exempt, as long as it has not left.
 
 The creator chooses the ID at random and uses it once. If a conversation with this ID exists, a
 device that is in its group gets the ID again.
@@ -597,10 +597,12 @@ RFC 9420 allows. The leaf of the committer then stays as it is. The server check
   the group secrets: signatures, proposals, tree, parent hashes;
 - that the committer is the device that sends it;
 - the rules of section 6.3, and that every added leaf is certified;
+- that the committer has read the log up to the last entry `left` (section 6.7), unless it joins.
+  Otherwise it could bring somebody back without knowing that they have left;
 - that every account which the commit newly names in the policy, or whose first device it adds,
-  accepts the committer's account (section 7.2). An account that joins by itself is exempt, and so
-  is one that took part in the conversation which this one replaced, or in one that was replaced
-  before, as long as it has not left;
+  accepts the committer's account (section 7.2). An account that joins by itself is exempt. So is
+  one that has a device in the group already, or that took part in the conversation which this one
+  replaced, or in one that was replaced before, as long as it has not left;
 - that an account which has left and to which the commit adds a device accepts the committer's
   account;
 - that the group information is signed by the committer, matches the new group context, tree and
@@ -617,7 +619,8 @@ epoch the current one. Otherwise nothing changes, and the answer says why:
 - `not_found`: there is no conversation with this ID, or its policy neither admits the device nor
   names its account. Nobody else learns that there is one.
 - `frozen`: the conversation is frozen (sections 6.9 and 8.4).
-- `stale`: the commit is for another epoch, or adds a device that is no longer certified.
+- `stale`: the commit is for another epoch, or adds a device that is no longer certified, or the
+  committer has not read yet that somebody has left.
 - `busy`: the account has used up its commits (section 11.5).
 - `forbidden`: another device made the commit; or a device joins that is not certified; or an
   account that has to accept the committer does not; or the committer's account has left and does
@@ -674,7 +677,8 @@ group that would not take it past the highest epoch that it has seen.
 the person's devices, the same commit adds the devices, and they can read everything from then on,
 even while they are offline. Otherwise the person is invited and joins by external commit. If an
 admin turns an open channel into one for invited people, the same commit names everybody who is in
-the group. Otherwise it would have to remove them (rule 3 of section 6.3).
+the group. Otherwise it would have to remove them (rule 3 of section 6.3). They need not accept the
+admin's account.
 
 **Leaving.** A person leaves a channel with the request `leave`, for all devices of the account at
 once. In one transaction the server stops delivering to them, no longer lists the conversation for
@@ -689,8 +693,9 @@ removes the participant.
 
 The server refuses the request of an admin with `forbidden` if no other admin has a device in the
 group: that person first names another admin or closes the channel. Declining an invitation is the
-same request. A frozen channel (section 8.4) can be left too; its log then gets no entry. A direct
-conversation cannot be left, only closed: the answer is `invalid`.
+same request. A frozen channel (section 8.4) can be left too. Its log then gets no entry, but that
+of the channel which replaces it does (section 6.9). A direct conversation cannot be left, only
+closed: the answer is `invalid`.
 
 **Removing.** An admin's commit removes the participant from the policy, or bans the account, and
 removes all leaves that are no longer admitted. It takes effect for everyone when it is in the log.
@@ -722,8 +727,14 @@ In one transaction the server gives the pair or the name to the new conversation
 one. The devices in its group can read what is left of the old log (section 8.3). The old
 conversation does not count towards the limit of conversations.
 
-The caller then invites the accounts that took part before. The server remembers up to 1,024 of
-them, also from earlier replacements, because they need not accept whoever adds them (section 6.5).
+Whoever has left the old conversation stays away from the new one, even if the new policy names
+them. The caller may not know that they have left. So the log of the new conversation begins with an
+entry `left` for every account that has left the old one and that the old policy still names, or
+that still has a device in the old group. The caller itself is an exception: it is back.
+
+The caller reads these entries and then invites the accounts that took part before. The server
+remembers up to 1,024 of them, also from earlier replacements, because they need not accept whoever
+adds them (section 6.5).
 
 ### 6.10 Closing
 
@@ -976,8 +987,9 @@ Welcome that arrives in the meantime ends the wait. If a join is refused as `sta
 repeats it at once with the new group. If it had waited a random time before, it first waits again.
 
 If requests of a conversation are refused more than twice in a row, the client waits a random time
-before the next one: up to one second first, doubled each time, up to ten minutes. After `not_found`
-it asks nothing more about the conversation until it has called `sync`.
+before the next one: up to one second first, doubled each time, up to ten minutes. A refusal that
+ends what the client wanted, for example an invitation, does not count. After `not_found` it asks
+nothing more about the conversation until it has called `sync`.
 
 The server has failed if a commit breaks a rule of section 6.3 that the client checks, if the group
 for an external commit fails a check of section 6.6, or if the last entry of a conversation that is
@@ -1014,7 +1026,8 @@ message is sent again.
 
 The client stores what it wants to achieve ("invite this account", "remove this account") and
 derives a commit from it. If another commit wins, it reads the log, checks whether the goal is still
-open, and makes a new commit. If the outcome of a commit is unknown, the log tells.
+open, and makes a new commit. If somebody leaves whom it wants to invite, that goal is over: only
+the person can decide to invite them again. If the outcome of a commit is unknown, the log tells.
 
 If the outcome of a `create` is unknown and `sync` does not list the conversation, or lists it as
 frozen, the client creates the conversation again with a new ID: others may have used and closed the
@@ -1039,11 +1052,16 @@ The client does not encrypt a message for a conversation while
 ### 10.5 Replacing without asking
 
 The client replaces a frozen conversation by itself: a direct one when the user writes in it, and a
-channel if the user is one of its admins, after a random time of up to 10 seconds. It takes the
-policy from the newest copy in its own database. If the server answers `conflict`, it does not try
-that again for a day, or until the server is restored: another admin was faster, or the server does
-not know that the user is an admin. After a change of a root key the client replaces a conversation
-only when the user writes in it or asks for it.
+channel if the user is one of its admins, after a random time of up to 10 seconds. It does not do
+that if the user has left the conversation or closed it, was removed from it, or has not accepted
+the invitation to it yet. It takes the policy from the newest copy in its own database. After a
+change of a root key the client replaces a conversation only when the user writes in it or asks for
+it.
+
+If the server answers `conflict`, the client does not try that again for a day, or until the server
+is restored: another admin was faster, or the server does not know that the user is an admin. After
+`forbidden` or `limit` the client creates the channel with the user alone and invites the others one
+by one: somebody whom the policy names does not accept the user or has no room.
 
 The client reads what is left of the old conversation before it uses the new one. A device that was
 added to the old one but has not entered it does so with its Welcome. If it has no Welcome that it
@@ -1153,7 +1171,7 @@ struct {
 | `invalid` | The request is malformed or breaks a rule. Repeating it is useless. |
 | `forbidden` | The caller is not allowed to do this. |
 | `not_found` | The object does not exist, or the caller may not know about it. |
-| `stale` | The conversation is in another epoch, or an added device is not certified any more. |
+| `stale` | The conversation is in another epoch, an added device is not certified any more, or the caller has not read who has left. |
 | `conflict` | Another roster is installed, or the name or the ID is taken. |
 | `busy` | A budget is used up, or the server has no room for this now. |
 | `limit` | A size or count limit is reached. |
@@ -1352,10 +1370,13 @@ long as entries are left, at most 1,024 of them. If a frozen conversation has no
 replaces one (section 6.9). The result is `{ ConversationId conversation; }`: the new ID, or the ID
 of the direct conversation that already exists.
 
-`commit { ConversationId conversation; opaque commit<V>; opaque group_info<V>; opaque welcome<V>; }`
-submits a commit (section 6.5), including external commits. `welcome` is empty if the commit adds
-nobody. `send { ConversationId conversation; opaque message<V>; }` submits a message (section 8.2).
-The result of both is `{ uint64 sequence; uint64 accepted_at; }`.
+`commit { ConversationId conversation; uint64 after; opaque commit<V>; opaque group_info<V>;
+opaque welcome<V>; }` submits a commit (section 6.5), including external commits. `after` is the
+number of the last entry that the device has read. A device that joins gives the number of the group
+that it has downloaded. `welcome` is empty if the commit adds nobody.
+
+`send { ConversationId conversation; opaque message<V>; }` submits a message (section 8.2). The
+result of `commit` and `send` is `{ uint64 sequence; uint64 accepted_at; }`.
 
 `leave { ConversationId conversation; }` leaves a channel or declines an invitation to it
 (section 6.7).

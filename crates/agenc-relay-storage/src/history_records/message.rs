@@ -1,8 +1,10 @@
 //! Immutable message facts admitted under an explicit retention policy.
 
+use agenc_relay_domain::MessageKind;
 use agenc_relay_domain::federation::SourceView;
-use agenc_relay_domain::{AccountLabelValue, ChannelNameValue, MessageKind, NicknameValue};
-use agenc_relay_types::{ChannelInstanceId, MessageId, PublicCloak, UserId};
+use agenc_relay_types::{
+    AccountLabel, ChannelInstanceId, ChannelName, MessageId, Nickname, PublicCloak, UserId,
+};
 
 use crate::StorageError;
 use crate::codec::{Decoder, Encoder};
@@ -30,7 +32,7 @@ pub struct HistoryMessageRecord {
     /// One of 3,600, 86,400, or 604,800 seconds.
     pub retention_seconds: u32,
     /// Exact public channel spelling at acceptance.
-    pub channel_name: ChannelNameValue,
+    pub channel_name: ChannelName,
     /// Public source view at acceptance, including the then-current account label.
     pub sender: SourceView,
     /// Only channel-wide PRIVMSG and NOTICE are retained.
@@ -113,7 +115,7 @@ impl HistoryMessageRecord {
             received_unix_milliseconds: decoder.u64()?,
             expires_unix_milliseconds: decoder.u64()?,
             retention_seconds: decoder.u32()?,
-            channel_name: ChannelNameValue::parse(&text(&mut decoder, 64)?)
+            channel_name: ChannelName::parse(&text(&mut decoder, 64)?)
                 .map_err(|_| StorageError::InvalidEncoding)?,
             sender: decode_source(&mut decoder)?,
             kind: match decoder.u16()? {
@@ -183,14 +185,14 @@ fn encode_source(encoder: &mut Encoder, source: &SourceView) -> Result<(), Stora
 fn decode_source(decoder: &mut Decoder<'_>) -> Result<SourceView, StorageError> {
     let user_id = UserId::from_bytes(decoder.array()?);
     let nickname =
-        NicknameValue::parse(&text(decoder, 32)?).map_err(|_| StorageError::InvalidEncoding)?;
+        Nickname::parse(&text(decoder, 32)?).map_err(|_| StorageError::InvalidEncoding)?;
     let public_cloak = PublicCloak::from_components(decoder.array()?, decoder.array()?)
         .map_err(|_| StorageError::InvalidEncoding)?;
     let label = text(decoder, 32)?;
     let account_label = if label.is_empty() {
         None
     } else {
-        Some(AccountLabelValue::parse(&label).map_err(|_| StorageError::InvalidEncoding)?)
+        Some(AccountLabel::parse(&label).map_err(|_| StorageError::InvalidEncoding)?)
     };
     Ok(SourceView {
         user_id,

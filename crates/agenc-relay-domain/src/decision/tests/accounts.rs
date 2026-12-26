@@ -3,12 +3,14 @@
 //! How accounts and sessions begin, change and end: every rule, every refusal
 //! and the state, events and stored rows that an accepted plan leaves.
 
-use agenc_relay_types::{AccountDevice, DeviceId, DeviceList, Generation, ServerId, UtcSecond};
+use agenc_relay_types::{
+    AccountDevice, AccountLabel, DeviceId, DeviceList, Generation, ServerId, UtcSecond,
+};
 
 use super::*;
 use crate::decision::accounts::account_change;
 use crate::model::MAX_RESERVED_NICKNAMES;
-use crate::{AccountLabelValue, DirectMessagePolicy, GuestDirectMessagePolicy};
+use crate::{DirectMessagePolicy, GuestDirectMessagePolicy};
 
 const BEFORE: UtcSecond = UtcSecond::from_unix_seconds(99);
 const NOW: UtcSecond = UtcSecond::from_unix_seconds(100);
@@ -376,14 +378,14 @@ fn each_wrong_part_of_a_new_session_is_refused() -> Result<(), DomainError> {
 }
 
 /// What a client hears that asks for the nickname before its session opens.
-fn is_free(state: &DomainState, nickname: &NicknameValue, seed: &SessionSeed) -> bool {
+fn is_free(state: &DomainState, nickname: &Nickname, seed: &SessionSeed) -> bool {
     state.nickname_is_free(nickname, seed.account_id, seed.device)
 }
 
 #[test]
 fn a_reserved_nickname_is_for_the_sessions_of_its_account() -> Result<(), DomainError> {
     let mut f = fixture()?;
-    let kept = NicknameValue::parse("kept")?;
+    let kept = Nickname::parse("kept")?;
     let owner_account = f.owner_account;
     install(&mut f.state, owner_account, 1, [1])?;
     change(
@@ -784,7 +786,7 @@ fn a_new_password_closes_every_session_of_the_account() -> Result<(), DomainErro
     // It also works for an account that nobody uses at the moment.
     let user_id = f
         .state
-        .resolve_nickname(&NicknameValue::parse("test40")?)
+        .resolve_nickname(&Nickname::parse("test40")?)
         .ok_or(DomainError::NotFound)?;
     close(&mut f.state, user_id)?;
     let (plan, _) = f
@@ -802,10 +804,10 @@ fn a_deleted_account_is_gone_with_everything_that_named_it() -> Result<(), Domai
     let (mut f, first, second) = fixture_with_devices()?;
     let account_id = f.member_account;
     let generation = Generation::new(1);
-    let kept = NicknameValue::parse("kept")?;
+    let kept = Nickname::parse("kept")?;
     let commands = [
         AccountCommand::NickReserve(kept.clone()),
-        AccountCommand::Label(Some(AccountLabelValue::parse("Member")?)),
+        AccountCommand::Label(Some(AccountLabel::parse("Member")?)),
     ];
     for command in commands {
         change(&mut f.state, &f.member, command)?;
@@ -991,8 +993,8 @@ fn each_setting_changes_only_the_own_account() -> Result<(), DomainError> {
     let (own, contact) = (f.owner_account, f.member_account);
     let others = f.state.durable_account(contact);
     let mut before = f.state.durable_account(own).ok_or(DomainError::NotFound)?;
-    let kept = NicknameValue::parse("kept")?;
-    let label = AccountLabelValue::parse("Owner")?;
+    let kept = Nickname::parse("kept")?;
+    let label = AccountLabel::parse("Owner")?;
     type Expect<'a> = &'a dyn Fn(&mut crate::DurableAccount);
     let steps: [(AccountCommand, Expect<'_>); 9] = [
         (AccountCommand::Label(Some(label.clone())), &|account| {
@@ -1047,7 +1049,7 @@ fn each_setting_changes_only_the_own_account() -> Result<(), DomainError> {
 #[test]
 fn a_nickname_is_reserved_once_and_only_if_nobody_else_uses_it() -> Result<(), DomainError> {
     let mut f = fixture()?;
-    let reserve = |name: &str| NicknameValue::parse(name).map(AccountCommand::NickReserve);
+    let reserve = |name: &str| Nickname::parse(name).map(AccountCommand::NickReserve);
     // Its own nickname is in use by the account itself.
     let own = AccountCommand::NickReserve(f.owner.nickname.clone());
     change(&mut f.state, &f.owner, own)?;
@@ -1125,9 +1127,9 @@ fn contacts_have_a_limit_and_never_name_the_account_itself() -> Result<(), Domai
 #[test]
 fn settings_are_read_back_by_the_own_session_and_refused_to_guests() -> Result<(), DomainError> {
     let mut f = fixture()?;
-    let kept = NicknameValue::parse("Kept")?;
+    let kept = Nickname::parse("Kept")?;
     for command in [
-        AccountCommand::Label(Some(AccountLabelValue::parse("Owner")?)),
+        AccountCommand::Label(Some(AccountLabel::parse("Owner")?)),
         AccountCommand::Presence(PresencePolicy::Public),
         AccountCommand::GuestDirectMessages(GuestDirectMessagePolicy::Deny),
         AccountCommand::DirectMessages(DirectMessagePolicy::Contacts),
@@ -1137,13 +1139,11 @@ fn settings_are_read_back_by_the_own_session_and_refused_to_guests() -> Result<(
         change(&mut f.state, &f.owner, command)?;
     }
     let read = |session: &SessionState| {
-        f.state
-            .authorize(envelope(
-                session,
-                f.state.revision,
-                CanonicalCommand::account_settings(),
-            ))
-            .map_err(|failure| failure.error())
+        f.state.authorize(envelope(
+            session,
+            f.state.revision,
+            CanonicalCommand::account_settings(),
+        ))
     };
     let PlanDecision::Query(query) = f.state.plan_authorized(read(&f.owner)?, None)? else {
         return Err(DomainError::InvariantViolation);
@@ -1154,10 +1154,7 @@ fn settings_are_read_back_by_the_own_session_and_refused_to_guests() -> Result<(
         .state
         .account(f.owner_account)
         .ok_or(DomainError::NotFound)?;
-    assert_eq!(
-        settings.label().map(AccountLabelValue::as_str),
-        Some("Owner")
-    );
+    assert_eq!(settings.label().map(AccountLabel::as_str), Some("Owner"));
     assert_eq!(settings.presence_policy(), PresencePolicy::Public);
     assert_eq!(
         settings.guest_direct_message_policy(),
@@ -1174,7 +1171,7 @@ fn settings_are_read_back_by_the_own_session_and_refused_to_guests() -> Result<(
     assert_eq!(
         settings
             .reserved_nicknames()
-            .map(NicknameValue::presentation)
+            .map(Nickname::presentation)
             .collect::<Vec<_>>(),
         vec![kept.presentation()]
     );

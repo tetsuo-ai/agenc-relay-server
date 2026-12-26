@@ -84,21 +84,16 @@ fn begin_origins(edge: &mut EdgeFederation) {
 }
 
 /// The coordinator holds the connections of this edge and no others.
-pub(super) fn origin_ready(
-    edge: &mut EdgeFederation,
-    incarnation: agenc_relay_types::ServerIncarnation,
-) -> Result<(), Violation> {
-    if incarnation != edge.config.incarnation
-        || edge.phase != Phase::Origins
-        || !edge.outgoing.has_ended_declarations()
-    {
-        return Err(Violation::Consistency);
+pub(super) fn origin_ready(edge: &mut EdgeFederation) -> Result<(), Violation> {
+    if edge.phase != Phase::Origins || !edge.outgoing.has_ended_declarations() {
+        return Err(Violation::Phase);
     }
     edge.phase = Phase::Active;
     edge.note_phase();
     if let Some(live) = &edge.live {
         live.handle.mark_up();
     }
+    origin::delete_ended(edge);
     request::resend_pending(edge);
     Ok(())
 }
@@ -108,9 +103,6 @@ pub(super) fn origin_ready(
 /// that it hears. If it gave a number a second time after a restore, rows of
 /// two snapshots would lie under it.
 fn resume(edge: &mut EdgeFederation) {
-    if matches!(edge.commit, Some(PendingCommit::OrdinaryBatch(_))) {
-        return;
-    }
     let cursor = match (can_go_on(edge), edge.cursor) {
         (true, Some((delivery_sequence, event_id))) => DeliveryCursor::At {
             delivery_sequence,
@@ -208,9 +200,11 @@ pub(super) fn snapshot_entry(
     let network_id = edge.config.network_id;
     let server_id = edge.config.server_id;
     let snapshot = edge.snapshot.as_mut().ok_or(Violation::Phase)?;
+    if object_id != object.object_id() {
+        return Err(Violation::Misaddressed);
+    }
     if snapshot.identity.snapshot_token != snapshot_token
         || u64::from(entry_index) != u64::try_from(snapshot.entries.len()).unwrap_or(u64::MAX)
-        || object_id != object.object_id()
         || u64::from(entry_index) >= snapshot.expected
     {
         return Err(Violation::Consistency);
@@ -220,10 +214,10 @@ pub(super) fn snapshot_entry(
         SchemaObject::decode_exact("FederationProjectionEntry", object.as_slice(), &mut budget)
             .map_err(|_| Violation::Codec)?;
     let header = ProjectionEntryHeader::from_object(&entry).map_err(|_| Violation::Codec)?;
-    if header.network_id != network_id
-        || header.target_server_id != server_id
-        || header.projection_generation != snapshot.identity.projection_generation
-    {
+    if header.network_id != network_id || header.target_server_id != server_id {
+        return Err(Violation::Misaddressed);
+    }
+    if header.projection_generation != snapshot.identity.projection_generation {
         return Err(Violation::Consistency);
     }
     let arm = decode_projection_arm(&entry, &mut budget).map_err(|_| Violation::Codec)?;
@@ -254,7 +248,9 @@ pub(super) fn snapshot_end(
     edge: &mut EdgeFederation,
     snapshot_token: FederationHash32,
 ) -> Result<Vec<EdgeCompletion>, Violation> {
-    let snapshot = edge.snapshot.as_mut().ok_or(Violation::Phase)?;
+    let snapshot = edge.snapshot.as_mut();
+    let snapshot = snapshot.filter(|snapshot| !snapshot.verified);
+    let snapshot = snapshot.ok_or(Violation::Phase)?;
     let count = u64::try_from(snapshot.entries.len()).unwrap_or(u64::MAX);
     if snapshot.identity.snapshot_token != snapshot_token || count != snapshot.expected {
         return Err(Violation::Consistency);
@@ -428,15 +424,14 @@ pub(super) fn snapshot_active(
     context: &mut StateCoreContext,
     identity: SnapshotIdentity,
 ) -> Result<(), Violation> {
-    let snapshot = edge.snapshot.as_ref().ok_or(Violation::Phase)?;
-    if !snapshot.ready_sent || snapshot.identity != identity {
+    let snapshot = edge.snapshot.as_ref();
+    let snapshot = snapshot.filter(|snapshot| snapshot.ready_sent);
+    let snapshot = snapshot.ok_or(Violation::Phase)?;
+    if snapshot.identity != identity {
         return Err(Violation::Consistency);
     }
     if context.is_quiescing() {
         return Ok(());
-    }
-    if edge.commit.is_some() || context.is_storing() {
-        return Err(Violation::Ceiling);
     }
     let plan = context
         .domain()

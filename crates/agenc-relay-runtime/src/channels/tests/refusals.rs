@@ -97,18 +97,19 @@ async fn closing_a_connection_without_a_continuation_cancels_nothing() -> TestRe
 }
 
 #[tokio::test]
-async fn a_refused_command_is_answered_busy_unless_it_is_a_notice() -> TestResult {
+async fn a_refused_command_is_answered_unless_it_is_a_notice() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
     let context = fixture.context_mut()?;
     let identity = seed_session(context, 35, "Guest", None)?;
     let actor = bound(identity);
-    let capabilities = CapabilityState::default();
     let sink = bind_live_session(context, 8, identity, CapabilityState::default(), true)?;
-    let cases = [
-        ("PRIVMSG Owner :hello", 1_usize),
-        ("NOTICE Owner :hello", 0),
-    ];
-    for (line, answered) in cases {
+    for (enabled, line, answers) in [
+        ("", "PRIVMSG Owner :hello", 2_usize),
+        ("", "NOTICE Owner :hello", 0),
+        ("standard-replies", "PRIVMSG Owner :hello", 2),
+        ("standard-replies", "NOTICE Owner :hello", 0),
+    ] {
+        let capabilities = CapabilityState::with_enabled(enabled)?;
         let message = parsed(line)?;
         let reply = ClientReply {
             generation: ConnectionGeneration::new(8),
@@ -121,7 +122,10 @@ async fn a_refused_command_is_answered_busy_unless_it_is_a_notice() -> TestResul
         let before = sink.lines().len();
         let staged = render_durable_stage_refusal(context, actor, reply, StageRefused::Busy)?;
         assert_eq!(staged, ResultClass::Busy);
-        assert_eq!(sink.lines().len() - before, answered, "{line}");
+        let error = SessionCommandError::Public(DomainError::WallClockUnavailable);
+        let planned = refuse(context, actor, reply, error)?;
+        assert_eq!(planned, ResultClass::Rejected);
+        assert_eq!(sink.lines().len() - before, answers, "{enabled} {line}");
     }
     Ok(())
 }
