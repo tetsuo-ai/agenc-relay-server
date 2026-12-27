@@ -1,4 +1,5 @@
-//! Bounded body-free facts needed to reconstruct an exact history result.
+//! What the coordinator keeps of a page that it has given to an edge: enough to make the same page
+//! again, but no text of a message.
 
 use crate::StorageError;
 use crate::codec::{Decoder, Encoder};
@@ -6,19 +7,19 @@ use agenc_relay_types::ChannelName;
 
 use super::{HistoryAuthorizationBinding, MAX_HISTORY_QUERY_MESSAGES, text};
 
-/// A canonical history request fits this bound, independently of the generic object ceiling.
+/// The longest request for the history.
 pub const MAX_HISTORY_REQUEST_BYTES: usize = 1_024;
 
-/// Complete request binding retained without a client label or response body.
+/// The request of the edge.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HistoryRequestIdentity {
-    /// Exact home/incarnation/origin/generation/operation-sequence key.
+    /// The key of the row. The same request has the same key every time.
     pub replay_key: [u8; 64],
-    /// Original request identity.
+    /// The ID that the edge gave to the request.
     pub request_id: [u8; 16],
-    /// Digest of the exact canonical request bytes.
+    /// The digest of the request.
     pub request_object_id: [u8; 32],
-    /// Only the canonical history request, never a response or message object.
+    /// The request as it came.
     pub request_object: Vec<u8>,
 }
 
@@ -47,16 +48,16 @@ impl HistoryRequestIdentity {
     }
 }
 
-/// Immutable history-row facts; they never pin a body past its retention boundary.
+/// Names a message in the history. The message can be deleted all the same.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HistoryRowReference {
-    /// Sequence component of the history key.
+    /// The number of the message in its channel.
     pub channel_sequence: u64,
-    /// Original MessageId, checked again when its body is fetched.
+    /// The ID of the message.
     pub message_id: [u8; 16],
-    /// Original acceptance timestamp.
+    /// When the relay received it.
     pub received_unix_milliseconds: u64,
-    /// Immutable body expiry.
+    /// When its time is over.
     pub expires_unix_milliseconds: u64,
 }
 
@@ -78,33 +79,33 @@ impl HistoryRowReference {
     }
 }
 
-/// The frozen presentation and selected identities of one successful history page.
+/// A page without the text of its messages.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HistoryPageMetadata {
-    /// Principal and policy epoch that authorized the immutable selection.
+    /// Who could read it, and by which right.
     pub authorization: HistoryAuthorizationBinding,
-    /// Immutable target, not a name-only lookup.
+    /// The channel.
     pub channel_id: [u8; 16],
-    /// The target spelling returned in the original page.
+    /// The name of the channel as the page has it.
     pub channel_name: String,
-    /// Original query snapshot identity.
+    /// The same for all pages of an answer.
     pub snapshot_token: [u8; 32],
-    /// Authoritative state cut used to select rows.
+    /// The generation of the relay at the first page. Later messages are not in the answer.
     pub state_cut: u64,
-    /// Zero-based page sequence.
+    /// The number of the page, from 0.
     pub page_sequence: u32,
-    /// Exact successor cursor supplied by this page.
+    /// What the edge has to send for the next page.
     pub next_cursor: Option<[u8; 32]>,
-    /// Selected rows, in final ascending delivery order.
+    /// The messages, in the order of their numbers.
     pub selected: Vec<HistoryRowReference>,
-    /// Original authoritative creation time.
+    /// When the page was made.
     pub created_unix_milliseconds: u64,
-    /// Original absolute query expiry; replay never extends it.
+    /// Until when the edge can get the same page again.
     pub deadline_unix_milliseconds: u64,
 }
 
 impl HistoryPageMetadata {
-    /// Validates a bounded ordered snapshot without accessing message bodies.
+    /// Checks that these values are possible together.
     pub fn validate(&self) -> Result<(), StorageError> {
         self.authorization.validate()?;
         if ChannelName::parse(&self.channel_name).is_err()
@@ -174,10 +175,7 @@ impl HistoryPageMetadata {
     }
 }
 
-pub(super) fn put_optional_hash(
-    encoder: &mut Encoder,
-    hash: Option<[u8; 32]>,
-) -> Result<(), StorageError> {
+fn put_optional_hash(encoder: &mut Encoder, hash: Option<[u8; 32]>) -> Result<(), StorageError> {
     match hash {
         None => encoder.put_u16(0),
         Some(hash) => {
@@ -187,9 +185,7 @@ pub(super) fn put_optional_hash(
     }
 }
 
-pub(super) fn take_optional_hash(
-    decoder: &mut Decoder<'_>,
-) -> Result<Option<[u8; 32]>, StorageError> {
+fn take_optional_hash(decoder: &mut Decoder<'_>) -> Result<Option<[u8; 32]>, StorageError> {
     match decoder.u16()? {
         0 => Ok(None),
         1 => Ok(Some(decoder.array()?)),

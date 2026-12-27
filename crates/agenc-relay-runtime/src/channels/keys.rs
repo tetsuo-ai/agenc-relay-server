@@ -170,11 +170,11 @@ fn prepare_join_key_jobs(
     jobs.try_reserve_exact(requests.len())
         .map_err(|_| RuntimeError::MemoryExhausted)?;
     for request in requests {
-        let ExternalInputRequest::ChannelKeyVerification { target_index, .. } = request else {
+        let ExternalInputRequest::ChannelKeyVerification(place) = request else {
             return Err(RuntimeError::InvalidValue);
         };
         let target = targets
-            .get(usize::from(*target_index))
+            .get(usize::from(*place))
             .ok_or(RuntimeError::InvalidValue)?;
         let canonical = target.name().canonical();
         let candidate = crate::command_convert::channels_with_keys(channels, &typed)
@@ -185,7 +185,7 @@ fn prepare_join_key_jobs(
             channel_key_target(context, bound, target, keys.dummy),
             copy_secret(candidate.as_bytes())?,
         )?;
-        jobs.push_back(PreparedCryptoJob::Verify(*target_index, job));
+        jobs.push_back(PreparedCryptoJob::Verify(*place, job));
     }
     Ok(jobs)
 }
@@ -201,12 +201,12 @@ fn prepare_mode_key_jobs(
     jobs.try_reserve_exact(requests.len())
         .map_err(|_| RuntimeError::MemoryExhausted)?;
     for request in requests {
-        let ExternalInputRequest::ChannelKeyConstruction { change_index, .. } = request else {
+        let ExternalInputRequest::ChannelKeyConstruction(place) = request else {
             return Err(RuntimeError::InvalidValue);
         };
         let parameter_index = positions
             .iter()
-            .find_map(|(index, parameter)| (index == change_index).then_some(*parameter))
+            .find_map(|(index, parameter)| (index == place).then_some(*parameter))
             .ok_or(RuntimeError::InvalidValue)?;
         let candidate = message
             .take_parameter(parameter_index)

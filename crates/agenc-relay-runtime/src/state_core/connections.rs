@@ -98,14 +98,7 @@ impl StateCoreContext {
         Ok(())
     }
 
-    /// Reclassifies the memory-overload class from the live budget and
-    /// reports any transition.
-    ///
-    /// Every owner of an overload class consults this rather than a cached
-    /// value, so a class is always measured against the charge the budget
-    /// holds at the moment the decision is taken. The eviction hysteresis of
-    /// the class itself keeps a node in the 95-percent class until its usage
-    /// falls below the 85-percent recovery mark.
+    /// How short the memory is at this moment. The log says it if that has changed.
     pub(crate) fn refresh_overload(&self) -> OverloadClass {
         self.budget.overload(|class| {
             if let Some(observer) = &self.observer {
@@ -114,16 +107,11 @@ impl StateCoreContext {
         })
     }
 
-    /// Applies the 95-percent overload class and returns how many
-    /// connections it closed.
+    /// Closes connections if 95% of the memory is used, until it is less than 85%, and returns how
+    /// many. Those that hold the most go first, and with each one all that waits for its client.
     ///
-    /// The connections that hold the most memory go first, until the pool is
-    /// below the 85-percent recovery mark. Closing a connection destroys its
-    /// entire queue: no individual frame is ever evicted. How much memory that
-    /// frees is known only afterwards, because a frame shared with another
-    /// queue keeps its permit until that last queue releases it. So the pool
-    /// is looked at again after each one, and nobody is closed in vain. A
-    /// connection already marked closing is never offered again.
+    /// How much memory that frees is known only afterwards, because clients share the lines that they
+    /// all get. So the relay looks again after each one, and closes nobody in vain.
     pub(crate) fn shed_overloaded_connections(&mut self) -> usize {
         if !self.refresh_overload().evicts_connections() {
             return 0;
@@ -189,7 +177,7 @@ impl StateCore {
         departing.find_map(|notice| self.finish_physical_close(notice))
     }
 
-    /// Handles one inbox message; `Some` ends the loop.
+    /// Takes what a connection tells. `Some` ends the loop.
     pub fn step_message(&mut self, message: StateCoreMessage) -> Option<StateCoreExit> {
         let exit = match message {
             StateCoreMessage::Opened {
@@ -207,9 +195,7 @@ impl StateCore {
             } => self.route_line(generation, sequence, *message, place),
         };
         if exit.is_none() {
-            // Every accepted input can have grown an outbound queue, so the
-            // 95-percent class is applied once the work that
-            // could have crossed it is complete.
+            // What the clients get now takes memory.
             let _evicted = self.context.shed_overloaded_connections();
         }
         exit

@@ -16,8 +16,7 @@ fn rows_count_their_bytes_and_a_fixed_part_each() -> Result<(), StorageError> {
 }
 
 #[test]
-fn batch_head_validation_binds_every_authenticated_counter_and_ceiling() -> Result<(), StorageError>
-{
+fn a_batch_has_to_name_every_counter_of_the_state_before_it() -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let engine = fixture.engine_mut()?;
     let head = current_head(engine);
@@ -65,10 +64,10 @@ fn batch_head_validation_binds_every_authenticated_counter_and_ceiling() -> Resu
 }
 
 #[test]
-fn existing_record_verification_rejects_length_schema_and_identifier_mismatches()
+fn a_stored_record_has_to_have_the_length_the_schema_and_the_id_that_a_batch_names()
 -> Result<(), StorageError> {
     let master = StorageMasterKey::from_bytes([44; 32]);
-    let binding = DatabaseBinding::new(
+    let binding = agenc_relay_crypto::DatabaseBinding::new(
         NetworkId::from_bytes([45; 32]),
         ServerId::from_bytes([46; 16]),
         ServerIncarnation::from_bytes([47; 16]),
@@ -164,7 +163,8 @@ fn reads_find_committed_rows_and_restored_rows_keep_the_state_generation()
 }
 
 #[test]
-fn preparing_rows_covers_replacement_deletion_and_a_missing_nonce() -> Result<(), StorageError> {
+fn a_row_is_stored_replaced_and_deleted_and_nothing_is_sealed_without_a_nonce()
+-> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let engine = fixture.engine_mut()?;
     let key = account_key_for_test(92)?;
@@ -224,7 +224,7 @@ fn preparing_rows_covers_replacement_deletion_and_a_missing_nonce() -> Result<()
 }
 
 #[test]
-fn prepared_accounting_verification_rejects_a_drifted_sealed_length() -> Result<(), StorageError> {
+fn sealed_rows_have_to_come_to_what_the_batch_has_counted() -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let engine = fixture.engine_mut()?;
     let batch = mutation_batch(current_head(engine), engine.accounting())?;
@@ -247,7 +247,7 @@ fn prepared_accounting_verification_rejects_a_drifted_sealed_length() -> Result<
 }
 
 #[test]
-fn existing_record_validation_rejects_both_presence_mismatches_and_manifest_collision()
+fn a_batch_is_refused_if_a_row_is_there_against_its_word_or_missing_or_its_manifest_is_there()
 -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let engine = fixture.engine_mut()?;

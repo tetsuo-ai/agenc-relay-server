@@ -25,7 +25,6 @@ fn add_channels(
             Revision::new(1),
         );
         channel.visibility = visibility;
-        state.channel_names.insert(name.clone(), id);
         state.insert_channel(channel);
         names.push(name);
     }

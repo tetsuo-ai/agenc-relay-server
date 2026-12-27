@@ -1,10 +1,8 @@
-//! Mapping between domain federation values and wire schema objects.
+//! Turns the values of the domain into the objects that go over a link, and back.
 //!
-//! Both roles use this module: the coordinator encodes projection events,
-//! standing entries, and results, and the edge decodes them into the same
-//! domain types before applying them to its replica. Every decoder validates
-//! the closed enumerations and identifier shapes it reads; the generic codec
-//! already enforced lengths, so the checks here are semantic only.
+//! The coordinator writes the events, the entries of a copy and the results, and the edge reads them
+//! into the same types. Lengths and the rules between the fields of an object are checked before.
+//! What is left for here is to read numbers, names and IDs into their types.
 
 pub(crate) mod events;
 pub(crate) mod history;
@@ -45,7 +43,7 @@ fn presence_of(object: &SchemaObject, name: &str) -> Result<bool, CodecError> {
     Ok(numbered::<Presence>(object, name)? == Presence::Present)
 }
 
-/// Encodes an optional nested object as an opaque field, empty when absent.
+/// An encoded object as a field, which is empty without it.
 pub(crate) fn encoded_or_empty(object: Option<&SchemaObject>) -> Result<WireValue, CodecError> {
     match object {
         Some(object) => opaque(object.encode_canonical()?.as_slice()),
@@ -53,7 +51,7 @@ pub(crate) fn encoded_or_empty(object: Option<&SchemaObject>) -> Result<WireValu
     }
 }
 
-/// Encodes a token of 32 bytes, empty when absent.
+/// A token as a field, which is empty without it.
 fn optional_token(token: Option<&[u8; 32]>) -> Result<WireValue, CodecError> {
     opaque(token.map_or(&[], |token| token.as_slice()))
 }
@@ -84,7 +82,7 @@ fn owned_text(object: &SchemaObject, name: &str) -> Result<String, CodecError> {
     Ok(owned)
 }
 
-/// Reads a text that can be missing, which its presence flag tells from an empty one.
+/// Reads a text that can be missing. The field `presence` tells this from an empty one.
 fn optional_text(
     object: &SchemaObject,
     presence: &str,
@@ -458,8 +456,7 @@ pub(crate) fn actor_view_of(
     Ok(ActorView(Some(source_view_of(&nested)?)))
 }
 
-/// The kind, quiet flag and value of one canonical mask. The value of a user
-/// mask is the raw User ID.
+/// A mask with its kind. The value of a user mask is the user ID in bytes, not in letters.
 fn typed_mask_object(mask: &str) -> Result<SchemaObject, CodecError> {
     let mask = TypedMask::parse(mask).map_err(|_| CodecError::CrossReference)?;
     let (kind, value) = match mask.subject() {
@@ -501,8 +498,7 @@ fn typed_mask_of(object: &SchemaObject) -> Result<String, CodecError> {
     })
 }
 
-/// Encodes one projected mode change as `FederationProjectedModeChange`.
-/// The argument of a list is a mask, that of a role the membership.
+/// A change of a mode. The argument of a list is a mask, that of a role the membership.
 pub(crate) fn projected_mode_change_object(
     change: &ProjectedModeChange,
 ) -> Result<SchemaObject, CodecError> {

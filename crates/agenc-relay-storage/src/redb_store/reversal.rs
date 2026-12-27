@@ -1,19 +1,22 @@
 //! A temporary database with the versions of all rows, in which manifests are undone one after the
 //! other.
 
-use agenc_relay_crypto::{StorageDigest, TrackedStateHasher, tracked_record_commitment};
+use agenc_relay_crypto::{StorageDigest, TrackedStateHasher};
 use redb::{ReadableTable as _, TableDefinition};
 
-use super::slice_is_full;
-use super::snapshot::OwnedRow;
-use crate::scratch::{RoomCheck, ScratchDatabase, ScratchLocation, scratch_error};
+use crate::integrity::tracked_row_hash;
+use crate::scratch::{
+    RoomCheck, SCRATCH_SLICE_ROWS, ScratchDatabase, ScratchLocation, ScratchTable, scratch_error,
+};
 use crate::{
     IntegrityManifest, IntegrityRecordMutation, IntegrityRecordVersion, StorageError, StoredKey,
     TableId,
 };
 
-pub(super) const RECOVERY_SCRATCH_TABLE: TableDefinition<'static, &'static [u8], &'static [u8]> =
-    TableDefinition::new("recovery_versions");
+/// The version of each row, under its table and key.
+pub(super) const VERSIONS_TABLE: ScratchTable = TableDefinition::new("versions");
+/// The bytes of a version: the schema of the record and its hash.
+const VERSION_BYTES: usize = 4 + 32;
 
 /// The versions of the tracked rows. They begin as those that the database has now, and end as those
 /// of the last checkpoint, if the manifests since then are right.
@@ -27,45 +30,39 @@ impl<'a> RecoveryScratch<'a> {
         require_room: RoomCheck<'a>,
     ) -> Result<Self, StorageError> {
         Ok(Self {
-            inner: ScratchDatabase::create(location, require_room, &[RECOVERY_SCRATCH_TABLE])?,
+            inner: ScratchDatabase::create(location, require_room, &[VERSIONS_TABLE])?,
         })
     }
 
+    /// Begins to take the versions that the database has now.
     pub(crate) fn begin_current(&mut self) -> RecoveryScratchWriter<'_, 'a> {
         RecoveryScratchWriter {
             scratch: self,
             pending: Vec::new(),
-            pending_bytes: 0,
         }
     }
 
+    /// Begins to undo manifests.
     pub(crate) fn begin_reversal(&mut self) -> RecoveryScratchReversal<'_, 'a> {
         RecoveryScratchReversal {
             scratch: self,
             pending: Vec::new(),
-            pending_bytes: 0,
         }
     }
 
+    /// Returns the number of rows and the digest of their versions, as in a checkpoint.
     pub(crate) fn digest(&self) -> Result<(u64, StorageDigest), StorageError> {
         let transaction = self.inner.read()?;
         let table = transaction
-            .open_table(RECOVERY_SCRATCH_TABLE)
+            .open_table(VERSIONS_TABLE)
             .map_err(scratch_error)?;
         let mut hasher = TrackedStateHasher::new();
         for entry in table.iter().map_err(scratch_error)? {
             let (key, value) = entry.map_err(scratch_error)?;
             let (table_id, stored_key) = decode_scratch_key(key.value())?;
-            let version = decode_present_version(value.value())?;
-            let IntegrityRecordVersion::Present {
-                record_schema,
-                sealed_record_id,
-            } = version
-            else {
-                return Err(StorageError::InvalidEncoding);
-            };
-            let tuple = commitment_tuple(table_id, &stored_key, record_schema, sealed_record_id)?;
-            hasher.update(tracked_record_commitment(&tuple)?)?;
+            let (record_schema, sealed_record_id) = decode_version(value.value())?;
+            let hash = tracked_row_hash(table_id, &stored_key, record_schema, sealed_record_id)?;
+            hasher.update(hash)?;
         }
         Ok(hasher.finalize())
     }
@@ -74,11 +71,11 @@ impl<'a> RecoveryScratch<'a> {
 /// Takes the versions that the database has now, slice by slice.
 pub(crate) struct RecoveryScratchWriter<'s, 'a> {
     scratch: &'s mut RecoveryScratch<'a>,
-    pending: Vec<OwnedRow>,
-    pending_bytes: usize,
+    pending: Vec<(Vec<u8>, [u8; VERSION_BYTES])>,
 }
 
 impl RecoveryScratchWriter<'_, '_> {
+    /// Takes the version of one row.
     pub(crate) fn insert_current(
         &mut self,
         table_id: TableId,
@@ -86,22 +83,11 @@ impl RecoveryScratchWriter<'_, '_> {
         record_schema: u32,
         sealed_record_id: StorageDigest,
     ) -> Result<(), StorageError> {
-        let key = scratch_key(table_id, stored_key)?;
-        let value = encode_present_version(IntegrityRecordVersion::Present {
-            record_schema,
-            sealed_record_id,
-        })?
-        .ok_or(StorageError::InvalidEncoding)?;
-        self.pending_bytes = self
-            .pending_bytes
-            .checked_add(key.len())
-            .and_then(|bytes| bytes.checked_add(value.len()))
-            .ok_or(StorageError::Overflow)?;
-        self.pending
-            .try_reserve(1)
-            .map_err(|_| StorageError::AllocationFailed)?;
-        self.pending.push((key, value.to_vec()));
-        if slice_is_full(self.pending.len(), self.pending_bytes) {
+        self.pending.push((
+            scratch_key(table_id, stored_key),
+            encode_version(record_schema, sealed_record_id),
+        ));
+        if self.pending.len() >= SCRATCH_SLICE_ROWS {
             self.flush()?;
         }
         Ok(())
@@ -114,19 +100,14 @@ impl RecoveryScratchWriter<'_, '_> {
         let transaction = self.scratch.inner.begin()?;
         {
             let mut table = transaction
-                .open_table(RECOVERY_SCRATCH_TABLE)
+                .open_table(VERSIONS_TABLE)
                 .map_err(scratch_error)?;
-            for (key, value) in self.pending.drain(..) {
-                if table
-                    .insert(key.as_slice(), value.as_slice())
-                    .map_err(scratch_error)?
-                    .is_some()
-                {
-                    return Err(StorageError::StaleState);
-                }
+            for (key, version) in self.pending.drain(..) {
+                table
+                    .insert(key.as_slice(), version.as_slice())
+                    .map_err(scratch_error)?;
             }
         }
-        self.pending_bytes = 0;
         self.scratch.inner.publish(transaction)
     }
 
@@ -140,7 +121,6 @@ impl RecoveryScratchWriter<'_, '_> {
 pub(crate) struct RecoveryScratchReversal<'s, 'a> {
     scratch: &'s mut RecoveryScratch<'a>,
     pending: Vec<IntegrityRecordMutation>,
-    pending_bytes: usize,
 }
 
 impl RecoveryScratchReversal<'_, '_> {
@@ -149,16 +129,8 @@ impl RecoveryScratchReversal<'_, '_> {
     /// does not matter, as it names a row only once.
     pub(crate) fn undo(&mut self, manifest: &IntegrityManifest) -> Result<(), StorageError> {
         for mutation in manifest.tbs().mutations() {
-            self.pending
-                .try_reserve(1)
-                .map_err(|_| StorageError::AllocationFailed)?;
             self.pending.push(mutation.clone());
-            self.pending_bytes = self
-                .pending_bytes
-                .checked_add(mutation.stored_key().as_bytes().len())
-                .and_then(|bytes| bytes.checked_add(38))
-                .ok_or(StorageError::Overflow)?;
-            if slice_is_full(self.pending.len(), self.pending_bytes) {
+            if self.pending.len() >= SCRATCH_SLICE_ROWS {
                 self.flush()?;
             }
         }
@@ -172,13 +144,12 @@ impl RecoveryScratchReversal<'_, '_> {
         let transaction = self.scratch.inner.begin()?;
         {
             let mut table = transaction
-                .open_table(RECOVERY_SCRATCH_TABLE)
+                .open_table(VERSIONS_TABLE)
                 .map_err(scratch_error)?;
             for mutation in self.pending.drain(..) {
                 reverse_mutation(&mut table, &mutation)?;
             }
         }
-        self.pending_bytes = 0;
         self.scratch.inner.publish(transaction)
     }
 
@@ -192,135 +163,62 @@ fn reverse_mutation(
     table: &mut redb::Table<'_, &'static [u8], &'static [u8]>,
     mutation: &IntegrityRecordMutation,
 ) -> Result<(), StorageError> {
-    let key = scratch_key(mutation.table(), mutation.stored_key())?;
-    let current = table
+    let key = scratch_key(mutation.table(), mutation.stored_key());
+    let present = table
         .get(key.as_slice())
         .map_err(scratch_error)?
-        .map(|value| decode_present_version(value.value()))
+        .map(|version| decode_version(version.value()))
         .transpose()?;
-    let current = current.unwrap_or(IntegrityRecordVersion::Absent);
-    if current != mutation.after() {
+    let after = version_of(mutation.after());
+    if present != after {
         return Err(StorageError::StaleState);
     }
-    match encode_present_version(mutation.before())? {
-        Some(value) => {
-            table
-                .insert(key.as_slice(), value.as_slice())
-                .map_err(scratch_error)?;
+    match version_of(mutation.before()) {
+        Some((record_schema, sealed_record_id)) => {
+            let version = encode_version(record_schema, sealed_record_id);
+            table.insert(key.as_slice(), version.as_slice())
         }
-        None => {
-            table.remove(key.as_slice()).map_err(scratch_error)?;
-        }
+        None => table.remove(key.as_slice()),
     }
+    .map_err(scratch_error)?;
     Ok(())
 }
 
-pub(super) fn scratch_key(table: TableId, stored_key: &StoredKey) -> Result<Vec<u8>, StorageError> {
-    let capacity = 2_usize
-        .checked_add(stored_key.as_bytes().len())
-        .ok_or(StorageError::Overflow)?;
-    let mut key = Vec::new();
-    key.try_reserve_exact(capacity)
-        .map_err(|_| StorageError::AllocationFailed)?;
-    key.extend_from_slice(&table.as_u16().to_be_bytes());
-    key.extend_from_slice(stored_key.as_bytes());
-    Ok(key)
+fn version_of(version: IntegrityRecordVersion) -> Option<(u32, StorageDigest)> {
+    match version {
+        IntegrityRecordVersion::Absent => None,
+        IntegrityRecordVersion::Present {
+            record_schema,
+            sealed_record_id,
+        } => Some((record_schema, sealed_record_id)),
+    }
 }
 
-pub(super) fn decode_scratch_key(encoded: &[u8]) -> Result<(TableId, StoredKey), StorageError> {
-    let table_bytes: [u8; 2] = encoded
-        .get(..2)
-        .ok_or(StorageError::InvalidEncoding)?
-        .try_into()
-        .map_err(|_| StorageError::InvalidEncoding)?;
-    let table = TableId::from_u16(u16::from_be_bytes(table_bytes))?;
-    let key = StoredKey::new(
-        encoded
-            .get(2..)
-            .ok_or(StorageError::InvalidEncoding)?
-            .to_vec(),
-    )?;
-    if !table.is_integrity_tracked() {
-        return Err(StorageError::InvalidEncoding);
-    }
-    Ok((table, key))
+/// The key of a row in a scratch: its table and its key.
+pub(super) fn scratch_key(table: TableId, stored_key: &StoredKey) -> Vec<u8> {
+    [&table.as_u16().to_be_bytes(), stored_key.as_bytes()].concat()
 }
 
-pub(super) fn encode_present_version(
-    version: IntegrityRecordVersion,
-) -> Result<Option<[u8; 36]>, StorageError> {
-    let IntegrityRecordVersion::Present {
-        record_schema,
-        sealed_record_id,
-    } = version
-    else {
-        return Ok(None);
-    };
-    if record_schema == 0 {
-        return Err(StorageError::InvalidEncoding);
-    }
-    let mut encoded = [0_u8; 36];
+fn decode_scratch_key(encoded: &[u8]) -> Result<(TableId, StoredKey), StorageError> {
+    let (table, key) = encoded
+        .split_first_chunk()
+        .ok_or(StorageError::InvalidEncoding)?;
+    let table = TableId::from_u16(u16::from_be_bytes(*table))?;
+    Ok((table, StoredKey::new(key.to_vec())?))
+}
+
+fn encode_version(record_schema: u32, sealed_record_id: StorageDigest) -> [u8; VERSION_BYTES] {
+    let mut encoded = [0; VERSION_BYTES];
+    let (schema, id) = encoded.split_at_mut(4);
+    schema.copy_from_slice(&record_schema.to_be_bytes());
+    id.copy_from_slice(sealed_record_id.as_bytes());
     encoded
-        .get_mut(..4)
-        .ok_or(StorageError::InvalidEncoding)?
-        .copy_from_slice(&record_schema.to_be_bytes());
-    encoded
-        .get_mut(4..)
-        .ok_or(StorageError::InvalidEncoding)?
-        .copy_from_slice(sealed_record_id.as_bytes());
-    Ok(Some(encoded))
 }
 
-pub(super) fn decode_present_version(
-    encoded: &[u8],
-) -> Result<IntegrityRecordVersion, StorageError> {
-    if encoded.len() != 36 {
-        return Err(StorageError::InvalidEncoding);
-    }
-    let schema = u32::from_be_bytes(
-        encoded
-            .get(..4)
-            .ok_or(StorageError::InvalidEncoding)?
-            .try_into()
-            .map_err(|_| StorageError::InvalidEncoding)?,
-    );
-    let identifier = StorageDigest::from_bytes(
-        encoded
-            .get(4..)
-            .ok_or(StorageError::InvalidEncoding)?
-            .try_into()
-            .map_err(|_| StorageError::InvalidEncoding)?,
-    );
-    if schema == 0 {
-        return Err(StorageError::InvalidEncoding);
-    }
-    Ok(IntegrityRecordVersion::Present {
-        record_schema: schema,
-        sealed_record_id: identifier,
-    })
-}
-
-fn commitment_tuple(
-    table: TableId,
-    stored_key: &StoredKey,
-    record_schema: u32,
-    sealed_record_id: StorageDigest,
-) -> Result<Vec<u8>, StorageError> {
-    let capacity = 42_usize
-        .checked_add(stored_key.as_bytes().len())
-        .ok_or(StorageError::Overflow)?;
-    let mut encoded = Vec::new();
-    encoded
-        .try_reserve_exact(capacity)
-        .map_err(|_| StorageError::AllocationFailed)?;
-    encoded.extend_from_slice(&table.as_u16().to_be_bytes());
-    encoded.extend_from_slice(
-        &u32::try_from(stored_key.as_bytes().len())
-            .map_err(|_| StorageError::Overflow)?
-            .to_be_bytes(),
-    );
-    encoded.extend_from_slice(stored_key.as_bytes());
-    encoded.extend_from_slice(&record_schema.to_be_bytes());
-    encoded.extend_from_slice(sealed_record_id.as_bytes());
-    Ok(encoded)
+fn decode_version(encoded: &[u8]) -> Result<(u32, StorageDigest), StorageError> {
+    let (schema, id) = encoded
+        .split_first_chunk()
+        .ok_or(StorageError::InvalidEncoding)?;
+    let id = <[u8; 32]>::try_from(id).map_err(|_| StorageError::InvalidEncoding)?;
+    Ok((u32::from_be_bytes(*schema), StorageDigest::from_bytes(id)))
 }

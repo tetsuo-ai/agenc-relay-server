@@ -1,16 +1,17 @@
-//! Federation record codecs: round trips, boundary rejections, table
-//! and arm binding, key layouts, and acceptance by the persistent envelope.
+//! The rows about the links between relays: their bodies and their keys.
 
 use std::error::Error;
 
-use agenc_relay_storage::{
+use agenc_relay_storage::federation_records::{
     COORDINATOR_RESULT_KIND, CoordinatorResultRecord, DeliveryCursorRecord, FederationOriginRecord,
     FederationPeerRecord, ORIGIN_RECORD_KIND, OUTBOX_EVENT_KIND, OriginRowStatus,
     OutboxEventRecord, PEER_RECORD_KIND, PROJECTION_ENTRY_KIND, PROJECTION_MARKER_KIND, PeerPhase,
-    PersistentRecordValue, ProjectionEntryRecord, ProjectionGenerationState,
-    ProjectionMarkerRecord, ProtocolRecordBody, StorageError, StoredKey, TableId, origin_key,
-    outbox_key, outbox_range, parse_origin_key, parse_outbox_key, parse_projection_key, peer_key,
-    projection_entry_key, projection_marker_key, projection_range, request_result_key,
+    ProjectionEntryRecord, ProjectionGenerationState, ProjectionMarkerRecord, origin_key,
+    outbox_key, parse_origin_key, parse_outbox_key, parse_projection_key, peer_key,
+    projection_entry_key, projection_marker_key, request_result_key,
+};
+use agenc_relay_storage::{
+    PersistentRecordValue, StorageError, StoredKey, TableId, federation_body, federation_object,
 };
 use agenc_relay_types::{ServerId, ServerIncarnation};
 
@@ -83,7 +84,7 @@ fn marker() -> ProjectionMarkerRecord {
 }
 
 #[test]
-fn every_arm_round_trips_and_binds_its_table_and_kind() -> TestResult {
+fn a_body_belongs_to_one_table_and_one_kind() -> TestResult {
     let peer_bytes = peer().encode()?;
     assert_eq!(FederationPeerRecord::decode(&peer_bytes)?, peer());
     assert!(FederationOriginRecord::decode(&peer_bytes).is_err());
@@ -112,7 +113,7 @@ fn every_arm_round_trips_and_binds_its_table_and_kind() -> TestResult {
 }
 
 #[test]
-fn a_coordinator_result_refuses_trailing_and_missing_bytes_and_keeps_its_expiry() -> TestResult {
+fn a_result_is_read_whole_or_not_at_all_and_its_row_keeps_its_time() -> TestResult {
     let encoded = coordinator_result().encode()?;
     let mut trailing = encoded.clone();
     trailing.push(0);
@@ -140,7 +141,7 @@ fn a_coordinator_result_refuses_trailing_and_missing_bytes_and_keeps_its_expiry(
 }
 
 #[test]
-fn optional_fields_and_phases_cover_every_shape() -> TestResult {
+fn every_phase_and_status_comes_back() -> TestResult {
     let mut bare = peer();
     bare.cursor = None;
     bare.pending_generation = None;
@@ -177,7 +178,7 @@ fn optional_fields_and_phases_cover_every_shape() -> TestResult {
 }
 
 #[test]
-fn encoders_reject_out_of_bound_values() {
+fn an_object_is_neither_empty_nor_too_long() {
     let mut origin_record = origin();
     origin_record.origin_object.clear();
     assert_eq!(
@@ -209,9 +210,9 @@ fn encoders_reject_out_of_bound_values() {
     assert_eq!(projection.encode().err(), Some(StorageError::LimitExceeded));
 }
 
-/// Byte offsets inside the wrapped bodies used by the corruption cases:
-/// the protocol envelope is 12 bytes, then each arm's own version prefix.
+/// What stands in front of the object of a body: versions, table, kind and length.
 const ENVELOPE_BYTES: usize = 12;
+/// Where the fields are that the tests change. Every object begins with its version.
 const PEER_PHASE_OFFSET: usize = ENVELOPE_BYTES + 2 + 16 + 16;
 const ORIGIN_STATUS_OFFSET: usize = ENVELOPE_BYTES + 2 + 4 + 4 + 32 + 8;
 const MARKER_STATE_OFFSET: usize = ENVELOPE_BYTES + 2;
@@ -222,7 +223,7 @@ fn patch(bytes: &mut [u8], offset: usize, value: u8) -> TestResult {
 }
 
 #[test]
-fn decoders_reject_corrupt_phases_options_and_trailing_bytes() -> TestResult {
+fn an_unknown_value_or_a_byte_too_many_is_damage() -> TestResult {
     let mut trailing = peer().encode()?;
     trailing.push(0);
     assert!(FederationPeerRecord::decode(&trailing).is_err());
@@ -253,7 +254,7 @@ fn decoders_reject_corrupt_phases_options_and_trailing_bytes() -> TestResult {
 }
 
 #[test]
-fn keys_have_fixed_layouts_and_round_trip() -> TestResult {
+fn every_key_can_be_taken_apart_again() -> TestResult {
     assert_eq!(peer_key(TARGET)?.as_bytes().len(), 16);
     let origin = origin_key(TARGET, INCARNATION, [3; 16])?;
     assert_eq!(origin.as_bytes().len(), 48);
@@ -272,14 +273,8 @@ fn keys_have_fixed_layouts_and_round_trip() -> TestResult {
     assert_eq!(parts.projection_generation, 2);
     assert_eq!(parts.delivery_sequence, 3);
     assert!(parse_outbox_key(&origin).is_err());
-    let (start, end) = outbox_range(TARGET, 2, 3, 5)?;
-    assert!(start == outbox);
-    assert!(end == outbox_key(TARGET, 2, 6)?);
-    assert!(outbox_key(TARGET, 2, 5)? < end);
-    assert!(outbox_range(TARGET, 2, 5, 3).is_err());
-    let (_, end) = outbox_range(TARGET, 2, u64::MAX, u64::MAX)?;
-    assert!(outbox_key(TARGET, 2, u64::MAX)? < end);
-    assert!(end < outbox_key(TARGET, 3, 0)?);
+    assert!(outbox < outbox_key(TARGET, 2, 256)?);
+    assert!(outbox_key(TARGET, 2, u64::MAX)? < outbox_key(TARGET, 3, 0)?);
 
     let entry = projection_entry_key(TARGET, 5, 4, &[1; 32])?;
     assert_eq!(entry.as_bytes().len(), 58);
@@ -299,17 +294,12 @@ fn keys_have_fixed_layouts_and_round_trip() -> TestResult {
     let mut fake_marker = marker.as_bytes().to_vec();
     fake_marker.push(1);
     assert!(parse_projection_key(&agenc_relay_storage::StoredKey::new(fake_marker)?).is_err());
-    let (start, end) = projection_range(TARGET, 5)?;
-    assert!(start == marker);
-    assert!(marker < entry && entry < end);
-    assert!(end == projection_marker_key(TARGET, 6)?);
-    let (start, end) = projection_range(TARGET, u64::MAX)?;
-    assert!(start < end);
+    assert!(marker < entry && entry < projection_marker_key(TARGET, 6)?);
     Ok(())
 }
 
 #[test]
-fn persistent_envelope_accepts_every_federation_arm() -> TestResult {
+fn a_table_takes_the_bodies_of_its_own_kinds() -> TestResult {
     let cases: Vec<(TableId, u16, u64, Vec<u8>)> = vec![
         (
             TableId::FederationPeer,
@@ -372,7 +362,7 @@ fn persistent_envelope_accepts_every_federation_arm() -> TestResult {
 }
 
 #[test]
-fn decoders_reject_unknown_versions_and_absent_options_with_values() -> TestResult {
+fn an_unknown_version_and_a_value_of_something_absent_are_refused() -> TestResult {
     let mut peer_bytes = peer().encode()?;
     patch(&mut peer_bytes, ENVELOPE_BYTES + 1, 9)?;
     assert_eq!(
@@ -422,13 +412,11 @@ fn a_projection_key_needs_its_prefix() -> TestResult {
 }
 
 fn inner_of(table: TableId, kind: u16, wrapped: &[u8]) -> Result<Vec<u8>, StorageError> {
-    Ok(ProtocolRecordBody::decode(table, kind, wrapped)?
-        .canonical_object()
-        .to_vec())
+    Ok(federation_object(table, kind, wrapped)?.to_vec())
 }
 
 fn rewrap(table: TableId, kind: u16, inner: Vec<u8>) -> Result<Vec<u8>, StorageError> {
-    ProtocolRecordBody::new(table, kind, 1, inner)?.encode()
+    federation_body(table, kind, &inner)
 }
 
 /// The body with the length-prefixed object at `offset` replaced by an empty one.

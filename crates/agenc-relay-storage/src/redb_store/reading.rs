@@ -28,16 +28,9 @@ pub(super) fn require_next_key(
     }
 }
 
-/// Rejects a stored row whose key or value exceeds the schema ceilings before it is copied.
-///
-/// Every legitimate row was bounded when it was written, so an oversized row can only come from
-/// a tampered file; copying it first would let that file drive the allocation.
+/// Refuses a row that is larger than any that the relay writes, before it is copied.
 pub(super) fn validate_row_shape(key: &[u8], value: &[u8]) -> Result<(), StorageError> {
-    if (
-        key.len() > MAX_STORED_KEY_BYTES,
-        value.len() > MAX_SEALED_RECORD_BYTES,
-    ) != (false, false)
-    {
+    if key.len() > MAX_STORED_KEY_BYTES || value.len() > MAX_SEALED_RECORD_BYTES {
         return Err(StorageError::InvalidEncoding);
     }
     Ok(())

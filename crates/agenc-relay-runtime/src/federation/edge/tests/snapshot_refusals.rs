@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! A coordinator that breaks the snapshot exchange is refused frame by frame, and the honest
-//! exchange still completes from the state the refusal left behind.
+//! What an edge refuses while it receives a snapshot. A refusal ends the link. It has changed
+//! nothing, so the right line would still be taken after it.
 
 use agenc_relay_domain::federation::ProjectionRecord;
 use agenc_relay_federation_wire::{
@@ -12,7 +12,7 @@ use super::*;
 
 const GENERATION: u64 = 2;
 
-/// Two sessions in strict key order, each as its canonical snapshot entry object.
+/// Two sessions in their order, as the objects of a snapshot.
 fn entries(network: NetworkId, target: ServerId, generation: u64) -> TestResult<Vec<Vec<u8>>> {
     let mut records = Vec::new();
     for seed in [1_u8, 2] {
@@ -64,7 +64,7 @@ struct Scene {
 }
 
 impl Scene {
-    /// An edge in the snapshot phase on a live link, before BEGIN.
+    /// An edge that waits for the first line of a snapshot.
     fn new() -> TestResult<Self> {
         let fixture = StateCoreFixture::new(varied_entropy())?;
         let mut edge = resync_edge();
@@ -139,7 +139,7 @@ impl Scene {
         })
     }
 
-    /// The honest remainder of the exchange still verifies.
+    /// Takes the right lines from this entry to the end.
     fn finishes_from(&mut self, next_entry: usize) -> TestResult {
         for index in next_entry..self.objects.len() {
             assert_eq!(self.honest_entry(index)?, None);
@@ -151,7 +151,7 @@ impl Scene {
 }
 
 #[tokio::test]
-async fn a_begin_the_link_does_not_authorize_allocates_nothing() -> TestResult {
+async fn a_snapshot_is_refused_at_once_if_its_first_line_does_not_fit() -> TestResult {
     let forgeries: [fn(&mut SnapshotIdentity, &mut u64); 3] = [
         |identity, _| identity.recovery_epoch = RecoveryEpoch::from_bytes([1; 16]),
         |_, count| *count = u64::MAX,
@@ -170,7 +170,7 @@ async fn a_begin_the_link_does_not_authorize_allocates_nothing() -> TestResult {
 }
 
 #[tokio::test]
-async fn frames_outside_their_phase_are_refused_and_leave_the_phase_alone() -> TestResult {
+async fn a_line_out_of_turn_is_refused_and_changes_nothing() -> TestResult {
     let mut scene = Scene::new()?;
     let out_of_phase = [
         FederationFrame::ResumeOk {
@@ -211,36 +211,81 @@ async fn frames_outside_their_phase_are_refused_and_leave_the_phase_alone() -> T
 }
 
 #[tokio::test]
-async fn a_resume_answer_must_name_the_edges_own_generation_and_cursor() -> TestResult {
-    for (ahead, next) in [(2, 0), (0, 5)] {
-        let mut scene = Scene::new()?;
-        scene.edge.phase = Phase::Resuming;
-        let generation = scene.edge.replica.projection_generation() + ahead;
-        let frame = FederationFrame::ResumeOk {
-            edge_server_id: EDGE,
-            projection_generation: generation,
-            next_delivery_sequence: next,
-        };
-        assert_eq!(scene.frame(frame)?, Some(Violation::Consistency));
-        assert_eq!(scene.edge.phase, Phase::Resuming);
-        assert_eq!(scene.begin(scene.identity, 2)?, Some(Violation::Phase));
-        assert!(scene.edge.snapshot.is_none());
-        let wrong_incarnation = FederationFrame::OriginReady {
-            edge_server_id: EDGE,
-            server_incarnation: ServerIncarnation::from_bytes([1; 16]),
-        };
-        assert_eq!(
-            scene.frame(wrong_incarnation)?,
-            Some(Violation::Misaddressed)
-        );
-        assert_eq!(scene.edge.phase, Phase::Resuming);
+async fn a_snapshot_begins_only_after_the_coordinator_has_announced_it() -> TestResult {
+    let mut scene = Scene::new()?;
+    scene.edge.phase = Phase::Resuming;
+    assert_eq!(scene.begin(scene.identity, 2)?, Some(Violation::Phase));
+    assert!(scene.edge.snapshot.is_none());
+    let announced = FederationFrame::ResumeSnapshot {
+        edge_server_id: EDGE,
+    };
+    assert_eq!(scene.frame(announced)?, None);
+    assert_eq!(scene.begin(scene.identity, 2)?, None);
+    scene.finishes_from(0)
+}
+
+#[tokio::test]
+async fn a_line_for_another_edge_is_refused() -> TestResult {
+    let mut scene = Scene::new()?;
+    let identity = scene.identity;
+    let edge_server_id = ServerId::from_bytes([9; 16]);
+    let server_incarnation = EDGE_INCARNATION;
+    for frame in [
+        FederationFrame::ResumeOk {
+            edge_server_id,
+            projection_generation: 0,
+            next_delivery_sequence: 0,
+        },
+        FederationFrame::ResumeSnapshot { edge_server_id },
+        FederationFrame::SnapshotBegin {
+            edge_server_id,
+            identity,
+            entry_count: 2,
+        },
+        FederationFrame::SnapshotEnd {
+            edge_server_id,
+            snapshot_token: identity.snapshot_token,
+        },
+        FederationFrame::SnapshotActive {
+            edge_server_id,
+            identity,
+        },
+        FederationFrame::OriginReady {
+            edge_server_id,
+            server_incarnation,
+        },
+        FederationFrame::OriginAck {
+            edge_server_id,
+            server_incarnation,
+            origin_id: OriginId::from_bytes([1; 16]),
+            generation: 1,
+            object_id: None,
+        },
+    ] {
+        assert_eq!(scene.frame(frame)?, Some(Violation::Misaddressed));
     }
+    assert!(scene.edge.snapshot.is_none());
     Ok(())
 }
 
 #[tokio::test]
-async fn an_entry_outside_the_announced_snapshot_is_refused_and_the_honest_one_still_fits()
--> TestResult {
+async fn a_line_for_an_earlier_start_of_the_edge_is_refused() -> TestResult {
+    let mut scene = Scene::new()?;
+    scene.edge.phase = Phase::Origins;
+    let ready = |server_incarnation| FederationFrame::OriginReady {
+        edge_server_id: EDGE,
+        server_incarnation,
+    };
+    let earlier = ready(ServerIncarnation::from_bytes([1; 16]));
+    assert_eq!(scene.frame(earlier)?, Some(Violation::Misaddressed));
+    assert_eq!(scene.edge.phase, Phase::Origins);
+    assert_eq!(scene.frame(ready(EDGE_INCARNATION))?, None);
+    assert_eq!(scene.edge.phase, Phase::Active);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_entry_that_does_not_belong_to_the_snapshot_is_refused() -> TestResult {
     let mut scene = Scene::new()?;
     assert_eq!(scene.begin(scene.identity, 2)?, None);
     let first = scene.objects.first().ok_or("first")?.clone();
@@ -264,7 +309,7 @@ async fn an_entry_outside_the_announced_snapshot_is_refused_and_the_honest_one_s
         assert_eq!(scene.entry(token, 0, claimed, bytes)?, violation);
     }
     assert_eq!(scene.honest_entry(0)?, None);
-    // The same key again is not strictly after the entry already held.
+    // The same entry does not come twice.
     assert_eq!(scene.entry(token, 1, id, &first)?, refused);
     assert_eq!(scene.end(token)?, refused);
     assert_eq!(scene.end(other)?, refused);
@@ -274,8 +319,19 @@ async fn an_entry_outside_the_announced_snapshot_is_refused_and_the_honest_one_s
     scene.finishes_from(2)
 }
 
+/// Its entries would take up memory until the next snapshot comes.
 #[tokio::test]
-async fn an_end_whose_digest_does_not_cover_the_entries_is_refused() -> TestResult {
+async fn half_a_snapshot_is_forgotten_with_its_link() -> TestResult {
+    let mut scene = Scene::new()?;
+    assert_eq!(scene.begin(scene.identity, 2)?, None);
+    assert_eq!(scene.honest_entry(0)?, None);
+    scene.edge.fail_link(Violation::Phase);
+    assert!(scene.edge.snapshot.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_snapshot_with_other_entries_than_its_digest_says_is_refused() -> TestResult {
     let mut scene = Scene::new()?;
     let mut identity = scene.identity;
     identity.snapshot_digest = FederationHash32::from_bytes([1; 32]);

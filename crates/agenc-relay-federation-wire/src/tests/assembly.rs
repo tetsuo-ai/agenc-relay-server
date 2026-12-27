@@ -1,247 +1,196 @@
-#![forbid(unsafe_code)]
-
-//! Bounded reassembly: order, budgets, deadlines, and identity checks.
-
-use std::error::Error;
-
-use agenc_relay_types::{BASE_FRAGMENT_BYTES, BASE_INCOMPLETE_OBJECTS_PER_LINK};
+//! How the parts of objects are put together.
 
 use super::*;
-use crate::objects::federation_object_id;
-use crate::text::FederationFragment;
 
-type TestResult = Result<(), Box<dyn Error>>;
-
-const IDLE_MILLIS: u64 = 15_000;
-const TOTAL_MILLIS: u64 = 120_000;
+const PART: usize = 2_940;
 
 fn key() -> FragmentDescriptorKey {
     FragmentDescriptorKey::derive("FREQUEST", &["a", "b"])
 }
 
-fn object(fill: u8, length: usize) -> Vec<u8> {
-    vec![fill; length]
+/// The parts of an object with this many times the same byte.
+fn parts(fill: u8, length: usize) -> Vec<FederationFragment> {
+    let object = vec![fill; length];
+    split_fragments(federation_object_id(&object), &object).unwrap()
 }
 
-fn fragments(encoded: &[u8]) -> Result<Vec<FederationFragment>, Box<dyn Error>> {
-    Ok(split_fragments(federation_object_id(encoded), encoded)?)
-}
-
-fn complete(progress: AssemblyProgress) -> Option<AssembledObject> {
-    match progress {
-        AssemblyProgress::Complete(object) => Some(object),
-        AssemblyProgress::Incomplete { .. } => None,
-    }
-}
-
-#[test]
-fn descriptor_keys_are_length_prefixed_and_distinct() {
-    assert_eq!(
-        key(),
-        FragmentDescriptorKey::derive("FREQUEST", &["a", "b"])
-    );
-    assert_ne!(key(), FragmentDescriptorKey::derive("FREQUEST", &["ab"]));
-    assert_ne!(key(), FragmentDescriptorKey::derive("FRESULT", &["a", "b"]));
-    assert_ne!(
-        key(),
-        FragmentDescriptorKey::derive("FREQUEST", &["a", "b", ""])
-    );
-}
-
-#[test]
-fn single_and_multi_fragment_objects_assemble_in_order() -> TestResult {
-    let mut assembler = FragmentAssembler::new();
-    let small = object(1, 100);
-    let parts = fragments(&small)?;
-    assert_eq!(parts.len(), 1);
-    let first = parts.first().ok_or("missing fragment")?;
-    let done = complete(assembler.admit(key(), first, 0)?).ok_or("expected completion")?;
-    assert_eq!(done.as_slice(), small.as_slice());
-    assert_eq!(done.len(), 100);
-    assert!(!done.is_empty());
-    assert_eq!(done.object_id(), federation_object_id(&small));
-    assert_eq!(assembler.incomplete_objects(), 0);
-    assert_eq!(assembler.reserved_bytes(), 0);
-
-    let fragment_bytes = usize::try_from(BASE_FRAGMENT_BYTES)?;
-    let large = object(2, fragment_bytes * 2 + 17);
-    let parts = fragments(&large)?;
-    assert_eq!(parts.len(), 3);
-    let mut result = None;
-    for (index, part) in parts.iter().enumerate() {
-        let progress = assembler.admit(key(), part, u64::try_from(index)? * 1_000)?;
-        match progress {
-            AssemblyProgress::Incomplete { received, count } => {
-                assert_eq!(received, u32::try_from(index)? + 1);
-                assert_eq!(count, 3);
-                assert_eq!(assembler.reserved_bytes(), large.len());
-            }
-            AssemblyProgress::Complete(object) => result = Some(object),
+/// Hands over a part at this time and says which object it completes, if any.
+fn admit(
+    assembler: &mut FragmentAssembler,
+    fragment: &FederationFragment,
+    now_millis: u64,
+) -> Result<Option<Vec<u8>>, AssemblyError> {
+    match assembler.admit(key(), fragment, now_millis)? {
+        AssemblyProgress::Incomplete => Ok(None),
+        AssemblyProgress::Complete(object) => {
+            assert_eq!(object.object_id(), fragment.object_id());
+            Ok(Some(object.as_slice().to_vec()))
         }
     }
-    let done = result.ok_or("expected completion")?;
-    assert_eq!(done.as_slice(), large.as_slice());
-    assert_eq!(assembler.reserved_bytes(), 0);
-    Ok(())
 }
 
 #[test]
-fn order_duplicate_descriptor_and_header_violations_drop_the_object() -> TestResult {
-    let fragment_bytes = usize::try_from(BASE_FRAGMENT_BYTES)?;
-    let large = object(3, fragment_bytes * 3);
-    let parts = fragments(&large)?;
-    let (first, second, third) = (
-        parts.first().ok_or("part 0")?,
-        parts.get(1).ok_or("part 1")?,
-        parts.get(2).ok_or("part 2")?,
-    );
+fn the_key_of_a_line_tells_its_words_apart() {
+    let same = FragmentDescriptorKey::derive("FREQUEST", &["a", "b"]);
+    assert_eq!(key(), same);
+    for (form, parameters) in [
+        ("FREQUEST", &["ab"][..]),
+        ("FREQUEST", &["a", "b", ""]),
+        ("FREQUEST", &["b", "a"]),
+        ("FRESULT", &["a", "b"]),
+    ] {
+        let other = FragmentDescriptorKey::derive(form, parameters);
+        assert_ne!(key(), other, "{form} {parameters:?}");
+    }
+}
 
+#[test]
+fn an_object_is_cut_into_full_parts_and_a_last_one() {
+    let lengths = |length| -> Vec<usize> {
+        let parts = parts(1, length);
+        parts.iter().map(|part| part.segment().len()).collect()
+    };
+    assert_eq!(lengths(1), [1]);
+    assert_eq!(lengths(PART), [PART]);
+    assert_eq!(lengths(2 * PART + 17), [PART, PART, 17]);
+    assert_eq!(lengths(262_144).len(), 90);
+
+    let too_long = split_fragments(FederationHash32::from_bytes([1; 32]), &[0; 262_145]);
+    assert_eq!(too_long.err(), Some(FederationTextError::FragmentRange));
+}
+
+#[test]
+fn the_parts_of_several_objects_can_come_in_turn() {
     let mut assembler = FragmentAssembler::new();
+    let (first, second, small) = (parts(1, 2 * PART + 17), parts(2, PART + 1), parts(3, 100));
+    assert_eq!(admit(&mut assembler, &first[0], 0), Ok(None));
+    assert_eq!(admit(&mut assembler, &second[0], 0), Ok(None));
+    assert_eq!(admit(&mut assembler, &first[1], 0), Ok(None));
+    assert_eq!(admit(&mut assembler, &small[0], 0), Ok(Some(vec![3; 100])));
     assert_eq!(
-        assembler.admit(key(), second, 0).err(),
+        admit(&mut assembler, &second[1], 0),
+        Ok(Some(vec![2; PART + 1]))
+    );
+    assert_eq!(
+        admit(&mut assembler, &first[2], 0),
+        Ok(Some(vec![1; 2 * PART + 17]))
+    );
+    assert!(assembler.incomplete.is_empty());
+}
+
+#[test]
+fn a_part_that_is_not_the_next_one_ends_the_object() {
+    let parts = parts(3, 3 * PART);
+    let mut assembler = FragmentAssembler::new();
+    let mut refusal = |before: &[usize], key, part: &FederationFragment| {
+        for index in before {
+            assert_eq!(admit(&mut assembler, &parts[*index], 0), Ok(None));
+        }
+        let refusal = assembler.admit(key, part, 0).err();
+        assert!(assembler.incomplete.is_empty(), "{refusal:?}");
+        refusal
+    };
+    let key = key();
+    assert_eq!(
+        refusal(&[], key, &parts[1]),
         Some(AssemblyError::OutOfOrder)
     );
-    assert_eq!(assembler.incomplete_objects(), 0);
-
-    assembler.admit(key(), first, 0)?;
     assert_eq!(
-        assembler.admit(key(), third, 1).err(),
+        refusal(&[0], key, &parts[2]),
         Some(AssemblyError::OutOfOrder)
     );
-    assert_eq!(assembler.incomplete_objects(), 0);
-    assert_eq!(assembler.reserved_bytes(), 0);
-
-    assembler.admit(key(), first, 0)?;
-    assembler.admit(key(), second, 1)?;
     assert_eq!(
-        assembler.admit(key(), second, 2).err(),
+        refusal(&[0, 1], key, &parts[1]),
+        Some(AssemblyError::DuplicatePart)
+    );
+    assert_eq!(
+        refusal(&[0, 1], key, &parts[0]),
         Some(AssemblyError::DuplicatePart)
     );
 
-    assembler.admit(key(), first, 0)?;
-    let other_key = FragmentDescriptorKey::derive("FREQUEST", &["a", "c"]);
+    let other_line = FragmentDescriptorKey::derive("FREQUEST", &["a", "c"]);
     assert_eq!(
-        assembler.admit(other_key, second, 1).err(),
+        refusal(&[0], other_line, &parts[1]),
         Some(AssemblyError::DescriptorMismatch)
     );
-
-    assembler.admit(key(), first, 0)?;
-    let object_id = federation_object_id(&large);
-    let shorter_total = FederationFragment::new(
-        object_id,
-        1,
-        2,
-        u32::try_from(fragment_bytes * 2)?,
-        second.segment(),
-    )?;
-    assert_eq!(
-        assembler.admit(key(), &shorter_total, 1).err(),
-        Some(AssemblyError::HeaderMismatch)
-    );
-    assert_eq!(assembler.incomplete_objects(), 0);
-    Ok(())
+    // The same number of parts, and another number.
+    let (object_id, segment) = (parts[1].object_id(), parts[1].segment());
+    for (count, total) in [(3, 3 * PART - 1), (2, 2 * PART)] {
+        let total = u32::try_from(total).unwrap();
+        let part = FederationFragment::new(object_id, 1, count, total, segment).unwrap();
+        assert_eq!(
+            refusal(&[0], key, &part),
+            Some(AssemblyError::HeaderMismatch)
+        );
+    }
 }
 
 #[test]
-fn identity_mismatch_is_detected_at_completion() -> TestResult {
+fn an_object_has_the_id_of_its_lines() {
     let mut assembler = FragmentAssembler::new();
-    let bytes = object(4, 50);
     let wrong_id = federation_object_id(b"something else");
-    let parts = split_fragments(wrong_id, &bytes)?;
-    let first = parts.first().ok_or("part 0")?;
+    let parts = split_fragments(wrong_id, &[4; PART + 1]).unwrap();
+    assert_eq!(admit(&mut assembler, &parts[0], 0), Ok(None));
     assert_eq!(
-        assembler.admit(key(), first, 0).err(),
-        Some(AssemblyError::ObjectIdMismatch)
+        admit(&mut assembler, &parts[1], 0),
+        Err(AssemblyError::ObjectIdMismatch)
     );
-    assert_eq!(assembler.reserved_bytes(), 0);
-    Ok(())
+    assert!(assembler.incomplete.is_empty());
 }
 
 #[test]
-fn incomplete_object_count_is_capped_at_the_link_ceiling() -> TestResult {
+fn a_link_has_at_most_32_unfinished_objects() {
     let mut assembler = FragmentAssembler::new();
-    let fragment_bytes = usize::try_from(BASE_FRAGMENT_BYTES)?;
-    let limit = usize::try_from(BASE_INCOMPLETE_OBJECTS_PER_LINK)?;
-    let mut leftover = None;
-    for index in 0..=limit {
-        let fill = u8::try_from(index)?;
-        let bytes = object(fill, fragment_bytes + 1);
-        let parts = fragments(&bytes)?;
-        let first = parts.first().ok_or("part 0")?;
-        if index < limit {
-            assembler.admit(key(), first, 0)?;
-        } else {
-            assert_eq!(
-                assembler.admit(key(), first, 0).err(),
-                Some(AssemblyError::TooManyIncomplete)
-            );
-            leftover = Some(bytes);
-        }
+    for fill in 0..32 {
+        assert_eq!(
+            admit(&mut assembler, &parts(fill, PART + 1)[0], 0),
+            Ok(None)
+        );
     }
-    assert_eq!(assembler.incomplete_objects(), limit);
-    assert_eq!(assembler.reserved_bytes(), limit * (fragment_bytes + 1));
-    let bytes = leftover.ok_or("missing leftover")?;
-    assert!(assembler.abandon(&federation_object_id(&object(0, fragment_bytes + 1))));
-    assert!(!assembler.abandon(&federation_object_id(&bytes)));
-    assert_eq!(assembler.incomplete_objects(), limit - 1);
-    Ok(())
-}
-
-#[test]
-fn idle_and_total_deadlines_expire_objects() -> TestResult {
-    let fragment_bytes = usize::try_from(BASE_FRAGMENT_BYTES)?;
-    let large = object(5, fragment_bytes * 14);
-    let parts = fragments(&large)?;
-    let first = parts.first().ok_or("part 0")?;
-    let second = parts.get(1).ok_or("part 1")?;
-
-    let mut assembler = FragmentAssembler::new();
-    assembler.admit(key(), first, 0)?;
-    assert!(matches!(
-        assembler.admit(key(), second, IDLE_MILLIS - 1),
-        Ok(AssemblyProgress::Incomplete { .. })
-    ));
-    assembler.abandon(&federation_object_id(&large));
-
-    assembler.admit(key(), first, 0)?;
+    let one_more = parts(32, PART + 1);
     assert_eq!(
-        assembler.admit(key(), second, IDLE_MILLIS).err(),
-        Some(AssemblyError::Timeout)
+        admit(&mut assembler, &one_more[0], 0),
+        Err(AssemblyError::TooManyIncomplete)
     );
-    assert_eq!(assembler.incomplete_objects(), 0);
-
-    let mut now = 0;
-    assembler.admit(key(), first, now)?;
-    let mut failure = None;
-    for part in parts.iter().skip(1) {
-        now += 10_000;
-        match assembler.admit(key(), part, now) {
-            Ok(_) => {}
-            Err(error) => {
-                failure = Some((now, error));
-                break;
-            }
-        }
-    }
-    assert_eq!(failure, Some((TOTAL_MILLIS, AssemblyError::Timeout)));
-
-    assembler.admit(key(), first, 0)?;
-    let other = object(6, fragment_bytes * 2);
-    let other_parts = fragments(&other)?;
-    assembler.admit(key(), other_parts.first().ok_or("part 0")?, 5_000)?;
-    assert_eq!(assembler.expire(IDLE_MILLIS - 1), 0);
-    assert_eq!(assembler.expire(IDLE_MILLIS), 1);
-    assert_eq!(assembler.incomplete_objects(), 1);
-    assert_eq!(assembler.expire(IDLE_MILLIS + 5_000), 1);
-    assert_eq!(assembler.reserved_bytes(), 0);
-    Ok(())
+    // One of them is finished, so there is room for another.
+    let object = vec![0; PART + 1];
+    assert_eq!(
+        admit(&mut assembler, &parts(0, PART + 1)[1], 0),
+        Ok(Some(object))
+    );
+    assert_eq!(admit(&mut assembler, &one_more[0], 0), Ok(None));
 }
 
 #[test]
-fn split_fragments_rejects_oversized_and_empty_objects() {
-    let id = FederationHash32::from_bytes([0; 32]);
-    assert!(split_fragments(id, &[]).is_err());
-    let oversized = vec![0_u8; 262_145];
-    assert!(split_fragments(id, &oversized).is_err());
-    assert!(!AssemblyError::Timeout.to_string().is_empty());
+fn the_next_part_comes_within_15_seconds() {
+    let (late, later) = (parts(5, 3 * PART), parts(6, 3 * PART));
+    let mut assembler = FragmentAssembler::new();
+    assert_eq!(admit(&mut assembler, &late[0], 0), Ok(None));
+    assert_eq!(admit(&mut assembler, &late[1], 14_999), Ok(None));
+    assert_eq!(
+        admit(&mut assembler, &late[2], 29_999),
+        Err(AssemblyError::Timeout)
+    );
+
+    assert_eq!(admit(&mut assembler, &late[0], 0), Ok(None));
+    assert_eq!(admit(&mut assembler, &later[0], 5_000), Ok(None));
+    assert_eq!(assembler.expire(14_999), 0);
+    assert_eq!(assembler.expire(15_000), 1);
+    assert_eq!(assembler.expire(19_999), 0);
+    assert_eq!(assembler.expire(20_000), 1);
+    assert!(assembler.incomplete.is_empty());
+}
+
+#[test]
+fn the_last_part_comes_within_120_seconds() {
+    let parts = parts(5, 14 * PART);
+    let mut assembler = FragmentAssembler::new();
+    for (part, now) in parts.iter().take(12).zip((0..).step_by(10_000)) {
+        assert_eq!(admit(&mut assembler, part, now), Ok(None));
+    }
+    assert_eq!(admit(&mut assembler, &parts[12], 119_999), Ok(None));
+    assert_eq!(
+        admit(&mut assembler, &parts[13], 120_000),
+        Err(AssemblyError::Timeout)
+    );
 }

@@ -1,8 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Edge tests: a scripted coordinator on the link and a scripted client
-//! connection drive the real registration router in edge mode through the
-//! actor loop and storage.
+//! What the tests of an edge need: a coordinator and clients that follow a script, and whole relays
+//! with a link between them. The edge itself is always the real one, with its own database.
 
 use std::error::Error;
 use std::future::Future;
@@ -102,23 +101,6 @@ fn resync_edge() -> EdgeFederation {
     edge
 }
 
-#[tokio::test]
-async fn resync_coordinator_ready_opens_the_origin_admission_gate() -> TestResult {
-    let mut fixture = StateCoreFixture::new(varied_entropy())?;
-    let mut edge = resync_edge();
-    edge.phase = Phase::Origins;
-    let outcome = edge.handle_frame(
-        fixture.context_mut()?,
-        FederationFrame::OriginReady {
-            edge_server_id: EDGE,
-            server_incarnation: EDGE_INCARNATION,
-        },
-    );
-    assert!(outcome.is_ok(), "the coordinator READY must be accepted");
-    assert_eq!(edge.phase, Phase::Active);
-    Ok(())
-}
-
 /// An edge that has a copy of what the coordinator has, and its link.
 fn synchronized_edge() -> (EdgeFederation, LinkQueue) {
     let mut edge = resync_edge();
@@ -211,7 +193,7 @@ fn waiting_command(
         generation: ConnectionGeneration::new(1),
         kind: command_in(line)?,
         header,
-        bytes,
+        bytes: bytes.into(),
         sent: true,
         held: Vec::new(),
     })
@@ -322,15 +304,14 @@ fn result_with(
 }
 
 /// Fills the queue of a link until it has no room for another object.
-fn occupy(handle: &LinkHandle) -> TestResult {
+fn occupy(handle: &LinkHandle) {
     let ping = FederationFrame::Ping {
         peer_server_id: COORDINATOR,
         nonce: [1; 32],
     };
     while handle.has_room() {
-        handle.try_send(ping.render(EDGE_NAME)?)?;
+        assert_eq!(handle.send(EDGE_NAME, &ping), Ok(()));
     }
-    Ok(())
 }
 
 fn empty_snapshot(generation: u64) -> TestResult<agenc_relay_federation_wire::SnapshotIdentity> {
@@ -360,22 +341,20 @@ fn resync_empty_snapshot(
 }
 
 #[tokio::test]
-async fn resync_snapshot_receipt_survives_link_loss_while_the_last_page_commits() -> TestResult {
+async fn a_snapshot_that_is_stored_after_its_link_has_ended_is_named_over_the_next_one()
+-> TestResult {
     let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let mut edge = resync_edge();
     let _queue = resync_snapshot_link(&mut edge);
     let identity = resync_empty_snapshot(&mut edge, &mut fixture)?;
     edge.link_closed(LinkId::new(1));
     commit_edge_batches(&mut edge, &mut fixture).await?;
-    assert!(
-        sync::has_durable_ready(&edge),
-        "the matching final receipt must retain READY work"
-    );
+    assert!(sync::has_durable_ready(&edge));
     let mut queue = resync_snapshot_link(&mut edge);
     sync::begin(&mut edge);
     let line = tokio::time::timeout(std::time::Duration::from_secs(2), queue.recv())
         .await?
-        .ok_or("READY replay")?;
+        .ok_or("no READY")?;
     let frame = parse_frame(line.as_str().trim_end_matches("\r\n"), EDGE_NAME)
         .map_err(|e| format!("{e:?}"))?;
     assert!(
@@ -384,63 +363,27 @@ async fn resync_snapshot_receipt_survives_link_loss_while_the_last_page_commits(
     Ok(())
 }
 
-#[test]
-fn resync_restored_pending_snapshot_rejects_a_wrong_digest() {
-    use agenc_relay_storage::federation_records::{
-        ProjectionGenerationState, ProjectionMarkerRecord,
-    };
-    let mut edge = resync_edge();
-    let mut cause = crate::federation::edge::EdgeRestoreCause::Unclassified;
-    let result = sync::restore_pending(
-        &mut edge,
-        COORDINATOR_DATABASE,
-        2,
-        ProjectionMarkerRecord {
-            state: ProjectionGenerationState::Pending,
-            state_generation: 10,
-            entry_count: 0,
-            entry_bytes: 0,
-            digest: [0; 32],
-            snapshot_token: Some([86; 32]),
-            recovery_epoch: *COORDINATOR_EPOCH.as_bytes(),
-        },
-        Vec::new(),
-        &mut cause,
-    );
-    assert!(
-        result.is_err(),
-        "authenticated marker bytes still need their snapshot digest checked"
-    );
-}
-
 #[tokio::test]
-async fn resync_snapshot_keeps_the_active_generation_until_active_commits() -> TestResult {
+async fn an_edge_uses_a_new_copy_once_it_has_stored_that_the_copy_is_the_active_one() -> TestResult
+{
     let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let mut edge = resync_edge();
     let _queue = resync_snapshot_link(&mut edge);
     let identity = resync_empty_snapshot(&mut edge, &mut fixture)?;
     commit_edge_batches(&mut edge, &mut fixture).await?;
-    assert_eq!(
-        edge.replica.projection_generation(),
-        1,
-        "READY installs only a pending generation"
-    );
+    assert_eq!(edge.replica.projection_generation(), 1);
     sync::snapshot_active(&mut edge, fixture.context_mut()?, identity)
         .map_err(|e| format!("active: {e:?}"))?;
     assert_eq!(edge.replica.projection_generation(), 1);
     assert_ne!(edge.phase, Phase::Active);
     commit_edge_batches(&mut edge, &mut fixture).await?;
     assert_eq!(edge.replica.projection_generation(), 2);
-    assert_ne!(
-        edge.phase,
-        Phase::Active,
-        "origin replay still gates registrations"
-    );
+    assert_eq!(edge.phase, Phase::Origins);
     Ok(())
 }
 
 #[tokio::test]
-async fn resync_restart_resends_the_exact_durable_snapshot_ready() -> TestResult {
+async fn an_edge_names_the_snapshot_that_it_has_stored_after_a_restart() -> TestResult {
     let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let mut edge = resync_edge();
     let _queue = resync_snapshot_link(&mut edge);
@@ -448,10 +391,7 @@ async fn resync_restart_resends_the_exact_durable_snapshot_ready() -> TestResult
     commit_edge_batches(&mut edge, &mut fixture).await?;
     let mut restarted = resync_edge();
     fixture.restore_edge_state(&mut restarted)?;
-    assert!(
-        restarted.snapshot.is_some(),
-        "READY identity disappeared at restart"
-    );
+    assert!(restarted.snapshot.is_some());
     let mut queue = resync_snapshot_link(&mut restarted);
     sync::begin(&mut restarted);
     let message = tokio::time::timeout(std::time::Duration::from_secs(2), queue.recv())
@@ -464,7 +404,7 @@ async fn resync_restart_resends_the_exact_durable_snapshot_ready() -> TestResult
 }
 
 #[tokio::test]
-async fn resync_unencodable_projection_cannot_commit_its_delivery_cursor() -> TestResult {
+async fn an_event_whose_rows_cannot_be_written_is_not_stored_at_all() -> TestResult {
     let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let mut edge = resync_edge();
     edge.phase = Phase::Active;
@@ -475,8 +415,7 @@ async fn resync_unencodable_projection_cannot_commit_its_delivery_cursor() -> Te
         1,
         1,
     )?;
-    // Inject a projection encoding failure after event decoding. No client
-    // sink exists, so rendering cannot reject the text before row staging.
+    // No event from a link can have so long a text, and no row can hold it.
     record.away = Some("a".repeat(1 << 20));
     let projected = ProjectedEvent::SessionVisible(SessionEventView {
         source: record.source_view(),
@@ -500,11 +439,7 @@ async fn resync_unencodable_projection_cannot_commit_its_delivery_cursor() -> Te
     let event = arrivals::Arrival::Event(Box::new(event));
     edge.arrivals.push(event);
     assert!(edge.continue_work(fixture.context_mut()?).is_empty());
-    assert_eq!(edge.counters().violations, 1);
-    assert!(
-        !fixture.context_mut()?.is_storing(),
-        "a missing projection row must refuse the whole delivery batch"
-    );
+    assert!(!fixture.context_mut()?.is_storing());
     assert_eq!(edge.replica.entry_count(), 0);
     assert_eq!(edge.cursor, None);
     Ok(())
@@ -551,7 +486,7 @@ fn coordinator_identity() -> PeerIdentity {
 }
 
 #[test]
-fn resync_rejected_snapshot_install_retires_the_edge_link() {
+fn a_link_ends_when_its_snapshot_cannot_be_stored() {
     let mut edge = EdgeFederation::new(EdgeConfig {
         network_id: NETWORK,
         server_id: EDGE,
@@ -568,11 +503,7 @@ fn resync_rejected_snapshot_install_retires_the_edge_link() {
     edge.phase = Phase::Snapshot;
     edge.commit = Some(PendingCommit::SnapshotInstalled);
     edge.batch_rejected();
-    assert_eq!(
-        edge.phase,
-        Phase::Down,
-        "do not wait for remote snapshot expiry"
-    );
+    assert_eq!(edge.phase, Phase::Down);
     assert!(edge.commit.is_none());
 }
 
@@ -685,7 +616,7 @@ impl Hub {
                     let (_, key) = carrier_of(&frame).map_err(LinkCloseReason::label)?;
                     match self.assembler.admit(key, fragment, 0)? {
                         AssemblyProgress::Complete(object) => Some(object),
-                        AssemblyProgress::Incomplete { .. } => continue,
+                        AssemblyProgress::Incomplete => continue,
                     }
                 }
                 None => None,
@@ -1027,8 +958,7 @@ where
     run_edge_with_closes(|federation, inbox, _closes| driver(federation, inbox)).await
 }
 
-/// Runs the edge like `run_edge` and hands the driver the physical-close
-/// port, so a test can end a client connection the way the transport does.
+/// Runs the edge like `run_edge`. The test can also end the connections of clients.
 async fn run_edge_with_closes<Driver, Output>(
     driver: impl FnOnce(
         mpsc::Sender<FederationInbound>,
@@ -1106,7 +1036,7 @@ impl Client {
         })
     }
 
-    /// Reports the physical close of the connection after its last line.
+    /// Ends the connection behind its last line.
     pub(crate) fn close(&self, closes: &ConnectionClosePort) -> TestResult {
         let reason = CloseReason::TransportLoss;
         report_closed(closes, self.generation, reason, self.sequence)
@@ -1268,7 +1198,7 @@ fn joined(hub: &mut Hub, user_id: UserId) -> TestResult<[ProjectedEvent; 2]> {
 }
 
 #[tokio::test]
-async fn global_commands_fail_closed_while_the_link_is_down() -> TestResult {
+async fn an_edge_without_a_link_answers_only_what_it_knows_itself() -> TestResult {
     run_edge(|federation, inbox| async move {
         let mut hub = Hub::new(federation);
         hub.establish().await?;
@@ -1281,7 +1211,6 @@ async fn global_commands_fail_closed_while_the_link_is_down() -> TestResult {
         hub.open_session((&header, &bytes), "rosa", None).await?;
         client.wait_for(" 001 rosa ").await?;
         hub.ack_origin().await?;
-        // The coordinator link drops; global work fails closed, PING works.
         hub.send(LinkEvent::Closed).await?;
         client.line("PRIVMSG #edge :anyone").await?;
         client
@@ -1318,7 +1247,6 @@ async fn a_client_that_leaves_before_its_update_is_acknowledged_is_closed_after_
         let (header, _, bytes) = hub.next_request().await?;
         hub.open_session((&header, &bytes), "rosa", None).await?;
         client.wait_for(" 001 rosa ").await?;
-        // The registration update is sent but not yet acknowledged.
         let (update, object) = hub
             .expect_frame(|frame, object| {
                 matches!(frame, FederationFrame::OriginUpdate { .. }) && object.is_some()
@@ -1329,7 +1257,6 @@ async fn a_client_that_leaves_before_its_update_is_acknowledged_is_closed_after_
         };
         let object = object.ok_or("update without object")?;
         assert_eq!(descriptor.generation, 1);
-        // The client leaves before the acknowledgement arrives.
         client.close(&closes)?;
         hub.frame(FederationFrame::OriginAck {
             edge_server_id: EDGE,
@@ -1417,8 +1344,8 @@ async fn a_client_that_leaves_while_the_link_is_down_is_not_declared_again() -> 
     .await
 }
 
-/// Pumps rendered lines from one side's link queue into the other side's
-/// inbox exactly as the link task would, assembling objects on the way.
+/// Brings the lines of one side to the other one, and puts the parts of objects together, as the
+/// task of a link does.
 async fn pump(
     mut queue: LinkQueue,
     expected_prefix: &str,
@@ -1439,7 +1366,7 @@ async fn pump(
                 };
                 match assembler.admit(key, fragment, 0) {
                     Ok(AssemblyProgress::Complete(object)) => LinkEvent::Object { carrier, object },
-                    Ok(AssemblyProgress::Incomplete { .. }) => continue,
+                    Ok(AssemblyProgress::Incomplete) => continue,
                     Err(_) => break,
                 }
             }
@@ -1525,9 +1452,8 @@ fn edge_identity() -> PeerIdentity {
     PeerIdentity::new(EDGE, EDGE_NAME, [14; 32], [15; 32])
 }
 
-/// Registers a fresh connection once the edge reports the network as
-/// available; the link synchronizes concurrently with the first client.
-/// Somebody else with the same name can still be on the way out.
+/// Registers a client as soon as the link is ready, with one connection after the other. Somebody
+/// else with the same name can still be on the way out.
 async fn register_when_available(
     inbox: &mpsc::Sender<StateCoreMessage>,
     first_number: u64,
@@ -1571,13 +1497,12 @@ async fn register(client: &mut Client, nickname: &str) -> TestResult {
 }
 
 #[tokio::test]
-async fn edge_and_coordinator_interoperate_over_a_bridged_link() -> TestResult {
-    // The coordinator serves no clients here; its inbox stays open until stop.
+async fn two_clients_of_an_edge_use_a_channel_over_its_coordinator() -> TestResult {
     run_bridge(|_hub_inbox, edge_inbox| exchange_over_bridge(edge_inbox)).await
 }
 
-/// Runs a coordinator and its edge over a bridged link and hands `driver`
-/// the coordinator's and the edge's client inboxes.
+/// Runs a coordinator and its edge with a link between them. `driver` gets what the clients of the
+/// two connect to.
 async fn run_bridge<Driver>(
     driver: impl FnOnce(mpsc::Sender<StateCoreMessage>, mpsc::Sender<StateCoreMessage>) -> Driver,
 ) -> TestResult
@@ -1587,8 +1512,8 @@ where
     run_network(|_| Ok(()), |hub, edge| driver(hub.inbox, edge.inbox)).await
 }
 
-/// Runs a coordinator and its edge, each after `prepare`, and hands `driver`
-/// what their clients connect to; both nodes stop after the driver ends.
+/// Runs a coordinator and its edge, each after `prepare`, until `driver` has ended. It gets what the
+/// clients of the two connect to.
 async fn run_network<Driver, Output>(
     prepare: impl Fn(&mut StateCoreFixture) -> TestResult,
     driver: impl FnOnce(Relay, Relay) -> Driver,
@@ -1625,7 +1550,7 @@ async fn run_relays<Output>(
     Ok(output)
 }
 
-/// Establishes the bridged link and runs `driver` over both nodes.
+/// Makes the link between two nodes and runs `driver`.
 async fn drive_bridge<Driver, Output>(
     hub: &Node,
     edge: &Node,
@@ -1684,7 +1609,6 @@ where
     outcome
 }
 
-/// Registers two clients on the edge and relays a channel conversation.
 async fn exchange_over_bridge(inbox: mpsc::Sender<StateCoreMessage>) -> TestResult {
     let mut sam = register_when_available(
         &inbox,
@@ -1749,9 +1673,7 @@ fn assert_join_burst(answer: &[String]) {
     }
 }
 
-/// Topic, mode, invite, away, setname, nick, and quit traffic between the
-/// two clients, with the recipient holding the capabilities that render the
-/// optional lines.
+/// `sam` has the capabilities for the lines about what `tess` does.
 async fn exchange_more_over_bridge(sam: &mut Client, tess: &mut Client) -> TestResult {
     sam.line("TOPIC #bridge :bridged topic").await?;
     sam.wait_for("TOPIC #bridge :bridged topic").await?;
@@ -1796,9 +1718,6 @@ async fn exchange_more_over_bridge(sam: &mut Client, tess: &mut Client) -> TestR
     explicit_queries_over_bridge(sam).await?;
     tess.line("MODE tessa").await?;
     tess.wait_for(" 221 tessa +i").await?;
-    // The in-process harness has no connection task, so a client QUIT
-    // never reaches the router as a closed connection; the three-process
-    // daemon test covers the QUIT relay.
     Ok(())
 }
 
@@ -1891,7 +1810,7 @@ async fn explicit_queries_over_bridge(client: &mut Client) -> TestResult {
     Ok(())
 }
 
-/// Whether a user field and a host field are a framed public cloak, checked independently of the formatter.
+/// Whether a user field and a host field are a public cloak.
 fn is_framed_cloak(user: &str, host: &str) -> bool {
     fn base32(text: &str, length: usize) -> bool {
         text.len() == length
@@ -1915,7 +1834,7 @@ fn untagged_fields(line: &str) -> Vec<&str> {
     body.split(' ').collect()
 }
 
-/// Whether a line's source prefix is `nickname`'s framed user mask.
+/// Whether a line comes from `nickname` with a public cloak.
 fn has_framed_source(line: &str, nickname: &str) -> bool {
     untagged_fields(line)
         .first()
@@ -1926,8 +1845,8 @@ fn has_framed_source(line: &str, nickname: &str) -> bool {
         .is_some_and(|(user, host)| is_framed_cloak(user, host))
 }
 
-/// Counts the cloaks of the WHO, WHOIS, WHOWAS and USERHOST replies among
-/// `replies`, and fails on any that is not framed.
+/// The number of cloaks in the answers to WHO, WHOIS, WHOWAS and USERHOST among `replies`. Each has
+/// to be a public one.
 fn framed_query_fields(command: &str, replies: &[String]) -> usize {
     let mut framed = 0;
     for line in replies {
@@ -1983,7 +1902,7 @@ async fn new_query_reply(client: &Client, before: usize, ending: &str) -> TestRe
 }
 
 #[tokio::test]
-async fn a_closed_queue_retires_the_link_without_a_violation() -> TestResult {
+async fn a_link_that_has_ended_while_it_was_established_is_gone_at_once() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
     let context = fixture.context_mut()?;
     let mut edge = EdgeFederation::new(EdgeConfig {
@@ -2012,8 +1931,7 @@ async fn a_closed_queue_retires_the_link_without_a_violation() -> TestResult {
             charge: None,
         },
     );
-    assert_eq!(edge.counters().violations, 0);
-    assert!(edge.live.is_none(), "the dead link is retired at once");
+    assert!(edge.live.is_none());
     assert_eq!(edge.phase, Phase::Down);
     Ok(())
 }

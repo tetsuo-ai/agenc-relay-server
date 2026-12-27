@@ -6,8 +6,8 @@ use std::error::Error;
 
 use agenc_relay_types::{
     AccountId, AccountRandomId, ENUM_REGISTRY, EventId, FederationEventKind, FederationOpcode,
-    FederationProjectionKind, FederationResultKind, FederationRole, NetworkId, OriginId,
-    RecoveryEpoch, RequestId, ServerId, ServerIncarnation, SessionId, UserId,
+    FederationProjectionKind, FederationResultKind, FederationRole, MAPPING_DESCRIPTORS, NetworkId,
+    OriginId, RecoveryEpoch, RequestId, ServerId, ServerIncarnation, SessionId, UserId,
 };
 
 use super::*;
@@ -140,20 +140,18 @@ fn hello_round_trips_through_objects_and_exact_bytes() -> TestResult {
         signature: Box::new([8; HELLO_SIGNATURE_BYTES]),
     };
     let encoded = hello.encode()?;
+    let encoded = encoded.as_slice();
     assert_eq!(encoded.len(), 196 + 1_984 + 3_373);
     assert_eq!(u64::try_from(encoded.len())?, FHELLO_BYTES);
-    assert_eq!(FederationHello::decode(encoded.as_slice())?, hello);
+    assert_eq!(FederationHello::decode(encoded)?, hello);
     assert_eq!(HelloTbs::from_object(&hello.tbs.to_object()?)?, hello.tbs);
-    assert_eq!(hello.tbs.encode()?.len(), 196);
-    let truncated = encoded
-        .as_slice()
-        .get(..encoded.len() - 1)
-        .ok_or("truncate")?;
+    assert_eq!(hello.tbs.encode()?.as_slice().len(), 196);
+    let truncated = encoded.get(..encoded.len() - 1).ok_or("truncate")?;
     assert_eq!(
         FederationHello::decode(truncated).err(),
         Some(CodecError::LengthAboveMaximum)
     );
-    let mut wrong_role = encoded.as_slice().to_vec();
+    let mut wrong_role = encoded.to_vec();
     *wrong_role.get_mut(98).ok_or("role high byte")? = 0;
     *wrong_role.get_mut(99).ok_or("role low byte")? = 9;
     assert_eq!(
@@ -400,54 +398,50 @@ fn an_entry_has_the_structure_of_its_kind() -> TestResult {
     Ok(())
 }
 
+fn registered(name: &str) -> impl Iterator<Item = (&'static str, u16)> {
+    let kinds = ENUM_REGISTRY.iter().find(|kinds| kinds.name == name);
+    let entries = kinds.expect(name).entries.iter();
+    entries.map(|entry| (entry.name, entry.value))
+}
+
 #[test]
-fn schema_name_tables_match_the_registry() -> TestResult {
-    let opcodes = ENUM_REGISTRY
-        .iter()
-        .find(|descriptor| descriptor.name == "FederationOpcode")
-        .ok_or("missing opcode registry")?;
-    for entry in opcodes.entries {
-        let opcode = FederationOpcode::from_wire(entry.value)?;
-        let expected = format!("operation.{}", entry.name);
-        assert_eq!(operation_schema_name(opcode), expected);
-        assert!(schema_by_name(&expected).is_some());
-        assert_eq!(opcode_registry_name(opcode)?, entry.name);
-        let mapping = result_mapping_value(opcode)?;
-        let mut kinds: Vec<&str> = vec!["failed"];
-        for kind in permitted_success_results(opcode) {
-            kinds.push(result_kind_registry_name(*kind)?);
+fn every_kind_has_the_structure_with_its_name() -> TestResult {
+    for (name, value) in registered("FederationOpcode") {
+        let schema = operation_schema_name(FederationOpcode::from_wire(value)?);
+        assert_eq!(schema, format!("operation.{name}"));
+    }
+    for (name, value) in registered("FederationResultKind") {
+        let schema = result_schema_name(FederationResultKind::from_wire(value)?);
+        assert_eq!(schema, format!("result.{name}"));
+    }
+    for (name, value) in registered("FederationEventKind") {
+        let schema = event_schema_name(FederationEventKind::from_wire(value)?);
+        assert_eq!(schema, format!("event.{name}"));
+    }
+    for (_, value) in registered("FederationProjectionKind") {
+        let schema = projection_schema_name(FederationProjectionKind::from_wire(value)?);
+        assert!(schema_by_name(schema).is_some(), "{schema}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_operation_has_the_results_of_the_registry() -> TestResult {
+    for (operation, value) in registered("FederationOpcode") {
+        let opcode = FederationOpcode::from_wire(value)?;
+        let mut permitted = Vec::new();
+        for (name, value) in registered("FederationResultKind") {
+            if result_kind_permitted(opcode, FederationResultKind::from_wire(value)?) {
+                permitted.push(name);
+            }
         }
-        assert_eq!(mapping, kinds.join(","));
-        assert!(result_kind_permitted(opcode, FederationResultKind::Failed));
+        let mut results = MAPPING_DESCRIPTORS.iter();
+        let results =
+            results.find(|results| results.name.strip_prefix("result.") == Some(operation));
+        let mut results: Vec<_> = results.ok_or(operation)?.value.split(',').collect();
+        results.sort_unstable();
+        permitted.sort_unstable();
+        assert_eq!(permitted, results, "{operation}");
     }
-    let results = ENUM_REGISTRY
-        .iter()
-        .find(|descriptor| descriptor.name == "FederationResultKind")
-        .ok_or("missing result registry")?;
-    for entry in results.entries {
-        let kind = FederationResultKind::from_wire(entry.value)?;
-        assert_eq!(result_schema_name(kind), format!("result.{}", entry.name));
-    }
-    let events = ENUM_REGISTRY
-        .iter()
-        .find(|descriptor| descriptor.name == "FederationEventKind")
-        .ok_or("missing event registry")?;
-    for entry in events.entries {
-        let kind = FederationEventKind::from_wire(entry.value)?;
-        assert_eq!(event_schema_name(kind), format!("event.{}", entry.name));
-    }
-    for kind in [
-        FederationProjectionKind::Session,
-        FederationProjectionKind::ChannelDetail,
-        FederationProjectionKind::Membership,
-        FederationProjectionKind::Invite,
-        FederationProjectionKind::Account,
-    ] {
-        assert!(schema_by_name(projection_schema_name(kind)).is_some());
-    }
-    assert!(!result_kind_permitted(
-        FederationOpcode::SessionClose,
-        FederationResultKind::ReplyPage
-    ));
     Ok(())
 }

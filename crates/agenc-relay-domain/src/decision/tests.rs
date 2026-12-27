@@ -4,65 +4,27 @@
 use std::collections::BTreeMap;
 
 use agenc_relay_types::{
-    AccountRandomId, ControlPolicy, DisplayName, EntryId, MonotonicTick, ServerId, SessionId,
-    TypedMask, UtcMillisecond, UtcSecond,
+    AccountRandomId, DisplayName, EntryId, MonotonicTick, ServerId, SessionId, UtcMillisecond,
+    UtcSecond,
 };
 
-use super::accounts::AccountChange;
-use super::authority::require_account;
-use super::channel_modes::{
-    ModeValidationState, apply_role_change, register_channel_roles, resolve_mode_role_subject,
-    resulting_role, validate_mode_authority, validate_mode_vector,
-};
-use super::charges::{RateBucket, is_expensive_query};
-use super::invitations::INVITE_LIFETIME_MILLIS;
-use super::joining::validate_guest_join;
-use super::masks::effective_mask;
-use super::requests::{
-    EntropyPurpose, ExternalInputRequest, ExternalInputs, message_requests, mode_requests,
-    validate_requested_clocks,
-};
-use super::settings::{resulting_visibility, validate_channel_setting};
+use super::charges::RateBucket;
+use super::requests::{EntropyPurpose, ExternalInputRequest, ExternalInputs};
 use super::*;
-use crate::command::MaskList;
-use crate::model::{Invite, next_revision};
+use crate::model::Invite;
 use crate::{
-    AccountCommand, AccountState, ChannelCommand, CommandEnvelope, HistoryPolicy, Membership,
-    MessageCommand, MessageKind, MessageText, ModeChange, ModeOperation, PersistencePolicy,
-    PresencePolicy, Principal, Role, SessionSeed, SessionState, Visibility, VisibilityMode,
+    AccountCommand, AccountState, CommandEnvelope, Membership, PersistencePolicy, PresencePolicy,
+    Principal, Role, SessionSeed, SessionState, Visibility,
 };
 
 mod accounts;
-mod advertised_scans;
-mod authority_fences;
-mod authorization;
 mod channel_lists;
-mod joining;
-mod messages;
-mod modes;
-mod mutations;
-mod plans;
 mod presence_changes;
-mod reach;
 mod requests;
 
 fn mutation_of(decision: PlanDecision) -> Result<MutationPlan, DomainError> {
     match decision {
         PlanDecision::Mutation(plan) => Ok(plan),
-        _ => Err(DomainError::InvariantViolation),
-    }
-}
-
-fn external_of(decision: PlanDecision) -> Result<Vec<ExternalInputRequest>, DomainError> {
-    match decision {
-        PlanDecision::NeedsExternal(requests) => Ok(requests),
-        _ => Err(DomainError::InvariantViolation),
-    }
-}
-
-fn rejected_of(decision: PlanDecision) -> Result<RejectedPlan, DomainError> {
-    match decision {
-        PlanDecision::Rejected(rejected) => Ok(rejected),
         _ => Err(DomainError::InvariantViolation),
     }
 }
@@ -171,39 +133,12 @@ fn fixture() -> Result<Fixture, DomainError> {
     })
 }
 
-fn complete_external_inputs() -> ExternalInputs {
-    ExternalInputs {
-        utc_now: Some(UtcMillisecond::from_unix_milliseconds(1_000)),
-        monotonic_now: Some(MonotonicTick::from_ticks(1)),
-        channel_ids: vec![ChannelInstanceId::from_bytes(bytes(1))],
-        message_ids: vec![MessageId::from_bytes(bytes(2))],
-        invite_ids: vec![InviteId::from_bytes(bytes(3))],
-        entry_ids: vec![EntryId::from_bytes(bytes(4))],
-        key_verdicts: BTreeMap::from([(0, true)]),
-        key_verifiers: vec![crate::ChannelKeyVerifier::new(bytes(6), [7; 32])],
-        encrypted_channels: BTreeSet::new(),
-        last_messages: BTreeMap::new(),
-        wall_clock_unavailable: false,
-    }
-}
-
 fn envelope(
     session: &SessionState,
     revision: Revision,
     command: CanonicalCommand,
 ) -> CommandEnvelope {
     CommandEnvelope::new(session.session_id, session.user_id, revision, command)
-}
-
-/// The inputs that a message with this many targets asks for.
-fn message_inputs(targets: u8) -> ExternalInputs {
-    ExternalInputs {
-        utc_now: Some(UtcMillisecond::from_unix_milliseconds(30_000)),
-        message_ids: (0..targets)
-            .map(|index| MessageId::from_bytes(bytes(92 + index)))
-            .collect(),
-        ..ExternalInputs::default()
-    }
 }
 
 fn account_command_plan(
@@ -217,38 +152,4 @@ fn account_command_plan(
         CanonicalCommand::account(command),
     ))?;
     state.plan_authorized(authorized, None)
-}
-
-fn validate_role_vector_final(
-    state: &DomainState,
-    channel: &crate::ChannelState,
-    changes: &[ModeChange],
-) -> Result<(), DomainError> {
-    let mut validation = ModeValidationState::new(channel, changes.len())?;
-    for change in changes {
-        let ModeChange::Role {
-            operation,
-            target,
-            role,
-        } = change
-        else {
-            continue;
-        };
-        validation.apply_role_change(state, channel, *operation, target, *role)?;
-    }
-    validation.validate_final(channel)
-}
-
-fn rejected_message_error(
-    state: &DomainState,
-    session: &SessionState,
-    command: CanonicalCommand,
-) -> Result<DomainError, DomainError> {
-    let authorized = state.authorize(envelope(session, state.revision, command))?;
-    let rejected = rejected_of(state.plan_authorized(authorized, Some(message_inputs(1)))?)?;
-    rejected
-        .failures()
-        .first()
-        .map(TargetFailure::error)
-        .ok_or(DomainError::InvariantViolation)
 }

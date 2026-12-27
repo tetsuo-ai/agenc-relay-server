@@ -1,4 +1,4 @@
-//! Trust-boundary and end-to-end tests of the durable storage crate.
+//! Tests that use the storage as the relay does.
 
 #![forbid(unsafe_code)]
 
@@ -6,7 +6,6 @@ mod backup_phases;
 mod bulk_tables;
 mod checkpoints;
 mod codec_matrix;
-mod crypto_adapters;
 mod domain_records;
 mod faults;
 mod federation_records;

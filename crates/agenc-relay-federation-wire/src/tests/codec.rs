@@ -1,600 +1,288 @@
 #![forbid(unsafe_code)]
 
-//! Direct tests for private codec guards that public schemas cannot bypass.
+//! What the codec itself checks, before the rules of a structure.
+
+use agenc_relay_types::FederationResultKind;
 
 use super::*;
-use crate::schema::SchemaDescriptor;
 
-const MISSING_SCHEMA: SchemaDescriptor = SchemaDescriptor {
-    name: "missing-test-schema",
-    fields: &[],
-};
+const NOTHING: DecodeBudget = DecodeBudget::new(0, 0);
 
-fn schema(name: &str) -> &'static SchemaDescriptor {
-    schema_by_name(name).unwrap_or(&MISSING_SCHEMA)
+fn object(schema_name: &str, fields: Vec<WireValue>) -> Result<SchemaObject, CodecError> {
+    SchemaObject::new(schema_name, fields)
 }
 
-#[test]
-fn primitive_validation_rejects_each_width_and_shape_mismatch() {
-    let cases = [
-        (FieldKind::Uint8, WireValue::Unsigned(256)),
-        (FieldKind::Uint16, WireValue::Unsigned(65_536)),
-        (FieldKind::Uint24, WireValue::Unsigned(0x0100_0000)),
-        (
-            FieldKind::Uint32,
-            WireValue::Unsigned(u64::from(u32::MAX) + 1),
-        ),
-        (
-            FieldKind::FixedOpaque { length: 2 },
-            WireValue::Opaque(vec![0]),
-        ),
-    ];
-    for (kind, value) in cases {
-        assert_eq!(validate_value(kind, &value), Err(CodecError::TypeMismatch));
-    }
-    assert_eq!(
-        validate_value(FieldKind::Uint64, &WireValue::Opaque(Vec::new())),
-        Err(CodecError::TypeMismatch)
-    );
-    assert_eq!(
-        validate_bounds(0, 1, 2),
-        Err(CodecError::LengthBelowMinimum)
-    );
-    assert_eq!(
-        validate_bounds(3, 1, 2),
-        Err(CodecError::LengthAboveMaximum)
-    );
-    assert_eq!(validate_bounds(1, 1, 2), Ok(()));
+fn parameter(value: &[u8]) -> Result<SchemaObject, CodecError> {
+    object("FederationParameter", vec![opaque(value)?])
 }
 
-#[test]
-fn enum_nested_and_optional_fixed_guards_fail_closed() {
-    assert_eq!(validate_enum("missing", 1), Err(CodecError::UnknownSchema));
-    assert_eq!(
-        validate_enum("ModeDirection", u64::from(u16::MAX) + 1),
-        Err(CodecError::IntegerOutOfRange)
-    );
-    assert_eq!(
-        validate_enum("ModeDirection", 99),
-        Err(CodecError::UnknownDiscriminant)
-    );
-
-    let nested = SchemaObject::raw_for_test(schema("result.answered"), Vec::new());
-    assert_eq!(
-        validate_nested_schema("result.failed", &nested),
-        Err(CodecError::SchemaMismatch)
-    );
-
-    assert_eq!(
-        validate_optional_fixed_field("missing", "field", &WireValue::Opaque(Vec::new())),
-        Err(CodecError::UnknownSchema)
-    );
-    assert_eq!(
-        validate_optional_fixed_field(
-            "FederationOrigin",
-            "missing",
-            &WireValue::Opaque(Vec::new())
-        ),
-        Err(CodecError::SchemaMismatch)
-    );
-    assert_eq!(
-        validate_optional_fixed_field(
-            "FederationOrigin",
-            "session_id",
-            &WireValue::Opaque(vec![0])
-        ),
-        Err(CodecError::CrossReference)
-    );
-    assert_eq!(
-        validate_optional_fixed_field(
-            "FederationOrigin",
-            "session_id",
-            &WireValue::Opaque(Vec::new())
-        ),
-        Ok(())
-    );
-    assert_eq!(
-        validate_optional_fixed_field(
-            "FederationOrigin",
-            "session_id",
-            &WireValue::Opaque(vec![0; 16])
-        ),
-        Ok(())
-    );
-}
-
-#[test]
-fn explicit_depth_limit_rejects_before_input_or_allocation() {
-    let mut budget = DecodeBudget::new(0, 0);
-    assert_eq!(
-        new_schema_frame(
-            schema("result.answered"),
-            MAX_STATIC_SCHEMA_DEPTH + 1,
-            SchemaCompletion::Root,
-            &mut budget
-        )
-        .err(),
-        Some(CodecError::SchemaDepth)
-    );
-    assert_eq!(budget.remaining_bytes(), 0);
-    assert_eq!(budget.remaining_values(), 0);
-}
-
-#[test]
-fn iterative_machines_reject_impossible_or_overdeep_states() {
-    let empty_schema = schema("result.answered");
-    let spare_frame = SchemaFrame {
-        schema: empty_schema,
-        fields: Vec::new(),
-        next_field: 0,
-        depth: 0,
-        completion: SchemaCompletion::Structure,
-    };
-    let root_frame = SchemaFrame {
-        schema: empty_schema,
-        fields: Vec::new(),
-        next_field: 0,
-        depth: 0,
-        completion: SchemaCompletion::Root,
-    };
-    assert_eq!(
-        complete_schema_frame(root_frame, &[DecodeFrame::Schema(spare_frame)]).err(),
-        Some(CodecError::Overflow)
-    );
-
-    assert_eq!(
-        deliver_completed_value(
-            &mut Vec::new(),
-            CompletedValue::Wire(WireValue::Unsigned(0))
-        ),
-        Err(CodecError::Overflow)
-    );
-    let vector = VectorFrame {
-        schema: empty_schema,
-        values: Vec::new(),
-        remaining: 0,
-        element_depth: 0,
-    };
-    assert_eq!(
-        deliver_completed_value(
-            &mut vec![DecodeFrame::Vector(vector)],
-            CompletedValue::Wire(WireValue::Unsigned(0))
-        ),
-        Err(CodecError::TypeMismatch)
-    );
-
-    let object = SchemaObject::raw_for_test(empty_schema, Vec::new());
-    assert_eq!(
-        push_object_for_walk(&mut Vec::new(), &object, MAX_STATIC_SCHEMA_DEPTH + 1),
-        Err(CodecError::SchemaDepth)
-    );
-
-    let mut decoder = Decoder {
-        input: &[],
-        cursor: usize::MAX,
-    };
-    assert_eq!(decoder.read(1).err(), Some(CodecError::Overflow));
-}
-
-#[test]
-fn iterative_decode_rejects_unknown_schema_and_exhausted_value_budget() {
-    let mut budget = DecodeBudget::new(0, 0);
-    assert_eq!(
-        decode_one_without_embedded("missing", &[], &mut budget, 0).err(),
-        Some(CodecError::UnknownSchema)
-    );
-    assert_eq!(
-        new_schema_frame(
-            schema("FederationNickname"),
-            0,
-            SchemaCompletion::Root,
-            &mut budget
-        )
-        .err(),
-        Some(CodecError::AllocationBudgetExceeded)
-    );
-}
-
-fn parameter(value: Vec<u8>) -> Result<SchemaObject, CodecError> {
-    SchemaObject::new("FederationParameter", vec![WireValue::Opaque(value)])
-}
-
-/// A reply without a source or a trailing text.
-fn reply(parameters: Vec<SchemaObject>) -> Result<SchemaObject, CodecError> {
-    SchemaObject::new(
+/// A reply with a trailing text and without a source.
+fn reply(parameters: Vec<SchemaObject>, trailing: &[u8]) -> Result<SchemaObject, CodecError> {
+    object(
         "FederationReply",
         vec![
-            WireValue::Opaque(Vec::new()),
-            WireValue::Opaque(b"331".to_vec()),
+            opaque(b"")?,
+            opaque(b"331")?,
             WireValue::Vector(parameters),
-            WireValue::Unsigned(0),
-            WireValue::Opaque(Vec::new()),
+            WireValue::Unsigned(1),
+            opaque(trailing)?,
         ],
     )
 }
 
-#[test]
-fn decoded_nested_values_are_directly_owned_and_canonical() -> Result<(), CodecError> {
-    let reply = reply(vec![parameter(b"#room".to_vec())?])?;
-    let encoded_reply = reply.encode_canonical()?;
-    let mut budget = DecodeBudget::new(4_096, 64);
-    let decoded_reply =
-        SchemaObject::decode_exact("FederationReply", encoded_reply.as_slice(), &mut budget)?;
-    assert_eq!(
-        decoded_reply.encode_canonical()?.as_slice(),
-        encoded_reply.as_slice()
-    );
-    let Some(WireValue::Vector(parameters)) = decoded_reply.fields().get(2) else {
-        return Err(CodecError::TypeMismatch);
-    };
-    assert_eq!(
-        parameters.first().map(|parameter| parameter.schema().name),
-        Some("FederationParameter")
-    );
-
-    let account_projection = SchemaObject::new(
-        "FederationAccountProjection",
-        vec![
-            WireValue::Opaque(b"a_AAECAwQFBgcICQoLDA0ODw".to_vec()),
-            WireValue::Unsigned(1),
-            WireValue::Unsigned(1),
-        ],
-    )?;
-    let account_event = SchemaObject::new(
-        "event.account_state_changed",
-        vec![WireValue::Structure(account_projection)],
-    )?;
-    let encoded_account_event = account_event.encode_canonical()?;
-    let mut budget = DecodeBudget::new(4_096, 64);
-    let decoded_account_event = SchemaObject::decode_exact(
-        "event.account_state_changed",
-        encoded_account_event.as_slice(),
-        &mut budget,
-    )?;
-    assert_eq!(
-        decoded_account_event.encode_canonical()?.as_slice(),
-        encoded_account_event.as_slice()
-    );
-    let Some(WireValue::Structure(account)) = decoded_account_event.fields().first() else {
-        return Err(CodecError::TypeMismatch);
-    };
-    assert_eq!(account.schema().name, "FederationAccountProjection");
-    Ok(())
-}
-
-#[test]
-fn secret_storage_zeroization_covers_complete_vector_capacity() -> Result<(), CodecError> {
-    let mut opaque = Vec::with_capacity(8);
-    opaque.extend_from_slice(b"secret");
-    let mut value = WireValue::Opaque(opaque);
-    value.zeroize_opaque_storage();
-    let WireValue::Opaque(bytes) = &value else {
-        return Err(CodecError::TypeMismatch);
-    };
-    assert_eq!(bytes.len(), 8);
-    assert!(bytes.iter().all(|byte| *byte == 0));
-
-    let mut encoded = Vec::with_capacity(8);
-    encoded.extend_from_slice(b"secret");
-    let mut canonical = CanonicalBytes { bytes: encoded };
-    canonical.zeroize_storage();
-    assert_eq!(canonical.bytes.len(), 8);
-    assert!(canonical.bytes.iter().all(|byte| *byte == 0));
-    Ok(())
-}
-
-#[test]
-fn object_storage_capacity_is_bounded_and_exactly_accounted() -> Result<(), CodecError> {
-    let mut value = Vec::with_capacity(8);
-    value.extend_from_slice(b"#room");
-    let parameter_backing = std::mem::size_of::<WireValue>() + 8;
-    let room = parameter(value)?;
-    assert_eq!(room.backing_capacity_bytes(), parameter_backing);
-
-    let mut parameters = Vec::with_capacity(3);
-    parameters.push(room);
-    let reply_backing = 5 * std::mem::size_of::<WireValue>()
-        + 3
-        + 3 * std::mem::size_of::<SchemaObject>()
-        + parameter_backing;
-    assert_eq!(reply(parameters)?.backing_capacity_bytes(), reply_backing);
-
-    let fields_with_spare_capacity = Vec::<WireValue>::with_capacity(1);
-    assert_eq!(
-        SchemaObject::new("result.answered", fields_with_spare_capacity).err(),
-        Some(CodecError::LengthAboveMaximum)
-    );
-
-    let mut fixed_with_spare_capacity = Vec::with_capacity(17);
-    fixed_with_spare_capacity.resize(16, 0);
-    assert_eq!(
-        SchemaObject::new(
-            "FederationChannelId",
-            vec![WireValue::Opaque(fixed_with_spare_capacity)]
-        )
-        .err(),
-        Some(CodecError::LengthAboveMaximum)
-    );
-
-    let mut opaque_over_maximum = Vec::with_capacity(65);
-    opaque_over_maximum.extend_from_slice(b"#x");
-    assert_eq!(
-        SchemaObject::new(
-            "FederationChannelName",
-            vec![WireValue::Opaque(opaque_over_maximum)]
-        )
-        .err(),
-        Some(CodecError::LengthAboveMaximum)
-    );
-
-    let mut over_capacity = Vec::with_capacity(16);
-    over_capacity.push(parameter(b"#x".to_vec())?);
-    assert_eq!(
-        reply(over_capacity).err(),
-        Some(CodecError::LengthAboveMaximum)
-    );
-    Ok(())
-}
-
-#[test]
-fn decoded_and_measured_shape_guards_reject_extra_fields() {
-    let empty_schema = schema("result.answered");
-    let extra_field = [WireValue::Unsigned(0)];
-
-    assert_eq!(
-        validate_fields(empty_schema, &extra_field),
-        Err(CodecError::FieldCount)
-    );
-    assert_eq!(
-        validate_decoded_fields(empty_schema, &extra_field),
-        Err(CodecError::FieldCount)
-    );
-    assert_eq!(
-        measured_fields_len(empty_schema, &extra_field),
-        Err(CodecError::FieldCount)
-    );
-
-    assert_eq!(
-        validate_value(FieldKind::Uint8, &WireValue::Unsigned(u64::from(u8::MAX))),
-        Ok(())
-    );
-}
-
-#[test]
-fn decode_entry_points_reject_oversize_and_trailing_bytes() -> Result<(), CodecError> {
-    let object_limit = base_object_limit()?;
-    let oversized = vec![0_u8; object_limit + 1];
-    let mut oversized_budget = DecodeBudget::new(object_limit * 2, 64);
-    assert_eq!(
-        decode_one_without_embedded("result.answered", &oversized, &mut oversized_budget, 0,).err(),
-        Some(CodecError::LengthAboveMaximum)
-    );
-
-    let mut trailing_budget = DecodeBudget::new(64, 64);
-    assert_eq!(
-        decode_one_without_embedded("result.answered", &[0], &mut trailing_budget, 0,).err(),
-        Some(CodecError::TrailingBytes)
-    );
-
-    Ok(())
-}
-
-#[test]
-fn field_kind_decode_covers_missing_widths_and_nested_failures() -> Result<(), CodecError> {
-    let primitive_cases: &[(FieldKind, &[u8], u64)] = &[
-        (FieldKind::Uint8, &[0x7f], 0x7f),
-        (FieldKind::Uint24, &[0x01, 0x02, 0x03], 0x01_02_03),
-    ];
-    for (kind, input, expected) in primitive_cases {
-        let mut decoder = Decoder::new(input);
-        let mut budget = DecodeBudget::new(0, 0);
-        let DecodeStep::Value(WireValue::Unsigned(actual)) =
-            begin_decode_value(*kind, &mut decoder, &mut budget, 0)?
-        else {
-            return Err(CodecError::TypeMismatch);
-        };
-        assert_eq!(actual, *expected);
+/// A list or text of one to two elements.
+fn text(width: LengthWidth) -> FieldKind {
+    FieldKind::VariableOpaque {
+        minimum: 1,
+        maximum: 2,
+        width,
     }
-    for (kind, input) in [
-        (FieldKind::Uint8, &[][..]),
-        (FieldKind::Uint24, &[0_u8, 0][..]),
-    ] {
-        let mut decoder = Decoder::new(input);
-        let mut budget = DecodeBudget::new(0, 0);
-        assert_eq!(
-            begin_decode_value(kind, &mut decoder, &mut budget, 0).err(),
-            Some(CodecError::UnexpectedEof)
-        );
+}
+
+fn parameters() -> FieldKind {
+    FieldKind::Vector {
+        schema: "FederationParameter",
+        minimum: 1,
+        maximum: 2,
+        width: LengthWidth::U8,
     }
+}
 
-    let mut decoder = Decoder::new(&[]);
-    let mut budget = DecodeBudget::new(0, 0);
-    assert_eq!(
-        begin_decode_value(
-            FieldKind::Structure {
-                schema: MISSING_SCHEMA.name,
-            },
-            &mut decoder,
-            &mut budget,
-            0,
-        )
-        .err(),
-        Some(CodecError::UnknownSchema)
-    );
+fn direction() -> FieldKind {
+    FieldKind::Enumeration {
+        registry: "ModeDirection",
+    }
+}
 
-    let mut decoder = Decoder::new(&[1]);
-    let mut budget = DecodeBudget::new(0, 0);
-    assert_eq!(
-        begin_decode_value(
-            FieldKind::Vector {
-                schema: "result.answered",
-                minimum: 1,
-                maximum: 1,
-                width: LengthWidth::U8,
-            },
-            &mut decoder,
-            &mut budget,
-            0,
-        )
-        .err(),
-        Some(CodecError::AllocationBudgetExceeded)
-    );
-
-    let mut decoder = Decoder::new(&[0]);
-    let mut budget = DecodeBudget::new(0, 0);
-    assert_eq!(
-        begin_decode_value(
-            FieldKind::Vector {
-                schema: MISSING_SCHEMA.name,
-                minimum: 0,
-                maximum: 0,
-                width: LengthWidth::U8,
-            },
-            &mut decoder,
-            &mut budget,
-            0,
-        )
-        .err(),
-        Some(CodecError::UnknownSchema)
-    );
-
-    assert!(allocate_vector_values(1)?.is_empty());
-    Ok(())
+fn decode(kind: FieldKind, input: &[u8]) -> Result<WireValue, CodecError> {
+    decode_value(kind, &mut Decoder { input }, &mut DecodeBudget::new(64, 64))
 }
 
 #[test]
-fn remaining_integer_widths_decode_and_reject_truncation() -> Result<(), CodecError> {
-    let cases: &[(FieldKind, &[u8], u64, &[u8])] = &[
-        (FieldKind::Uint16, &[0x01, 0x02], 0x01_02, &[0]),
+fn an_object_has_the_fields_of_a_registered_structure() {
+    let unknown = object("missing", Vec::new()).err();
+    assert_eq!(unknown, Some(CodecError::UnknownSchema));
+    let too_many = object("result.answered", vec![WireValue::Unsigned(0)]).err();
+    assert_eq!(too_many, Some(CodecError::FieldCount));
+    let too_few = object("FederationParameter", Vec::new()).err();
+    assert_eq!(too_few, Some(CodecError::FieldCount));
+}
+
+#[test]
+fn a_value_has_the_type_and_the_size_of_its_field() {
+    let number = WireValue::Unsigned;
+    let bytes = |length| WireValue::Opaque(vec![0; length]);
+    let two_bytes = FieldKind::FixedOpaque { length: 2 };
+    let text = text(LengthWidth::U8);
+    for (kind, value, expected) in [
+        (FieldKind::Uint16, number(0xffff), None),
+        (
+            FieldKind::Uint16,
+            number(0x1_0000),
+            Some(CodecError::IntegerOutOfRange),
+        ),
+        (FieldKind::Uint32, number(0xffff_ffff), None),
         (
             FieldKind::Uint32,
-            &[0x01, 0x02, 0x03, 0x04],
-            0x01_02_03_04,
-            &[0, 0, 0],
+            number(0x1_0000_0000),
+            Some(CodecError::IntegerOutOfRange),
+        ),
+        (FieldKind::Uint64, number(u64::MAX), None),
+        (FieldKind::Uint64, bytes(8), Some(CodecError::TypeMismatch)),
+        (two_bytes, bytes(2), None),
+        (two_bytes, bytes(1), Some(CodecError::TypeMismatch)),
+        (two_bytes, bytes(3), Some(CodecError::TypeMismatch)),
+        (text, bytes(0), Some(CodecError::LengthBelowMinimum)),
+        (text, bytes(1), None),
+        (text, bytes(2), None),
+        (text, bytes(3), Some(CodecError::LengthAboveMaximum)),
+        (text, number(1), Some(CodecError::TypeMismatch)),
+        (direction(), number(1), None),
+        (
+            direction(),
+            number(99),
+            Some(CodecError::UnknownDiscriminant),
         ),
         (
-            FieldKind::Uint64,
-            &[0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08],
-            0x01_02_03_04_05_06_07_08,
-            &[0, 0, 0, 0, 0, 0, 0],
+            direction(),
+            number(0x1_0001),
+            Some(CodecError::IntegerOutOfRange),
         ),
-    ];
-    for (kind, input, expected, truncated) in cases {
-        let mut decoder = Decoder::new(input);
-        let mut budget = DecodeBudget::new(0, 0);
-        let DecodeStep::Value(WireValue::Unsigned(actual)) =
-            begin_decode_value(*kind, &mut decoder, &mut budget, 0)?
-        else {
-            return Err(CodecError::TypeMismatch);
-        };
-        assert_eq!(actual, *expected);
-        assert_decode_error(*kind, truncated, 0, 0, CodecError::UnexpectedEof);
+    ] {
+        assert_eq!(validate_value(kind, &value).err(), expected, "{kind:?}");
+    }
+}
+
+#[test]
+fn a_nested_structure_is_the_one_of_its_field() -> Result<(), CodecError> {
+    let structure = FieldKind::Structure {
+        schema: "FederationParameter",
+    };
+    let nickname = || object("FederationNickname", vec![opaque(b"alice")?]);
+    let wrong = Err(CodecError::SchemaMismatch);
+    let right = WireValue::Structure(parameter(b"a")?);
+    assert_eq!(validate_value(structure, &right), Ok(()));
+    let value = WireValue::Structure(nickname()?);
+    assert_eq!(validate_value(structure, &value), wrong);
+
+    let list = |values| validate_value(parameters(), &WireValue::Vector(values));
+    assert_eq!(list(vec![]), Err(CodecError::LengthBelowMinimum));
+    assert_eq!(list(vec![parameter(b"a")?]), Ok(()));
+    assert_eq!(list(vec![parameter(b"a")?, parameter(b"b")?]), Ok(()));
+    assert_eq!(list(vec![parameter(b"a")?, nickname()?]), wrong);
+    let three = vec![parameter(b"a")?, parameter(b"b")?, parameter(b"c")?];
+    assert_eq!(list(three), Err(CodecError::LengthAboveMaximum));
+    Ok(())
+}
+
+#[test]
+fn the_highest_byte_of_a_number_or_length_comes_first() -> Result<(), CodecError> {
+    let number = WireValue::Unsigned;
+    let two = || WireValue::Opaque(b"ab".to_vec());
+    for (kind, value, expected) in [
+        (FieldKind::Uint16, number(0x0102), &[1, 2][..]),
+        (FieldKind::Uint32, number(0x0102_0304), &[1, 2, 3, 4]),
+        (
+            FieldKind::Uint64,
+            number(0x0102_0304_0506_0708),
+            &[1, 2, 3, 4, 5, 6, 7, 8],
+        ),
+        (direction(), number(1), &[0, 1]),
+        (FieldKind::FixedOpaque { length: 2 }, two(), b"ab"),
+        (text(LengthWidth::U8), two(), b"\x02ab"),
+        (text(LengthWidth::U16), two(), b"\0\x02ab"),
+        (text(LengthWidth::U24), two(), b"\0\0\x02ab"),
+        (text(LengthWidth::U32), two(), b"\0\0\0\x02ab"),
+        (
+            parameters(),
+            WireValue::Vector(vec![parameter(b"a")?]),
+            b"\x01\0\x01a",
+        ),
+    ] {
+        let mut encoded = Vec::new();
+        encode_value(kind, &value, &mut encoded)?;
+        assert_eq!(encoded, expected, "{kind:?}");
+        assert_eq!(encoded_value_len(kind, &value)?, expected.len(), "{kind:?}");
+        assert!(decode(kind, expected)? == value, "{kind:?}");
+        for length in 0..expected.len() {
+            let cut = expected.get(..length).unwrap_or_default();
+            let error = decode(kind, cut).err();
+            assert_eq!(error, Some(CodecError::UnexpectedEof), "{kind:?} {length}");
+        }
     }
     Ok(())
 }
 
 #[test]
-fn opaque_enum_and_projection_decode_propagate_each_failure_phase() {
-    assert_decode_error(
-        FieldKind::FixedOpaque { length: 1 },
-        &[],
-        1,
-        0,
-        CodecError::UnexpectedEof,
-    );
-    assert_decode_error(
-        FieldKind::VariableOpaque {
-            minimum: 0,
-            maximum: 1,
-            width: LengthWidth::U8,
-        },
-        &[],
-        1,
-        0,
-        CodecError::UnexpectedEof,
-    );
-    assert_decode_error(
-        FieldKind::VariableOpaque {
-            minimum: 1,
-            maximum: 1,
-            width: LengthWidth::U8,
-        },
-        &[0],
-        1,
-        0,
-        CodecError::LengthBelowMinimum,
-    );
-    assert_decode_error(
-        FieldKind::VariableOpaque {
-            minimum: 1,
-            maximum: 1,
-            width: LengthWidth::U8,
-        },
-        &[1],
-        1,
-        0,
-        CodecError::UnexpectedEof,
-    );
-    assert_decode_error(
-        FieldKind::Enumeration {
-            registry: "ModeDirection",
-        },
-        &[0],
-        0,
-        0,
-        CodecError::UnexpectedEof,
-    );
-    assert_decode_error(
-        FieldKind::Enumeration {
-            registry: "ModeDirection",
-        },
-        &[0, 99],
-        0,
-        0,
-        CodecError::UnknownDiscriminant,
-    );
-}
-
-fn assert_decode_error(
-    kind: FieldKind,
-    input: &[u8],
-    byte_limit: usize,
-    value_limit: usize,
-    expected: CodecError,
-) {
-    let mut decoder = Decoder::new(input);
-    let mut budget = DecodeBudget::new(byte_limit, value_limit);
-    assert_eq!(
-        begin_decode_value(kind, &mut decoder, &mut budget, 0).err(),
-        Some(expected)
-    );
+fn a_length_is_checked_before_memory_is_taken() {
+    let short = Some(CodecError::LengthBelowMinimum);
+    let long = Some(CodecError::LengthAboveMaximum);
+    for kind in [text(LengthWidth::U8), parameters()] {
+        let decode = |input| decode_value(kind, &mut Decoder { input }, &mut NOTHING.clone());
+        assert_eq!(decode(&[0]).err(), short, "{kind:?}");
+        assert_eq!(decode(&[3]).err(), long, "{kind:?}");
+    }
 }
 
 #[test]
-fn empty_vectors_complete_without_descending() -> Result<(), CodecError> {
-    let mut decode_budget = DecodeBudget::new(0, 0);
-    let mut decode_frames = Vec::new();
-    let progress = process_vector_frame(
-        VectorFrame {
-            schema: schema("result.answered"),
-            values: Vec::new(),
-            remaining: 0,
-            element_depth: 0,
-        },
-        &mut decode_budget,
-        &mut decode_frames,
-    )?;
-    let DecodeProgress::Value(CompletedValue::Wire(WireValue::Vector(ref values))) = progress
-    else {
-        return Err(CodecError::TypeMismatch);
+fn the_budget_counts_fields_elements_and_the_bytes_of_texts() -> Result<(), CodecError> {
+    let count = |object: &SchemaObject, bytes, values| {
+        let decode = |bytes, values| {
+            let encoded = object.encode_canonical()?;
+            let mut budget = DecodeBudget::new(bytes, values);
+            let name = object.schema().name;
+            SchemaObject::decode_exact(name, encoded.as_slice(), &mut budget)?;
+            Ok(budget)
+        };
+        let refused = Err(CodecError::AllocationBudgetExceeded);
+        assert_eq!(decode(bytes, values), Ok(NOTHING));
+        assert_eq!(decode(bytes - 1, values), refused);
+        assert_eq!(decode(bytes, values - 1), refused);
     };
-    assert!(values.is_empty());
-    assert!(decode_frames.is_empty());
+    // Five fields and one element with one field.
+    count(&reply(vec![parameter(b"#room")?], b"hello")?, 13, 7);
 
-    let empty_vector = WireValue::Vector(Vec::new());
-    let mut walk_frames = Vec::new();
-    push_nested_value_for_walk(&mut walk_frames, &empty_vector, 0)?;
-    assert!(walk_frames.is_empty());
-
+    // An actor as bytes in a field is decoded as well, with seven fields and 47 bytes of texts.
+    let nickname = object("FederationNickname", vec![opaque(b"alice")?])?;
+    let cloak = object(
+        "FederationPublicCloak",
+        vec![opaque(b"abcdefghij")?, opaque(b"abcdefghijklmnop")?],
+    )?;
+    let source = object(
+        "FederationSourceView",
+        vec![
+            opaque(&[1; 16])?,
+            WireValue::Structure(nickname),
+            WireValue::Structure(cloak),
+            opaque(b"")?,
+        ],
+    )?;
+    let source = source.encode_canonical()?;
+    let actor = vec![WireValue::Unsigned(1), opaque(source.as_slice())?];
+    let actor = object("FederationActorView", actor)?;
+    count(&actor, source.as_slice().len() + 47, 9);
     Ok(())
+}
+
+#[test]
+fn an_object_has_at_most_262144_bytes() -> Result<(), CodecError> {
+    /// The bytes of a result with an empty answer and without replies.
+    const EMPTY_RESULT: usize = 153;
+    /// The bytes of a reply without its texts.
+    const EMPTY_REPLY: usize = 10;
+    let result = |last: usize| {
+        let mut replies = Vec::new();
+        for length in [4_096; 63].into_iter().chain([last]) {
+            replies.push(reply(Vec::new(), &vec![b'a'; length])?);
+        }
+        let sixteen = || opaque(&[0; 16]);
+        object(
+            "FederationResult",
+            vec![
+                WireValue::Unsigned(PROFILE_VERSION),
+                opaque(&[0; 32])?,
+                sixteen()?,
+                sixteen()?,
+                sixteen()?,
+                WireValue::Unsigned(1),
+                WireValue::Unsigned(0),
+                sixteen()?,
+                opaque(&[0; 32])?,
+                WireValue::Unsigned(FederationResultKind::Answered.wire_value().into()),
+                opaque(b"")?,
+                WireValue::Vector(replies),
+            ],
+        )
+    };
+    let limit = object_limit()?;
+    assert_eq!(limit, 262_144);
+    let last = limit - EMPTY_RESULT - 64 * EMPTY_REPLY - 63 * 4_096;
+    let largest = result(last)?.encode_canonical()?;
+    assert_eq!(largest.as_slice().len(), limit);
+    let mut budget = DecodeBudget::new(limit, 1_024);
+    assert!(
+        SchemaObject::decode_exact("FederationResult", largest.as_slice(), &mut budget).is_ok()
+    );
+
+    let too_large = Some(CodecError::LengthAboveMaximum);
+    assert_eq!(result(last + 1).err(), too_large);
+    let input = vec![0; limit + 1];
+    let decoded = SchemaObject::decode_exact("result.answered", &input, &mut NOTHING.clone());
+    assert_eq!(decoded.err(), too_large);
+    Ok(())
+}
+
+#[test]
+fn a_copy_is_equal() -> Result<(), CodecError> {
+    let original = reply(vec![parameter(b"#room")?], b"hello")?;
+    assert!(original.try_clone()? == original);
+    assert!(reply(vec![parameter(b"#other")?], b"hello")? != original);
+    Ok(())
+}
+
+#[test]
+fn the_bytes_of_a_value_are_erased() {
+    let mut value = WireValue::Opaque(b"secret".to_vec());
+    value.erase();
+    assert!(matches!(&value, WireValue::Opaque(bytes) if bytes.is_empty()));
 }

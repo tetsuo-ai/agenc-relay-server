@@ -5,8 +5,7 @@ use agenc_relay_types::RecoveryEpoch;
 
 use crate::{StorageError, TableId};
 
-/// One coherent, input-free storage-owner sample for authenticated
-/// administrative statistics.
+/// The figures of the storage at one moment, for operators.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StorageStatistics {
     pub(super) logical_database_bytes: u64,
@@ -26,38 +25,25 @@ pub struct StorageStatistics {
 }
 
 impl StorageStatistics {
-    /// Returns the exact committed logical database charge.
+    /// Returns the bytes of all records.
     #[must_use]
     pub const fn logical_database_bytes(self) -> u64 {
         self.logical_database_bytes
     }
 
-    /// Returns the bytes of all bulk rows, which share the database limit with the logical
-    /// charge.
+    /// Returns the bytes of all bulk rows. The limit of the database counts them too.
     #[must_use]
     pub const fn bulk_database_bytes(self) -> u64 {
         self.bulk_database_bytes
     }
 
-    /// Returns the exact encoded backup-stream length.
+    /// Returns the length of a backup.
     #[must_use]
     pub const fn backup_stream_bytes(self) -> u64 {
         self.backup_stream_bytes
     }
 
-    /// Returns the fresh filesystem-availability sample.
-    #[must_use]
-    pub const fn filesystem_available_bytes(self) -> u64 {
-        self.filesystem_available_bytes
-    }
-
-    /// Returns the effective filesystem reserve.
-    #[must_use]
-    pub const fn filesystem_reserve_bytes(self) -> u64 {
-        self.filesystem_reserve_bytes
-    }
-
-    /// Returns values in the normative `STATS STORAGE` field order.
+    /// Returns all figures in the order in which `STATS STORAGE` shows them.
     #[must_use]
     pub const fn values(self) -> [u64; 14] {
         [
@@ -79,43 +65,42 @@ impl StorageStatistics {
     }
 }
 
-/// Exact counters committed by one installed integrity checkpoint.
+/// The counters of the database after the installation of a checkpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CheckpointReceipt {
-    /// Manifest sequence covered by the immutable checkpoint cut.
+    /// The number of the last manifest that the checkpoint covers.
     pub cut_manifest_sequence: u64,
-    /// Manifest sequence present when the checkpoint was installed.
+    /// The number of the last manifest at the installation.
     pub installation_manifest_sequence: u64,
-    /// Resulting authenticated storage commit sequence.
+    /// The storage commit sequence after the installation.
     pub storage_commit_sequence: u64,
-    /// Unchanged logical state generation at installation.
+    /// The state generation. A checkpoint does not change it.
     pub state_generation: u64,
-    /// Resulting exact logical database charge.
+    /// Bytes of all records after the installation.
     pub logical_database_bytes: u64,
-    /// Resulting exact encoded backup-stream length.
+    /// Length of a backup after the installation.
     pub backup_stream_bytes: u64,
 }
 
-/// Closed result of one explicit integrity-checkpoint request.
+/// What has become of a checkpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CheckpointOutcome {
-    /// The active checkpoint already covers the current manifest head.
+    /// Nothing has changed since the last one.
     NotNeeded,
     /// The checkpoint is on the disk.
     Installed(CheckpointReceipt),
-    /// The irreversible checkpoint transaction was proven not to have begun.
+    /// There is no new checkpoint, and the storage goes on.
     Rejected(StorageError),
-    /// Persistence may have occurred and startup reconciliation is required.
+    /// Nobody knows whether the checkpoint is stored. Only a new start of the storage finds out.
     Indeterminate,
 }
 
-/// Bounded state reconstructed before the storage owner accepts requests.
+/// What a start has found in the database.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecoveredStorageState {
     pub(super) table_record_counts: [u64; TableId::ALL.len()],
     pub(super) state_generation: u64,
     pub(super) storage_commit_sequence: u64,
-    pub(super) manifest_sequence: u64,
     pub(super) logical_database_bytes: u64,
     pub(super) bulk_database_bytes: u64,
     pub(super) backup_stream_bytes: u64,
@@ -123,11 +108,10 @@ pub struct RecoveredStorageState {
     pub(super) storage_key_generation: u32,
     pub(super) recovery_epoch: RecoveryEpoch,
     pub(super) restored_backup_time: Option<u64>,
-    pub(super) database_repaired: bool,
 }
 
 impl RecoveredStorageState {
-    /// Returns the exact committed logical database charge.
+    /// Returns the bytes of all records.
     #[must_use]
     pub const fn logical_database_bytes(&self) -> u64 {
         self.logical_database_bytes
@@ -139,25 +123,25 @@ impl RecoveredStorageState {
         self.bulk_database_bytes
     }
 
-    /// Returns the exact committed backup stream length.
+    /// Returns the length of a backup.
     #[must_use]
     pub const fn backup_stream_bytes(&self) -> u64 {
         self.backup_stream_bytes
     }
 
-    /// Returns the immutable record-encryption binding of the open database.
+    /// Returns the identity of the database, to which every sealed record is bound.
     #[must_use]
     pub const fn database_binding(&self) -> DatabaseBinding {
         self.database_binding
     }
 
-    /// Returns the current record-key generation of the open database.
+    /// Returns the generation of the key that seals the records.
     #[must_use]
     pub const fn storage_key_generation(&self) -> u32 {
         self.storage_key_generation
     }
 
-    /// Returns the authenticated recovery epoch advertised during onboarding.
+    /// Returns the recovery epoch. A restored database has a new one.
     #[must_use]
     pub const fn recovery_epoch(&self) -> RecoveryEpoch {
         self.recovery_epoch
@@ -169,16 +153,7 @@ impl RecoveredStorageState {
         self.restored_backup_time
     }
 
-    /// Reports whether this open had to repair the database's allocator state, which a close
-    /// that persisted it within its allowance makes unnecessary and a refused or interrupted
-    /// close leaves to the open, exactly as a crash does.
-    #[must_use]
-    pub const fn database_repaired(&self) -> bool {
-        self.database_repaired
-    }
-
-    /// Returns the exact row count reconstructed for one numbered table. The rows of bulk tables
-    /// are not counted.
+    /// Returns the number of rows of a table. The rows of bulk tables are not counted.
     #[must_use]
     pub fn table_record_count(&self, table: TableId) -> u64 {
         self.table_record_counts
@@ -187,21 +162,15 @@ impl RecoveredStorageState {
             .unwrap_or(0)
     }
 
-    /// Returns the durable logical state generation.
+    /// Returns the state generation.
     #[must_use]
     pub const fn state_generation(&self) -> u64 {
         self.state_generation
     }
 
-    /// Returns the durable storage commit sequence.
+    /// Returns the storage commit sequence.
     #[must_use]
     pub const fn storage_commit_sequence(&self) -> u64 {
         self.storage_commit_sequence
-    }
-
-    /// Returns the durable integrity-manifest sequence.
-    #[must_use]
-    pub const fn manifest_sequence(&self) -> u64 {
-        self.manifest_sequence
     }
 }

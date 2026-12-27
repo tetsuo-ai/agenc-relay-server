@@ -114,7 +114,7 @@ fn reads_and_commits_are_served_between_slices_of_every_phase() -> Result<(), St
     let (sender, requests) = sync_channel(STORAGE_REQUEST_QUEUE_CAPACITY);
     let mut state = OwnerState::new();
 
-    // One quiescent backup names the cut's exact row count.
+    // A backup while nothing else happens says how many rows there are.
     let (quiescent, quiescent_completion) = backup_request(&directory, "quiescent.backup", 1)?;
     queue(&sender, quiescent)?;
     assert_eq!(

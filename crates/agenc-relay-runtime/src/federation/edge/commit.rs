@@ -12,24 +12,24 @@ use crate::state_core::fanout::FanoutRequest;
 
 /// The batch that the edge waits for.
 pub(super) enum PendingCommit {
-    /// An event with this number and name was applied; ACK follows the commit.
+    /// One event. The coordinator hears of it when it is stored.
     Event {
         cursor: (u64, EventId),
         ended: Option<events::EndedSession>,
         held: Vec<HeldLine>,
     },
-    /// Several events share one exclusive storage receipt.
+    /// Several events.
     OrdinaryBatch(Box<ordinary_batch::Pending>),
-    /// Rows of the pending snapshot generation; READY follows the last ones.
+    /// Entries of a snapshot. READY follows the last ones.
     SnapshotInstalled,
-    /// Matching ACTIVE is authorized only after the durable generation swap.
+    /// The snapshot becomes the copy.
     SnapshotActivated,
-    /// Rows of earlier generations are deleted.
+    /// Rows of earlier copies are deleted.
     OldRows,
 }
 
 impl EdgeFederation {
-    /// Finishes the batch that just committed.
+    /// The batch is stored.
     pub fn batch_applied(&mut self, context: &mut StateCoreContext) -> Vec<EdgeCompletion> {
         match self.commit.take() {
             Some(PendingCommit::OrdinaryBatch(pending)) => {
@@ -42,7 +42,6 @@ impl EdgeFederation {
             }) => {
                 self.replica.keep();
                 echo::keep(self, held);
-                self.counters.events_applied = self.counters.events_applied.saturating_add(1);
                 self.cursor = Some(cursor);
                 outgoing::acknowledge(self);
                 Vec::from_iter(ended.map(EdgeCompletion::from))
@@ -65,9 +64,8 @@ impl EdgeFederation {
         self.commit.is_none() && (!self.arrivals.is_empty() || sync::is_installing(self))
     }
 
-    /// Takes up what the link has brought, and goes on with the install of a
-    /// snapshot. A relay that shuts down stores neither: the coordinator sends
-    /// both again.
+    /// Takes up what the link has brought, and stores the next entries of a snapshot. A relay that
+    /// shuts down stores neither: the coordinator sends both again.
     pub(crate) fn continue_work(&mut self, context: &mut StateCoreContext) -> Vec<EdgeCompletion> {
         if context.is_quiescing() {
             self.arrivals.clear();
@@ -101,17 +99,16 @@ impl EdgeFederation {
         events::stage_rows(self, context, None, PendingCommit::OldRows, fanout, rows)
     }
 
-    /// Drops the work behind a rejected batch; the coordinator re-delivers.
+    /// The batch could not be stored. The coordinator sends over the next link what was in it.
     pub fn batch_rejected(&mut self) {
         match self.commit.take() {
             None => return,
             Some(PendingCommit::OldRows) => {
-                // They wait until the next snapshot or start.
+                // The rows stay until the next snapshot or start.
                 self.has_old_rows = false;
                 return;
             }
             Some(PendingCommit::Event { .. } | PendingCommit::OrdinaryBatch(_)) => {
-                // Resume starts at the previous committed projection and cursor.
                 self.replica.take_back();
             }
             Some(PendingCommit::SnapshotInstalled | PendingCommit::SnapshotActivated) => {

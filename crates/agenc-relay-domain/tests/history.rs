@@ -162,6 +162,10 @@ fn a_selection_of_another_relay_is_checked() -> Result<(), HistoryError> {
     ] {
         assert_eq!(HistorySelection::new(positions), Err(error));
     }
+    let many = (1..=100).map(|number| HistoryPosition::new(number, id, 1));
+    let many = many.collect::<Result<Vec<_>, _>>()?;
+    let selection = HistorySelection::new(many.clone())?;
+    assert_eq!(selection.positions(), many);
     Ok(())
 }
 

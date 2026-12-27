@@ -8,8 +8,8 @@ use agenc_relay_crypto::{LoginIndexKey, RollbackGuardRootKey, StorageMasterKey};
 use agenc_relay_storage::{
     DatabaseHeaderTbs, FilesystemCause, InitialStorageRecord, InspectedStorage,
     InspectionStateDirectory, LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState, SCHEMA_GENERATION,
-    StateDirectory, StorageError, StorageInitializationConfig, StorageInitializationOutcome,
-    StorageInspectionConfig, StoredKey, TableId, initialize_storage, inspect_storage,
+    StateDirectory, StorageError, StorageInitializationConfig, StorageInspectionConfig, StoredKey,
+    TableId, initialize_storage, inspect_storage,
 };
 
 use super::OfflineError;
@@ -23,7 +23,7 @@ pub(super) fn create_database(
     config: &Config,
     identity: &NewIdentity,
     keys: &NewKeys,
-) -> Result<StorageInitializationOutcome, StorageError> {
+) -> Result<(), StorageError> {
     let login_index = LoginIndexKey::from_bytes(*keys.login_index);
     let key_state = LoginIndexKeyState::stable(1, login_index.key_id(identity.network_id))?;
     initialize_storage(StorageInitializationConfig {

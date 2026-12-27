@@ -10,7 +10,7 @@ use agenc_relay_domain::{CanonicalCommand, ChannelCommand};
 use agenc_relay_testkit::DomainTestIdentity;
 use agenc_relay_types::{ServerId, SessionId, UserId, UtcSecond};
 
-use super::support::{account_plan, change, join, observe};
+use super::support::{Controls, account_plan, change, join, observe};
 use super::*;
 use crate::state_core::admin::{
     AdminCoreFailure, AdminCoreRequest, AdminCoreResult, AdminMutation,
@@ -329,7 +329,7 @@ fn an_audit_commit_is_busy_while_an_earlier_admin_commit_is_in_flight() -> TestR
 }
 
 #[test]
-fn admin_commits_without_transaction_entropy_end_the_core_before_submission() -> TestResult {
+fn a_change_of_an_operator_without_random_bytes_ends_the_core() -> TestResult {
     for build in [audit, retention] {
         let mut fixture = StateCoreFixture::new(Vec::new())?;
         let state = fixture.state_mut()?;
@@ -359,24 +359,15 @@ async fn a_retention_checkpoint_over_events_storage_never_held_is_refused() -> T
 /// A channel that ends with its last member cannot stay closed.
 #[tokio::test]
 async fn only_a_registered_channel_can_be_closed() -> TestResult {
-    let (exit, (_open, refused)) = run_core_with(
-        true,
-        |fixture| {
-            let context = fixture.context_mut()?;
-            let member = seed_session(context, 1, "Warden", None)?;
-            let channel = join(context, member, "#brief")?;
-            Ok((fixture.install_admin_port()?, channel))
-        },
-        |inbox, lifecycle, _token, (port, channel)| async move {
-            let command = format!("CHANNEL QUARANTINE {} :spam", channel.to_base64url());
-            let event = audit_event(AdminAuditPhase::CommittedMutation, &command)?;
-            let refused = port.commit_mutation(event).await;
-            let _stopped = lifecycle.request(LifecyclePhase::Stop).await;
-            Ok((inbox, refused))
-        },
-    )
-    .await?;
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
+    let context = fixture.context_mut()?;
+    let member = seed_session(context, 1, "Warden", None)?;
+    let channel = join(context, member, "#brief")?;
+    let port = fixture.install_admin_port()?;
+    let command = format!("CHANNEL QUARANTINE {} :spam", channel.to_base64url());
+    let event = audit_event(AdminAuditPhase::CommittedMutation, &command)?;
+    let refused = async |_: &Controls| Ok(port.commit_mutation(event).await);
+    let (refused, _state) = serve(fixture.take_run_parts()?, refused).await?;
     assert_eq!(refused, Err(AdminCoreFailure::InvalidTarget));
     Ok(())
 }

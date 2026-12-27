@@ -158,7 +158,7 @@ async fn a_deletion_names_the_generation_that_the_link_has_carried() -> TestResu
         let context = fixture.context_mut()?;
         let (mut edge, mut queue, mut coordinator) = connected(context).await?;
         if !is_carried {
-            occupy(&edge.live.as_ref().ok_or("link")?.handle.clone())?;
+            occupy(&edge.live.as_ref().ok_or("link")?.handle);
         }
         edge.session_bound(CONNECTION);
         edge.connection_closed(context, CONNECTION, "");
@@ -182,7 +182,7 @@ async fn a_connection_that_the_link_has_never_carried_leaves_nothing_to_send() -
     let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let context = fixture.context_mut()?;
     let (mut edge, mut queue) = synchronized_edge();
-    occupy(&edge.live.as_ref().ok_or("link")?.handle.clone())?;
+    occupy(&edge.live.as_ref().ok_or("link")?.handle);
     edge.connection_opened(context, CONNECTION);
     edge.connection_closed(context, CONNECTION, "");
     queued(&mut queue).await?;

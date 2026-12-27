@@ -1,4 +1,4 @@
-//! Authenticated edge projection reconstruction before link admission.
+//! Reads the copy of an edge back on the blocking start thread, before there is a link or a client.
 
 use agenc_relay_domain::federation::{MAX_EDGE_ENTRIES, ProjectionRecord};
 use agenc_relay_federation_wire::{
@@ -22,11 +22,10 @@ use crate::federation::MAX_COPY_BYTES;
 use crate::state_core::durable::KeyDeriver;
 use crate::state_core::reconstruct::scan_values;
 
-/// How much of a projection generation has been read. A snapshot has the same limits.
+/// How much of a copy has been read. It has the same limits as a snapshot.
 ///
-/// While a snapshot is installed its generation is stored beside the active
-/// one, so each has a pool of its own. The rows of earlier generations count
-/// for neither. They are deleted after the start.
+/// A new copy is stored beside the one in use, so each has a count of its own. The rows of earlier
+/// copies do not count. They are deleted after the start.
 #[derive(Default)]
 struct Pool {
     bytes: usize,
@@ -34,8 +33,7 @@ struct Pool {
 }
 
 impl Pool {
-    /// Charges one row against this pool, refusing at `ceiling` with `over` as
-    /// the recorded cause so the refusal does not read as stale durable state.
+    /// Counts one row. If it is one too many, `over` is the cause.
     fn charge(
         &mut self,
         bytes: usize,
@@ -71,21 +69,19 @@ pub(super) fn invalid() -> RuntimeError {
     RuntimeError::Storage(StorageError::StaleState)
 }
 
-/// Names the reconstruction step an edge restore was performing when it
-/// refused, so one operator-visible refusal line identifies the record family
-/// that could not be proved instead of naming storage in general.
+/// What the edge was reading when it could not go on. The operator is told.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EdgeRestoreStep {
-    /// The `FederationPeer` row naming this edge's coordinator.
+    /// The row that names the coordinator, and says how far the edge has come.
     PeerRecord,
-    /// The `EdgeProjection` entry and generation-marker rows.
+    /// The entries of the copies, and the markers that say that a copy is complete.
     ProjectionEntries,
-    /// Installing the restored projection against the peer row that counts it.
+    /// All entries together.
     ProjectionInstall,
 }
 
 impl EdgeRestoreStep {
-    /// Returns the fixed lowercase label this step prints in a refusal line.
+    /// The word for it in the message.
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
@@ -96,28 +92,20 @@ impl EdgeRestoreStep {
     }
 }
 
-/// Names the refusal an edge restore step would otherwise have discarded.
-///
-/// A step that calls into the replica gets back that owner's own
-/// classification, and mapping it to a bare `StorageError::StaleState`
-/// destroys the only fact an operator can act on. This carries that
-/// classification out beside the step so the daemon can print it, and it
-/// distinguishes a ceiling refusal from stale durable state: a ceiling refusal
-/// is an admission fact about how much this edge holds, not a claim that the
-/// storage layer is inconsistent.
+/// Why the edge could not go on. The error alone would only say that the state is inconsistent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EdgeRestoreCause {
-    /// The step's own fence refused; the error carries the whole meaning.
+    /// The error says all that is known.
     Unclassified,
-    /// The rows are those of another coordinator than the configured one.
+    /// The configuration names another coordinator than the rows.
     OtherCoordinator,
-    /// The edge replica refused the restored active standing projection.
+    /// The entries of the copy in use do not fit together.
     ActiveProjection(agenc_relay_domain::federation::ReplicaError),
-    /// The edge replica refused the restored pending projection generation.
+    /// The entries of the new copy do not fit together.
     PendingProjection(agenc_relay_domain::federation::ReplicaError),
-    /// The restored active generation crosses the standing-projection ceiling.
+    /// The copy in use is too large.
     ActiveProjectionCeiling,
-    /// The restored pending generation crosses the standing-projection ceiling.
+    /// The new copy is too large.
     PendingProjectionCeiling,
 }
 
@@ -128,30 +116,26 @@ impl core::fmt::Display for EdgeRestoreCause {
             Self::OtherCoordinator => {
                 formatter.write_str("the database belongs to an edge of another coordinator")
             }
-            Self::ActiveProjection(error) => write!(formatter, "active projection: {error}"),
-            Self::PendingProjection(error) => write!(formatter, "pending projection: {error}"),
+            Self::ActiveProjection(error) => write!(formatter, "the copy in use: {error}"),
+            Self::PendingProjection(error) => write!(formatter, "the new copy: {error}"),
             Self::ActiveProjectionCeiling => {
-                formatter.write_str("active projection over the standing-projection ceiling")
+                formatter.write_str("the copy in use is larger than a copy may be")
             }
             Self::PendingProjectionCeiling => {
-                formatter.write_str("pending projection over the standing-projection ceiling")
+                formatter.write_str("the new copy is larger than a copy may be")
             }
         }
     }
 }
 
-/// One refused edge restore: the step that refused, the cause it carried and
-/// the error it raised.
-///
-/// The error keeps its own meaning; the step and the cause are the
-/// identification the daemon adds when it reports the refusal.
+/// The copy of an edge that cannot be used.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EdgeRestoreRefusal {
-    /// The reconstruction step that refused.
+    /// What the edge was reading.
     pub step: EdgeRestoreStep,
-    /// The classified cause the step would otherwise have discarded.
+    /// What is wrong with it, if more is known than the error says.
     pub cause: EdgeRestoreCause,
-    /// The refusal the step raised, unchanged.
+    /// What has failed.
     pub error: RuntimeError,
 }
 
@@ -169,12 +153,8 @@ impl core::fmt::Display for EdgeRestoreRefusal {
 impl core::error::Error for EdgeRestoreRefusal {}
 
 impl EdgeFederation {
-    /// Reloads authenticated committed rows on the blocking startup thread.
-    ///
-    /// A refusal names the step that raised it and the cause the step would
-    /// otherwise have discarded, so the daemon can report which reconstruction
-    /// refused, on which record family, and whether the refusal was an
-    /// admission fact or a claim about stale durable state.
+    /// Reads what the edge has stored: its copy, a new one that waits for the coordinator, and how
+    /// far it has come.
     pub(crate) fn restore(
         &mut self,
         port: &StoragePort,
@@ -186,8 +166,8 @@ impl EdgeFederation {
             .map_err(|error| EdgeRestoreRefusal { step, cause, error })
     }
 
-    /// Runs the restore steps, recording each one in `step` before it begins
-    /// and each classified refusal in `cause` before it propagates.
+    /// Writes into `report` what it reads and what is wrong with it, so that both are known when a
+    /// step fails.
     fn restore_steps(
         &mut self,
         port: &StoragePort,
@@ -219,8 +199,7 @@ impl EdgeFederation {
 }
 
 impl Restore {
-    /// Charges one entry row of the active or the pending generation against
-    /// that generation's own pool.
+    /// Counts an entry of the new copy or of the one in use.
     fn charge_generation(
         &mut self,
         pending: bool,
@@ -352,10 +331,7 @@ impl Restore {
             return Err(invalid());
         }
         let entries = std::mem::take(&mut self.projection);
-        // The active generation is this edge's own rows, not a coordinator
-        // snapshot: `apply` reaches states the snapshot closure refuses, and a
-        // restore that cannot rebuild one of them would stop a node that
-        // crossed no rule. Everything else still refuses.
+        // The edge may have stopped between two events of one change.
         edge.replica
             .install_recovered(peer.projection_generation, entries)
             .map_err(|error| {

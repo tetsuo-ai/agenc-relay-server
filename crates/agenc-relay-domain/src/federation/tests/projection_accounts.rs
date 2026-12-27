@@ -213,7 +213,7 @@ fn each_change_that_closes_an_account_reaches_all_its_sessions_once() -> Result<
         assert_eq!(to_c, vec![K::SessionHidden; 3]);
         for edge in EDGES {
             let replica = f.harness.replicas.get(&edge).ok_or(DomainError::NotFound)?;
-            assert!(replica.account(f.account).is_none());
+            assert!(replica.record(&ProjectionKey::Account(f.account)).is_none());
         }
     }
     Ok(())
@@ -392,7 +392,7 @@ fn a_device_that_connects_again_keeps_its_account_and_invitations_on_the_edge()
         .ok_or(DomainError::NotFound)?;
     assert!(replica.session(f.laptop).is_none());
     assert!(replica.session(laptop).is_some());
-    assert!(replica.account(f.account).is_some());
+    assert!(replica.record(&ProjectionKey::Account(f.account)).is_some());
     let side = f
         .harness
         .state

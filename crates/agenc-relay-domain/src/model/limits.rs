@@ -3,60 +3,60 @@
 use super::DomainState;
 use crate::DomainError;
 
-/// Maximum live sessions of one account that are not sessions of its devices.
+/// Sessions of an account that are not sessions of its devices.
 pub const MAX_SESSIONS_PER_ACCOUNT: usize = 32;
 
-/// Maximum live channel memberships.
+/// Members of a channel.
 pub const MAX_MEMBERS_PER_CHANNEL: usize = 65_535;
 
-/// Maximum channels joined by one session.
+/// Channels that a session is in.
 pub const MAX_CHANNELS_PER_SESSION: usize = 256;
 
-/// Maximum persistent role grants in one channel.
+/// Accounts with a role in a registered channel.
 pub const MAX_ROLE_GRANTS_PER_CHANNEL: usize = 65_535;
 
-/// Maximum entries in each typed channel mask list.
+/// Entries in each list of masks of a channel.
 pub const MAX_MASK_ENTRIES_PER_LIST: usize = 100;
 
-/// Maximum pending invitations in one channel.
+/// Invitations into a channel.
 pub const MAX_INVITES_PER_CHANNEL: usize = 4_096;
 
-/// Maximum pending invitations naming one principal across all channels.
-pub(crate) const MAX_INVITES_PER_PRINCIPAL: usize = 256;
+/// Invitations of one person or account into all channels.
+const MAX_INVITES_PER_PRINCIPAL: usize = 256;
 
-/// Maximum contacts stored by one account.
+/// Contacts of an account.
 pub const MAX_CONTACTS_PER_ACCOUNT: usize = 1_000;
 
-/// Maximum reserved nicknames stored by one account.
+/// Nicknames that an account reserves.
 pub const MAX_RESERVED_NICKNAMES: usize = 5;
 
-/// Maximum monitored nicknames stored by one live session.
+/// Nicknames that a session watches.
 pub const MAX_MONITORED_NICKNAMES: usize = 100;
 
-/// Maximum pending invitations across the network.
-pub(crate) const MAX_INVITES_NETWORK_WIDE: usize = 1_000_000;
+/// Invitations in the network.
+const MAX_INVITES_NETWORK_WIDE: usize = 1_000_000;
 
-/// Maximum channels of the network.
+/// Channels of the network.
 pub const MAX_CHANNELS: usize = 1_000_000;
 
 /// The limits that an operator sets, before their check.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OperationalLimitValues {
-    /// Live sessions of one account that are not sessions of its devices.
+    /// Sessions of an account that are not sessions of its devices.
     pub sessions_per_account: usize,
-    /// Channels joined by one session.
+    /// Channels that a session is in.
     pub channels_per_session: usize,
-    /// Live members in one channel.
+    /// Members of a channel.
     pub members_per_channel: usize,
     /// Channels of the network.
     pub channels: usize,
-    /// Pending invitations in one channel.
+    /// Invitations into a channel.
     pub invites_per_channel: usize,
-    /// Pending invitations naming one principal.
+    /// Invitations of one person or account into all channels.
     pub invites_per_principal: usize,
-    /// Pending invitations across the network.
+    /// Invitations in the network.
     pub invites_global: usize,
-    /// Contacts stored by one account.
+    /// Contacts of an account.
     pub contacts_per_account: usize,
 }
 
@@ -105,7 +105,7 @@ impl OperationalLimits {
         Ok(Self { values })
     }
 
-    /// Returns the values.
+    /// The limits, each by itself.
     #[must_use]
     pub const fn values(self) -> OperationalLimitValues {
         self.values
@@ -150,7 +150,7 @@ impl DomainState {
         self.operational_limits = limits;
     }
 
-    /// Returns the limits in effect.
+    /// The limits that count now.
     #[must_use]
     pub const fn operational_limits(&self) -> OperationalLimits {
         self.operational_limits

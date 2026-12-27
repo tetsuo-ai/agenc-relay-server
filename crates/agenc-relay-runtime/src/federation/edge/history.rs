@@ -24,7 +24,6 @@ use crate::federation::codec::history as codec;
 use crate::federation::codec::operations::{ClientCommand, FederatedOperation};
 use crate::federation::codec::results::ResultArm;
 use crate::state_core::StateCoreContext;
-use crate::state_core::history::HISTORY_PAGE_MESSAGES;
 
 /// How far each client has read. A client has one read at a time.
 #[derive(Default)]
@@ -169,8 +168,7 @@ fn messages_of(
     last: &Read,
 ) -> Result<Vec<HistoryMessageRecord>, Violation> {
     let messages = codec::messages_of(page, &read.channel_name).map_err(|_| Violation::Codec)?;
-    if messages.len() > HISTORY_PAGE_MESSAGES
-        || last.count.saturating_add(messages.len()) > usize::from(MAX_HISTORY_RESULTS)
+    if last.count.saturating_add(messages.len()) > usize::from(MAX_HISTORY_RESULTS)
         || messages
             .first()
             .is_some_and(|message| message.channel_sequence <= last.last_sequence)

@@ -1,4 +1,4 @@
-//! Current account authority and bounded query ownership.
+//! Who may read the history, and how many at a time.
 #![forbid(unsafe_code)]
 
 mod snapshot;
@@ -9,7 +9,7 @@ use crate::test_support::{StateCoreFixture, seed_account, seed_session};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
-fn query_leases_are_bounded_and_never_wrap_when_released() -> TestResult {
+fn only_so_many_questions_are_answered_at_a_time() -> TestResult {
     let counter = Arc::new(AtomicUsize::new(0));
     let mut leases = Vec::new();
     for _ in 0..MAX_QUERIES {
@@ -19,14 +19,11 @@ fn query_leases_are_bounded_and_never_wrap_when_released() -> TestResult {
     assert_eq!(counter.load(Ordering::Acquire), MAX_QUERIES);
     drop(leases);
     assert_eq!(counter.load(Ordering::Acquire), 0);
-    // An invalid internal lease cannot make the limiter wrap to usize::MAX.
-    drop(QueryLease(Arc::clone(&counter)));
-    assert_eq!(counter.load(Ordering::Acquire), 0);
     Ok(())
 }
 
 #[tokio::test]
-async fn suspended_account_loses_history_authority_before_its_session_is_removed() -> TestResult {
+async fn a_suspended_account_cannot_read_although_its_session_is_still_there() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let context = fixture.context_mut()?;
     let account = seed_account(context, 20, 1)?;

@@ -11,7 +11,7 @@ use super::*;
 use crate::admission::BucketKey;
 use crate::test_support::{
     FrameSink, StateCoreFixture, TestResult, bind_live_session, bound, negotiated_capabilities,
-    seed_account, seed_session,
+    seed_account, seed_session, varied_entropy,
 };
 
 const GENERATION: ConnectionGeneration = ConnectionGeneration::new(8);
@@ -72,8 +72,8 @@ fn tried(
         return Err("no JOIN".into());
     };
     let names = plan.requests.iter().filter_map(|request| match request {
-        ExternalInputRequest::ChannelKeyVerification { target_index, .. } => {
-            let target = targets.get(usize::from(*target_index));
+        ExternalInputRequest::ChannelKeyVerification(place) => {
+            let target = targets.get(usize::from(*place));
             target.map(|target| target.name().canonical().to_owned())
         }
         _ => None,
@@ -87,7 +87,7 @@ fn attempts_left(context: &mut StateCoreContext, key: BucketKey) -> u64 {
 
 #[tokio::test]
 async fn a_join_tries_the_first_keys_that_the_client_wrote() -> TestResult {
-    let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let context = fixture.context_mut()?;
     let (visitor, _sink) = client(context, false)?;
     assert_eq!(
@@ -109,7 +109,7 @@ async fn a_channel_key_counts_for_the_account_or_for_the_session_and_the_address
     let burst = RateTable::defaults().get(RateKey::ChannelKeyAttempt).burst;
     let address = BucketKey::OnionListener;
     for has_account in [false, true] {
-        let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
+        let mut fixture = StateCoreFixture::new(varied_entropy())?;
         let context = fixture.context_mut()?;
         let (visitor, _sink) = client(context, has_account)?;
         let session = BucketKey::Session(visitor.user_id);
@@ -137,7 +137,7 @@ async fn a_channel_key_counts_for_the_account_or_for_the_session_and_the_address
 /// Another guest from the same address has used up the attempts.
 #[tokio::test]
 async fn an_address_without_attempts_costs_the_session_none() -> TestResult {
-    let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let context = fixture.context_mut()?;
     let (visitor, _sink) = client(context, false)?;
     assert_eq!(charge_channel_keys_by_address(context, GENERATION, 9)?, 4);
@@ -170,7 +170,7 @@ fn only_a_join_tries_channel_keys() -> TestResult {
 /// The relay that carries out a command charges what is not counted at the client's relay.
 #[tokio::test]
 async fn carrying_out_a_command_does_not_count_it_again() -> TestResult {
-    let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let context = fixture.context_mut()?;
     let (visitor, _sink) = client(context, false)?;
     let before = commands_left(context, visitor.user_id);

@@ -23,7 +23,7 @@ fn carry_out(work: KeyWork, context: &mut StateCoreContext) -> TestResult {
 }
 
 #[tokio::test]
-async fn deferred_join_and_mode_survive_unrelated_commits() -> TestResult {
+async fn a_key_is_good_although_something_else_has_changed_meanwhile() -> TestResult {
     for is_join in [true, false] {
         let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
         let context = fixture.context_mut()?;
@@ -68,7 +68,7 @@ async fn a_new_key_is_set_although_the_channel_has_changed_meanwhile() -> TestRe
 }
 
 #[tokio::test]
-async fn deferred_join_rejects_a_changed_key() -> TestResult {
+async fn a_join_is_refused_if_the_channel_has_another_key_meanwhile() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
     let context = fixture.context_mut()?;
     let (owner, joiner) = owner_and_joiner(context)?;
@@ -103,7 +103,7 @@ async fn a_new_key_is_refused_if_the_channel_has_gone_meanwhile() -> TestResult 
 }
 
 #[tokio::test]
-async fn deferred_key_work_rejects_a_disconnected_session() -> TestResult {
+async fn a_key_is_good_for_nothing_once_its_session_has_ended() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
     let context = fixture.context_mut()?;
     let (_, joiner) = owner_and_joiner(context)?;

@@ -48,7 +48,7 @@ use crate::state_core::inbox::{
 use crate::state_core::reconstruct::scan_table;
 use crate::sync::Arc;
 use crate::test_support::audit::{operator_key, signed_command};
-use crate::test_support::{AccountClient, Asked, FrameSink, Observed, observer};
+use crate::test_support::{AccountClient, Asked, FrameSink, Observed, PATIENCE, observer};
 
 pub(in crate::daemon) use crate::offline::test_places::TestResult;
 
@@ -56,8 +56,6 @@ pub(in crate::daemon) use crate::offline::test_places::TestResult;
 const PASSWORD: &str = "correct horse battery staple";
 /// The root key of every account. Nobody uses it.
 const ROOT: [u8; 32] = [5; 32];
-/// Longer than any answer takes, however much the computer has to do.
-const PATIENCE: Duration = Duration::from_secs(120);
 
 /// A relay that does not run. Its files are removed when this is dropped.
 pub(in crate::daemon) struct Relay {

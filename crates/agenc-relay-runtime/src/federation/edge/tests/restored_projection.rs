@@ -1,8 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Peer, marker and projection-entry rows that disagree with this edge refuse the reload at the
-//! step that owns them, and a pending generation with its marker restores as a snapshot in
-//! progress.
+//! What an edge takes from its database when it starts, and which rows it refuses.
 
 use agenc_relay_domain::federation::ProjectionRecord;
 use agenc_relay_federation_wire::{
@@ -14,7 +12,7 @@ use agenc_relay_storage::federation_records::{
     ProjectionMarkerRecord, peer_key, projection_entry_key, projection_marker_key,
 };
 use agenc_relay_storage::{
-    InitialStorageRecord, PersistentRecordValue, ProtocolRecordBody, StoredKey, TableId,
+    InitialStorageRecord, PersistentRecordValue, StoredKey, TableId, federation_body,
 };
 
 use super::*;
@@ -60,9 +58,9 @@ fn peer_row_of(peer: ServerId, record: &FederationPeerRecord) -> TestResult<Init
     )
 }
 
-/// A well-formed protocol body whose object is not the record of its kind.
+/// The body of a row that is not a record of its kind.
 fn foreign_body(table: TableId, kind: u16) -> TestResult<Vec<u8>> {
-    Ok(ProtocolRecordBody::new(table, kind, 1, vec![1, 2, 3])?.encode()?)
+    Ok(federation_body(table, kind, &[1, 2, 3])?)
 }
 
 fn session(seed: u8) -> TestResult<ProjectionRecord> {
@@ -176,7 +174,7 @@ fn assert_refused(records: Vec<InitialStorageRecord>, step: EdgeRestoreStep) -> 
 }
 
 #[tokio::test]
-async fn a_peer_row_that_is_no_peer_record_refuses_at_the_peer_record() -> TestResult {
+async fn a_row_of_the_coordinator_that_cannot_be_read_is_refused() -> TestResult {
     assert_refused(
         vec![row(
             TableId::FederationPeer,
@@ -201,7 +199,7 @@ async fn the_database_of_an_edge_belongs_to_one_coordinator() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_projection_row_that_is_no_entry_refuses_at_the_projection_entries() -> TestResult {
+async fn a_row_of_the_copy_that_cannot_be_read_is_refused() -> TestResult {
     let record = session(20)?;
     assert_refused(
         vec![
@@ -218,8 +216,7 @@ async fn a_projection_row_that_is_no_entry_refuses_at_the_projection_entries() -
 }
 
 #[tokio::test]
-async fn a_projection_entry_that_disagrees_with_this_edge_refuses_at_the_projection_entries()
--> TestResult {
+async fn an_entry_has_to_belong_to_this_edge_and_to_its_key() -> TestResult {
     let record = session(20)?;
     let other = session(21)?;
     let honest = entry_bytes(NETWORK, EDGE, 1, &record)?;
@@ -260,8 +257,7 @@ async fn a_projection_entry_that_disagrees_with_this_edge_refuses_at_the_project
 }
 
 #[tokio::test]
-async fn a_marker_under_another_target_or_an_entry_key_refuses_at_the_projection_entries()
--> TestResult {
+async fn a_marker_has_to_be_in_its_own_place() -> TestResult {
     let marker = pending_marker(1, &[])?;
     let record = session(20)?;
     for key in [projection_marker_key(HUB, 1)?, entry_key(1, &record)?] {
@@ -274,8 +270,7 @@ async fn a_marker_under_another_target_or_an_entry_key_refuses_at_the_projection
 }
 
 #[tokio::test]
-async fn a_peer_row_whose_delivery_sequence_disagrees_with_its_cursor_refuses_at_install()
--> TestResult {
+async fn the_next_event_of_a_stored_copy_follows_its_last_one() -> TestResult {
     let mut record = peer(1, 0);
     record.cursor = Some(DeliveryCursorRecord {
         delivery_sequence: 3,
@@ -310,7 +305,7 @@ async fn the_rows_of_a_copy_that_is_of_no_use_are_not_read() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_pending_generation_with_its_marker_restores_as_a_snapshot_in_progress() -> TestResult {
+async fn an_edge_goes_on_with_a_snapshot_that_it_has_stored() -> TestResult {
     let mut record = peer(1, 0);
     record.pending_generation = Some(2);
     record.snapshot_required = true;
@@ -321,21 +316,14 @@ async fn a_pending_generation_with_its_marker_restores_as_a_snapshot_in_progress
         peer_row(&record)?,
         marker_row(projection_marker_key(EDGE, 2)?, &marker)?,
         honest_entry(2, &pending)?,
-        // A generation that is neither active nor pending is left alone.
+        // This copy is neither the one in use nor the new one.
         honest_entry(3, &stray)?,
     ])?;
     assert_eq!(refused, None);
     let snapshot = edge.snapshot.as_ref().ok_or("no pending snapshot")?;
     assert_eq!(snapshot.entries.len(), 1);
     assert!(snapshot.entries.contains(&pending));
-    assert_eq!(
-        edge.replica.entry_count(),
-        0,
-        "the active generation is empty"
-    );
-    assert!(
-        edge.installed.is_none(),
-        "the replica is not a copy of anything until the snapshot is active"
-    );
+    assert_eq!(edge.replica.entry_count(), 0);
+    assert!(edge.installed.is_none(), "the snapshot is not active yet");
     Ok(())
 }

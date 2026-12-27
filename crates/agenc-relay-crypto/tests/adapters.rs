@@ -2,12 +2,18 @@
 
 //! What opens a sealed row, and which hashes differ.
 
+use std::collections::BTreeSet;
+
 use agenc_relay_crypto::{
-    CryptoError, DatabaseBinding, LoginIndexKey, MAX_STORAGE_CIPHERTEXT_BYTES,
-    MAX_STORAGE_PLAINTEXT_BYTES, OpaqueFakeCredentialKey, SealedStorageRecord, StorageDigest,
-    StorageMasterKey, StorageNonce, StorageTable, TrackedStateHasher, derive_fake_credential_id,
-    derive_login_index, derive_storage_index, derive_storage_record_key, open_storage_record,
-    seal_storage_record, tracked_state_digest,
+    BackupStreamHasher, CryptoError, DatabaseBinding, LoginIndexKey, MAX_STORAGE_CIPHERTEXT_BYTES,
+    MAX_STORAGE_PLAINTEXT_BYTES, OpaqueFakeCredentialKey, RollbackGuardRootKey,
+    SealedStorageRecord, StorageDigest, StorageIntegrityContext, StorageMasterKey, StorageNonce,
+    StorageTable, TrackedStateHasher, authenticate_nonce_reservation, authenticate_rollback_guard,
+    authenticate_state_meta, database_header_hash, database_key_check, derive_fake_credential_id,
+    derive_login_index, derive_storage_index, derive_storage_integrity_keys,
+    derive_storage_record_key, integrity_checkpoint_hash, integrity_manifest_hash,
+    nonce_reservation_hash, open_storage_record, seal_storage_record, sealed_record_id,
+    storage_operation_id, tracked_record_commitment,
 };
 use agenc_relay_types::{DatabaseId, NetworkId, NormalizedLogin, ServerId, ServerIncarnation};
 use sha2::{Digest as _, Sha256};
@@ -194,6 +200,42 @@ fn a_login_has_another_index_in_another_network_and_another_credential_id()
     Ok(())
 }
 
+/// So nothing that the relay stores can stand in for something of another kind.
+#[test]
+fn the_same_bytes_have_another_hash_as_each_kind_of_object() -> Result<(), CryptoError> {
+    let bytes = b"the same bytes";
+    let keys = derive_storage_integrity_keys(
+        &RollbackGuardRootKey::from_bytes([1; 32]),
+        StorageIntegrityContext::new(
+            NetworkId::from_bytes([2; 32]),
+            ServerId::from_bytes([3; 16]),
+            DatabaseId::from_bytes([4; 16]),
+        ),
+    )?;
+    let hashes = [
+        database_header_hash(bytes)?,
+        database_key_check(bytes)?,
+        nonce_reservation_hash(bytes)?,
+        sealed_record_id(bytes)?,
+        integrity_manifest_hash(bytes)?,
+        integrity_checkpoint_hash(bytes)?,
+        tracked_record_commitment(bytes)?,
+        storage_operation_id(bytes)?,
+    ];
+    let codes = [
+        authenticate_state_meta(&keys, StorageDigest::from_bytes([5; 32]), bytes)?,
+        authenticate_nonce_reservation(&keys, bytes)?,
+        authenticate_rollback_guard(&keys, bytes)?,
+    ];
+    let values: BTreeSet<_> = hashes
+        .iter()
+        .map(|hash| *hash.as_bytes())
+        .chain(codes.iter().map(|code| *code.expose_for_storage()))
+        .collect();
+    assert_eq!(values.len(), hashes.len() + codes.len());
+    Ok(())
+}
+
 #[test]
 fn the_digest_of_the_tracked_rows_ends_with_their_number() -> Result<(), CryptoError> {
     let commitments = [1_u8, 2].map(|byte| StorageDigest::from_bytes([byte; 32]));
@@ -209,7 +251,23 @@ fn the_digest_of_the_tracked_rows_ends_with_their_number() -> Result<(), CryptoE
         expected.update(record_count.to_be_bytes());
         let expected = StorageDigest::from_bytes(expected.finalize().into());
         assert_eq!(hasher.finalize(), (record_count, expected));
-        assert_eq!(tracked_state_digest(&commitments[..count])?, expected);
     }
+    Ok(())
+}
+
+#[test]
+fn a_backup_is_hashed_up_to_its_limit_and_no_further() -> Result<(), CryptoError> {
+    assert_eq!(
+        BackupStreamHasher::new(0).err(),
+        Some(CryptoError::LimitExceeded)
+    );
+    let mut hasher = BackupStreamHasher::new(3)?;
+    hasher.update(b"ab")?;
+    assert_eq!(hasher.update(b"cd"), Err(CryptoError::LimitExceeded));
+    hasher.update(b"c")?;
+    assert_eq!(hasher.update(b"d"), Err(CryptoError::LimitExceeded));
+    assert_eq!(hasher.bytes_seen(), 3);
+    let expected = StorageDigest::from_bytes(Sha256::digest(b"abc").into());
+    assert_eq!(hasher.finalize(), expected);
     Ok(())
 }

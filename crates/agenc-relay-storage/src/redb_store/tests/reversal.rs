@@ -19,55 +19,7 @@ fn manifest(
 }
 
 #[test]
-fn version_and_scratch_key_codecs_reject_invalid_forms() -> Result<(), StorageError> {
-    let digest = StorageDigest::from_bytes([7_u8; 32]);
-    let present = IntegrityRecordVersion::Present {
-        record_schema: 3,
-        sealed_record_id: digest,
-    };
-    let encoded = encode_present_version(present)?.ok_or(StorageError::InvalidEncoding)?;
-    assert_eq!(decode_present_version(&encoded)?, present);
-    assert_eq!(
-        encode_present_version(IntegrityRecordVersion::Absent)?,
-        None
-    );
-    assert_eq!(
-        encode_present_version(IntegrityRecordVersion::Present {
-            record_schema: 0,
-            sealed_record_id: digest,
-        }),
-        Err(StorageError::InvalidEncoding)
-    );
-    assert_eq!(
-        decode_present_version(&encoded[..35]),
-        Err(StorageError::InvalidEncoding)
-    );
-    let mut zero_schema = encoded;
-    zero_schema[..4].fill(0);
-    assert_eq!(
-        decode_present_version(&zero_schema),
-        Err(StorageError::InvalidEncoding)
-    );
-
-    let stored_key = StoredKey::new(vec![9_u8; 32])?;
-    let key = scratch_key(TableId::RequestResult, &stored_key)?;
-    let (decoded_table, decoded_key) = decode_scratch_key(&key)?;
-    assert_eq!(decoded_table, TableId::RequestResult);
-    assert!(decoded_key == stored_key);
-    assert!(matches!(
-        decode_scratch_key(&[0]),
-        Err(StorageError::InvalidEncoding)
-    ));
-    let untracked = scratch_key(TableId::KeyCheck, &StoredKey::new(vec![1])?)?;
-    assert!(matches!(
-        decode_scratch_key(&untracked),
-        Err(StorageError::InvalidEncoding)
-    ));
-    Ok(())
-}
-
-#[test]
-fn recovery_scratch_validates_versions_and_reverse_transitions() -> Result<(), StorageError> {
+fn a_row_can_only_be_undone_from_the_version_that_the_manifest_left() -> Result<(), StorageError> {
     let directory = TestDirectory::create("recovery")?;
     let mut scratch = RecoveryScratch::create(scratch(&directory, "recovery.redb")?, ALWAYS)?;
     let stored_key = StoredKey::new(vec![3_u8; 32])?;
@@ -80,12 +32,8 @@ fn recovery_scratch_validates_versions_and_reverse_transitions() -> Result<(), S
     let mut writer = scratch.begin_current();
     writer.insert_current(TableId::RequestResult, &stored_key, 1, digest)?;
     writer.finish()?;
-    let mut writer = scratch.begin_current();
-    writer.insert_current(TableId::RequestResult, &stored_key, 1, digest)?;
-    assert_eq!(writer.finish(), Err(StorageError::StaleState));
     assert_eq!(scratch.digest()?.0, 1);
 
-    // A row can only be undone from the version that the manifest left.
     let other = IntegrityRecordVersion::Present {
         record_schema: 2,
         sealed_record_id: digest,
@@ -156,19 +104,31 @@ fn manifests_are_undone_in_slices_that_do_not_end_with_a_manifest() -> Result<()
 }
 
 #[test]
-fn recovery_digest_rejects_malformed_scratch_rows() -> Result<(), StorageError> {
-    let directory = TestDirectory::create("malformed-recovery")?;
+fn a_damaged_scratch_has_no_digest() -> Result<(), StorageError> {
+    let directory = TestDirectory::create("damaged")?;
     let mut scratch = RecoveryScratch::create(scratch(&directory, "recovery.redb")?, ALWAYS)?;
-    let transaction = scratch.inner.begin()?;
-    {
-        let mut table = transaction
-            .open_table(RECOVERY_SCRATCH_TABLE)
-            .map_err(|_| StorageError::DatabaseRejected)?;
-        table
-            .insert(&[0_u8, 0, 1][..], &[0_u8; 36][..])
-            .map_err(|_| StorageError::DatabaseRejected)?;
+    let key = scratch_key(TableId::Session, &StoredKey::new(vec![1; 16])?);
+    for (key, version_bytes) in [(&key[..2], 36), (&key, 35), (&key, 37)] {
+        let transaction = scratch.inner.begin()?;
+        {
+            let mut table = transaction
+                .open_table(VERSIONS_TABLE)
+                .map_err(crate::scratch::scratch_error)?;
+            table
+                .insert(key, vec![1; version_bytes].as_slice())
+                .map_err(crate::scratch::scratch_error)?;
+        }
+        scratch.inner.publish(transaction)?;
+        assert_eq!(scratch.digest(), Err(StorageError::InvalidEncoding));
+        let transaction = scratch.inner.begin()?;
+        {
+            let mut table = transaction
+                .open_table(VERSIONS_TABLE)
+                .map_err(crate::scratch::scratch_error)?;
+            table.remove(key).map_err(crate::scratch::scratch_error)?;
+        }
+        scratch.inner.publish(transaction)?;
+        assert_eq!(scratch.digest()?.0, 0);
     }
-    scratch.inner.publish(transaction)?;
-    assert_eq!(scratch.digest(), Err(StorageError::InvalidEncoding));
     Ok(())
 }

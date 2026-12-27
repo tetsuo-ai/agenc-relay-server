@@ -35,7 +35,7 @@ use crate::daemon::live::LiveState;
 use crate::daemon::owners::StateOwner;
 use crate::daemon::shutdown::join_bridges;
 use crate::federation::edge::{EdgeRestoreCause, EdgeRestoreStep};
-use crate::observe::health::{Liveness, ReadinessGate};
+use crate::observe::health::{Liveness, ReadinessGate, ReadinessStage};
 use crate::offline::{check_relay, describe_daemon_error};
 use crate::state_core::durable::RecordWrite;
 use crate::state_core::inbox::{connection_close_channel, lifecycle_channel};
@@ -85,13 +85,15 @@ async fn an_operator_hears_that_the_last_change_may_not_be_stored() -> TestResul
         let (_inbox, inbox) = mpsc::channel(1);
         let (_closes, connection_closes) = connection_close_channel();
         let (_lifecycle, lifecycle) = lifecycle_channel();
+        let readiness = Arc::new(ReadinessGate::new());
+        readiness.mark(ReadinessStage::Federation);
         let owner = StateOwner {
             state: live.state,
             inbox,
             connection_closes,
             lifecycle,
             completions: live.completions,
-            readiness: Arc::new(ReadinessGate::new()),
+            readiness: Arc::clone(&readiness),
             liveness: Arc::new(Liveness::new()),
             observer: Arc::clone(&start.observer),
         };
@@ -99,6 +101,7 @@ async fn an_operator_hears_that_the_last_change_may_not_be_stored() -> TestResul
         let ended = Box::pin(owner.run(stop, oneshot::channel().0, exited)).await;
         assert_eq!(ended.is_ok(), exit == StateCoreExit::Cancelled);
         assert_eq!(reason.await?, exit);
+        assert!(!readiness.ready(), "nobody answers the clients any more");
         live.owner.shutdown()?;
         let log = start.log().await;
         let event = |line: &&String| line.starts_with("event=storage_indeterminate ");

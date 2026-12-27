@@ -1,4 +1,4 @@
-//! Durable history accounting and restartable purge progress.
+//! The control row of a channel: how much history it has, and how far a purge has come.
 
 use agenc_relay_types::ChannelInstanceId;
 
@@ -7,6 +7,7 @@ use crate::codec::{Decoder, Encoder};
 
 use super::{HISTORY_BODY_VERSION, version};
 
+/// The longest body of a control row.
 const MAX_CONTROL_BYTES: usize = 128;
 /// The bytes that describe a purge. They are zero as long as there is none, so a purge does not
 /// make the row larger, and it can begin in a full database.
@@ -14,45 +15,46 @@ const PURGE_BYTES: usize = 56;
 const MAX_CHANNEL_MESSAGES: u64 = 65_536;
 const MAX_CHANNEL_LOGICAL_BYTES: u64 = 67_108_864;
 
-/// A purge retains its exact operation identity until its final outcome commits.
+/// Whether an operator has a history deleted at the moment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryPurgeState {
-    /// No purge remains to finish.
+    /// No.
     Idle,
-    /// The frozen cutoff is already unavailable; physical deletion continues.
+    /// Yes. Nobody gets these messages any more, but not all of them are deleted yet.
     Active {
-        /// Last sequence included in this purge.
+        /// The number of the last message that is deleted.
         cutoff_sequence: u64,
-        /// Last sequence examined by a committed deletion batch.
+        /// The number up to which the deletion has come.
         last_scanned_sequence: u64,
-        /// Identity correlating the signed intent and its durable outcome.
+        /// The ID that the audit log has for the command.
         operation_id: [u8; 32],
-        /// Sequence of the signed administrative intent.
+        /// The number of the event in the audit log with which the command began.
         audit_intent_sequence: u64,
     },
 }
 
-/// Sequence-zero accounting for one immutable channel instance.
+/// The control row of a channel.
 #[derive(Clone, Eq, PartialEq)]
 pub struct HistoryControlRecord {
-    /// Exact owner of this history namespace.
+    /// The channel.
     pub channel_id: ChannelInstanceId,
-    /// Positive authority epoch; ordinary message writes do not advance it.
+    /// The generation of the relay in which the rules for reading this history changed last. An
+    /// answer that was selected before is not delivered any more.
     pub history_authorization_generation: u64,
-    /// Greatest message sequence ever inserted while this control exists.
+    /// The highest number that a message has had.
     pub high_water_sequence: u64,
-    /// Physically retained messages, including hidden rows awaiting purge.
+    /// How many messages are stored, with those that a purge still has to delete.
     pub retained_message_count: u64,
-    /// Exact logical charges of the physically retained message rows.
+    /// What their rows count against the limit of the database.
     pub retained_logical_bytes: u64,
-    /// Messages through this sequence cannot be returned, even before deletion.
+    /// Nobody gets a message up to this number.
     pub purged_through: u64,
-    /// Durable progress of the current administrative purge.
+    /// The purge that is at work.
     pub purge: HistoryPurgeState,
 }
 
 impl HistoryControlRecord {
-    /// Creates an empty control when explicit history policy is enabled.
+    /// The control row of a channel that has no messages yet.
     pub fn empty(
         channel_id: ChannelInstanceId,
         history_authorization_generation: u64,
@@ -70,7 +72,7 @@ impl HistoryControlRecord {
         Ok(record)
     }
 
-    /// Validates internal accounting and purge bounds; startup also checks actual rows.
+    /// Checks that these values are possible together.
     pub fn validate(&self) -> Result<(), StorageError> {
         if self.history_authorization_generation == 0
             || self.retained_message_count > MAX_CHANNEL_MESSAGES
@@ -100,7 +102,7 @@ impl HistoryControlRecord {
         Ok(())
     }
 
-    /// Encodes the control body, without a persistent-record envelope.
+    /// Writes the body of the row.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         self.validate()?;
         let mut encoder = Encoder::with_capacity(MAX_CONTROL_BYTES, MAX_CONTROL_BYTES)?;
@@ -132,7 +134,7 @@ impl HistoryControlRecord {
         Ok(encoder.finish())
     }
 
-    /// Decodes and validates a complete control body, rejecting unknown extensions.
+    /// Reads the body of the row.
     pub fn decode(body: &[u8]) -> Result<Self, StorageError> {
         if body.len() > MAX_CONTROL_BYTES {
             return Err(StorageError::LimitExceeded);

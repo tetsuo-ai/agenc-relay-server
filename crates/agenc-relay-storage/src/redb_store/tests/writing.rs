@@ -31,8 +31,7 @@ fn charged_write() -> RedbWrite<'static> {
     }
 }
 
-/// Initializes a fresh store and commits one fixed row under `allowance`, so that the same
-/// deterministic transaction can be replayed against different allowances.
+/// Stores the same row in a new store each time, so that tests can compare allowances.
 fn first_commit(
     label: &str,
     allowance: AllocationAllowance,
@@ -72,7 +71,7 @@ fn a_transaction_deletes_replaced_manifests_up_to_a_number_and_a_size() -> Resul
 }
 
 #[test]
-fn record_commits_cover_insert_replace_and_delete() -> Result<(), StorageError> {
+fn a_commit_writes_and_deletes_rows_and_stores_the_reservation() -> Result<(), StorageError> {
     let (_directory, store) = open_store("record-commits")?;
     initialize(&store, &[])?;
     let key = [8_u8; 32];
@@ -176,7 +175,7 @@ fn without_room_no_pages_are_collected_and_the_next_opening_looks_at_all_of_them
     store.persist_for_close(AllocationAllowance::new(0));
     drop(store);
     let repaired = reopen_store(&directory, "state.redb")?;
-    assert!(repaired.opened_after_repair());
+    assert!(repaired.was_repaired());
     assert_eq!(
         repaired.read_record(TableId::RequestResult, &CHARGED_KEY)?,
         Some(b"first".to_vec())
@@ -184,7 +183,7 @@ fn without_room_no_pages_are_collected_and_the_next_opening_looks_at_all_of_them
     repaired.persist_for_close(full_allowance());
     drop(repaired);
     let clean = reopen_store(&directory, "state.redb")?;
-    assert!(!clean.opened_after_repair());
+    assert!(!clean.was_repaired());
     Ok(())
 }
 
@@ -286,5 +285,41 @@ fn ascending_rows_below_a_large_value_share_leaves_instead_of_taking_a_page_each
         store.table_usage(TableId::EdgeOutbox, u64::MAX)?.0,
         ROWS + 1
     );
+    Ok(())
+}
+
+#[test]
+fn forty_megabytes_of_channels_can_be_replaced_at_once() -> Result<(), StorageError> {
+    // A page has the next power of two, so rows just above one take the most.
+    for (count, bytes) in [
+        (4_819_u32, 8_300),
+        (304, 131_500),
+        (142, 280_000),
+        (38, 1_050_000),
+        (8, 4_775_000),
+    ] {
+        let (_directory, store) = open_store("large-channels")?;
+        initialize(&store, &[])?;
+        let keys: Vec<_> = (0..count).map(u32::to_be_bytes).collect();
+        for round in [[0_u8], [1], [2]] {
+            let (channel, manifest) = (round.repeat(bytes), round.repeat(122 * keys.len()));
+            let mut writes: Vec<_> = keys
+                .iter()
+                .map(|key| RedbWrite {
+                    table: TableId::Channel,
+                    key,
+                    value: Some(&channel),
+                })
+                .collect();
+            writes.push(RedbWrite {
+                table: TableId::IntegrityManifest,
+                key: &round,
+                value: Some(&manifest),
+            });
+            store
+                .commit_records(&writes, b"reservation", full_allowance())
+                .map_err(certain)?;
+        }
+    }
     Ok(())
 }

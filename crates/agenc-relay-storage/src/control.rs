@@ -7,9 +7,10 @@
 //! as far as the guard says.
 
 use agenc_relay_crypto::{
-    StorageAuthenticator, StorageDigest, StorageIntegrityKeys, authenticate_nonce_reservation,
+    DatabaseBinding, RollbackGuardRootKey, StorageAuthenticator, StorageDigest,
+    StorageIntegrityContext, StorageIntegrityKeys, authenticate_nonce_reservation,
     authenticate_rollback_guard, authenticate_state_meta, database_header_hash,
-    nonce_reservation_hash,
+    derive_storage_integrity_keys, nonce_reservation_hash,
 };
 use agenc_relay_types::{DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation};
 
@@ -84,6 +85,29 @@ impl DatabaseHeaderTbs {
         encoder.put_u64(self.schema_generation)?;
         encoder.put_fixed(self.recovery_epoch.as_bytes())?;
         Ok(encoder.finish())
+    }
+
+    /// Returns the name of the database that the seal of each row contains.
+    pub(crate) const fn binding(&self) -> DatabaseBinding {
+        DatabaseBinding::new(
+            self.network_id,
+            self.server_id,
+            self.server_incarnation,
+            self.database_instance_id,
+        )
+    }
+
+    /// Returns the keys that authenticate the counters, the control record and the guard.
+    pub(crate) fn integrity_keys(
+        &self,
+        root: &RollbackGuardRootKey,
+    ) -> Result<StorageIntegrityKeys, StorageError> {
+        let context = StorageIntegrityContext::new(
+            self.network_id,
+            self.server_id,
+            self.database_instance_id,
+        );
+        derive_storage_integrity_keys(root, context).map_err(StorageError::from)
     }
 
     /// Returns the known value that the row of the table `key_check` has to hold.
@@ -183,7 +207,7 @@ pub struct NonceReservationTbs {
 impl NonceReservationTbs {
     fn encode(&self) -> Result<Vec<u8>, StorageError> {
         if self.nonces_reserved > MAX_NONCE_DRAWS {
-            return Err(StorageError::LimitExceeded);
+            return Err(StorageError::InvalidEncoding);
         }
         let mut encoder =
             Encoder::with_capacity(NONCE_RESERVATION_TBS_BYTES, NONCE_RESERVATION_TBS_BYTES)?;
@@ -356,15 +380,12 @@ impl RollbackGuard {
     /// Reads a guard before the database is open. It says itself which database it belongs to.
     pub(crate) fn decode_with_root(
         encoded: &[u8],
-        root: &agenc_relay_crypto::RollbackGuardRootKey,
+        root: &RollbackGuardRootKey,
     ) -> Result<Self, StorageError> {
         let tbs = RollbackGuardTbs::decode(&mut Decoder::new(encoded))?;
-        let context = agenc_relay_crypto::StorageIntegrityContext::new(
-            tbs.network_id,
-            tbs.server_id,
-            tbs.database_instance_id,
-        );
-        let keys = agenc_relay_crypto::derive_storage_integrity_keys(root, context)?;
+        let context =
+            StorageIntegrityContext::new(tbs.network_id, tbs.server_id, tbs.database_instance_id);
+        let keys = derive_storage_integrity_keys(root, context)?;
         Self::decode_and_verify(encoded, &keys)
     }
 

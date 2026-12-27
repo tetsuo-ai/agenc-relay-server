@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
-//! A session's change keeps the channels it concerns on the wire, up to the
-//! most channels one session joins.
+//! Changes of a session, which name its channels.
 
 use std::error::Error;
 
@@ -29,7 +28,7 @@ fn rename(channels: Vec<ChannelInstanceId>) -> Result<ProjectedEvent, Box<dyn Er
 }
 
 #[test]
-fn a_session_change_round_trips_with_every_channel_it_names() -> TestResult {
+fn a_session_change_with_any_number_of_channels_is_read_as_it_was_written() -> TestResult {
     for count in [0, 1, 250] {
         let channels = (0..count).map(|id| ChannelInstanceId::from_bytes([id; 16]));
         let event = rename(channels.collect())?;
@@ -38,7 +37,7 @@ fn a_session_change_round_trips_with_every_channel_it_names() -> TestResult {
             &event_arm_object(&event)?,
             &mut DecodeBudget::new(1 << 16, 1_024),
         )?;
-        assert!(decoded == event, "the change differs on the wire");
+        assert!(decoded == event);
     }
     Ok(())
 }

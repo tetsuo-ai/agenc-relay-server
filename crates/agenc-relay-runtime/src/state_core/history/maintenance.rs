@@ -1,4 +1,5 @@
-//! Purge cutoffs and bounded physical expiry use the same durable history delta.
+//! Deletes messages whose time is over, and those that an operator has purged, some at a time.
+//! Nobody can read them any more by then.
 
 use agenc_relay_domain::{DomainState, HistoryPolicy};
 use agenc_relay_storage::{
@@ -19,10 +20,13 @@ use crate::state_core::{StageRefused, StateCore, StateCoreContext};
 use super::capture::encode_row;
 use super::{HistoryMutation, HistoryState, corrupt};
 
+/// How many messages one batch deletes.
 const MAX_DELETIONS: usize = 1_000;
+/// The memory that it takes to delete them.
 const DELETE_WORKING_BYTES: u64 = 8_388_608;
 
 impl HistoryState {
+    /// An operator deletes the messages of a channel. From now on nobody can read them.
     pub(crate) fn prepare_purge(
         &self,
         channel_id: ChannelInstanceId,
@@ -53,6 +57,7 @@ impl HistoryState {
         Ok((vec![write], pending))
     }
 
+    /// An operator closes or opens a channel. Whoever reads its history now has to ask again.
     pub(crate) fn prepare_admin_authority_change(
         &self,
         channel_id: ChannelInstanceId,
@@ -69,12 +74,14 @@ impl HistoryState {
         Ok(Some((vec![write], pending)))
     }
 
+    /// Whether all messages are gone that an operator has purged.
     pub(crate) fn purge_complete(&self, channel_id: ChannelInstanceId) -> bool {
         self.channels
             .get(&channel_id)
             .is_none_or(|channel| channel.control.purge == HistoryPurgeState::Idle)
     }
 
+    /// The next messages that have to go, or all that is left of a channel without messages.
     fn prepare_cleanup(
         &self,
         domain: &DomainState,
@@ -245,14 +252,14 @@ impl StateCore {
         if self.checkpoint_pending.is_some() {
             return;
         }
-        // Resource pressure postpones deletion; expiry and purge predicates still hide
-        // rows.
-        let _deferred = self
+        // What cannot be deleted now is tried again a few seconds later. Nobody can read it anyway.
+        let _is_staged = self
             .context
             .tidy_up(StateCoreContext::stage_history_cleanup);
     }
 }
 
+/// Notes how far a purge has come, and whether it is over.
 fn advance_purge(
     channel: &super::HistoryChannel,
     change: &mut super::capture::ChannelChange,
@@ -280,9 +287,7 @@ fn advance_purge(
     }
 }
 
-#[cfg(test)]
-mod tests;
-
+/// Adds the deletion of the next messages, and returns how many bytes they have.
 fn append_deletions(
     id: ChannelInstanceId,
     channel: &super::HistoryChannel,
@@ -311,3 +316,6 @@ fn append_deletions(
     }
     Ok(bytes)
 }
+
+#[cfg(test)]
+mod tests;

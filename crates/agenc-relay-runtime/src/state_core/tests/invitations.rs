@@ -48,21 +48,10 @@ async fn operators_who_asked_hear_of_an_invitation() -> TestResult {
         .iter()
         .map(|(connection, line)| (*connection, line.as_str()))
         .collect();
-    let sinks: Vec<_> = (1..=5)
-        .map(|index| FrameSink::new(ConnectionGeneration::new(index), true))
-        .collect();
-    let (exit, (_open, sinks)) = run_core(true, |inbox, lifecycle, _token| async move {
-        let outcomes = open_connections(&inbox, &sinks).await?;
-        drive_script(&inbox, &sinks, &script).await?;
-        let stopped = lifecycle.request(LifecyclePhase::Stop).await;
-        assert!(stopped.is_ok());
-        Ok((outcomes, sinks))
-    })
-    .await?;
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
+    let lines = play(5, &script).await?;
     // Each source without its user and host.
-    let told = sinks.iter().map(|sink| {
-        sink.lines()
+    let told = lines.iter().map(|lines| {
+        lines
             .iter()
             .filter(|line| line.contains(" INVITE ") || line.contains(" 341 "))
             .filter_map(|line| line.split_once(' '))

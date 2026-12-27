@@ -2,27 +2,16 @@
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use agenc_relay_client_wire::split_payload;
 use agenc_relay_storage::CommitOutcome;
 
-use super::support::{Controls, run_fixture, run_parts};
+use super::support::run;
 use super::*;
 use crate::bridge::StorageCompletionMessage;
 use crate::state_core::IndeterminateCause;
 use crate::state_core::inbox::{CloseReason, LifecycleFailure};
-use crate::test_support::varied_entropy;
-use crate::test_support::{AccountClient, report_closed};
-
-/// Longer than any phase of these shutdowns takes, so a phase that waits for something that never
-/// comes fails its test.
-const PATIENCE: Duration = Duration::from_secs(10);
-
-async fn request(controls: &Controls, phase: LifecyclePhase) -> TestResult {
-    let answer = tokio::time::timeout(PATIENCE, controls.lifecycle.request(phase)).await?;
-    answer.map_err(|failure| format!("{phase:?}: {failure:?}").into())
-}
+use crate::test_support::{AccountClient, STOP, go_through, report_closed};
 
 /// Waits until the relay has answered the first message of a login.
 async fn wait_for_challenge(sink: &FrameSink) -> TestResult {
@@ -30,13 +19,12 @@ async fn wait_for_challenge(sink: &FrameSink) -> TestResult {
         line.split_once("AUTHENTICATE ")
             .is_some_and(|(_, payload)| payload != "+")
     };
-    for _ in 0..5_000 {
-        if sink.lines().iter().any(is_answer) {
-            return Ok(());
+    let is_answered = async {
+        while !sink.lines().iter().any(is_answer) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
-    Err(format!("no challenge: {:?}", sink.lines()).into())
+    };
+    Ok(tokio::time::timeout(PATIENCE, is_answered).await?)
 }
 
 #[tokio::test]
@@ -52,26 +40,24 @@ async fn a_login_under_way_does_not_hold_up_the_shutdown() -> TestResult {
     for chunk in split_payload(&asked.message) {
         lines.push(format!("AUTHENTICATE {}", chunk.as_str()));
     }
-    let (exit, _inbox, _state) = run_fixture(&mut fixture, |controls| async move {
-        let sinks = [FrameSink::new(ConnectionGeneration::new(1), true)];
+    let (exit, _controls, _state) = run(fixture.take_run_parts()?, async |controls| {
+        let sinks = connections(1);
         open_connections(&controls.inbox, &sinks).await?;
         let script: Vec<_> = lines.iter().map(|line| (1, line.as_str())).collect();
         drive_script(&controls.inbox, &sinks, &script).await?;
         wait_for_challenge(&sinks[0]).await?;
-        request(&controls, LifecyclePhase::Quiesce).await?;
-        request(&controls, LifecyclePhase::Drain).await?;
+        go_through(&controls.lifecycle, &STOP[..2]).await?;
         report_closed(
             &controls.closes,
             ConnectionGeneration::new(1),
             CloseReason::Shutdown,
             u64::try_from(script.len())? - 1,
         )?;
-        request(&controls, LifecyclePhase::Flush).await?;
-        request(&controls, LifecyclePhase::Stop).await?;
-        Ok(controls.inbox)
+        go_through(&controls.lifecycle, &STOP[2..]).await?;
+        Ok(controls)
     })
     .await?;
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
+    assert_eq!(exit, StateCoreExit::Stopped);
     Ok(())
 }
 
@@ -99,8 +85,8 @@ async fn a_session_whose_end_may_not_be_stored_stops_the_core_without_an_answer(
     let armed = Arc::new(AtomicBool::new(false));
     let stored = std::mem::replace(&mut parts.storage, receipts);
     let forwarding = tokio::spawn(forward_receipts(stored, core, Arc::clone(&armed)));
-    let (exit, (_inbox, flushed), state) = run_parts(parts, |controls| async move {
-        let sinks = [FrameSink::new(ConnectionGeneration::new(1), true)];
+    let (exit, (_controls, flushed), state) = run(parts, async |controls| {
+        let sinks = connections(1);
         open_connections(&controls.inbox, &sinks).await?;
         let script = [
             (1, "NICK alice"),
@@ -108,8 +94,7 @@ async fn a_session_whose_end_may_not_be_stored_stops_the_core_without_an_answer(
             (1, "WAIT  001 "),
         ];
         drive_script(&controls.inbox, &sinks, &script).await?;
-        request(&controls, LifecyclePhase::Quiesce).await?;
-        request(&controls, LifecyclePhase::Drain).await?;
+        go_through(&controls.lifecycle, &STOP[..2]).await?;
         armed.store(true, Ordering::SeqCst);
         report_closed(
             &controls.closes,
@@ -118,7 +103,7 @@ async fn a_session_whose_end_may_not_be_stored_stops_the_core_without_an_answer(
             2,
         )?;
         let flushed = controls.lifecycle.request(LifecyclePhase::Flush).await;
-        Ok((controls.inbox, flushed))
+        Ok((controls, flushed))
     })
     .await?;
     // The receipts end with the storage.

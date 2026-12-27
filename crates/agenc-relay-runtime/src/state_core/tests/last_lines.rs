@@ -7,8 +7,8 @@ use agenc_relay_storage::StorageError;
 use super::*;
 use crate::admission::{BucketDemand, BucketKey};
 use crate::connection::queue::{QueueLimits, QueuePop, WriterQueue};
-use crate::state_core::{StagedOrigin, StateCore};
-use crate::test_support::{seed_channels, varied_entropy};
+use crate::state_core::StagedOrigin;
+use crate::test_support::seed_channels;
 
 const GENERATION: ConnectionGeneration = ConnectionGeneration::new(1);
 
@@ -18,25 +18,17 @@ fn open_connection(core: &mut StateCore) -> TestResult<Arc<WriterQueue>> {
 
 fn open_with(core: &mut StateCore, limits: QueueLimits) -> TestResult<Arc<WriterQueue>> {
     let queue = WriterQueue::new(GENERATION, limits);
-    let (acknowledgement, mut accepted) = oneshot::channel();
-    let opened = StateCoreMessage::Opened {
-        generation: GENERATION,
-        purpose: ListenerPurpose::ClientOnion,
-        source: SourceAddressKey::onion_listener(),
-        sink: Arc::clone(&queue) as Arc<dyn ClientSink>,
-        acknowledgement,
-    };
-    assert!(core.step_message(opened).is_none());
+    let (message, mut outcome) = opened(Arc::clone(&queue) as Arc<dyn ClientSink>);
+    assert!(core.step_message(message).is_none());
     assert!(matches!(
-        accepted.try_recv()?,
+        outcome.try_recv()?,
         ConnectionOpenOutcome::Accepted
     ));
     Ok(queue)
 }
 
 fn send_line(core: &mut StateCore, sequence: u64, line: &str) -> TestResult {
-    let message = parse_message(FramedLine::new(line)?)?.ok_or("message")?;
-    let end = core.route_line(GENERATION, sequence, message, None);
+    let end = core.route_line(GENERATION, sequence, received(line.as_bytes())?, None);
     assert!(end.is_none());
     Ok(())
 }

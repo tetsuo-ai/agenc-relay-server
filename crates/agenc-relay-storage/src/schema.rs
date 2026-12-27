@@ -7,9 +7,7 @@ pub(crate) const DATABASE_FORMAT: u16 = 1;
 /// The version of what the tables hold. The relay opens no other one.
 pub const SCHEMA_GENERATION: u64 = 1;
 /// The largest length of a key.
-pub const MAX_STORED_KEY_BYTES: usize = 4_096;
-/// The largest length of a key in the tables whose rows only the runtime understands.
-pub const MAX_OPAQUE_KEY_BYTES: usize = 64;
+pub const MAX_STORED_KEY_BYTES: usize = 64;
 /// How many rows of tracked tables one batch may change.
 pub const MAX_TRACKED_MUTATIONS: usize = 65_535;
 /// How many rows of bulk tables one batch may change: one for every row to store or delete, and for
@@ -199,7 +197,7 @@ impl StoredKey {
     /// Takes a key.
     pub fn new(bytes: Vec<u8>) -> Result<Self, StorageError> {
         if bytes.is_empty() || bytes.len() > MAX_STORED_KEY_BYTES {
-            return Err(StorageError::LimitExceeded);
+            return Err(StorageError::InvalidEncoding);
         }
         Ok(Self(bytes))
     }

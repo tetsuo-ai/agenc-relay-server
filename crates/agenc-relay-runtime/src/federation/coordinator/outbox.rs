@@ -11,12 +11,12 @@ use agenc_relay_federation_wire::{
     SchemaObject, federation_object_id,
 };
 use agenc_relay_storage::federation_records::{
-    OutboxEventRecord, OutboxKeyParts, outbox_key, outbox_range, parse_outbox_key,
+    OutboxEventRecord, OutboxKeyParts, outbox_key, parse_outbox_key,
 };
 use agenc_relay_storage::{PersistentRecordValue, ReadPlan, ReadRecord, StoredKey, TableId};
 use agenc_relay_types::{EventId, ServerId};
 
-use super::{FederationCoordinator, PendingCommit, Violation, results, send_object, snapshot};
+use super::{FederationCoordinator, PendingCommit, Violation, results, snapshot};
 use crate::RuntimeError;
 use crate::bridge::{StorageReadCompletionMessage, StorageReadId};
 use crate::federation::LinkId;
@@ -332,15 +332,13 @@ fn send(
         return false;
     };
     let link = live.link;
-    let sent = send_object(
-        &live.handle,
-        &coordinator.config.server_name,
-        encoded,
-        |fragment| FederationFrame::Event {
+    let name = &coordinator.config.server_name;
+    let sent = live
+        .handle
+        .send_in_parts(name, encoded, |fragment| FederationFrame::Event {
             descriptor,
             fragment,
-        },
-    );
+        });
     match sent {
         Ok(()) => {
             coordinator.counters.events_sent = coordinator.counters.events_sent.saturating_add(1);
@@ -391,14 +389,12 @@ pub(super) fn continue_sending(
     if !state.link_has_room() {
         return;
     }
-    let last = next
-        .saturating_add(u64::from(PAGE_ROWS))
-        .min(reserved)
-        .saturating_sub(1);
-    let read = outbox_range(peer, state.projection_generation, next, last)
-        .and_then(|(start, end)| {
+    let end = next.saturating_add(u64::from(PAGE_ROWS)).min(reserved);
+    let key = |sequence| outbox_key(peer, state.projection_generation, sequence);
+    let read = key(next)
+        .and_then(|start| {
             let table = TableId::EdgeOutbox;
-            ReadPlan::range(table, start, end, PAGE_ROWS, PAGE_BYTES)
+            ReadPlan::range(table, start, key(end)?, PAGE_ROWS, PAGE_BYTES)
         })
         .and_then(|plan| context.submit_storage_read(plan));
     match read {

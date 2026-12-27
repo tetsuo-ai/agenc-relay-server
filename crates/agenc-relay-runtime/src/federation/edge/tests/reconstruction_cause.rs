@@ -1,10 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! A refused edge restore must carry out the cause it was given.
-//!
-//! These cases pin the operator-visible line for a refusal the edge replica
-//! raised and for the restore's own admission ceilings, which must not read
-//! as stale durable state.
+//! Which copies an edge can start with, and what the operator reads if it cannot.
 
 use super::*;
 use agenc_relay_types::ChannelName;
@@ -22,7 +18,7 @@ use agenc_relay_storage::{InitialStorageRecord, PersistentRecordValue, StorageEr
 
 use crate::federation::edge::{EdgeRestoreCause, EdgeRestoreStep};
 
-/// The coordinator row of an edge holding one standing entry at `generation`.
+/// The row of the coordinator, whose copy of `generation` has this many entries.
 fn peer_row(generation: u64, entries: u64) -> TestResult<InitialStorageRecord> {
     let record = FederationPeerRecord {
         server_incarnation: *HUB_INCARNATION.as_bytes(),
@@ -44,7 +40,7 @@ fn peer_row(generation: u64, entries: u64) -> TestResult<InitialStorageRecord> {
     )
 }
 
-/// One durable `EdgeProjection` entry row under its own semantic key.
+/// The row of an entry.
 fn projection_row(generation: u64, record: &ProjectionRecord) -> TestResult<InitialStorageRecord> {
     let arm = crate::federation::codec::projection::projection_arm_object(record)
         .map_err(|error| format!("arm: {error:?}"))?;
@@ -72,7 +68,6 @@ fn projection_row(generation: u64, record: &ProjectionRecord) -> TestResult<Init
     )
 }
 
-/// Wraps one encoded record body as a seeded initial storage row.
 fn durable_row(
     table: TableId,
     key: agenc_relay_storage::StoredKey,
@@ -85,8 +80,7 @@ fn durable_row(
     Ok(InitialStorageRecord::new(table, key, 1, value)?)
 }
 
-/// A membership whose channel and member were never projected. The replica
-/// refuses it as a dangling reference.
+/// A membership without its channel and its session.
 fn dangling_membership() -> ProjectionRecord {
     ProjectionRecord::Membership(MembershipRecord {
         channel_id: ChannelInstanceId::from_bytes([91; 16]),
@@ -98,8 +92,7 @@ fn dangling_membership() -> ProjectionRecord {
 }
 
 #[tokio::test]
-async fn a_projection_the_replica_refuses_names_the_replica_and_not_the_storage_layer() -> TestResult
-{
+async fn the_operator_reads_what_is_wrong_with_the_copy() -> TestResult {
     let mut records = peer_row(1, 1).map(|row| vec![row])?;
     records.push(projection_row(1, &dangling_membership())?);
     let fixture =
@@ -108,12 +101,11 @@ async fn a_projection_the_replica_refuses_names_the_replica_and_not_the_storage_
     let refusal = fixture
         .restore_edge_refusal(&mut edge)?
         .err()
-        .ok_or("the restore installed a projection the replica cannot hold")?;
+        .ok_or("the edge has started")?;
     assert_eq!(refusal.step, EdgeRestoreStep::ProjectionInstall);
     assert_eq!(
         refusal.cause,
-        EdgeRestoreCause::ActiveProjection(ReplicaError::DanglingReference),
-        "the replica's own refusal must survive the restore's error mapping"
+        EdgeRestoreCause::ActiveProjection(ReplicaError::DanglingReference)
     );
     assert_eq!(
         refusal.error,
@@ -122,14 +114,14 @@ async fn a_projection_the_replica_refuses_names_the_replica_and_not_the_storage_
     assert_eq!(
         crate::daemon::DaemonError::from(refusal).to_string(),
         "the relay cannot use what its database holds: the copy of an edge, at \
-         edge-projection-install (active projection: federation replica reference does not \
-         resolve): storage state is stale or inconsistent",
+         edge-projection-install (the copy in use: an entry needs another one that is not there): \
+         storage state is stale or inconsistent",
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn an_unnamed_refusal_still_prints_the_line_the_step_label_alone_produced() -> TestResult {
+async fn the_operator_reads_at_least_which_step_has_failed() -> TestResult {
     let fixture = StateCoreFixture::with_registration_router_and_records(
         varied_entropy(),
         vec![peer_row(1, 7)?],
@@ -138,7 +130,7 @@ async fn an_unnamed_refusal_still_prints_the_line_the_step_label_alone_produced(
     let refusal = fixture
         .restore_edge_refusal(&mut edge)?
         .err()
-        .ok_or("the restore accepted a count no durable row supports")?;
+        .ok_or("the edge has started without its entries")?;
     assert_eq!(refusal.cause, EdgeRestoreCause::Unclassified);
     assert_eq!(
         crate::daemon::DaemonError::from(refusal).to_string(),
@@ -148,37 +140,22 @@ async fn an_unnamed_refusal_still_prints_the_line_the_step_label_alone_produced(
     Ok(())
 }
 
-/// A kill between the two events that bracket a channel
-/// must not brick the edge.
-///
-/// The coordinator row's `active_entry_count` matches the
-/// durable rows exactly, every membership resolves, and exactly one channel
-/// detail has no local member because `ChannelVisible` arrives before the
-/// `MemberJoined` that entitles the edge to it and `SessionHidden` removes
-/// the last membership while only the coordinator's later `ChannelHidden`
-/// removes the channel. Each of those is its own durable batch, so a running
-/// edge holds this state between two of them and must restore from it.
+/// An edge can be killed between `ChannelVisible` and `MemberJoined`, or between the end of the last
+/// membership and `ChannelHidden`.
 #[tokio::test]
-async fn a_channel_awaiting_its_bracketing_event_restores_instead_of_refusing() -> TestResult {
-    let (records, entries) = bracketed_channel_rows()?;
+async fn an_edge_starts_with_a_channel_that_nobody_is_in() -> TestResult {
+    let (records, entries) = rows_with_an_empty_channel()?;
     let fixture =
         StateCoreFixture::with_registration_router_and_records(varied_entropy(), records)?;
     let mut edge = resync_edge();
     fixture.restore_edge_state(&mut edge)?;
-    assert_eq!(
-        edge.replica.entry_count(),
-        entries,
-        "the restore must rebuild every durable row it was given"
-    );
+    assert_eq!(edge.replica.entry_count(), entries);
     Ok(())
 }
 
-/// The same rows plus a membership whose channel was never projected still
-/// refuse, so the relaxation is exactly one invariant wide.
 #[tokio::test]
-async fn a_dangling_membership_beside_the_same_rows_still_refuses() -> TestResult {
-    let (rows, entries) = bracketed_channel_rows()?;
-    // Re-declare the coordinator row for the larger set, then seed the rest.
+async fn an_edge_does_not_start_with_a_membership_without_its_channel() -> TestResult {
+    let (rows, entries) = rows_with_an_empty_channel()?;
     let mut records = vec![peer_row(1, u64::try_from(entries)?.saturating_add(1))?];
     records.extend(rows.into_iter().skip(1));
     records.push(projection_row(1, &dangling_membership())?);
@@ -188,7 +165,7 @@ async fn a_dangling_membership_beside_the_same_rows_still_refuses() -> TestResul
     let refusal = fixture
         .restore_edge_refusal(&mut edge)?
         .err()
-        .ok_or("the restore installed a membership whose channel is absent")?;
+        .ok_or("the edge has started")?;
     assert_eq!(refusal.step, EdgeRestoreStep::ProjectionInstall);
     assert_eq!(
         refusal.cause,
@@ -197,10 +174,9 @@ async fn a_dangling_membership_beside_the_same_rows_still_refuses() -> TestResul
     Ok(())
 }
 
-/// One local session in one channel, beside a second channel detail that no
-/// membership names. Returns the seeded rows and the entry-row count the
-/// coordinator row declares.
-fn bracketed_channel_rows() -> TestResult<(Vec<InitialStorageRecord>, usize)> {
+/// The rows of somebody in one channel and of another channel that nobody is in, and the number of
+/// their entries.
+fn rows_with_an_empty_channel() -> TestResult<(Vec<InitialStorageRecord>, usize)> {
     let session = SessionRecord {
         session_id: SessionId::from_bytes([41; 16]),
         user_id: UserId::from_bytes([42; 16]),
@@ -214,14 +190,11 @@ fn bracketed_channel_rows() -> TestResult<(Vec<InitialStorageRecord>, usize)> {
         away: None,
     };
     let joined = ChannelInstanceId::from_bytes([44; 16]);
-    let bracketed = ChannelInstanceId::from_bytes([45; 16]);
+    let empty = ChannelInstanceId::from_bytes([45; 16]);
     let entries = vec![
         ProjectionRecord::Session(session.clone()),
         ProjectionRecord::ChannelDetail(channel_detail(joined, "#joined")?),
-        // Visible, with no local member and no invite: the window between
-        // `ChannelVisible` and `MemberJoined`, and the window `SessionHidden`
-        // leaves behind until `ChannelHidden` arrives.
-        ProjectionRecord::ChannelDetail(channel_detail(bracketed, "#bracketed")?),
+        ProjectionRecord::ChannelDetail(channel_detail(empty, "#empty")?),
         ProjectionRecord::Membership(MembershipRecord {
             channel_id: joined,
             user_id: session.user_id,
@@ -238,7 +211,6 @@ fn bracketed_channel_rows() -> TestResult<(Vec<InitialStorageRecord>, usize)> {
     Ok((records, count))
 }
 
-/// A listed plaintext channel detail at revision one.
 fn channel_detail(
     channel_id: ChannelInstanceId,
     name: &str,

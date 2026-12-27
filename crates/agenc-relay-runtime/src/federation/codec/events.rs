@@ -1,4 +1,4 @@
-//! `event.<kind>` arm objects for every projected event.
+//! The objects of events, one structure for each kind.
 
 use agenc_relay_domain::federation::{
     ActorView, InviteRecord, ProjectedEvent, ProjectedModeChange,
@@ -41,7 +41,7 @@ fn arm(kind: FederationEventKind, fields: Vec<WireValue>) -> Result<SchemaObject
     SchemaObject::new(event_schema_name(kind), fields)
 }
 
-/// Encodes one projected event as its `event.<kind>` arm.
+/// The object of an event.
 pub(crate) fn event_arm_object(event: &ProjectedEvent) -> Result<SchemaObject, CodecError> {
     let kind = event.kind();
     match event {
@@ -359,7 +359,7 @@ fn session_hidden_of(object: &SchemaObject) -> Result<ProjectedEvent, CodecError
     })
 }
 
-/// Decodes one `event.<kind>` arm back into a projected event.
+/// Reads the object of an event of this kind.
 pub(crate) fn projected_event_of(
     kind: FederationEventKind,
     object: &SchemaObject,

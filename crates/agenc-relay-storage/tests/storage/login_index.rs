@@ -4,20 +4,20 @@ use std::error::Error;
 
 use agenc_relay_crypto::{LoginIndexKey, derive_login_index};
 use agenc_relay_storage::{
-    CommitOutcome, ExistingRecord, LoginIndexKeyState, LoginIndexStoredKey,
-    LoginIndexTransitionBatch, LoginIndexValue, LoginIndexValueKind, PersistentRecordValue,
-    ReadPlan, RecordMutation, SealedRecord, StateDirectory, StorageAccountingLimits, StorageError,
+    CommitOutcome, ExistingRecord, LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState,
+    LoginIndexStoredKey, LoginIndexTransitionBatch, LoginIndexValue, LoginIndexValueKind,
+    PersistentRecordValue, RecordMutation, StorageAccountingLimits, StorageError,
     StorageFaultBoundary, StorageFaultCase, StorageFaultInjector, StorageFaultSite,
-    StorageMutationHead, StorageOwner, StoragePort, StoredKey, TableId,
+    StorageMutationHead, StoredKey, TableId,
 };
 use agenc_relay_types::{
     AccountRandomId, NetworkId, NormalizedLogin, OpaqueCredentialId, TransactionId,
 };
 
-use crate::support::{digest, initialized_live_fixture, live_open_config, test_limits};
+use crate::support::{digest, existing, new_database, present_state, start_with_faults};
 
 #[test]
-fn login_index_codecs_reject_each_short_circuit_boundary() -> Result<(), Box<dyn Error>> {
+fn a_login_row_with_an_unknown_or_impossible_value_is_refused() -> Result<(), Box<dyn Error>> {
     let network_id = NetworkId::from_bytes([31; 32]);
     let previous_key = LoginIndexKey::from_bytes([32; 32]);
     let current_key = LoginIndexKey::from_bytes([33; 32]);
@@ -162,10 +162,11 @@ fn login_index_codecs_reject_each_short_circuit_boundary() -> Result<(), Box<dyn
 }
 
 #[test]
-fn real_login_transition_commits_inject_start_and_finish_boundaries() -> Result<(), Box<dyn Error>>
+fn a_change_of_the_key_that_the_disk_interrupts_is_not_called_stored() -> Result<(), Box<dyn Error>>
 {
+    let key_state_key = StoredKey::new(LOGIN_INDEX_KEY_STATE_KEY.to_vec())?;
     for boundary in [StorageFaultBoundary::Before, StorageFaultBoundary::After] {
-        let fixture = initialized_live_fixture()?;
+        let fixture = new_database()?;
         let faults = StorageFaultInjector::new(
             StorageFaultCase {
                 site: StorageFaultSite::LoginIndexRotationStart,
@@ -173,18 +174,17 @@ fn real_login_transition_commits_inject_start_and_finish_boundaries() -> Result<
             },
             1,
         )?;
-        let state_directory =
-            StateDirectory::open_with_faults(fixture.directory.path(), faults.clone())?;
-        let owner = StorageOwner::start(live_open_config(state_directory))?;
+        let owner = start_with_faults(&fixture, faults.clone())?;
         let port = owner.port();
-        let key_state_record = read_key_state_record(&port)?;
+        let (head, accounting) = present_state(&port)?;
+        let key_state_record = existing(&port, TableId::LoginIndexKeyState, &key_state_key)?;
         let stable = LoginIndexKeyState::stable(
             1,
             LoginIndexKey::from_bytes([203; 32]).key_id(NetworkId::from_bytes([201; 32])),
         )?;
         let batch = LoginIndexTransitionBatch::start(
-            transition_head(0)?,
-            fixture.accounting(),
+            head,
+            accounting,
             stable,
             LoginIndexKey::from_bytes([221; 32]).key_id(NetworkId::from_bytes([201; 32])),
             0,
@@ -202,7 +202,7 @@ fn real_login_transition_commits_inject_start_and_finish_boundaries() -> Result<
     }
 
     for boundary in [StorageFaultBoundary::Before, StorageFaultBoundary::After] {
-        let fixture = initialized_live_fixture()?;
+        let fixture = new_database()?;
         let faults = StorageFaultInjector::new(
             StorageFaultCase {
                 site: StorageFaultSite::LoginIndexRotationFinish,
@@ -210,25 +210,22 @@ fn real_login_transition_commits_inject_start_and_finish_boundaries() -> Result<
             },
             1,
         )?;
-        let state_directory =
-            StateDirectory::open_with_faults(fixture.directory.path(), faults.clone())?;
-        let owner = StorageOwner::start(live_open_config(state_directory))?;
+        let owner = start_with_faults(&fixture, faults.clone())?;
         let port = owner.port();
+        let (head, accounting) = present_state(&port)?;
         let network = NetworkId::from_bytes([201; 32]);
         let previous_key = LoginIndexKey::from_bytes([203; 32]);
         let current_key = LoginIndexKey::from_bytes([221; 32]);
         let stable = LoginIndexKeyState::stable(1, previous_key.key_id(network))?;
         let start = LoginIndexTransitionBatch::start(
-            transition_head(0)?,
-            fixture.accounting(),
+            head,
+            accounting,
             stable,
             current_key.key_id(network),
             0,
-            read_key_state_record(&port)?,
+            existing(&port, TableId::LoginIndexKeyState, &key_state_key)?,
             transition_audit(1)?,
         )?;
-        let start_logical_database_bytes = start.resulting_logical_database_bytes();
-        let start_backup_stream_bytes = start.resulting_backup_stream_bytes();
         let start_outcome = port.try_commit(start)?.wait().map_err(|error| {
             std::io::Error::other(format!(
                 "finish setup completion failed at {boundary:?}: {error}"
@@ -236,17 +233,12 @@ fn real_login_transition_commits_inject_start_and_finish_boundaries() -> Result<
         })?;
         assert!(matches!(start_outcome, CommitOutcome::Committed(_)));
         let transition = stable.start_rotation(current_key.key_id(network), 0)?;
+        let (head, accounting) = present_state(&port)?;
         let finish = LoginIndexTransitionBatch::finalize(
-            transition_head(1)?,
-            StorageAccountingLimits {
-                current_logical_database_bytes: start_logical_database_bytes,
-                current_bulk_database_bytes: 0,
-                current_backup_stream_bytes: start_backup_stream_bytes,
-                database_max_bytes: test_limits().database_max_bytes,
-                backup_max_bytes: test_limits().backup_max_bytes,
-            },
+            head,
+            accounting,
             transition,
-            read_key_state_record(&port)?,
+            existing(&port, TableId::LoginIndexKeyState, &key_state_key)?,
             transition_audit(2)?,
         )?;
         let outcome = port.try_commit(finish)?.wait().map_err(|error| {
@@ -262,7 +254,8 @@ fn real_login_transition_commits_inject_start_and_finish_boundaries() -> Result<
 }
 
 #[test]
-fn login_transition_start_and_finish_are_atomic_audited_batches() -> Result<(), Box<dyn Error>> {
+fn the_change_of_the_login_key_starts_and_ends_with_one_audited_batch() -> Result<(), Box<dyn Error>>
+{
     let network = NetworkId::from_bytes([101; 32]);
     let previous_key = LoginIndexKey::from_bytes([102; 32]);
     let current_key = LoginIndexKey::from_bytes([103; 32]);
@@ -344,26 +337,6 @@ fn transition_audit(sequence: u64) -> Result<RecordMutation, StorageError> {
         )?
         .encode()?,
     )
-}
-
-fn read_key_state_record(port: &StoragePort) -> Result<ExistingRecord, Box<dyn Error>> {
-    let key = StoredKey::new(agenc_relay_storage::LOGIN_INDEX_KEY_STATE_KEY.to_vec())?;
-    let mut result = port
-        .try_read(ReadPlan::exact(TableId::LoginIndexKeyState, key))?
-        .wait()?;
-    if result.records.len() != 1 {
-        return Err("login-index key-state singleton is missing".into());
-    }
-    let record = result
-        .records
-        .pop()
-        .ok_or("login-index key-state singleton is missing")?;
-    let sealed = SealedRecord::decode(&record.sealed_record)?;
-    Ok(ExistingRecord::new(
-        sealed.record_schema(),
-        sealed.record_id()?,
-        record.sealed_record.len(),
-    )?)
 }
 
 #[test]

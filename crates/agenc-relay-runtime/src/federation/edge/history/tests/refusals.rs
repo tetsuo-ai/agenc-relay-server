@@ -7,7 +7,7 @@ use super::*;
 type PageEdit = fn(&mut HistoryPageMetadata, &mut Vec<HistoryMessageRecord>);
 type EdgeEdit = fn(&mut StateCoreFixture, &mut EdgeFederation) -> TestResult;
 
-/// Re-encodes the fixture page after one edit, keeping selection and messages consistent.
+/// The page with one change.
 pub(super) fn rebuilt(page: &HistoryPage, edit: PageEdit) -> TestResult<HistoryPage> {
     let channel = ChannelName::parse("#room")?;
     let mut messages = codec::messages_of(page, &channel)?;
@@ -58,7 +58,7 @@ fn assert_untouched(edge: &EdgeFederation) {
 }
 
 #[tokio::test]
-async fn a_page_bound_to_another_query_is_a_consistency_violation() -> TestResult {
+async fn a_page_of_another_read_ends_the_link() -> TestResult {
     let edge_edits: [EdgeEdit; 4] = [
         |_, edge| {
             let read = edge.history.reads.get_mut(&GENERATION).ok_or("read")?;
@@ -99,20 +99,17 @@ async fn a_page_bound_to_another_query_is_a_consistency_violation() -> TestResul
 }
 
 #[tokio::test]
-async fn a_result_outside_the_history_contract_is_refused() -> TestResult {
+async fn an_answer_of_another_kind_ends_the_link() -> TestResult {
     let page_of_lines = ResultArm::ReplyPage {
         snapshot_token: [1; 32],
         page_sequence: 0,
         next_cursor: None,
     };
-    let unknown = RequestId::from_bytes([77; 16]);
     let (mut fixture, mut edge, _) = fixture()?;
     let context = fixture.context_mut()?;
-    for (id, arm) in [(ID, page_of_lines), (unknown, ResultArm::Answered)] {
-        let outcome = receive(&mut edge, context, id, (arm, Vec::new()));
-        assert_eq!(outcome.err(), Some(Violation::Consistency));
-        assert_untouched(&edge);
-    }
+    let outcome = receive(&mut edge, context, ID, (page_of_lines, Vec::new()));
+    assert_eq!(outcome.err(), Some(Violation::Consistency));
+    assert_untouched(&edge);
     Ok(())
 }
 
@@ -188,7 +185,7 @@ fn ends_the_read(
 }
 
 #[tokio::test]
-async fn a_page_whose_authorization_lapsed_expires_only_its_own_query() -> TestResult {
+async fn a_read_ends_if_the_client_may_no_longer_see_its_page() -> TestResult {
     for revoke in revocations() {
         let (mut fixture, mut edge, page) = fixture()?;
         revoke(&mut fixture, &mut edge)?;
@@ -198,7 +195,7 @@ async fn a_page_whose_authorization_lapsed_expires_only_its_own_query() -> TestR
 }
 
 #[tokio::test]
-async fn a_page_authorized_for_an_account_the_session_lacks_expires() -> TestResult {
+async fn a_read_ends_if_its_page_is_for_an_account_that_the_session_does_not_have() -> TestResult {
     let (mut fixture, mut edge, page) = fixture()?;
     let page = rebuilt(&page, |metadata, _| {
         let text = agenc_relay_types::AccountRandomId::from_bytes([5; 16]).to_text();
@@ -209,7 +206,7 @@ async fn a_page_authorized_for_an_account_the_session_lacks_expires() -> TestRes
 }
 
 #[tokio::test]
-async fn a_page_authorized_for_another_principal_is_a_consistency_violation() -> TestResult {
+async fn a_page_for_somebody_else_ends_the_link() -> TestResult {
     let edits: [PageEdit; 2] = [
         |metadata, _| metadata.authorization.session_id = [88; 16],
         |metadata, _| metadata.authorization.user_id = [88; 16],

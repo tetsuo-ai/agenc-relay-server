@@ -1,78 +1,53 @@
 //! What a command needs besides the state before it can be planned.
 
-use agenc_relay_domain::{EntropyPurpose, ExternalInputRequest, ExternalInputs};
+use agenc_relay_domain::{EntropyPurpose, ExternalInputRequest};
 
-use super::super::plan::{crypto_requests, push_entropy, satisfy_external, satisfy_one};
+use super::super::plan::{crypto_requests, satisfy_external};
 use super::support::{SECRET, locked_channel, plan};
 use super::*;
 use crate::test_support::{StateCoreFixture, TestResult, bound, seed_account, seed_session};
 
-fn entropy(purpose: EntropyPurpose, bytes: u8) -> ExternalInputRequest {
-    ExternalInputRequest::Entropy {
-        request_sequence: 0,
-        purpose,
-        bytes,
-    }
-}
+const PURPOSES: [EntropyPurpose; 4] = [
+    EntropyPurpose::ChannelInstance,
+    EntropyPurpose::Message,
+    EntropyPurpose::Invite,
+    EntropyPurpose::MaskEntry,
+];
 
 #[test]
-fn only_the_work_on_keys_is_for_the_workers() -> TestResult {
-    let requests = [
-        ExternalInputRequest::UtcNow {
-            request_sequence: 0,
-        },
-        ExternalInputRequest::MonotonicNow {
-            request_sequence: 1,
-        },
-        entropy(EntropyPurpose::Invite, 16),
-        ExternalInputRequest::ChannelKeyVerification {
-            request_sequence: 3,
-            target_index: 0,
-        },
-        ExternalInputRequest::ChannelKeyConstruction {
-            request_sequence: 4,
-            change_index: 0,
-        },
+fn only_the_work_on_keys_is_for_the_workers() {
+    let about_keys = [
+        ExternalInputRequest::ChannelKeyVerification(0),
+        ExternalInputRequest::ChannelKeyConstruction(1),
     ];
-    assert_eq!(crypto_requests(&requests)?.len(), 2);
-    assert!(crypto_requests(&requests[..3])?.is_empty());
-    Ok(())
-}
-
-#[test]
-fn random_numbers_become_what_they_were_asked_for() -> TestResult {
-    let mut inputs = ExternalInputs::default();
-    for purpose in [
-        EntropyPurpose::ChannelInstance(0),
-        EntropyPurpose::Message(1),
-        EntropyPurpose::Invite,
-        EntropyPurpose::MaskEntry(2),
-    ] {
-        push_entropy(&mut inputs, purpose, [9; 16])?;
-    }
-    assert_eq!(inputs.channel_ids.len(), 1);
-    assert_eq!(inputs.message_ids.len(), 1);
-    assert_eq!(inputs.invite_ids.len(), 1);
-    assert_eq!(inputs.entry_ids.len(), 1);
-    Ok(())
+    let mut requests = vec![
+        ExternalInputRequest::UtcNow,
+        ExternalInputRequest::MonotonicNow,
+        ExternalInputRequest::Entropy(EntropyPurpose::Invite),
+    ];
+    assert_eq!(crypto_requests(&requests), []);
+    requests.extend(about_keys);
+    assert_eq!(crypto_requests(&requests), about_keys);
 }
 
 #[tokio::test]
-async fn external_entropy_is_refused_at_any_other_width_or_when_exhausted() -> TestResult {
-    let mut fixture = StateCoreFixture::new(vec![41; 8])?;
+async fn random_numbers_become_what_they_were_asked_for() -> TestResult {
+    let mut fixture = StateCoreFixture::new(vec![41; 64])?;
     let context = fixture.context_mut()?;
-    let mut inputs = ExternalInputs::default();
-    let narrow = entropy(EntropyPurpose::Invite, 8);
-    assert_eq!(
-        satisfy_one(context, &mut inputs, narrow).err(),
-        Some(RuntimeError::InvalidValue)
-    );
-    let exhausted = entropy(EntropyPurpose::Invite, 16);
-    assert_eq!(
-        satisfy_external(context, &[exhausted]).err(),
-        Some(RuntimeError::InvalidValue)
-    );
-    assert!(inputs.invite_ids.is_empty());
+    for (place, purpose) in PURPOSES.into_iter().enumerate() {
+        let inputs = satisfy_external(context, &[ExternalInputRequest::Entropy(purpose)]);
+        let inputs = inputs.map_err(|_| "there are random numbers")?;
+        let counts = [
+            inputs.channel_ids.len(),
+            inputs.message_ids.len(),
+            inputs.invite_ids.len(),
+            inputs.entry_ids.len(),
+        ];
+        let expected = [0, 1, 2, 3].map(|other| usize::from(other == place));
+        assert_eq!(counts, expected, "{purpose:?}");
+    }
+    let without = satisfy_external(context, &[ExternalInputRequest::Entropy(PURPOSES[0])]);
+    assert_eq!(without.err(), Some(RuntimeError::InvalidValue));
     Ok(())
 }
 

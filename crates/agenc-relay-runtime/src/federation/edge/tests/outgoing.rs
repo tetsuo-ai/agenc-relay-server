@@ -170,6 +170,5 @@ async fn a_new_link_carries_more_than_its_queue_holds() -> TestResult {
     assert_eq!(received.ends, 1);
     assert_eq!(received.declarations.len() as u64, CONNECTIONS);
     assert_eq!(received.requests.len() as u64, CONNECTIONS);
-    assert_eq!(edge.counters().violations, 0);
     Ok(())
 }

@@ -14,13 +14,10 @@ use redb::{AllocationAllowance, MultimapTableDefinition};
 
 use super::reading::{require_next_key, validate_row_shape};
 use super::references::ReferenceScratch;
-use super::reversal::{
-    RECOVERY_SCRATCH_TABLE, RecoveryScratch, decode_present_version, decode_scratch_key,
-    encode_present_version, scratch_key,
-};
+use super::reversal::{RecoveryScratch, VERSIONS_TABLE, scratch_key};
 use super::writing::{REPLACED_BYTES_DELETED, RedbCommitFailure, RedbWrite};
 use super::*;
-use crate::scratch::{RoomCheck, ScratchLocation};
+use crate::scratch::{RoomCheck, SCRATCH_SLICE_ROWS, ScratchLocation};
 use crate::{
     BulkWrite, IntegrityManifest, IntegrityManifestTbs, IntegrityRecordMutation,
     IntegrityRecordVersion, MAX_SEALED_RECORD_BYTES, MAX_STORED_KEY_BYTES, RecordReference,

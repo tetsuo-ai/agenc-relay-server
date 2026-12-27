@@ -1,4 +1,5 @@
-//! History rows are prepared with a domain mutation and published only after its commit.
+//! How a message gets into the history: its row is stored together with the change that sends the
+//! message, and it can be read once that has happened.
 
 #[cfg(test)]
 mod tests;
@@ -9,7 +10,7 @@ use std::collections::btree_map::Entry;
 use agenc_relay_domain::federation::{MutationContext, SourceView};
 use agenc_relay_domain::{
     DomainState, DurableWrite, HistoryPolicy, MessageCommand, MessageKind, MessageTarget,
-    MutationPlan, PersistencePolicy, ResolvedMessageTarget, Visibility,
+    MutationPlan, ResolvedMessageTarget,
 };
 use agenc_relay_storage::history_records::{
     HISTORY_CONTROL_KIND, HISTORY_MESSAGE_KIND, HistoryControlRecord, HistoryMessageRecord,
@@ -32,6 +33,7 @@ use super::{
     corrupt, retention_seconds,
 };
 
+/// What a change does to the history. It belongs to a staged batch.
 pub(crate) struct HistoryMutation {
     pub(super) changes: BTreeMap<ChannelInstanceId, ChannelChange>,
     pub(super) added_rows: u64,
@@ -90,6 +92,7 @@ impl HistoryState {
             .then_some(UtcMillisecond::from_unix_milliseconds(received))
     }
 
+    /// What a plan changes in the history, and the rows for it.
     pub(crate) fn prepare(
         &self,
         domain: &DomainState,
@@ -165,6 +168,7 @@ impl HistoryState {
         Ok(())
     }
 
+    /// Whoever reads while an owner changes something about the history has to ask again.
     fn prepare_policy(
         &self,
         domain: &DomainState,
@@ -223,7 +227,6 @@ impl HistoryState {
         let Some(seconds) = retention_seconds(channel.history_policy()) else {
             return Ok(None);
         };
-        validate_message_channel(input, channel)?;
         let permit = self.budget.try_acquire(DECODE_WORKING_CHARGE)?;
         let sender = input.domain.session(batch.sender()).ok_or_else(corrupt)?;
         let received = route.accepted_at().get();
@@ -317,6 +320,7 @@ impl HistoryState {
         Ok(())
     }
 
+    /// What this change does to one channel. It begins with what is known of the channel now.
     pub(super) fn change<'a>(
         &self,
         pending: &'a mut HistoryMutation,
@@ -372,6 +376,7 @@ impl HistoryState {
         ))
     }
 
+    /// The change is stored.
     pub(crate) fn committed(&mut self, pending: HistoryMutation) -> Result<(), RuntimeError> {
         for (id, change) in pending.changes {
             self.commit_channel(id, change)?;
@@ -443,19 +448,6 @@ struct CaptureInput<'a> {
     plan: &'a MutationPlan,
     intent: &'a MutationContext,
     accepting_generation: u64,
-}
-
-fn validate_message_channel(
-    input: &CaptureInput<'_>,
-    channel: &agenc_relay_domain::ChannelState,
-) -> Result<(), RuntimeError> {
-    if channel.visibility() != Visibility::Listed
-        || channel.persistence_policy() != PersistencePolicy::Registered
-        || input.domain.channel_is_quarantined(channel.channel_id())
-    {
-        return Err(RuntimeError::InvalidValue);
-    }
-    Ok(())
 }
 
 fn policy_changed(domain: &DomainState, channel: &agenc_relay_domain::DurableChannel) -> bool {

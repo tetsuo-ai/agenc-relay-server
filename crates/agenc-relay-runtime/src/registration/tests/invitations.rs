@@ -43,9 +43,8 @@ fn invitations(node: &mut Node) -> TestResult<[usize; 2]> {
     let domain = node.context()?.domain();
     let count = |name: &str| -> Result<usize, DomainError> {
         let channel = domain.resolve_channel(&ChannelName::parse(name)?);
-        let channel = channel.and_then(|channel| domain.channel(channel));
-        let channel = channel.ok_or(DomainError::NotFound)?;
-        Ok(channel.pending_invites().count())
+        let channel = channel.and_then(|channel| domain.durable_channel(channel));
+        Ok(channel.ok_or(DomainError::NotFound)?.invites.len())
     };
     Ok([count("#one")?, count("#two")?])
 }

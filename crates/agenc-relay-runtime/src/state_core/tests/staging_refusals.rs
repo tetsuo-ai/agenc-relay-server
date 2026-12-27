@@ -48,7 +48,7 @@ async fn no_plan_gets_between_an_administrative_change_and_its_receipt() -> Test
 }
 
 #[test]
-fn a_shutdown_session_close_without_one_hidden_session_is_refused() -> TestResult {
+fn only_a_plan_that_ends_a_session_is_staged_as_one() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let context = fixture.context_mut()?;
     let plan = account_plan(context, 7)?;
@@ -66,7 +66,7 @@ fn a_shutdown_session_close_without_one_hidden_session_is_refused() -> TestResul
 }
 
 #[test]
-fn a_second_plan_is_refused_busy_and_its_command_is_observed_busy() -> TestResult {
+fn a_second_plan_is_refused_while_one_waits() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let observed = observe(fixture.state_mut()?);
     let context = fixture.context_mut()?;

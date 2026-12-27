@@ -7,19 +7,16 @@ use super::{one_numeric, push_numeric};
 use crate::RuntimeError;
 use crate::state_core::StateCoreContext;
 
-/// The form of a node's `LUSERS` reply.
+/// What a relay answers to a `LUSERS`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LusersForm {
-    /// The counts of the node's own domain, as a single node and a
-    /// coordinator answer.
+    /// How many people and channels there are.
     Counted,
-    /// The fixed form an edge answers with: no count, the same on every edge
-    /// in every state.
+    /// No number. An edge knows only a part of the network.
     Static,
 }
 
-/// Renders one information query from the node's own configuration and
-/// clock, with `LUSERS` in the given form.
+/// The answer to a question about the relay.
 pub(crate) fn information_frames(
     context: &StateCoreContext,
     nickname: &str,

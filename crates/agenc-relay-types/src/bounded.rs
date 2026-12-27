@@ -29,7 +29,7 @@ pub enum ControlPolicy {
 }
 
 /// A text of `MIN` to `MAX` bytes without forbidden control characters.
-#[derive(Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct BoundedUtf8<const MIN: usize, const MAX: usize> {
     text: String,
 }

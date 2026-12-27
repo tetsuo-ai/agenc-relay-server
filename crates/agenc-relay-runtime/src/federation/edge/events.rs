@@ -1,5 +1,5 @@
-//! FEVENT application on the edge: replica apply, client rendering, the
-//! durable projection rows, and the ordered event ACK.
+//! The events of the coordinator. Each changes the copy, brings the clients their lines and is
+//! stored. Then the coordinator hears that it need not keep the event any more.
 
 use agenc_relay_domain::federation::{ProjectedEvent, ProjectionKey, SessionHideKind};
 use agenc_relay_federation_wire::{
@@ -50,7 +50,7 @@ pub(super) fn receive(
     let event = ReceivedEvent {
         header,
         projected,
-        encoded_bytes: object.len(),
+        encoded_bytes: object.as_slice().len(),
         _charge: charge,
     };
     edge.arrivals.push(Arrival::Event(Box::new(event)));
@@ -126,7 +126,7 @@ pub(super) fn store_next(
     apply(edge, context, event.header, event.projected)
 }
 
-/// Applies one event to the replica, renders it, and stages its rows.
+/// Changes the copy with one event and stores what has changed, with the lines for the clients.
 fn apply(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
@@ -200,7 +200,7 @@ fn projection_writes(
     Ok(writes)
 }
 
-/// The delete of one replica entry, only when its row exists.
+/// Deletes the row of an entry, if there is one.
 pub(super) fn removal_write(
     edge: &EdgeFederation,
     context: &StateCoreContext,
@@ -222,9 +222,8 @@ pub(super) fn removal_write(
         .map_err(|_| Violation::Codec)
 }
 
-/// Stages rows plus the peer row behind a checkpoint plan. `cursor` names
-/// the delivery position the batch makes durable; `build` produces the rows
-/// at the plan's resulting revision.
+/// Gives storage a batch with the rows that `build` makes and with the row that says how far the
+/// edge has come. `cursor` is the event of this batch, if it has one.
 pub(super) fn stage_rows(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,

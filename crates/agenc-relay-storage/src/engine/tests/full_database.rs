@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
-use crate::{MAX_STORED_KEY_BYTES, ProtocolRecordBody, table_schema};
+use crate::{MAX_STORED_KEY_BYTES, federation_body, table_schema};
 use Change::{Delete, Put};
 
 /// Its rows can have any plaintext.
@@ -43,10 +43,9 @@ impl Change {
         };
         let mut plaintext = vec![1; bytes];
         if table != ROWS {
-            // Only the rows of a federation have the inner envelope.
-            let envelope = ProtocolRecordBody::new(table, 1, 1, plaintext.clone());
-            if let Ok(envelope) = envelope {
-                plaintext = envelope.encode()?;
+            // The rows of a federation hold an object.
+            if let Ok(body) = federation_body(table, 1, &plaintext) {
+                plaintext = body;
             }
             let value = PersistentRecordValue::new(table, 1, 1, 1, None, Vec::new(), plaintext)?;
             plaintext = value.encode()?;

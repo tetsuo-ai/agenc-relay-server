@@ -1,42 +1,58 @@
-//! Sessions, and the indexes that follow from them.
+//! Sessions: how they belong to an account, and what they can have.
 #![forbid(unsafe_code)]
 
 use super::*;
 
 #[test]
-fn duplicate_live_public_cloaks_are_rejected_as_corrupt_state() -> Result<(), DomainError> {
-    let first = session(5, None)?;
-    let mut second = session(6, None)?;
-    second.public_cloak = first.public_cloak;
-
-    let mut state = DomainState::new();
-    state.insert_session(first);
-    state.insert_session(second);
-
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-    Ok(())
+fn a_session_that_does_not_fit_its_account_is_refused() -> Result<(), DomainError> {
+    each_is_refused(&[
+        ("a guest with a session generation", |state| {
+            let guest = state.sessions.get_mut(&user(3))?;
+            guest.account_session_generation = Generation::new(1);
+            Some(())
+        }),
+        ("a guest with a device", |state| {
+            state.sessions.get_mut(&user(3))?.device = Some(device(1).id());
+            Some(())
+        }),
+        ("a login into no account", |state| {
+            let guest = state.sessions.get_mut(&user(3))?;
+            guest.account_id = Some(account(4));
+            guest.account_session_generation = Generation::new(1);
+            state.account_sessions.insert(account(4), [user(3)].into());
+            Some(())
+        }),
+        ("a login with an older password", |state| {
+            state.accounts.get_mut(&account(1))?.session_generation = Generation::new(2);
+            Some(())
+        }),
+        ("a device that the account does not have", |state| {
+            state.sessions.get_mut(&user(4))?.device = Some(device(3).id());
+            Some(())
+        }),
+        ("a second session of a device", |state| {
+            state.sessions.get_mut(&user(4))?.device = Some(device(1).id());
+            Some(())
+        }),
+        ("a nickname that somebody else reserves", |state| {
+            let used = Nickname::parse("user2").ok()?;
+            let owner = state.accounts.get_mut(&account(1))?;
+            owner.reserved_nicknames.insert(used.clone());
+            state.reserved_nicknames.insert(used, account(1));
+            Some(())
+        }),
+    ])
 }
 
 #[test]
-fn the_sessions_of_an_account_are_indexed() -> Result<(), DomainError> {
-    let (one, other) = (account(21), account(22));
-    let user = |seed: u8| UserId::from_bytes(id(seed + 64));
-    let with_accounts = || -> Result<DomainState, DomainError> {
-        let mut state = DomainState::new();
-        for account in [one, other] {
-            state.insert_account(AccountState::new(
-                account,
-                [1; 32],
-                Generation::new(1),
-                Revision::new(1),
-            ));
-        }
-        Ok(state)
-    };
-
-    let mut state = with_accounts()?;
-    for (seed, account) in [(1, Some(one)), (2, None), (3, Some(one)), (4, Some(other))] {
-        assert!(state.insert_session(session(seed, account)?));
+fn an_account_has_each_of_its_sessions_until_it_ends() -> Result<(), DomainError> {
+    let (one, other) = (account(1), account(2));
+    let mut state = DomainState::new();
+    for account_id in [one, other] {
+        state.insert_account(new_account(account_id));
+    }
+    for (seed, account_id) in [(1, Some(one)), (2, None), (3, Some(one)), (4, Some(other))] {
+        assert!(state.insert_session(session(seed, account_id)?));
         assert_eq!(state.validate(), Ok(()));
     }
     assert_eq!(state.users_for_account(one), [user(1), user(3)]);
@@ -46,83 +62,38 @@ fn the_sessions_of_an_account_are_indexed() -> Result<(), DomainError> {
         assert_eq!(state.validate(), Ok(()));
     }
     assert!(state.account_sessions.is_empty());
-
-    // A session that is missing in the index, or stands there under another account.
-    let mut state = with_accounts()?;
-    state.insert_session(session(1, Some(one))?);
-    state.account_sessions.clear();
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-    let users = state.account_sessions.entry(other).or_default();
-    users.insert(user(1));
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
     Ok(())
 }
 
 #[test]
-fn session_invariants_reject_each_corrupt_identity_and_authority_fence() -> Result<(), DomainError>
-{
-    let valid = session(10, None)?;
+fn a_session_is_in_a_limited_number_of_channels() -> Result<(), DomainError> {
     let mut state = DomainState::new();
-    state.session_ids.insert(valid.session_id, valid.user_id);
-    state
-        .nicknames
-        .insert(valid.nickname.clone(), valid.user_id);
-    state
-        .public_cloaks
-        .insert(valid.public_cloak, valid.user_id);
-    state.sessions.insert(UserId::from_bytes(id(250)), valid);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-    let mut state = DomainState::new();
-    let mut value = session(11, None)?;
-    value.account_session_generation = Generation::new(1);
-    state.insert_session(value);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-    let registered = account(12);
-    let mut state = DomainState::new();
-    state.insert_session(session(12, Some(registered))?);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-    let mut state = DomainState::new();
-    state.accounts.insert(
-        registered,
-        AccountState::new(registered, [1; 32], Generation::new(2), Revision::new(1)),
-    );
-    state.insert_session(session(12, Some(registered))?);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-    let mut state = DomainState::new();
-    let mut value = session(13, None)?;
-    value
-        .joined_channels
-        .insert(ChannelInstanceId::from_bytes(id(13)));
-    state.insert_session(value);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-    let mut state = DomainState::new();
-    let mut value = session(14, None)?;
-    for index in 0..=MAX_CHANNELS_PER_SESSION {
-        value
-            .joined_channels
-            .insert(ChannelInstanceId::from_bytes(indexed_id(index)?));
+    assert!(state.insert_session(session(1, None)?));
+    for number in 0..=MAX_CHANNELS_PER_SESSION {
+        assert_eq!(state.validate(), Ok(()));
+        let mut another = channel(1, &format!("#room{number}"))?;
+        another.channel_id = ChannelInstanceId::from_bytes(numbered(number));
+        let session = state.sessions.get_mut(&user(1));
+        let session = session.ok_or(DomainError::NotFound)?;
+        session.joined_channels.insert(another.channel_id);
+        assert!(state.insert_channel(another));
     }
-    state.insert_session(value);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
+    assert_eq!(state.validate(), REFUSED);
     Ok(())
 }
 
 #[test]
-fn monitored_nicknames_have_a_limit() -> Result<(), DomainError> {
-    let mut monitored = session(26, None)?;
+fn a_session_watches_a_limited_number_of_nicknames() -> Result<(), DomainError> {
     let mut state = DomainState::new();
-    for index in 0..=MAX_MONITORED_NICKNAMES {
-        let nickname = Nickname::parse(&format!("watch{index}"))?;
-        state.watchers.insert(&nickname, monitored.user_id);
-        monitored.monitored_nicknames.insert(nickname);
+    assert!(state.insert_session(session(1, None)?));
+    for number in 0..=MAX_MONITORED_NICKNAMES {
+        assert_eq!(state.validate(), Ok(()));
+        let nickname = Nickname::parse(&format!("watched{number}"))?;
+        state.watchers.insert(&nickname, user(1));
+        let session = state.sessions.get_mut(&user(1));
+        let session = session.ok_or(DomainError::NotFound)?;
+        session.monitored_nicknames.insert(nickname);
     }
-    state.insert_session(monitored);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
+    assert_eq!(state.validate(), REFUSED);
     Ok(())
 }

@@ -1,10 +1,9 @@
-//! Authenticated mutation manifests, checkpoints, and exact logical accounting.
-
-use std::collections::BTreeSet;
+//! The integrity ledger. Each batch leaves a manifest of the rows that it changed, and a checkpoint
+//! takes the place of the manifests before it. And how many bytes a row counts.
 
 use agenc_relay_crypto::{
-    StorageDigest, integrity_checkpoint_hash, integrity_manifest_hash, tracked_record_commitment,
-    tracked_state_digest,
+    MAX_STORAGE_PLAINTEXT_BYTES, StorageDigest, integrity_checkpoint_hash, integrity_manifest_hash,
+    tracked_record_commitment,
 };
 use agenc_relay_types::DatabaseId;
 
@@ -14,31 +13,29 @@ use crate::{
     StorageError, StoredKey, TableId,
 };
 
-/// Greatest canonical manifest or checkpoint plaintext accepted for sealing.
-pub(crate) const MAX_INTEGRITY_PLAINTEXT_BYTES: usize = 16_777_200;
 const CHECKPOINT_TBS_BYTES: usize = 162;
-/// Commitment input: table id (2), key length prefix (4), the longest key, record
-/// schema (4), and the 32-byte sealed-record identity.
-const TRACKED_RECORD_COMMITMENT_INPUT_BYTES: usize = 2 + 4 + MAX_STORED_KEY_BYTES + 4 + 32;
-/// Exact plaintext size of an integrity checkpoint.
+/// What the hash of a tracked row covers besides its key: the number of the table (2), the length
+/// of the key (4), the version of the content (4) and the hash of the sealed row (32).
+const TRACKED_ROW_BYTES: usize = 42;
+/// The length of a checkpoint.
 pub const INTEGRITY_CHECKPOINT_BYTES: usize = 194;
 
-/// Before/after commitment for one tracked database row.
+/// A row before or after a batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IntegrityRecordVersion {
-    /// No row exists.
+    /// The row is not there.
     Absent,
-    /// A row exists with this schema and complete SealedRecord ID.
+    /// The row is there.
     Present {
-        /// Nonzero persistent record schema.
+        /// The version of its content, which is never 0.
         record_schema: u32,
-        /// Commitment to the complete sealed envelope.
+        /// The hash of the sealed row.
         sealed_record_id: StorageDigest,
     },
 }
 
 impl IntegrityRecordVersion {
-    /// Names the stored record, or its absence.
+    /// Names the row that is stored, if one is.
     pub(crate) fn of(record: Option<ExistingRecord>) -> Self {
         record.map_or(Self::Absent, |record| Self::Present {
             record_schema: record.record_schema(),
@@ -86,7 +83,7 @@ impl IntegrityRecordVersion {
     }
 }
 
-/// One unique integrity-tracked row transition.
+/// What a batch did to one tracked row.
 #[derive(Clone, Eq, PartialEq)]
 pub struct IntegrityRecordMutation {
     table: TableId,
@@ -96,7 +93,7 @@ pub struct IntegrityRecordMutation {
 }
 
 impl IntegrityRecordMutation {
-    /// Validates one actual before/after record change.
+    /// Takes a change of a tracked row. A row that stays as it is does not belong in a manifest.
     pub fn new(
         table: TableId,
         stored_key: StoredKey,
@@ -112,6 +109,10 @@ impl IntegrityRecordMutation {
             before,
             after,
         })
+    }
+
+    fn place(&self) -> (TableId, &[u8]) {
+        (self.table, self.stored_key.as_bytes())
     }
 
     fn encode(&self, encoder: &mut Encoder) -> Result<(), StorageError> {
@@ -130,50 +131,51 @@ impl IntegrityRecordMutation {
         )
     }
 
-    /// Returns the tracked table.
+    /// Returns the table.
     #[must_use]
     pub const fn table(&self) -> TableId {
         self.table
     }
 
-    /// Borrows the exact stored database key.
+    /// Returns the key.
     #[must_use]
     pub const fn stored_key(&self) -> &StoredKey {
         &self.stored_key
     }
 
-    /// Returns the before version.
+    /// Returns the row as it was.
     #[must_use]
     pub const fn before(&self) -> IntegrityRecordVersion {
         self.before
     }
 
-    /// Returns the after version.
+    /// Returns the row as it is afterwards.
     #[must_use]
     pub const fn after(&self) -> IntegrityRecordVersion {
         self.after
     }
 }
 
-/// Canonical fields hashed by one integrity manifest.
+/// The content of a manifest, without its hash.
 pub struct IntegrityManifestTbs {
-    /// Database instance being mutated.
+    /// The database.
     pub database_instance_id: DatabaseId,
-    /// Successive manifest sequence.
+    /// The number of the manifest. The first one has the number 1.
     pub manifest_sequence: u64,
-    /// Successive StateMeta commit sequence.
+    /// The number of the commit that stored the batch.
     pub storage_commit_sequence: u64,
-    /// Prior logical generation.
+    /// The number of the state before the batch.
     pub previous_state_generation: u64,
-    /// Resulting logical generation.
+    /// The number of the state after it.
     pub resulting_state_generation: u64,
-    /// Immediate predecessor manifest or checkpoint cut hash.
+    /// The hash of the manifest before this one.
     pub previous_manifest_hash: StorageDigest,
     mutations: Vec<IntegrityRecordMutation>,
 }
 
 impl IntegrityManifestTbs {
-    /// Orders the mutations and refuses an empty, oversized or ambiguous set of them.
+    /// Takes the changes of a batch in any order. There has to be at least one, and only one for
+    /// each row.
     pub fn new(
         database_instance_id: DatabaseId,
         manifest_sequence: u64,
@@ -183,21 +185,8 @@ impl IntegrityManifestTbs {
         previous_manifest_hash: StorageDigest,
         mut mutations: Vec<IntegrityRecordMutation>,
     ) -> Result<Self, StorageError> {
-        if manifest_sequence == 0 || mutations.is_empty() || mutations.len() > MAX_TRACKED_MUTATIONS
-        {
-            return Err(StorageError::LimitExceeded);
-        }
-        mutations.sort_by(|left, right| {
-            (left.table, left.stored_key.as_bytes())
-                .cmp(&(right.table, right.stored_key.as_bytes()))
-        });
-        let mut unique = BTreeSet::new();
-        for mutation in &mutations {
-            if !unique.insert((mutation.table, mutation.stored_key.as_bytes())) {
-                return Err(StorageError::InvalidEncoding);
-            }
-        }
-        Ok(Self {
+        mutations.sort_by(|one, next| one.place().cmp(&next.place()));
+        let manifest = Self {
             database_instance_id,
             manifest_sequence,
             storage_commit_sequence,
@@ -205,11 +194,26 @@ impl IntegrityManifestTbs {
             resulting_state_generation,
             previous_manifest_hash,
             mutations,
-        })
+        };
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    fn validate(&self) -> Result<(), StorageError> {
+        let is_right = self.manifest_sequence != 0
+            && (1..=MAX_TRACKED_MUTATIONS).contains(&self.mutations.len())
+            && self
+                .mutations
+                .is_sorted_by(|one, next| one.place() < next.place());
+        if is_right {
+            Ok(())
+        } else {
+            Err(StorageError::InvalidEncoding)
+        }
     }
 
     fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        let mut encoder = Encoder::with_capacity(256, MAX_INTEGRITY_PLAINTEXT_BYTES)?;
+        let mut encoder = Encoder::with_capacity(256, MAX_STORAGE_PLAINTEXT_BYTES)?;
         encoder.put_u16(1)?;
         encoder.put_fixed(self.database_instance_id.as_bytes())?;
         encoder.put_u64(self.manifest_sequence)?;
@@ -217,9 +221,8 @@ impl IntegrityManifestTbs {
         encoder.put_u64(self.previous_state_generation)?;
         encoder.put_u64(self.resulting_state_generation)?;
         encoder.put_fixed(self.previous_manifest_hash.as_bytes())?;
-        let mutation_count =
-            u32::try_from(self.mutations.len()).map_err(|_| StorageError::LimitExceeded)?;
-        encoder.put_u32(mutation_count)?;
+        encoder
+            .put_u32(u32::try_from(self.mutations.len()).map_err(|_| StorageError::Overflow)?)?;
         for mutation in &self.mutations {
             mutation.encode(&mut encoder)?;
         }
@@ -231,128 +234,108 @@ impl IntegrityManifestTbs {
         if decoder.u16()? != 1 {
             return Err(StorageError::UnsupportedVersion);
         }
-        let database_instance_id = DatabaseId::from_bytes(decoder.array()?);
-        let manifest_sequence = decoder.u64()?;
-        let storage_commit_sequence = decoder.u64()?;
-        let previous_state_generation = decoder.u64()?;
-        let resulting_state_generation = decoder.u64()?;
-        let previous_manifest_hash = StorageDigest::from_bytes(decoder.array()?);
+        let mut manifest = Self {
+            database_instance_id: DatabaseId::from_bytes(decoder.array()?),
+            manifest_sequence: decoder.u64()?,
+            storage_commit_sequence: decoder.u64()?,
+            previous_state_generation: decoder.u64()?,
+            resulting_state_generation: decoder.u64()?,
+            previous_manifest_hash: StorageDigest::from_bytes(decoder.array()?),
+            mutations: Vec::new(),
+        };
         let count = usize::try_from(decoder.u32()?).map_err(|_| StorageError::Overflow)?;
-        if !(1..=MAX_TRACKED_MUTATIONS).contains(&count) {
-            return Err(StorageError::LimitExceeded);
+        if count > MAX_TRACKED_MUTATIONS {
+            return Err(StorageError::InvalidEncoding);
         }
-        let mut mutations = Vec::new();
-        mutations
+        manifest
+            .mutations
             .try_reserve_exact(count)
             .map_err(|_| StorageError::AllocationFailed)?;
         for _ in 0..count {
-            mutations.push(IntegrityRecordMutation::decode(&mut decoder)?);
+            let mutation = IntegrityRecordMutation::decode(&mut decoder)?;
+            manifest.mutations.push(mutation);
         }
         decoder.finish()?;
-        Self::new(
-            database_instance_id,
-            manifest_sequence,
-            storage_commit_sequence,
-            previous_state_generation,
-            resulting_state_generation,
-            previous_manifest_hash,
-            mutations,
-        )
+        manifest.validate()?;
+        Ok(manifest)
     }
 
-    /// Borrows mutations in canonical table/key order.
+    /// Returns the changes in the order of table and key.
     #[must_use]
     pub fn mutations(&self) -> &[IntegrityRecordMutation] {
         &self.mutations
     }
 }
 
-/// Complete self-verifying integrity manifest plaintext.
+/// What one batch did to the tracked rows, and the hash of that.
 pub struct IntegrityManifest {
     tbs: IntegrityManifestTbs,
     manifest_hash: StorageDigest,
 }
 
 impl IntegrityManifest {
-    /// Hashes a validated manifest TBS value.
+    /// Hashes the content of a manifest.
     pub fn new(tbs: IntegrityManifestTbs) -> Result<Self, StorageError> {
         let manifest_hash = integrity_manifest_hash(&tbs.encode()?)?;
         Ok(Self { tbs, manifest_hash })
     }
 
-    /// Parses and verifies a complete manifest plaintext.
+    /// Reads a manifest and compares its hash.
     pub fn decode(encoded: &[u8]) -> Result<Self, StorageError> {
-        if encoded.len() > MAX_INTEGRITY_PLAINTEXT_BYTES || encoded.len() < 32 {
-            return Err(StorageError::LimitExceeded);
-        }
-        let tbs_length = encoded
-            .len()
-            .checked_sub(32)
-            .ok_or(StorageError::Overflow)?;
-        let tbs_bytes = encoded
-            .get(..tbs_length)
+        let (content, hash) = encoded
+            .split_last_chunk::<32>()
             .ok_or(StorageError::InvalidEncoding)?;
-        let hash_bytes: [u8; 32] = encoded
-            .get(tbs_length..)
-            .ok_or(StorageError::InvalidEncoding)?
-            .try_into()
-            .map_err(|_| StorageError::InvalidEncoding)?;
-        let tbs = IntegrityManifestTbs::decode(tbs_bytes)?;
-        let expected = integrity_manifest_hash(tbs_bytes)?;
-        if expected != StorageDigest::from_bytes(hash_bytes) {
+        let tbs = IntegrityManifestTbs::decode(content)?;
+        let manifest_hash = integrity_manifest_hash(content)?;
+        if manifest_hash != StorageDigest::from_bytes(*hash) {
             return Err(StorageError::AuthenticationFailed);
         }
-        Ok(Self {
-            tbs,
-            manifest_hash: expected,
-        })
+        Ok(Self { tbs, manifest_hash })
     }
 
-    /// Encodes the complete manifest plaintext.
+    /// Writes the manifest.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        let tbs = self.tbs.encode()?;
-        let capacity = tbs.len().checked_add(32).ok_or(StorageError::Overflow)?;
-        let mut encoder = Encoder::with_capacity(capacity, MAX_INTEGRITY_PLAINTEXT_BYTES)?;
-        encoder.put_fixed(&tbs)?;
-        encoder.put_fixed(self.manifest_hash.as_bytes())?;
-        Ok(encoder.finish())
+        let mut encoded = self.tbs.encode()?;
+        encoded.extend_from_slice(self.manifest_hash.as_bytes());
+        Ok(encoded)
     }
 
-    /// Returns the validated transition fields.
+    /// Returns the content.
     #[must_use]
     pub const fn tbs(&self) -> &IntegrityManifestTbs {
         &self.tbs
     }
 
-    /// Returns the verified manifest hash.
+    /// Returns the hash.
     #[must_use]
     pub const fn manifest_hash(&self) -> StorageDigest {
         self.manifest_hash
     }
 }
 
-/// Fixed fields committed by one compact integrity checkpoint.
+/// The content of a checkpoint, without its hash. It says how many tracked rows there were at its
+/// cut, which is the state after a certain manifest, and what their digest was.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IntegrityCheckpointTbs {
-    /// Database instance being checkpointed.
+    /// The database.
     pub database_instance_id: DatabaseId,
-    /// Commit sequence at the immutable cut.
+    /// The number of the last commit at the cut.
     pub cut_storage_commit_sequence: u64,
-    /// Manifest sequence at the immutable cut.
+    /// The number of the last manifest at the cut.
     pub cut_manifest_sequence: u64,
-    /// State generation at the immutable cut.
+    /// The number of the state at the cut.
     pub cut_state_generation: u64,
-    /// Manifest hash at the cut.
+    /// The hash of the last manifest at the cut.
     pub cut_manifest_hash: StorageDigest,
-    /// Exact tracked record count.
+    /// The number of tracked rows at the cut.
     pub tracked_record_count: u64,
-    /// Ordered tracked record-set digest.
+    /// The digest of these rows.
     pub tracked_state_digest: StorageDigest,
-    /// Previous retained checkpoint hash.
+    /// The hash of the checkpoint before this one.
     pub previous_checkpoint_hash: StorageDigest,
-    /// Commit sequence after checkpoint installation.
+    /// The number of the commit that stored the checkpoint.
     pub installation_storage_commit_sequence: u64,
-    /// Manifest sequence observed at installation.
+    /// The number of the last manifest at that time.
     pub installation_manifest_sequence: u64,
 }
 
@@ -402,14 +385,14 @@ impl IntegrityCheckpointTbs {
     }
 }
 
-/// Complete self-verifying checkpoint plaintext.
+/// A checkpoint and its hash.
 pub struct IntegrityCheckpoint {
     tbs: IntegrityCheckpointTbs,
     checkpoint_hash: StorageDigest,
 }
 
 impl IntegrityCheckpoint {
-    /// Hashes one validated checkpoint TBS value.
+    /// Hashes the content of a checkpoint.
     pub fn new(tbs: IntegrityCheckpointTbs) -> Result<Self, StorageError> {
         let checkpoint_hash = integrity_checkpoint_hash(&tbs.encode()?)?;
         Ok(Self {
@@ -418,26 +401,20 @@ impl IntegrityCheckpoint {
         })
     }
 
-    /// Parses and verifies the exact checkpoint plaintext.
+    /// Reads a checkpoint and compares its hash.
     pub fn decode(encoded: &[u8]) -> Result<Self, StorageError> {
-        if encoded.len() != INTEGRITY_CHECKPOINT_BYTES {
-            return Err(StorageError::InvalidEncoding);
-        }
         let mut decoder = Decoder::new(encoded);
-        let tbs = IntegrityCheckpointTbs::decode(&mut decoder)?;
-        let candidate = StorageDigest::from_bytes(decoder.array()?);
+        let checkpoint = Self::new(IntegrityCheckpointTbs::decode(&mut decoder)?)?;
+        let hash = StorageDigest::from_bytes(decoder.array()?);
         decoder.finish()?;
-        let expected = integrity_checkpoint_hash(&tbs.encode()?)?;
-        if expected != candidate {
-            return Err(StorageError::AuthenticationFailed);
+        if checkpoint.checkpoint_hash == hash {
+            Ok(checkpoint)
+        } else {
+            Err(StorageError::AuthenticationFailed)
         }
-        Ok(Self {
-            tbs,
-            checkpoint_hash: candidate,
-        })
     }
 
-    /// Encodes the exact checkpoint plaintext.
+    /// Writes the checkpoint.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         let mut encoder =
             Encoder::with_capacity(INTEGRITY_CHECKPOINT_BYTES, INTEGRITY_CHECKPOINT_BYTES)?;
@@ -446,67 +423,45 @@ impl IntegrityCheckpoint {
         Ok(encoder.finish())
     }
 
-    /// Returns the verified checkpoint hash.
+    /// Returns the hash.
     #[must_use]
     pub const fn checkpoint_hash(&self) -> StorageDigest {
         self.checkpoint_hash
     }
 
-    /// Returns the validated checkpoint fields.
+    /// Returns the content.
     #[must_use]
     pub const fn tbs(&self) -> &IntegrityCheckpointTbs {
         &self.tbs
     }
 }
 
-/// One canonical record tuple used to reconstruct a checkpoint digest.
-pub(crate) struct TrackedRecord<'a> {
-    /// Integrity-tracked table.
-    pub(crate) table: TableId,
-    /// Exact stored key.
-    pub(crate) stored_key: &'a StoredKey,
-    /// Nonzero record schema.
-    pub(crate) record_schema: u32,
-    /// Complete envelope identifier.
-    pub(crate) sealed_record_id: StorageDigest,
-}
-
-/// Recomputes the exact ordered tracked-state digest.
-pub(crate) fn compute_tracked_state_digest(
-    records: &mut [TrackedRecord<'_>],
+/// Returns the hash of one tracked row. The digest of a checkpoint is made of these hashes, in the
+/// order of table and key.
+pub(crate) fn tracked_row_hash(
+    table: TableId,
+    stored_key: &StoredKey,
+    record_schema: u32,
+    sealed_record_id: StorageDigest,
 ) -> Result<StorageDigest, StorageError> {
-    records.sort_by(|left, right| {
-        (left.table, left.stored_key.as_bytes()).cmp(&(right.table, right.stored_key.as_bytes()))
-    });
-    let mut commitments = Vec::new();
-    commitments
-        .try_reserve_exact(records.len())
-        .map_err(|_| StorageError::AllocationFailed)?;
-    let mut previous: Option<(TableId, &[u8])> = None;
-    for record in records {
-        if !record.table.is_integrity_tracked() || record.record_schema == 0 {
-            return Err(StorageError::InvalidEncoding);
-        }
-        let identity = (record.table, record.stored_key.as_bytes());
-        if previous == Some(identity) {
-            return Err(StorageError::InvalidEncoding);
-        }
-        previous = Some(identity);
-        let mut encoder = Encoder::with_capacity(64, TRACKED_RECORD_COMMITMENT_INPUT_BYTES)?;
-        encoder.put_u16(record.table.as_u16())?;
-        encoder.put_vector_u32(record.stored_key.as_bytes())?;
-        encoder.put_u32(record.record_schema)?;
-        encoder.put_fixed(record.sealed_record_id.as_bytes())?;
-        commitments.push(tracked_record_commitment(&encoder.finish())?);
-    }
-    tracked_state_digest(&commitments).map_err(StorageError::from)
+    let mut encoder =
+        Encoder::with_capacity(TRACKED_ROW_BYTES, TRACKED_ROW_BYTES + MAX_STORED_KEY_BYTES)?;
+    encoder.put_u16(table.as_u16())?;
+    encoder.put_vector_u32(stored_key.as_bytes())?;
+    encoder.put_u32(record_schema)?;
+    encoder.put_fixed(sealed_record_id.as_bytes())?;
+    tracked_record_commitment(&encoder.finish()).map_err(StorageError::from)
 }
 
-/// Bytes that a row counts besides its key and its sealed record: the table number (2) and the
-/// lengths of the key (4) and of the sealed record (4).
+/// What a row counts besides its key and its sealed record: the number of its table (2) and the
+/// lengths of both (4 each).
 pub(crate) const ROW_OVERHEAD_BYTES: usize = 10;
 
-/// Returns the exact logical charge for one numbered-table row.
+/// What a row takes in a backup besides what it counts in the database: the length of its frame
+/// (4) and the version of its content (4).
+pub(crate) const BACKUP_ROW_OVERHEAD_BYTES: u64 = 8;
+
+/// Returns what a row counts against the limit of the database.
 pub fn logical_record_charge(
     stored_key_bytes: usize,
     sealed_record_bytes: usize,
@@ -525,17 +480,11 @@ pub fn logical_record_charge(
     u64::try_from(total).map_err(|_| StorageError::Overflow)
 }
 
-/// Returns the exact logical charge for one fixed meta row.
-pub fn logical_meta_charge(key_bytes: usize, value_bytes: usize) -> Result<u64, StorageError> {
-    if key_bytes == 0 || value_bytes == 0 {
-        return Err(StorageError::InvalidEncoding);
-    }
-    let total = 4_usize
-        .checked_add(key_bytes)
-        .and_then(|value| value.checked_add(4))
-        .and_then(|value| value.checked_add(value_bytes))
-        .ok_or(StorageError::Overflow)?;
-    u64::try_from(total).map_err(|_| StorageError::Overflow)
+/// Returns the bytes that a row takes in a backup, given what it counts in the database.
+pub(crate) fn backup_charge(logical_charge: u64) -> Result<u64, StorageError> {
+    logical_charge
+        .checked_add(BACKUP_ROW_OVERHEAD_BYTES)
+        .ok_or(StorageError::Overflow)
 }
 
 #[cfg(test)]
@@ -592,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn record_versions_reject_zero_schema_and_noncanonical_encodings() -> Result<(), StorageError> {
+    fn a_record_version_has_a_schema_and_one_encoding() -> Result<(), StorageError> {
         let mut encoder = Encoder::with_capacity(38, 38)?;
         assert_eq!(
             IntegrityRecordVersion::Present {
@@ -634,23 +583,36 @@ mod tests {
                 digest(2),
                 vec![valid.clone()],
             ),
-            Err(StorageError::LimitExceeded)
-        ));
-        for mutations in [Vec::new(), vec![valid.clone(); MAX_TRACKED_MUTATIONS + 1]] {
-            assert!(matches!(
-                manifest_tbs(mutations),
-                Err(StorageError::LimitExceeded)
-            ));
-        }
-        assert!(matches!(
-            manifest_tbs(vec![valid.clone(), valid]),
             Err(StorageError::InvalidEncoding)
         ));
+        let many = |count: usize| {
+            let rows = (0..count).map(|number| {
+                let key = StoredKey::new(number.to_be_bytes().to_vec())?;
+                let after = IntegrityRecordVersion::Present {
+                    record_schema: 1,
+                    sealed_record_id: digest(1),
+                };
+                let before = IntegrityRecordVersion::Absent;
+                IntegrityRecordMutation::new(TableId::Account, key, before, after)
+            });
+            rows.collect::<Result<Vec<_>, _>>()
+        };
+        assert!(manifest_tbs(many(MAX_TRACKED_MUTATIONS)?).is_ok());
+        for mutations in [
+            Vec::new(),
+            many(MAX_TRACKED_MUTATIONS + 1)?,
+            vec![valid.clone(), valid],
+        ] {
+            assert!(matches!(
+                manifest_tbs(mutations),
+                Err(StorageError::InvalidEncoding)
+            ));
+        }
         Ok(())
     }
 
     #[test]
-    fn manifest_decoding_rejects_invalid_counts_versions_and_hashes() -> Result<(), StorageError> {
+    fn a_manifest_with_a_wrong_count_version_or_hash_is_refused() -> Result<(), StorageError> {
         let manifest = IntegrityManifest::new(manifest_tbs(vec![mutation(1)?])?)?;
         let encoded = manifest.encode()?;
         let count_offset = 82;
@@ -663,7 +625,7 @@ mod tests {
                 .copy_from_slice(&count.to_be_bytes());
             assert!(matches!(
                 IntegrityManifest::decode(&candidate),
-                Err(StorageError::LimitExceeded)
+                Err(StorageError::InvalidEncoding)
             ));
         }
         let mut wrong_version = encoded.clone();
@@ -686,6 +648,20 @@ mod tests {
     }
 
     #[test]
+    fn the_rows_of_a_manifest_are_stored_in_order() -> Result<(), StorageError> {
+        let mut tbs = manifest_tbs(vec![mutation(2)?, mutation(1)?])?;
+        let keys = tbs.mutations().iter().map(|row| row.stored_key.as_bytes());
+        assert_eq!(keys.collect::<Vec<_>>(), [[1], [2]]);
+        tbs.mutations.reverse();
+        let out_of_order = IntegrityManifest::new(tbs)?.encode()?;
+        assert!(matches!(
+            IntegrityManifest::decode(&out_of_order),
+            Err(StorageError::InvalidEncoding)
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn a_checkpoint_is_not_installed_before_its_cut() {
         let mut candidate = checkpoint_tbs();
         assert_eq!(candidate.validate(), Ok(()));
@@ -694,7 +670,7 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_decoding_rejects_version_length_and_hash_errors() -> Result<(), StorageError> {
+    fn a_checkpoint_with_a_wrong_version_length_or_hash_is_refused() -> Result<(), StorageError> {
         let checkpoint = IntegrityCheckpoint::new(checkpoint_tbs())?;
         let encoded = checkpoint.encode()?;
 
@@ -725,53 +701,6 @@ mod tests {
             IntegrityCheckpoint::decode(&wrong_hash),
             Err(StorageError::AuthenticationFailed)
         ));
-        Ok(())
-    }
-
-    #[test]
-    fn tracked_state_digest_rejects_untracked_zero_schema_and_duplicate_rows()
-    -> Result<(), StorageError> {
-        let key = stored_key(1)?;
-        let mut untracked = [TrackedRecord {
-            table: TableId::KeyCheck,
-            stored_key: &key,
-            record_schema: 1,
-            sealed_record_id: digest(1),
-        }];
-        assert_eq!(
-            compute_tracked_state_digest(&mut untracked),
-            Err(StorageError::InvalidEncoding)
-        );
-
-        let mut zero_schema = [TrackedRecord {
-            table: TableId::Account,
-            stored_key: &key,
-            record_schema: 0,
-            sealed_record_id: digest(1),
-        }];
-        assert_eq!(
-            compute_tracked_state_digest(&mut zero_schema),
-            Err(StorageError::InvalidEncoding)
-        );
-
-        let mut duplicate = [
-            TrackedRecord {
-                table: TableId::Account,
-                stored_key: &key,
-                record_schema: 1,
-                sealed_record_id: digest(1),
-            },
-            TrackedRecord {
-                table: TableId::Account,
-                stored_key: &key,
-                record_schema: 1,
-                sealed_record_id: digest(2),
-            },
-        ];
-        assert_eq!(
-            compute_tracked_state_digest(&mut duplicate),
-            Err(StorageError::InvalidEncoding)
-        );
         Ok(())
     }
 }

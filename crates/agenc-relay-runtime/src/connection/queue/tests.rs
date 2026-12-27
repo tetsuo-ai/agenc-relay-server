@@ -214,6 +214,7 @@ fn a_group_costs_the_memory_of_its_list_and_of_its_place() -> TestResult {
         bench.commit(std::slice::from_ref(&line))?;
     }
     assert_eq!(charge(1), PLACE_CHARGE);
+    assert!((6 * size_of::<Group>()) as u64 <= PLACE_CHARGE);
     assert_eq!(charge(2), 4_096 + PLACE_CHARGE);
     let _read = bench.queue.pop();
     assert_eq!(charge(1), 0, "a place is free again");

@@ -1,5 +1,4 @@
-//! A storage receipt that does not answer the one transaction in flight ends
-//! the core instead of being applied.
+//! The core ends if it cannot tell what is stored, and goes on if storage has refused a change.
 #![forbid(unsafe_code)]
 
 use agenc_relay_storage::{CommitOutcome, StorageError};
@@ -12,6 +11,7 @@ use crate::state_core::admin::AdminCoreFailure;
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::{CommandObservation, IndeterminateCause, StagedOrigin, StateCore};
 
+/// A change that nobody has made.
 const FOREIGN: TransactionId = TransactionId::from_bytes([0xEE; 16]);
 
 fn exit_cause(exit: Option<StateCoreExit>) -> Option<IndeterminateCause> {
@@ -21,7 +21,7 @@ fn exit_cause(exit: Option<StateCoreExit>) -> Option<IndeterminateCause> {
     }
 }
 
-/// Stages one observed account creation and hands it to storage.
+/// Gives storage a change of a client.
 fn submit_observed_batch(state: &mut StateCore) -> TestResult<TransactionId> {
     let plan = account_plan(&state.context, 7)?;
     let origin = StagedOrigin::silent(ConnectionGeneration::new(1))
@@ -42,7 +42,7 @@ fn submit_observed_batch(state: &mut StateCore) -> TestResult<TransactionId> {
 }
 
 #[test]
-fn a_commit_receipt_with_nothing_in_flight_is_an_unexpected_completion() -> TestResult {
+fn an_answer_that_nobody_waits_for_ends_the_core() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(vec![7; 4096])?;
     let state = fixture.state_mut()?;
     let exit = state.step_completion(StorageCompletionMessage {
@@ -57,7 +57,7 @@ fn a_commit_receipt_with_nothing_in_flight_is_an_unexpected_completion() -> Test
 }
 
 #[test]
-fn a_receipt_for_a_foreign_transaction_is_a_mismatch_observed_as_an_error() -> TestResult {
+fn an_answer_for_another_change_ends_the_core() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(vec![7; 4096])?;
     let observed = observe(fixture.state_mut()?);
     let state = fixture.state_mut()?;
@@ -76,7 +76,7 @@ fn a_receipt_for_a_foreign_transaction_is_a_mismatch_observed_as_an_error() -> T
 }
 
 #[test]
-fn a_committed_receipt_naming_another_transaction_is_never_applied() -> TestResult {
+fn an_answer_with_the_receipt_of_another_change_ends_the_core() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(vec![7; 4096])?;
     let observed = observe(fixture.state_mut()?);
     let state = fixture.state_mut()?;
@@ -95,7 +95,7 @@ fn a_committed_receipt_naming_another_transaction_is_never_applied() -> TestResu
 }
 
 #[test]
-fn an_indeterminate_commit_ends_the_core_and_observes_the_command_as_an_error() -> TestResult {
+fn a_change_that_may_be_stored_or_not_ends_the_core() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(vec![7; 4096])?;
     let observed = observe(fixture.state_mut()?);
     let state = fixture.state_mut()?;
@@ -113,7 +113,7 @@ fn an_indeterminate_commit_ends_the_core_and_observes_the_command_as_an_error() 
 }
 
 #[test]
-fn a_rejected_batch_observes_its_command_by_the_storage_error_class() -> TestResult {
+fn a_command_that_storage_refuses_is_counted_by_the_reason() -> TestResult {
     for (error, figure) in [
         (StorageError::QueueFull, "client_commands_busy_60s"),
         (StorageError::LimitExceeded, "client_commands_rejected_60s"),
@@ -137,7 +137,7 @@ fn a_rejected_batch_observes_its_command_by_the_storage_error_class() -> TestRes
 }
 
 #[test]
-fn an_admin_receipt_for_a_foreign_transaction_is_a_mismatch() -> TestResult {
+fn an_answer_for_another_change_than_that_of_an_operator_ends_the_core() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![9; 4096])?;
     let state = fixture.state_mut()?;
     let (_transaction_id, mut response) = submit_audit(state)?;
@@ -149,15 +149,12 @@ fn an_admin_receipt_for_a_foreign_transaction_is_a_mismatch() -> TestResult {
         exit_cause(exit),
         Some(IndeterminateCause::TransactionMismatch)
     ));
-    assert!(
-        response.try_recv().is_err(),
-        "the operator is never told it committed"
-    );
+    assert!(response.try_recv().is_err(), "nobody can tell");
     Ok(())
 }
 
 #[test]
-fn an_admin_commit_receipt_naming_another_transaction_is_never_applied() -> TestResult {
+fn an_operators_change_with_the_receipt_of_another_one_ends_the_core() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![9; 4096])?;
     let state = fixture.state_mut()?;
     let head = state.context.head;
@@ -175,7 +172,7 @@ fn an_admin_commit_receipt_naming_another_transaction_is_never_applied() -> Test
 }
 
 #[test]
-fn a_rejected_admin_commit_tells_the_operator_storage_is_unavailable() -> TestResult {
+fn an_operator_hears_that_storage_has_refused_the_change() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![9; 4096])?;
     let state = fixture.state_mut()?;
     let (transaction_id, mut response) = submit_audit(state)?;
@@ -193,7 +190,7 @@ fn a_rejected_admin_commit_tells_the_operator_storage_is_unavailable() -> TestRe
 }
 
 #[test]
-fn an_indeterminate_admin_commit_ends_the_core() -> TestResult {
+fn an_operators_change_that_may_be_stored_or_not_ends_the_core() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![9; 4096])?;
     let state = fixture.state_mut()?;
     let (transaction_id, _response) = submit_audit(state)?;

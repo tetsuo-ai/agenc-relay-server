@@ -1,4 +1,4 @@
-//! Admission of the memory that a batch of events needs, before it is allocated.
+//! Asks for the memory that a batch of events needs, before anything of it is made.
 
 use super::super::EdgeFederation;
 use super::{MAX_RECIPIENTS, Refused};

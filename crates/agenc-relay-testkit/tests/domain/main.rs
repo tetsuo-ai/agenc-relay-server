@@ -17,6 +17,8 @@ mod invitations;
 mod masks;
 mod messages;
 mod model;
+mod operators;
+mod roles;
 mod sessions;
 mod stored_rows;
 mod visibility;

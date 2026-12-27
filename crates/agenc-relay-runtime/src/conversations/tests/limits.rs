@@ -8,14 +8,14 @@ use agenc_relay_conversations::EncodingError;
 use agenc_relay_conversations::client::Edit;
 use agenc_relay_conversations::identity::ConversationId;
 use agenc_relay_conversations::limits::{
-    ACCOUNT_UNITS, GUEST_UNITS, MAX_ACCOUNT_CONVERSATIONS, MAX_LISTED, MAX_ONE_TIME_PACKAGES,
-    MEMBER_COMMITS, ONE_TIME_CLAIMS_PER_HOUR,
+    ACCOUNT_UNITS, GUEST_UNITS, MAX_ACCOUNT_CONVERSATIONS, MAX_CONVERSATION_DEVICES, MAX_LISTED,
+    MAX_MESSAGE_BYTES, MAX_ONE_TIME_PACKAGES, MEMBER_COMMITS, ONE_TIME_CLAIMS_PER_HOUR,
 };
 use agenc_relay_conversations::link::LinkSecret;
 use agenc_relay_conversations::policy::{JoinRule, Role};
 use agenc_relay_conversations::service::{
-    Answer, ClaimPackages, DescribeAccounts, Fetch, GetRosters, Item, Known, Leave, LinkGet,
-    ListChannels, Operation as _, PutRoster, Sync,
+    Answer, ClaimPackages, DescribeAccounts, Event, Fetch, GetRosters, Item, Known, Leave, LinkGet,
+    ListChannels, LogEntry, Operation as _, PutRoster, Sync,
 };
 use agenc_relay_conversations::stored::{
     Member as Reader, StoredConversation, StoredLog, StoredMembers,
@@ -23,6 +23,7 @@ use agenc_relay_conversations::stored::{
 use agenc_relay_domain::{
     AccountCommand, CanonicalCommand, ChannelTarget, DirectMessagePolicy, PlanDecision,
 };
+use agenc_relay_storage::{BulkWrite, StorageAccountingLimits, StorageMutationBatch, TableId};
 use agenc_relay_testkit::chats::{Person, Phone};
 use agenc_relay_testkit::{DomainTestIdentity, account_id};
 use agenc_relay_types::{AccountId, ChannelName};
@@ -32,6 +33,7 @@ use super::people::{Member, direct, name_as, open_channel, policy};
 use super::*;
 use crate::admission::BucketKey;
 use crate::conversations::budgets::Budget;
+use crate::conversations::rows::{DataKind, StateKey, data_key};
 use crate::conversations::state::KeepLimits;
 use crate::test_support::{FIXTURE_NETWORK, TEST_CONVERSATION_LIMITS, plan_live};
 
@@ -282,6 +284,51 @@ async fn say(desk: &mut Desk, phone: &mut Phone, id: ConversationId) -> TestResu
     let message = phone.say(id, "hello", desk.now());
     let answer = desk.ask_as(phone, &message).await?;
     Ok(answer.map(|accepted| accepted.sequence))
+}
+
+/// A message writes its entry and the log of its conversation. The log is longest when every
+/// device of a channel still needs a Welcome of its own.
+#[test]
+fn a_full_batch_of_messages_fits_into_one_commit() -> TestResult {
+    let mut log = StoredLog::new(0, 1);
+    for commit in 1..=u64::try_from(MAX_CONVERSATION_DEVICES)? {
+        log.append(commit, Event::Commit(vec![1]), 256)?;
+        log.advance(commit, 1, 1);
+    }
+    let log = log.encode()?;
+
+    let mut rows = Vec::new();
+    // The last message may be the one that is too much.
+    let mut left = MESSAGE_BYTES_PER_BATCH - 1 + MAX_MESSAGE_BYTES;
+    for number in 0..MESSAGES_PER_BATCH {
+        let message = vec![1; left.div_ceil(MESSAGES_PER_BATCH - number)];
+        left -= message.len();
+        let entry = LogEntry {
+            sequence: 1,
+            accepted_at: 1,
+            event: Event::Message(message),
+        };
+        let mut id = [0; 32];
+        id[..8].copy_from_slice(&number.to_be_bytes());
+        let id = ConversationId::from_bytes(id);
+        let key = data_key(id, DataKind::Entry, entry.sequence)?;
+        rows.push(BulkWrite::put(
+            TableId::ConversationData,
+            key,
+            entry.encode()?,
+        )?);
+        let key = StateKey::Log(id).stored()?;
+        rows.push(BulkWrite::put(StateKey::TABLE, key, log.clone())?);
+    }
+    let empty = StorageAccountingLimits {
+        current_logical_database_bytes: 0,
+        current_bulk_database_bytes: 0,
+        current_backup_stream_bytes: 0,
+        database_max_bytes: u64::MAX,
+        backup_max_bytes: u64::MAX,
+    };
+    StorageMutationBatch::preflight_contents(empty, &mut [], &rows)?;
+    Ok(())
 }
 
 #[tokio::test]

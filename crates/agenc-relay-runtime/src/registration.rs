@@ -624,8 +624,8 @@ impl RegistrationRouter {
         nickname.map_or("*", Nickname::presentation)
     }
 
-    /// The timers of the parts that this router consists of: the response floor, the long answers,
-    /// the federation, the accounts and the encrypted chats.
+    /// The timers of the parts that this router consists of: the answers that hide a channel, the
+    /// long answers, the federation, the accounts and the encrypted chats.
     fn owned_timer_fired(&mut self, context: &mut StateCoreContext, entry: TimerEntry) -> bool {
         if entry.kind == TimerKind::ConversationSweep {
             self.serve(context, ConversationService::timer_fired);
@@ -645,8 +645,8 @@ impl RegistrationRouter {
                 .is_some_and(|federation| federation.timer_fired(context, entry))
     }
 
-    /// Publishes one floored concealment response. The next line of its
-    /// client can run then.
+    /// Sends an answer that hides a channel, now that it has waited. The next line of its client
+    /// can run then.
     fn secret_floor_timer(&mut self, context: &mut StateCoreContext, entry: TimerEntry) -> bool {
         if entry.kind != TimerKind::SecretChannelFloor {
             return false;

@@ -1615,7 +1615,7 @@ pub const SCHEMA_REGISTRY: &[SchemaDescriptor] = &[
                 kind: FieldKind::Vector {
                     schema: "FederationHistoryMessage",
                     minimum: 0,
-                    maximum: 100,
+                    maximum: 7,
                     width: LengthWidth::U8,
                 },
             },

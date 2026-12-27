@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Applying the reported row changes must reconstruct the resulting replica.
+//! An event says which entries it has changed. The rows of the edge are written after that.
 
 use super::*;
 use crate::federation::record::{ActorView, InviteRemovalKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[test]
-fn revision_changes_report_every_surviving_row_once() -> TestResult {
+fn an_event_reports_each_entry_that_it_changes_once() -> TestResult {
     let alice = session(1, LOCAL, Some((account_id(), Generation::new(2))))?;
     let bob = session(2, LOCAL, None)?;
     let remote = session(3, REMOTE, None)?;
@@ -193,7 +193,7 @@ fn revision_changes_report_every_surviving_row_once() -> TestResult {
 }
 
 #[test]
-fn an_invitation_hosted_elsewhere_advances_the_channel_of_a_member_edge() -> TestResult {
+fn an_invitation_for_somebody_elsewhere_changes_the_revision_of_the_channel() -> TestResult {
     let alice = session(1, LOCAL, None)?;
     let remote = session(3, REMOTE, None)?;
     let channel = ChannelInstanceId::from_bytes([7; 16]);
@@ -225,11 +225,7 @@ fn an_invitation_hosted_elsewhere_advances_the_channel_of_a_member_edge() -> Tes
             .map(|detail| detail.channel_revision),
         Some(revision(4))
     );
-    assert!(
-        replica
-            .invite(channel, InviteId::from_bytes([9; 16]))
-            .is_none()
-    );
+    assert_eq!(replica.invites.len(), 0);
     assert_eq!(
         replica.apply(&invited(channel, 3), 5),
         Err(ReplicaError::Revision)
@@ -239,6 +235,6 @@ fn an_invitation_hosted_elsewhere_advances_the_channel_of_a_member_edge() -> Tes
         replica.apply(&invited(unknown, 5), 5),
         Err(ReplicaError::UnknownEntity)
     );
-    replica.validate()?;
+    replica.validate(EntrySource::Snapshot)?;
     Ok(())
 }

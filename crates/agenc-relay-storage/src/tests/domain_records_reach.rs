@@ -1,5 +1,4 @@
-//! Every bound and ordering rule of the live domain record codecs, one
-//! violation at a time.
+//! What a stored account, session or channel has to keep to, broken one rule at a time.
 #![forbid(unsafe_code)]
 
 use super::fixtures::{account, channel, session};
@@ -230,7 +229,7 @@ fn refused(channel: &DurableChannel) -> bool {
 }
 
 #[test]
-fn ephemeral_channels_need_members_and_carry_no_grants() -> Result<(), StorageError> {
+fn a_temporary_channel_has_members_and_no_grants() -> Result<(), StorageError> {
     let mut empty = channel(1)?;
     empty.persistence = PersistencePolicy::Ephemeral;
     empty.role_grants.clear();
@@ -245,7 +244,7 @@ fn ephemeral_channels_need_members_and_carry_no_grants() -> Result<(), StorageEr
 }
 
 #[test]
-fn channel_collections_are_bounded_and_ordered() -> Result<(), StorageError> {
+fn the_lists_of_a_channel_have_an_order_and_a_limit() -> Result<(), StorageError> {
     let mut members = channel(1)?;
     members.memberships = (0..=MAX_MEMBERS_PER_CHANNEL)
         .map(|index| {
@@ -306,7 +305,7 @@ fn channel_collections_are_bounded_and_ordered() -> Result<(), StorageError> {
 }
 
 #[test]
-fn channel_memberships_and_invites_bind_to_the_channel() -> Result<(), StorageError> {
+fn members_and_invitations_fit_their_channel() -> Result<(), StorageError> {
     let mut ahead = channel(1)?;
     ahead.memberships = vec![membership(1, 5)];
     assert!(refused(&ahead));
@@ -327,6 +326,12 @@ fn channel_memberships_and_invites_bind_to_the_channel() -> Result<(), StorageEr
     member.effective_role = Role::Voice;
     ungranted.memberships = vec![member];
     assert!(refused(&ungranted));
+
+    let mut for_nobody = channel(1)?;
+    for_nobody.member_limit = Some(0);
+    assert!(refused(&for_nobody));
+    for_nobody.member_limit = Some(1);
+    assert!(!refused(&for_nobody));
     Ok(())
 }
 

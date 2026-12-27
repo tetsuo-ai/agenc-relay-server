@@ -1,17 +1,11 @@
 #![forbid(unsafe_code)]
 
-//! Edge replica reference checks, each on its own.
-//!
-//! Each case installs or applies through the real `EdgeReplica` boundary and
-//! re-reads the replica afterwards, so a refused snapshot or event is proved to
-//! leave the standing generation and its entries untouched.
+//! What entries and events need, each on its own.
 
 use super::*;
 
-/// A membership whose channel is present but whose session is not dangles, and
-/// the refused snapshot never replaces the standing generation.
 #[test]
-fn a_membership_without_its_session_dangles_and_keeps_the_standing_snapshot() -> TestResult {
+fn a_snapshot_with_a_member_without_a_session_is_refused_and_the_copy_stays() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
     let alice = session(1, LOCAL, None)?;
     replica.install(
@@ -24,8 +18,6 @@ fn a_membership_without_its_session_dangles_and_keeps_the_standing_snapshot() ->
     )?;
     assert_eq!(replica.entry_count(), 3);
 
-    // The channel resolves, so only the membership's own session reference can
-    // dangle; the refusal must come from that second reference.
     assert_eq!(
         replica.install(
             5,
@@ -46,10 +38,8 @@ fn a_membership_without_its_session_dangles_and_keeps_the_standing_snapshot() ->
     Ok(())
 }
 
-/// An invite whose channel is absent dangles even though its target is hosted,
-/// and the refused snapshot never replaces the standing generation.
 #[test]
-fn an_invite_without_its_channel_dangles_and_keeps_the_standing_snapshot() -> TestResult {
+fn a_snapshot_with_an_invitation_without_its_channel_is_refused_and_the_copy_stays() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
     let alice = session(1, LOCAL, None)?;
     replica.install(6, vec![ProjectionRecord::Session(alice.clone())])?;
@@ -67,64 +57,38 @@ fn an_invite_without_its_channel_dangles_and_keeps_the_standing_snapshot() -> Te
     );
     assert_eq!(replica.projection_generation(), 6);
     assert_eq!(replica.entry_count(), 1);
-    assert!(
-        replica
-            .invite(
-                ChannelInstanceId::from_bytes([7; 16]),
-                InviteId::from_bytes([3; 16])
-            )
-            .is_none()
-    );
     Ok(())
 }
 
-/// An `Invited` event whose standing copy names another channel is refused as
-/// an invalid record, before any dangling-reference or duplicate check.
 #[test]
-fn an_invited_projection_must_name_its_own_channel() -> TestResult {
+fn an_invitation_and_its_entry_are_the_same() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
     let alice = session(1, LOCAL, None)?;
     replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
     replica.apply(&ProjectedEvent::ChannelVisible(detail(2, 1)?), 1)?;
+    replica.apply(&ProjectedEvent::ChannelVisible(detail(3, 1)?), 1)?;
+    replica.keep();
     let hosted = crate::Principal::Guest(alice.user_id);
-
-    // The record names channel 2; the event names channel 3, which is neither
-    // installed nor the record's channel.
-    let mut mismatched = invited(invite_record(2, 4, hosted, 2), &alice, 2);
-    if let ProjectedEvent::Invited { channel_id, .. } = &mut mismatched {
+    let right = invited(invite_record(2, 4, hosted, 2), &alice, 2);
+    let mut in_another_channel = right.clone();
+    let mut another = right.clone();
+    if let ProjectedEvent::Invited { channel_id, .. } = &mut in_another_channel {
         *channel_id = ChannelInstanceId::from_bytes([3; 16]);
     }
-    assert_eq!(
-        replica.apply(&mismatched, 2),
-        Err(ReplicaError::InvalidRecord)
-    );
-    assert!(
-        replica
-            .invite(
-                ChannelInstanceId::from_bytes([2; 16]),
-                InviteId::from_bytes([4; 16])
-            )
-            .is_none()
-    );
-
-    // The same record under its own channel installs.
-    replica.apply(&invited(invite_record(2, 4, hosted, 2), &alice, 2), 2)?;
-    assert!(
-        replica
-            .invite(
-                ChannelInstanceId::from_bytes([2; 16]),
-                InviteId::from_bytes([4; 16])
-            )
-            .is_some()
-    );
+    if let ProjectedEvent::Invited { invite_id, .. } = &mut another {
+        *invite_id = InviteId::from_bytes([5; 16]);
+    }
+    for wrong in [in_another_channel, another] {
+        assert_eq!(replica.apply(&wrong, 2), Err(ReplicaError::InvalidRecord));
+        replica.take_back();
+    }
+    replica.apply(&right, 2)?;
+    assert_eq!(replica.invites.len(), 1);
     Ok(())
 }
 
-/// A direct message from a remote sender to a hosted recipient delivers to the
-/// recipient alone: the replica never invents a local copy for a sender it does
-/// not host.
 #[test]
-fn a_direct_message_from_a_remote_sender_reaches_only_its_hosted_recipient() -> TestResult {
+fn a_direct_message_from_elsewhere_reaches_only_its_recipient() -> TestResult {
     use crate::federation::record::{DeliveredMessageRecord, DeliveryTarget};
     let mut replica = EdgeReplica::new(LOCAL);
     let alice = session(1, LOCAL, None)?;
@@ -151,7 +115,7 @@ fn a_direct_message_from_a_remote_sender_reaches_only_its_hosted_recipient() -> 
         vec![alice.user_id]
     );
 
-    // Neither end is hosted here, so the edge delivers nothing at all.
+    // Neither of the two is here.
     let remote_only = session(3, REMOTE, None)?;
     replica.apply(
         &ProjectedEvent::SessionVisible(view(&remote_only, false)),

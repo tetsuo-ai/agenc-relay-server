@@ -1,8 +1,5 @@
-//! The one batch that StateCore may have staged or with storage.
-//!
-//! A `PendingBatch` never leaves the state owner: it holds the domain's plan
-//! together with the reserved output and the command that it comes from. None
-//! of these may cross the storage boundary.
+//! The one batch that is staged or with storage. Storage gets only the rows. The plan, the lines
+//! about it and the command that it comes from stay here until storage has decided.
 
 use agenc_relay_client_wire::WireMessage;
 use agenc_relay_domain::MutationPlan;
@@ -16,17 +13,15 @@ use crate::state_core::durable::{IndexUpdate, PlanProjection, RecordWrite};
 use crate::state_core::fanout::FanoutReservation;
 use crate::state_core::projector::PendingProjection;
 
-/// The connection whose command produced a staged plan, kept so a rejected
-/// batch can render its bounded failure to the right sink.
+/// The client whose command is being stored, and what it hears if storage refuses that.
 pub struct StagedOrigin {
-    /// The originating connection's queue generation.
     generation: ConnectionGeneration,
     rejection_frames: Vec<WireMessage>,
     observation: Option<CommandObservation>,
 }
 
 impl StagedOrigin {
-    /// Marks an internal durable operation whose coordinator owns rejection.
+    /// Whoever has staged the change tells the client if it is refused.
     #[must_use]
     pub(crate) const fn silent(generation: ConnectionGeneration) -> Self {
         Self {
@@ -36,7 +31,7 @@ impl StagedOrigin {
         }
     }
 
-    /// Retains an already rendered public failure until the durable outcome.
+    /// The client hears this if the change is refused.
     #[must_use]
     pub(crate) const fn with_rejection_frames(
         generation: ConnectionGeneration,
@@ -49,25 +44,25 @@ impl StagedOrigin {
         }
     }
 
-    /// Attaches the input-free observation token for this client command.
+    /// Counts the command when it is stored or refused.
     #[must_use]
     pub(crate) fn with_observation(mut self, observation: Option<CommandObservation>) -> Self {
         self.observation = observation;
         self
     }
 
-    /// Moves the observation token to the durable completion boundary.
+    /// Takes what counts the command.
     pub(crate) fn take_observation(&mut self) -> Option<CommandObservation> {
         self.observation.take()
     }
 
-    /// Moves the retained failure frames to the rejection router.
+    /// Who hears what about a refusal.
     pub(crate) fn into_rejection(self) -> (ConnectionGeneration, Vec<WireMessage>) {
         (self.generation, self.rejection_frames)
     }
 }
 
-/// One plan waiting on the durable outcome.
+/// A plan and all that belongs to it.
 pub(super) struct StagedPlan {
     plan: MutationPlan,
     fanout: FanoutReservation,
@@ -80,16 +75,19 @@ pub(super) struct StagedPlan {
 }
 
 impl StagedPlan {
+    /// Adds what changes in the message history.
+    #[must_use]
     pub(super) fn with_history(mut self, history: Option<super::history::HistoryMutation>) -> Self {
         self.history = history;
         self
     }
 
+    /// Takes the change of the message history once it is stored.
     pub(super) fn take_history(&mut self) -> Option<super::history::HistoryMutation> {
         self.history.take()
     }
 
-    /// Binds already encoded rows to the plan that authorizes them.
+    /// A plan with its lines, whom it comes from, and rows that belong to it.
     #[must_use]
     pub(super) fn with_record_writes(
         plan: MutationPlan,
@@ -121,31 +119,31 @@ impl StagedPlan {
         self
     }
 
-    /// Moves the change of the conversations out once it is stored.
+    /// Takes the change of the conversations once it is stored.
     pub(super) fn take_conversations(&mut self) -> Update {
         std::mem::take(&mut self.conversations)
     }
 
-    /// Attaches the federation projection reserved with this plan.
+    /// Adds what the edges hear of it.
     #[must_use]
     pub(super) fn with_projection(mut self, projection: Option<PendingProjection>) -> Self {
         self.projection = projection;
         self
     }
 
-    /// Moves the reserved projection out at the durable boundary.
+    /// Takes what the edges hear of it once it is stored.
     pub(super) fn take_projection(&mut self) -> Option<PendingProjection> {
         self.projection.take()
     }
 
-    /// Moves the client command observation to its final durable boundary.
+    /// Takes what counts the command.
     pub(super) fn take_observation(&mut self) -> Option<CommandObservation> {
         self.origin
             .as_mut()
             .and_then(StagedOrigin::take_observation)
     }
 
-    /// Splits the staged plan into its domain plan and fanout reservation.
+    /// The plan, its lines, and whom it comes from.
     pub(super) fn into_parts(self) -> (MutationPlan, FanoutReservation, Option<StagedOrigin>) {
         (self.plan, self.fanout, self.origin)
     }
@@ -161,7 +159,7 @@ pub(super) struct PendingBatch {
 }
 
 struct Submitted {
-    /// The transaction identity that the receipt has to carry.
+    /// The receipt has to have the same.
     transaction_id: TransactionId,
     /// The name rows that change once the batch is stored.
     updates: Vec<IndexUpdate>,
@@ -191,7 +189,7 @@ impl PendingBatch {
         self.submitted.is_some()
     }
 
-    /// The transaction identity, once storage has the batch.
+    /// The name of the transaction, once storage has the batch.
     pub(super) fn transaction_id(&self) -> Option<TransactionId> {
         let submitted = self.submitted.as_ref();
         submitted.map(|submitted| submitted.transaction_id)
@@ -232,28 +230,20 @@ mod tests {
     use agenc_relay_client_wire::numeric_reply;
 
     #[test]
-    fn staged_origin_moves_retained_rejection_frames() -> Result<(), RuntimeError> {
-        let generation = ConnectionGeneration::new(41);
+    fn a_client_hears_of_a_refusal_what_was_prepared_for_it() -> Result<(), RuntimeError> {
+        let client = ConnectionGeneration::new(41);
         let frame = numeric_reply("server", 481, "requester", &[], Some("Server is busy"))
             .map_err(|_| RuntimeError::InvalidValue)?;
-        let origin = StagedOrigin::with_rejection_frames(generation, vec![frame]);
-        assert_eq!(origin.generation, generation);
-        let (retained_generation, frames) = origin.into_rejection();
-        assert_eq!(retained_generation, generation);
-        assert_eq!(frames.len(), 1);
+        let origin = StagedOrigin::with_rejection_frames(client, vec![frame]);
+        let (generation, frames) = origin.into_rejection();
+        assert_eq!((generation, frames.len()), (client, 1));
+        let (generation, frames) = StagedOrigin::silent(client).into_rejection();
+        assert_eq!((generation, frames.len()), (client, 0));
         Ok(())
     }
 
     #[test]
-    fn silent_staged_origin_retains_no_public_failure() {
-        let generation = ConnectionGeneration::new(42);
-        let (retained_generation, frames) = StagedOrigin::silent(generation).into_rejection();
-        assert_eq!(retained_generation, generation);
-        assert!(frames.is_empty());
-    }
-
-    #[test]
-    fn staged_observation_can_move_to_only_one_completion_boundary() {
+    fn a_command_is_counted_once() {
         let mut origin = StagedOrigin::silent(ConnectionGeneration::new(43))
             .with_observation(Some(CommandObservation::command()));
         assert!(origin.take_observation().is_some());

@@ -234,6 +234,8 @@ pub enum PublicErrorCode {
     MemoryExhausted,
     /// A limit is reached.
     LimitExceeded,
+    /// The storage cannot make so large a change at once.
+    ChangeTooLarge,
     /// A fault of the relay itself.
     Internal,
     /// The TLS handshake has failed.
@@ -272,6 +274,7 @@ impl PublicErrorCode {
     pub const fn from_storage(error: StorageError) -> Self {
         match error {
             StorageError::LimitExceeded => Self::LimitExceeded,
+            StorageError::GrowthRefused => Self::ChangeTooLarge,
             StorageError::FilesystemRejected(cause) => Self::FilesystemRejected(cause),
             StorageError::InvalidEncoding
             | StorageError::UnsupportedVersion
@@ -285,8 +288,7 @@ impl PublicErrorCode {
             | StorageError::WriterLocked
             | StorageError::DatabaseNotClosed
             | StorageError::DatabaseRejected
-            | StorageError::ResumeMismatch
-            | StorageError::GrowthRefused => Self::StorageUnavailable,
+            | StorageError::ResumeMismatch => Self::StorageUnavailable,
         }
     }
 
@@ -318,6 +320,7 @@ impl PublicErrorCode {
             Self::StorageDamaged => "storage_damaged",
             Self::MemoryExhausted => "memory_exhausted",
             Self::LimitExceeded => "limit_exceeded",
+            Self::ChangeTooLarge => "change_too_large",
             Self::Internal => "internal",
             Self::TlsFailure => "tls_failure",
             Self::AlpnMismatch => "alpn_mismatch",
@@ -770,14 +773,21 @@ mod tests {
     }
 
     #[test]
-    fn the_log_says_why_the_storage_refuses_something() {
+    fn the_log_says_why_the_storage_refuses_something_and_the_guide_what_to_do() {
+        let guide = include_str!("../../../../docs/operator-guide.md");
+        let full = StorageError::FilesystemRejected(FilesystemCause::InsufficientCapacity);
         for (error, label) in [
-            (StorageError::Unavailable, "storage_unavailable"),
+            (full, "filesystem_insufficient_capacity"),
             (StorageError::LimitExceeded, "limit_exceeded"),
+            (StorageError::GrowthRefused, "change_too_large"),
             (StorageError::StaleState, "storage_damaged"),
         ] {
             assert_eq!(PublicErrorCode::from_storage(error).label(), label);
+            assert!(guide.contains(&format!("\n| `{label}` | ")), "{label}");
         }
+        let failed = PublicErrorCode::from_storage(StorageError::Unavailable);
+        assert_eq!(failed.label(), "storage_unavailable");
+        assert!(guide.contains("\n| any other | the disk or the file system failed"));
         for cause in FilesystemCause::ALL {
             let error = StorageError::FilesystemRejected(cause);
             let label = PublicErrorCode::from_storage(error).label();

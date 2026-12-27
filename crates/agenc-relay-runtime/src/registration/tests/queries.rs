@@ -200,6 +200,28 @@ async fn a_member_reads_everything_about_a_hidden_channel_but_no_list_has_it() -
     ])
 }
 
+/// Somebody else could follow a person from one nickname to the next with it, and see whether the
+/// person is there.
+#[tokio::test]
+async fn a_topic_does_not_tell_who_set_it_once_they_have_left_the_channel() -> TestResult {
+    let mut room = Room::new().await?;
+    room.change(ANN, "PART #open").await?;
+    room.change(ANN, "NICK anja").await?;
+    let topic = "332 eve #open :Good morning";
+    room.check(&[(
+        EVE,
+        "TOPIC #open",
+        &[topic, "333 eve #open server.example TIME"],
+    )])?;
+    let before = room.sinks[2].lines().len();
+    room.change(EVE, "JOIN #open").await?;
+    let lines = room.sinks[2].lines();
+    let setter = lines[before..].iter().find(|line| line.contains(" 333 "));
+    let setter = without_times(setter.ok_or("nobody has set it")?);
+    assert_eq!(setter, ":server.example 333 eve #open server.example TIME");
+    Ok(())
+}
+
 #[tokio::test]
 async fn names_are_whole_masks_for_a_client_that_wants_them() -> TestResult {
     let mut room = Room::new().await?;

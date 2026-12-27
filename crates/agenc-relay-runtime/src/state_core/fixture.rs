@@ -179,13 +179,8 @@ impl StateCore {
     /// Has the batch stored that is staged, or that storage has already. The result is the error if
     /// it is refused before that.
     ///
-    /// The receipts are awaited without a wall-clock deadline. The storage
-    /// owner is a real thread doing real `fsync`, so how long a large batch
-    /// takes depends on the host: a five-second bound here failed six
-    /// `delivery_restart` tests on every round of a CPU-saturated machine
-    /// while the commit was still making progress. A
-    /// storage owner that stops instead closes its channel, which ends the
-    /// wait with an error, so no deadline is needed to observe a failure.
+    /// This has no time limit, because the storage waits for a real disk. If the storage ends, so does
+    /// the wait, with an error.
     pub(crate) async fn commit_fixture_batch(
         &mut self,
         storage: &mut Receiver<StorageCompletionMessage>,
@@ -228,12 +223,12 @@ impl StateCore {
 }
 
 impl StateCoreContext {
-    /// Observes reservation ownership in asynchronous read and writer fixtures.
+    /// The memory of the relay, so that a test can see what is taken.
     pub(crate) fn backing_budget_for_test(&self) -> Arc<MemoryBudget> {
         Arc::clone(&self.budget)
     }
 
-    /// Discards the staged batch exactly as a storage rejection would.
+    /// Forgets the staged batch as if storage had refused it.
     pub(crate) fn discard_pending_for_test(&mut self) {
         if let Some(batch) = self.pending.take() {
             let _rejections =
@@ -251,19 +246,19 @@ impl StateCoreContext {
         self.others_wait = others_wait;
     }
 
-    /// Installs a trusted deterministic wall clock for retention boundary tests.
+    /// Sets the date. The clock stands still.
     pub(crate) fn set_wall_for_test(&mut self, seconds: u64) {
         self.wall = Box::new(agenc_relay_testkit::DeterministicWallClock::at(seconds));
         self.drift = DriftMonitor::new(self.now(), UtcSecond::from_unix_seconds(seconds));
     }
 
-    /// Installs a trusted clock that shows a part of a second.
+    /// Sets the date with a part of a second.
     pub(crate) fn set_wall_milliseconds_for_test(&mut self, milliseconds: u64) {
         self.set_wall_for_test(milliseconds / 1_000);
         self.set_untrusted_wall_milliseconds_for_test(milliseconds);
     }
 
-    /// Installs a clock that shows a part of a second, without resetting drift detection.
+    /// The same, but the relay notices that the clock was set.
     pub(crate) fn set_untrusted_wall_milliseconds_for_test(&mut self, milliseconds: u64) {
         self.wall = Box::new(agenc_relay_testkit::DeterministicWallClock::at_millisecond(
             milliseconds,
@@ -309,23 +304,22 @@ impl StateCoreContext {
         Ok(self.domain.admin_suspend_account(account, until)?)
     }
 
-    /// Installs the published MOTD text a fixture's registration burst renders.
+    /// Sets the message of the day.
     pub(crate) fn set_motd_for_test(&mut self, motd: Option<&str>) {
         self.motd = motd.map(Arc::from);
     }
 
-    /// Lowers the limits from the hard maximum of a fixture to those of a relay whose
-    /// configuration names none.
+    /// Sets the limits of a relay whose configuration names none. A fixture has the highest.
     pub(crate) fn use_default_limits_for_test(&mut self) {
         self.resource_limits = RuntimeResourceLimits::defaults();
     }
 
-    /// Advances a fixture's timer clock without changing its wall-clock trust anchor.
+    /// Sets the clock of the timers. The date stays, so if this goes far the relay does not trust it.
     pub(crate) fn set_monotonic_for_test(&mut self, ticks: u64) {
         self.monotonic = Box::new(agenc_relay_testkit::DeterministicMonotonicClock::at(ticks));
     }
 
-    /// Replaces a fixture wall reading without resetting drift detection.
+    /// Sets the date or takes it away. The relay notices that.
     pub(crate) fn set_untrusted_wall_for_test(&mut self, seconds: Option<u64>) {
         self.wall = Box::new(seconds.map_or_else(
             agenc_relay_testkit::DeterministicWallClock::unavailable,

@@ -90,7 +90,7 @@ fn a_stop_that_cannot_replace_the_guard_leaves_it_to_the_next_start() -> Result<
     faults.verify_fired()?;
     assert_eq!(named_step(&fixture)?, created);
     fixture.reopen()?;
-    assert!(!fixture.engine()?.startup_scan()?.database_repaired());
+    assert!(!fixture.engine()?.was_repaired());
     assert_eq!(named_step(&fixture)?, reached);
     Ok(())
 }

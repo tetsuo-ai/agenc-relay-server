@@ -1,10 +1,7 @@
-//! The runtime layer of the persistence boundary.
+//! Turns a plan of the domain into the batch of rows that storage commits.
 //!
-//! The domain declares logical writes, storage owns the body codecs, and
-//! this module owns what neither may know: the keyed stored keys, the
-//! before-image of every row it touches, the head counters, and the
-//! projection of a plan into a `StorageMutationBatch`, which carries no
-//! handle, closure, frame, or permit.
+//! The domain says what has changed, and storage knows how a row is written. Only here is known under
+//! which key a row lies and what it was before. Storage refuses a batch that is wrong about it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -32,16 +29,12 @@ use zeroize::Zeroizing;
 use crate::RuntimeError;
 use crate::conversations::conversation_key;
 
-/// The record schema every domain row is sealed under. Rows of bulk tables
-/// have the same one.
+/// The version of the format of all rows.
 pub const DOMAIN_RECORD_SCHEMA: u32 = BULK_RECORD_SCHEMA;
 /// Most events that one checkpoint replaces. Even the longest ones fit into one batch.
 pub(crate) const MAX_AUDIT_RETENTION_EVENTS: usize = 2_048;
 
-/// Derives every stored key the runtime writes and opens sealed rows.
-///
-/// Holds the master key for the lifetime of the state owner; it never leaves
-/// this type except through the crypto adapters.
+/// Knows under which key each row lies, and opens the rows. It has the key of the database.
 pub struct KeyDeriver {
     master_key: StorageMasterKey,
     binding: DatabaseBinding,
@@ -49,8 +42,7 @@ pub struct KeyDeriver {
 }
 
 impl KeyDeriver {
-    /// Binds the master key to the database identity and its active
-    /// storage-key generation.
+    /// Works for one database, whose rows are sealed with this generation of keys.
     pub fn new(
         master_key: StorageMasterKey,
         binding: DatabaseBinding,
@@ -66,28 +58,27 @@ impl KeyDeriver {
         })
     }
 
-    /// The `account` table key: the 24-byte account identity text.
+    /// An account lies under its identifier, written as text.
     pub fn account_key(account_id: AccountId) -> Result<StoredKey, RuntimeError> {
         Ok(StoredKey::new(account_id.to_text().into_bytes())?)
     }
 
-    /// The `channel` table key: the 16 instance identity bytes.
+    /// A channel lies under its identifier.
     pub fn channel_key(channel_id: ChannelInstanceId) -> Result<StoredKey, RuntimeError> {
         Ok(StoredKey::new(channel_id.as_bytes().to_vec())?)
     }
 
-    /// The `session` table key: the 16 physical-session identity bytes.
+    /// A session lies under its identifier.
     pub fn session_key(session_id: SessionId) -> Result<StoredKey, RuntimeError> {
         Ok(StoredKey::new(session_id.as_bytes().to_vec())?)
     }
 
-    /// The `channel_name` table key: the keyed digest of the canonical name.
+    /// The name of a channel lies under a hash of it, made with a secret key.
     pub fn channel_name_key(&self, name: &ChannelName) -> Result<StoredKey, RuntimeError> {
         self.keyed(TableId::ChannelName, name.canonical().as_bytes())
     }
 
-    /// The `nickname_reservation` table key: the keyed digest of the
-    /// canonical nickname.
+    /// The nickname of an account lies under a hash of it, made with a secret key.
     pub fn nickname_key(&self, nickname: &Nickname) -> Result<StoredKey, RuntimeError> {
         self.keyed(
             TableId::NicknameReservation,
@@ -95,7 +86,7 @@ impl KeyDeriver {
         )
     }
 
-    /// Authenticates and opens one sealed row of the active generation.
+    /// Checks and opens a row.
     pub fn open(
         &self,
         table: TableId,
@@ -127,23 +118,23 @@ impl KeyDeriver {
     }
 }
 
-/// Head counters the next batch must be fenced against.
+/// What storage has counted so far. The next batch says it, and is refused if it is wrong.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HeadCounters {
-    /// Last committed logical state generation.
+    /// The batches that have changed the state.
     pub state_generation: u64,
-    /// Last observed storage commit sequence.
+    /// All batches.
     pub storage_commit_sequence: u64,
-    /// Authenticated bytes of all records.
+    /// The bytes of all tracked rows.
     pub logical_database_bytes: u64,
-    /// Authenticated bytes of all bulk rows.
+    /// The bytes of all bulk rows.
     pub bulk_database_bytes: u64,
-    /// Authenticated backup stream bytes.
+    /// The bytes of a backup.
     pub backup_stream_bytes: u64,
 }
 
 impl HeadCounters {
-    /// Seeds the counters from the recovered storage facts.
+    /// What storage has found at the start.
     #[must_use]
     pub const fn from_recovered(recovered: &RecoveredStorageState) -> Self {
         Self {
@@ -155,7 +146,7 @@ impl HeadCounters {
         }
     }
 
-    /// The counters after a committed batch.
+    /// What storage says after a batch.
     #[must_use]
     pub const fn from_receipt(receipt: &CommitReceipt) -> Self {
         Self {
@@ -178,17 +169,16 @@ impl HeadCounters {
     }
 }
 
-/// Configured storage ceilings the batch must respect.
+/// How large the database and a backup may become.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AccountingCeilings {
-    /// Configured ceiling of the records and the bulk rows together.
+    /// `storage.database_max_bytes`.
     pub database_max_bytes: u64,
-    /// Configured backup stream ceiling.
+    /// `storage.backup_max_bytes`.
     pub backup_max_bytes: u64,
 }
 
-/// Full durable entity after-image coupled to one committed administrative
-/// mutation audit event.
+/// What an operator has changed, as it is afterwards.
 pub(crate) enum AdminMutationAfterImage {
     Account(DurableAccount),
     Channel(DurableChannel),
@@ -198,41 +188,40 @@ pub(crate) enum AdminMutationAfterImage {
     OnlyHistory,
 }
 
-/// A name row that an entity gains or loses when the batch it belongs to
-/// commits.
+/// The row of a name that comes or goes with a batch.
 #[derive(Clone, Eq, PartialEq)]
 pub enum IndexUpdate {
-    /// An account now owns a nickname reservation row.
+    /// An account has one more nickname.
     NicknameOwned {
-        /// The owning account.
+        /// The account.
         account_id: AccountId,
-        /// The canonical nickname.
+        /// The nickname in the form in which nicknames are compared.
         canonical: String,
-        /// The reservation row key.
+        /// Where its row lies.
         key: StoredKey,
     },
-    /// An account released a nickname reservation row.
+    /// An account does not have this nickname any more.
     NicknameReleased {
-        /// The releasing account.
+        /// The account.
         account_id: AccountId,
-        /// The canonical nickname.
+        /// The nickname in the form in which nicknames are compared.
         canonical: String,
     },
-    /// A channel gained its name row.
+    /// A channel is new.
     ChannelNamed {
         /// The channel.
         channel_id: ChannelInstanceId,
-        /// The name row key.
+        /// Where the row of its name lies.
         key: StoredKey,
     },
-    /// A channel lost its name row.
+    /// A channel is gone.
     ChannelUnnamed {
         /// The channel.
         channel_id: ChannelInstanceId,
     },
 }
 
-/// Before-images and secondary-row ownership for every durable row.
+/// The versions of all tracked rows, and which of them belong to a name.
 #[derive(Default)]
 pub struct DurableIndex {
     rows: BTreeMap<(TableId, StoredKey), ExistingRecord>,
@@ -241,12 +230,12 @@ pub struct DurableIndex {
 }
 
 impl DurableIndex {
-    /// Records one row read from the database.
+    /// Storage has this row.
     pub fn record_known(&mut self, table: TableId, key: StoredKey, existing: ExistingRecord) {
         self.rows.insert((table, key), existing);
     }
 
-    /// Records that an account owns a nickname reservation row.
+    /// The row under this key belongs to a nickname of the account.
     pub fn record_nickname(&mut self, account_id: AccountId, canonical: String, key: StoredKey) {
         self.nicknames
             .entry(account_id)
@@ -254,18 +243,18 @@ impl DurableIndex {
             .insert(canonical, key);
     }
 
-    /// Records a channel's name row.
+    /// The row under this key belongs to the name of the channel.
     pub fn record_channel_name(&mut self, channel_id: ChannelInstanceId, key: StoredKey) {
         self.channel_names.insert(channel_id, key);
     }
 
-    /// Returns whether the index holds a row under the key.
+    /// Whether there is such a row.
     #[must_use]
     pub fn holds(&self, table: TableId, key: &StoredKey) -> bool {
         self.existing(table, key).is_some()
     }
 
-    /// Returns the before-image for a row, `None` when the row is absent.
+    /// The version of a row, if it is there.
     #[must_use]
     pub fn existing(&self, table: TableId, key: &StoredKey) -> Option<ExistingRecord> {
         self.rows.get(&(table, key.clone())).copied()
@@ -281,13 +270,13 @@ impl DurableIndex {
         rows.map(|((_, key), _)| key)
     }
 
-    /// Returns the nickname rows an account owns, keyed by canonical name.
+    /// The nicknames of an account and where their rows lie.
     #[must_use]
     pub fn nickname_rows(&self, account_id: AccountId) -> BTreeMap<String, StoredKey> {
         self.nicknames.get(&account_id).cloned().unwrap_or_default()
     }
 
-    /// Returns a channel's name row key, if it has one.
+    /// Where the row of the name of a channel lies.
     #[must_use]
     pub fn channel_name_row(&self, channel_id: ChannelInstanceId) -> Option<&StoredKey> {
         self.channel_names.get(&channel_id)
@@ -338,7 +327,7 @@ impl DurableIndex {
         }
     }
 
-    /// How many rows of one table are tracked.
+    /// How many rows a table has.
     #[cfg(test)]
     pub(crate) fn rows_of(&self, table: TableId) -> usize {
         self.rows.keys().filter(|(held, _)| *held == table).count()
@@ -351,11 +340,8 @@ impl DurableIndex {
     }
 }
 
-/// One already encoded row that must commit with a domain plan.
-///
-/// The storage plaintext remains zeroizing until storage has the batch.
-/// Its constructor accepts only the tables of [`may_be_encoded`] and
-/// validates the complete table codec before the write can be staged.
+/// A row that belongs to a plan although the domain does not know it, for example what an edge is to
+/// hear about it. It is checked when it is made, and erased from memory when storage has it.
 pub(crate) enum RecordWrite {
     Put {
         table: TableId,
@@ -394,10 +380,8 @@ impl RecordWrite {
     }
 }
 
-/// The closed set of tables whose rows may ride a domain plan's batch as
-/// already encoded records: those of the account service and of encrypted
-/// conversations, and the result, outbox, origin, and projection rows of the
-/// federation, which commit with the mutation that produced them.
+/// The tables for which there are such rows: those of the accounts, of the encrypted conversations,
+/// of the links to other relays and of the message history. The others belong to the domain alone.
 const fn may_be_encoded(table: TableId) -> bool {
     matches!(
         table,
@@ -419,23 +403,23 @@ const fn may_be_encoded(table: TableId) -> bool {
     )
 }
 
-/// One plan submitted for projection.
+/// A plan with everything that is stored together with it.
 pub struct PlanProjection<'a> {
-    /// The domain plan.
+    /// The plan.
     pub plan: &'a MutationPlan,
-    /// Encoded rows inseparable from this plan.
+    /// The rows that belong to it.
     pub(crate) record_writes: &'a [RecordWrite],
     /// Rows of bulk tables. They replace whatever is there.
     pub(crate) bulk_writes: Vec<BulkWrite>,
 }
 
-/// A batch ready for the storage owner plus the name rows that change once
-/// it commits.
+/// A batch for storage, and the names that come and go with it.
 pub struct ProjectedBatch {
     pub(crate) batch: StorageMutationBatch,
     pub(crate) updates: Vec<IndexUpdate>,
 }
 
+/// A batch that is being put together.
 struct Projection<'a> {
     index: &'a DurableIndex,
     keys: &'a KeyDeriver,
@@ -455,8 +439,7 @@ impl<'a> Projection<'a> {
         }
     }
 
-    /// Closes the projection into the one batch that storage commits. The state
-    /// generation counts the batches that change the state.
+    /// The batch that storage commits.
     fn into_batch(
         self,
         transaction_id: TransactionId,
@@ -483,8 +466,7 @@ impl<'a> Projection<'a> {
     }
 }
 
-/// Checks the exact edge checkpoint contents with the same projection and
-/// storage validator used by submission. No transaction or sealing entropy is used.
+/// Whether storage can take these rows together. An edge asks before it stages them.
 pub(super) fn preflight_checkpoint(
     writes: &[RecordWrite],
     revision: u64,
@@ -570,9 +552,8 @@ fn audit_row(
     Ok((audit_key(sequence)?, value))
 }
 
-/// Projects one event of the audit log and, in the same transaction, the
-/// change of the state that it stands for. Without a change the state
-/// generation stays what it is.
+/// The batch for one event of the audit log, together with what the operator has changed. Without a
+/// change the state keeps its number.
 pub(crate) fn project_admin_event(
     transaction_id: TransactionId,
     event: &AdminAuditEvent,
@@ -595,8 +576,7 @@ pub(crate) fn project_admin_event(
     )
 }
 
-/// Replaces one verified, nonempty retained audit prefix with one signed
-/// checkpoint without advancing logical protocol state.
+/// The batch that replaces the oldest events of the audit log with a signed checkpoint.
 pub(crate) fn project_admin_audit_retention(
     transaction_id: TransactionId,
     checkpoint: &AdminAuditCheckpoint,
@@ -620,7 +600,7 @@ pub(crate) fn project_admin_audit_retention(
 }
 
 impl Projection<'_> {
-    /// Projects the entity an administrative action changed.
+    /// Adds what the operator has changed.
     fn project_after_image(
         &mut self,
         after_image: Option<(&AdminMutationAfterImage, &[RecordWrite])>,
@@ -848,7 +828,6 @@ impl Projection<'_> {
         Ok(())
     }
 
-    /// Appends one put with the exact before-image from the index.
     fn put(
         &mut self,
         table: TableId,
@@ -876,7 +855,7 @@ impl Projection<'_> {
         Ok(())
     }
 
-    /// Appends one deletion; the row must exist.
+    /// Deletes a row, which has to exist.
     fn delete(&mut self, table: TableId, key: StoredKey) -> Result<(), RuntimeError> {
         self.touch(table, &key)?;
         let before = self
@@ -888,8 +867,7 @@ impl Projection<'_> {
         Ok(())
     }
 
-    /// One batch touches each row at most once, because it names what the row
-    /// was before the batch. The storage refuses anything else.
+    /// A batch says of each row what it was before, so it can have each one only once.
     fn touch(&mut self, table: TableId, key: &StoredKey) -> Result<(), RuntimeError> {
         if !self.touched.insert((table, key.clone())) {
             return Err(RuntimeError::InvalidValue);

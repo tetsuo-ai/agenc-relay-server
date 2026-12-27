@@ -12,36 +12,37 @@ use super::account::Principal;
 /// What somebody who is away has left for the others.
 pub type AwayText = BoundedUtf8<0, 256>;
 
-/// All explicit inputs needed to introduce one registered session.
+/// What a new session begins with.
 pub struct SessionSeed {
-    /// New accepted session identifier.
+    /// The ID of the session.
     pub session_id: SessionId,
-    /// New per-connection user identifier.
+    /// The ID of the person, as long as this session lasts.
     pub user_id: UserId,
-    /// Server that owns the physical connection.
+    /// The relay that holds the connection.
     pub home_server_id: ServerId,
-    /// Account authority, absent for a guest.
+    /// The account, unless it is a guest.
     pub account_id: Option<AccountId>,
-    /// Device that logged in, absent for a guest and after a login with the password.
+    /// The device that logged in. Neither a guest nor a login with the password has one.
     pub device: Option<DeviceId>,
-    /// Account-session generation at the time of the login, zero for a guest.
+    /// The session generation of the account at the login, 0 for a guest.
     pub account_session_generation: Generation,
-    /// Validated routing nickname.
+    /// The nickname.
     pub nickname: Nickname,
-    /// Prepared presentation name.
+    /// The display name.
     pub display_name: DisplayName,
-    /// Independently random public cloak.
+    /// What others see instead of the address. It is random.
     pub public_cloak: PublicCloak,
-    /// Explicit accepted UTC second.
+    /// When the session began.
     pub created_at_utc: UtcSecond,
-    /// Initial state revision.
+    /// The revision with which it begins.
     pub revision: Revision,
 }
 
-/// Coordinator-owned logical session state.
+/// Somebody who is there.
 ///
-/// A session belongs to a guest, an account or a device of an account from its
-/// first to its last moment.
+/// A session belongs to a guest, an account or a device of an account from its first to its last
+/// moment.
+#[derive(Clone)]
 pub struct SessionState {
     pub(crate) session_id: SessionId,
     pub(crate) user_id: UserId,
@@ -79,90 +80,83 @@ impl SessionState {
         }
     }
 
-    /// Returns this physical-session identity.
+    /// The ID of the session.
     #[must_use]
     pub const fn session_id(&self) -> SessionId {
         self.session_id
     }
 
-    /// Returns this per-connection user identity.
+    /// The ID of the person, as long as this session lasts.
     #[must_use]
     pub const fn user_id(&self) -> UserId {
         self.user_id
     }
 
-    /// Returns the account of the session, absent for a guest.
+    /// The account, unless it is a guest.
     #[must_use]
     pub const fn account_id(&self) -> Option<AccountId> {
         self.account_id
     }
 
-    /// Returns the device that logged in, absent for a guest and after a
-    /// login with the password.
+    /// The device that logged in. Neither a guest nor a login with the password has one.
     #[must_use]
     pub const fn device(&self) -> Option<DeviceId> {
         self.device
     }
 
-    /// Returns the edge or coordinator that owns the physical connection.
+    /// The relay that holds the connection.
     #[must_use]
     pub const fn home_server_id(&self) -> ServerId {
         self.home_server_id
     }
 
-    /// Returns the account-session generation captured at authentication.
+    /// The session generation of the account at the login, 0 for a guest.
     #[must_use]
     pub const fn account_session_generation(&self) -> Generation {
         self.account_session_generation
     }
 
-    /// Borrows the routing nickname.
+    /// The nickname.
     #[must_use]
     pub const fn nickname(&self) -> &Nickname {
         &self.nickname
     }
 
-    /// Returns the independently generated visible cloak.
+    /// What others see instead of the address.
     #[must_use]
     pub const fn public_cloak(&self) -> PublicCloak {
         self.public_cloak
     }
 
-    /// Borrows the prepared presentation name.
+    /// The display name.
     #[must_use]
     pub const fn display_name(&self) -> &DisplayName {
         &self.display_name
     }
 
-    /// Borrows the optional per-session away value.
-    #[must_use]
-    pub const fn away(&self) -> Option<&AwayText> {
-        self.away.as_ref()
-    }
-
-    /// Iterates monitored canonical nicknames in deterministic order.
+    /// The nicknames that the person watches, in their order.
     pub fn monitored_nicknames(&self) -> impl Iterator<Item = &Nickname> {
         self.monitored_nicknames.iter()
     }
 
-    /// Iterates joined immutable channel identities in canonical order.
+    /// The channels that the person is in, in the order of their IDs.
     pub fn joined_channels(&self) -> impl Iterator<Item = ChannelInstanceId> + '_ {
         self.joined_channels.iter().copied()
     }
 
-    /// Returns the current session revision.
+    /// The revision of the last change.
     #[must_use]
     pub const fn revision(&self) -> Revision {
         self.revision
     }
 
-    /// Returns the accepted UTC creation second.
+    /// When the session began.
     #[must_use]
     pub const fn created_at_utc(&self) -> UtcSecond {
         self.created_at_utc
     }
 
-    /// Returns a principal that does not confuse account and guest authority.
+    /// Who holds the rights of this session: its account, or the guest.
     #[must_use]
     pub const fn principal(&self) -> Principal {
         match self.account_id {

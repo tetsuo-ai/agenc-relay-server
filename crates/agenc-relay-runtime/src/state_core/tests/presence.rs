@@ -140,20 +140,8 @@ async fn a_watcher_hears_of_a_change_after_the_change_itself() -> TestResult {
         (1, "PING :end"),
         (1, "WAIT PONG"),
     ];
-    let sinks: Vec<_> = (1..=2)
-        .map(|index| FrameSink::new(ConnectionGeneration::new(index), true))
-        .collect();
-    let (exit, (_open, sinks)) = run_core(true, |inbox, lifecycle, _token| async move {
-        let outcomes = open_connections(&inbox, &sinks).await?;
-        drive_script(&inbox, &sinks, SCRIPT).await?;
-        let stopped = lifecycle.request(LifecyclePhase::Stop).await;
-        assert!(stopped.is_ok());
-        Ok((outcomes, sinks))
-    })
-    .await?;
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
-    let lines = sinks.first().ok_or("no sink")?.lines();
-    let told: Vec<&str> = lines
+    let lines = play(2, SCRIPT).await?;
+    let told: Vec<&str> = lines[0]
         .iter()
         .skip_while(|line| !line.ends_with(" 731 alice :bobby"))
         .skip(1)

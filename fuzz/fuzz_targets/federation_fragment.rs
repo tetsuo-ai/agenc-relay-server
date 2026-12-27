@@ -1,112 +1,76 @@
 #![no_main]
 #![forbid(unsafe_code)]
 
-//! The lines between relays, and objects that are cut into fragments for them. The first byte
-//! selects: the rest is a line, or an object to cut and put together, which is also read as the tag
-//! of a fragment.
+//! The lines between relays, and objects that are cut into parts for them. The first byte selects:
+//! the rest is a line, or an object to cut and put together, which is also read as the tag of a
+//! line.
 
 use agenc_relay_federation_wire::{
-    AssemblyProgress, FederationCommandTag, FederationFragment, FederationFrame, FederationLine,
-    FragmentAssembler, FragmentDescriptorKey, federation_object_id, split_fragments,
+    AssemblyProgress, FEDERATION_FRAGMENT_TAG_NAME, FederationFragment, FederationFrame,
+    FederationLine, FragmentAssembler, FragmentDescriptorKey, federation_object_id,
+    split_fragments,
 };
 use libfuzzer_sys::fuzz_target;
 
 const PEER: &str = "core.example";
 
-/// A parsed line renders to a line that parses to the same rendering.
-fn fuzz_line(text: &str) {
-    let mut tokens = text.split(' ');
-    let Some(mut first) = tokens.next() else {
-        return;
-    };
-    let mut tag = None;
-    if let Some(rest) = first.strip_prefix('@') {
-        let Some((name, value)) = rest.split_once('=') else {
-            return;
-        };
-        tag = Some(FederationCommandTag::new(name, Some(value)));
-        let Some(next) = tokens.next() else {
-            return;
-        };
-        first = next;
-    }
-    let (prefix, command) = match first.strip_prefix(':') {
-        Some(prefix) => {
-            let Some(command) = tokens.next() else {
-                return;
-            };
-            (Some(prefix), command)
+fn read_line(text: &str) -> Option<FederationFrame> {
+    let mut words = text.split(' ');
+    let mut first = words.next()?;
+    let mut fragment = None;
+    if let Some(tag) = first.strip_prefix('@') {
+        let (name, value) = tag.split_once('=')?;
+        if name != FEDERATION_FRAGMENT_TAG_NAME {
+            return None;
         }
-        None => (None, first),
-    };
-    let parameters: Vec<&str> = tokens.collect();
-    let tags: Vec<FederationCommandTag<'_>> = tag.into_iter().collect();
-    let line = FederationLine::new(prefix, &tags, command, &parameters);
-    let Ok(frame) = FederationFrame::parse(line, PEER) else {
-        return;
-    };
-    let rendered = frame.render(PEER).expect("accepted frame must render");
-    assert!(rendered.as_str().ends_with("\r\n"));
-    let body = rendered.as_str().trim_end_matches("\r\n");
-    let mut again = body.split(' ');
-    let mut again_first = again.next().expect("rendered line has a first token");
-    let mut again_tag = None;
-    if let Some(rest) = again_first.strip_prefix('@') {
-        let (name, value) = rest.split_once('=').expect("rendered tag has a value");
-        again_tag = Some(FederationCommandTag::new(name, Some(value)));
-        again_first = again.next().expect("rendered line has a prefix");
+        fragment = Some(value);
+        first = words.next()?;
     }
-    let again_prefix = again_first.strip_prefix(':').expect("rendered prefix");
-    let again_command = again.next().expect("rendered command");
-    let again_parameters: Vec<&str> = again.collect();
-    let again_tags: Vec<FederationCommandTag<'_>> = again_tag.into_iter().collect();
-    let reparsed = FederationFrame::parse(
-        FederationLine::new(
-            Some(again_prefix),
-            &again_tags,
-            again_command,
-            &again_parameters,
-        ),
-        PEER,
-    )
-    .expect("rendered line must parse");
-    assert_eq!(reparsed.kind(), frame.kind());
-    assert_eq!(
-        reparsed
-            .render(PEER)
-            .expect("reparsed frame renders")
-            .as_str(),
-        rendered.as_str()
-    );
+    let sender = first.strip_prefix(':')?;
+    let command = words.next()?;
+    let parameters: Vec<&str> = words.collect();
+    let line = FederationLine {
+        sender,
+        fragment,
+        command,
+        parameters: &parameters,
+    };
+    FederationFrame::parse(line, PEER).ok()
 }
 
-/// Any object splits into fragments that reassemble to the same bytes, and
-/// arbitrary fragment tags never break the assembler's accounting.
+/// There is only one way to write a frame, so a line that can be read comes out again.
+fn fuzz_line(text: &str) {
+    if let Some(frame) = read_line(text) {
+        let written = frame.render(PEER).expect("what was read can be written");
+        assert_eq!(written.as_str().strip_suffix("\r\n"), Some(text));
+    }
+}
+
+/// The parts of an object give the same object again. Any other part is refused, or its object
+/// stays unfinished until its time is over.
 fn fuzz_assembly(data: &[u8]) {
-    let mut assembler = FragmentAssembler::new();
     let key = FragmentDescriptorKey::derive("FREQUEST", &["x"]);
     if !data.is_empty() && data.len() <= 262_144 {
-        let object_id = federation_object_id(data);
-        let fragments = split_fragments(object_id, data).expect("bounded object splits");
-        let mut completed = None;
-        for (index, fragment) in fragments.iter().enumerate() {
-            match assembler.admit(key, fragment, index as u64) {
-                Ok(AssemblyProgress::Complete(object)) => completed = Some(object),
-                Ok(AssemblyProgress::Incomplete { .. }) => {}
-                Err(error) => panic!("canonical fragments rejected: {error}"),
+        let mut assembler = FragmentAssembler::new();
+        let parts = split_fragments(federation_object_id(data), data).expect("it is not too long");
+        let mut whole = None;
+        for part in &parts {
+            assert!(whole.is_none());
+            match assembler.admit(key, part, 0) {
+                Ok(AssemblyProgress::Complete(object)) => whole = Some(object),
+                Ok(AssemblyProgress::Incomplete) => {}
+                Err(error) => panic!("a part of the object was refused: {error}"),
             }
         }
-        let object = completed.expect("canonical fragments complete");
-        assert_eq!(object.as_slice(), data);
-        assert_eq!(assembler.reserved_bytes(), 0);
+        assert_eq!(whole.expect("all parts were there").as_slice(), data);
     }
     if let Ok(text) = std::str::from_utf8(data)
         && let Ok(fragment) = FederationFragment::parse(text)
     {
-        let _ = assembler.admit(key, &fragment, 0);
-        let _ = assembler.expire(u64::MAX);
-        assert_eq!(assembler.incomplete_objects(), 0);
-        assert_eq!(assembler.reserved_bytes(), 0);
+        let mut assembler = FragmentAssembler::new();
+        let progress = assembler.admit(key, &fragment, 0);
+        let is_unfinished = matches!(progress, Ok(AssemblyProgress::Incomplete));
+        assert_eq!(assembler.expire(u64::MAX), usize::from(is_unfinished));
     }
 }
 

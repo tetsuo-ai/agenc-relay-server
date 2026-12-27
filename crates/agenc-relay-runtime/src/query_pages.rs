@@ -1,4 +1,4 @@
-//! Common limits for immutable directory and local JOIN response pages.
+//! How an answer that is too long is cut into pages.
 
 use agenc_relay_client_wire::{Answer, WireMessage};
 

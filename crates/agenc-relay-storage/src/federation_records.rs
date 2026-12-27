@@ -1,41 +1,39 @@
-//! Durable federation rows: peers, origins, request results, the edge outbox
-//! and the edge projection.
+//! The rows about the links between relays: other relays, their clients, their requests, and what an
+//! edge still has to hear or already knows.
 //!
-//! Every arm is a hand-written versioned codec wrapped in the table- and
-//! kind-bound [`ProtocolRecordBody`] envelope, so a value accepted for one
-//! table cannot be replayed as another. Keys are exact byte concatenations
-//! whose layouts are documented on each builder. Protocol semantics stay in
-//! the domain and federation crates; this module only fixes bytes.
+//! The objects in these rows are the bytes that went over the link. What they mean is written in
+//! the crates that make them.
 
+use agenc_relay_crypto::MAX_STORAGE_PLAINTEXT_BYTES;
 use agenc_relay_types::{ServerId, ServerIncarnation};
 
+use crate::StorageError;
 use crate::codec::{Decoder, Encoder};
-use crate::records::ProtocolRecordBody;
-use crate::schema::{MAX_STORED_KEY_BYTES, StoredKey, TableId};
-use crate::{MAX_PROTOCOL_BODY_BYTES, StorageError};
+use crate::records::{federation_body, federation_object};
+use crate::schema::{StoredKey, TableId};
 
-/// Record kind of the one live `federation_peer` arm.
+/// The kind of the rows of `federation_peer`.
 pub const PEER_RECORD_KIND: u16 = 1;
-/// Record kind of the one live `federation_origin` arm.
+/// The kind of the rows of `federation_origin`.
 pub const ORIGIN_RECORD_KIND: u16 = 1;
-/// Coordinator-side exact request result.
+/// The kind of a row of `request_result` that holds the whole result.
 pub const COORDINATOR_RESULT_KIND: u16 = 1;
-/// The one live `edge_outbox` arm.
+/// The kind of the rows of `edge_outbox`.
 pub const OUTBOX_EVENT_KIND: u16 = 1;
-/// One standing projection entry.
+/// The kind of a row of `edge_projection` for one thing that an edge knows.
 pub const PROJECTION_ENTRY_KIND: u16 = 1;
-/// The per-generation marker row of a projection.
+/// The kind of the row of `edge_projection` about the whole copy.
 pub const PROJECTION_MARKER_KIND: u16 = 2;
 
-/// Version prefix shared by every federation body codec.
-const FEDERATION_BODY_VERSION: u16 = 1;
-/// A canonical `FederationOrigin` is at most this many bytes.
+/// The version of all of these bodies.
+const FEDERATION_ROW_VERSION: u16 = 1;
+/// The longest declaration of a client connection.
 const MAX_ORIGIN_OBJECT_BYTES: usize = 512;
-/// A canonical request or result object is at most this many bytes.
-const MAX_OPERATION_OBJECT_BYTES: usize = 262_144;
-/// A canonical `FederationEvent` is at most this many bytes.
+/// The longest result.
+const MAX_RESULT_OBJECT_BYTES: usize = 262_144;
+/// The longest event.
 const MAX_EVENT_OBJECT_BYTES: usize = 262_344;
-/// A canonical `FederationProjectionEntry` is at most this many bytes.
+/// The longest entry of the copy of an edge.
 const MAX_PROJECTION_ENTRY_BYTES: usize = 8_320;
 const ID_BYTES: usize = 16;
 const HASH_BYTES: usize = 32;
@@ -43,17 +41,17 @@ const REPLAY_KEY_BYTES: usize = 64;
 const ORIGIN_KEY_BYTES: usize = 48;
 const OUTBOX_KEY_BYTES: usize = 32;
 const PROJECTION_KEY_PREFIX_BYTES: usize = 26;
-/// The projection marker sorts before every entry of its generation.
+/// Stands in the key of the row about the whole copy, which so comes before all entries.
 const PROJECTION_MARKER_KIND_FIELD: u16 = 0;
 
-/// The synchronization phase persisted for one peer.
+/// What is known of another relay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerPhase {
-    /// The link completed READY and executes.
+    /// The link is up.
     Ready,
-    /// The link was lost; a fresh grace interval starts at the next boot.
+    /// The link is down, but the sessions of the edge wait for it.
     Suspended,
-    /// The grace interval passed and the expiry fence is committed.
+    /// The edge was away for too long, and its sessions are being ended.
     Expired,
     /// Everything about the edge has ended. It can start again.
     Clean,
@@ -80,48 +78,47 @@ impl PeerPhase {
     }
 }
 
-/// The durable cursor of one delivery stream.
+/// How far an edge has come with the events of the coordinator.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DeliveryCursorRecord {
-    /// The last acknowledged or applied delivery sequence.
+    /// The number of the last event that the edge has stored.
     pub delivery_sequence: u64,
-    /// The event identity at that sequence.
+    /// The ID of this event.
     pub event_id: [u8; ID_BYTES],
 }
 
-/// The one live `federation_peer` row.
+/// A row of `federation_peer`.
 ///
-/// A coordinator writes one per edge; an edge writes one for its coordinator.
-/// Fields unused by a role are zero or absent.
+/// A coordinator has one for each edge, an edge has one for its coordinator. What a side does not
+/// need is zero or absent.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FederationPeerRecord {
-    /// The accepted peer incarnation.
+    /// The incarnation of the other relay, or zeros if there was no link yet.
     pub server_incarnation: [u8; ID_BYTES],
-    /// The recovery epoch of the coordinator; a coordinator needs none of an edge.
+    /// The recovery epoch of the coordinator. A coordinator needs none of an edge.
     pub recovery_epoch: [u8; ID_BYTES],
-    /// The link phase.
+    /// What is known of the other relay.
     pub phase: PeerPhase,
-    /// The current projection generation, nonzero once one exists.
+    /// The number of the copy that the edge has. Each new copy has a higher one.
     pub projection_generation: u64,
-    /// The next delivery sequence the coordinator will send.
+    /// The number of the next event for the edge.
     pub next_delivery_sequence: u64,
-    /// The acknowledged (coordinator) or applied (edge) cursor.
+    /// The last event that the edge has stored.
     pub cursor: Option<DeliveryCursorRecord>,
-    /// Standing entries in the active generation.
+    /// How many entries the copy has.
     pub active_entry_count: u64,
-    /// A pending successor generation, if one is being built or installed.
+    /// The number of the copy that takes the place of the present one, if there is one.
     pub pending_generation: Option<u64>,
-    /// Whether the active generation was fenced pending a snapshot.
+    /// Whether the edge needs a new copy before it can get more events.
     pub snapshot_required: bool,
-    /// Whether an operator quarantined the peer.
+    /// Whether an operator has locked the edge out.
     pub quarantined: bool,
 }
 
 impl FederationPeerRecord {
-    /// Encodes the wrapped body.
+    /// Writes the body of the row.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        let mut encoder = Encoder::with_capacity(256, MAX_PROTOCOL_BODY_BYTES)?;
-        encoder.put_u16(FEDERATION_BODY_VERSION)?;
+        let mut encoder = begin(256)?;
         encoder.put_fixed(&self.server_incarnation)?;
         encoder.put_fixed(&self.recovery_epoch)?;
         encoder.put_u16(self.phase.wire_value())?;
@@ -132,14 +129,12 @@ impl FederationPeerRecord {
         put_optional_u64(&mut encoder, self.pending_generation)?;
         put_bool(&mut encoder, self.snapshot_required)?;
         put_bool(&mut encoder, self.quarantined)?;
-        wrap(TableId::FederationPeer, PEER_RECORD_KIND, encoder.finish())
+        federation_body(TableId::FederationPeer, PEER_RECORD_KIND, &encoder.finish())
     }
 
-    /// Decodes one wrapped body.
+    /// Reads the body of the row.
     pub fn decode(body: &[u8]) -> Result<Self, StorageError> {
-        let inner = unwrap(TableId::FederationPeer, PEER_RECORD_KIND, body)?;
-        let mut decoder = Decoder::new(&inner);
-        expect_version(&mut decoder)?;
+        let mut decoder = open(TableId::FederationPeer, PEER_RECORD_KIND, body)?;
         let record = Self {
             server_incarnation: decoder.array::<ID_BYTES>()?,
             recovery_epoch: decoder.array::<ID_BYTES>()?,
@@ -157,14 +152,15 @@ impl FederationPeerRecord {
     }
 }
 
-/// The durable lifecycle status of one origin.
+/// Whether requests of a client connection of an edge are carried out.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OriginRowStatus {
-    /// Requests execute.
+    /// They are.
     Live,
-    /// FORIGIN DEL was accepted; the row is a tombstone with its next sequence.
+    /// The edge has taken the connection back. The row stays for a while, so that nothing that is
+    /// late begins it anew.
     Deleted,
-    /// The incarnation, epoch, or grace fence ended the origin.
+    /// The coordinator has ended the connection.
     Fenced,
 }
 
@@ -187,52 +183,42 @@ impl OriginRowStatus {
     }
 }
 
-/// The one live `federation_origin` row.
+/// A row of `federation_origin`: a client connection of an edge.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FederationOriginRecord {
-    /// The exact canonical `FederationOrigin` object of this generation.
+    /// The object `FederationOrigin` with which the edge has declared it.
     pub origin_object: Vec<u8>,
-    /// The content identity of that object.
+    /// The ID of this object.
     pub origin_object_id: [u8; HASH_BYTES],
-    /// The next expected operation sequence.
+    /// The number of the next request.
     pub next_sequence: u64,
-    /// The lifecycle status.
+    /// Whether requests are carried out.
     pub status: OriginRowStatus,
 }
 
 impl FederationOriginRecord {
-    /// Encodes the wrapped body.
+    /// Writes the body of the row.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         if self.origin_object.is_empty() || self.origin_object.len() > MAX_ORIGIN_OBJECT_BYTES {
             return Err(StorageError::LimitExceeded);
         }
-        let mut encoder = Encoder::with_capacity(
-            self.origin_object.len().saturating_add(64),
-            MAX_PROTOCOL_BODY_BYTES,
-        )?;
-        encoder.put_u16(FEDERATION_BODY_VERSION)?;
+        let mut encoder = begin(self.origin_object.len())?;
         encoder.put_vector_u32(&self.origin_object)?;
         encoder.put_fixed(&self.origin_object_id)?;
         encoder.put_u64(self.next_sequence)?;
         encoder.put_u16(self.status.wire_value())?;
-        wrap(
+        federation_body(
             TableId::FederationOrigin,
             ORIGIN_RECORD_KIND,
-            encoder.finish(),
+            &encoder.finish(),
         )
     }
 
-    /// Decodes one wrapped body.
+    /// Reads the body of the row.
     pub fn decode(body: &[u8]) -> Result<Self, StorageError> {
-        let inner = unwrap(TableId::FederationOrigin, ORIGIN_RECORD_KIND, body)?;
-        let mut decoder = Decoder::new(&inner);
-        expect_version(&mut decoder)?;
-        let origin_object = decoder.vector_u32(MAX_ORIGIN_OBJECT_BYTES)?.to_vec();
-        if origin_object.is_empty() {
-            return Err(StorageError::InvalidEncoding);
-        }
+        let mut decoder = open(TableId::FederationOrigin, ORIGIN_RECORD_KIND, body)?;
         let record = Self {
-            origin_object,
+            origin_object: take_object(&mut decoder, MAX_ORIGIN_OBJECT_BYTES)?,
             origin_object_id: decoder.array::<HASH_BYTES>()?,
             next_sequence: decoder.u64()?,
             status: OriginRowStatus::from_wire(decoder.u16()?)?,
@@ -242,166 +228,131 @@ impl FederationOriginRecord {
     }
 }
 
-/// The coordinator's exact stored outcome of one accepted request.
+/// A row of `request_result`: a request of an edge that the coordinator has carried out.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CoordinatorResultRecord {
-    /// The accepted request identity.
+    /// The ID of the request.
     pub request_id: [u8; ID_BYTES],
-    /// The accepted request object identity.
+    /// The ID of the object with the request.
     pub request_object_id: [u8; HASH_BYTES],
-    /// The identity of the stored result object.
+    /// The ID of the object with the result.
     pub result_object_id: [u8; HASH_BYTES],
-    /// The exact canonical `FederationResult` bytes replayed on retry.
+    /// The object `FederationResult`. An edge that asks again gets the same bytes.
     pub result_object: Vec<u8>,
 }
 
 impl CoordinatorResultRecord {
-    /// Encodes the wrapped body.
+    /// Writes the body of the row.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        if self.result_object.is_empty() || self.result_object.len() > MAX_OPERATION_OBJECT_BYTES {
+        if self.result_object.is_empty() || self.result_object.len() > MAX_RESULT_OBJECT_BYTES {
             return Err(StorageError::LimitExceeded);
         }
-        let mut encoder = Encoder::with_capacity(
-            self.result_object.len().saturating_add(128),
-            MAX_PROTOCOL_BODY_BYTES,
-        )?;
-        encoder.put_u16(FEDERATION_BODY_VERSION)?;
+        let mut encoder = begin(self.result_object.len())?;
         encoder.put_fixed(&self.request_id)?;
         encoder.put_fixed(&self.request_object_id)?;
         encoder.put_fixed(&self.result_object_id)?;
         encoder.put_vector_u32(&self.result_object)?;
-        wrap(
+        federation_body(
             TableId::RequestResult,
             COORDINATOR_RESULT_KIND,
-            encoder.finish(),
+            &encoder.finish(),
         )
     }
 
-    /// Decodes one wrapped body.
+    /// Reads the body of the row.
     pub fn decode(body: &[u8]) -> Result<Self, StorageError> {
-        let inner = unwrap(TableId::RequestResult, COORDINATOR_RESULT_KIND, body)?;
-        let mut decoder = Decoder::new(&inner);
-        expect_version(&mut decoder)?;
-        let request_id = decoder.array::<ID_BYTES>()?;
-        let request_object_id = decoder.array::<HASH_BYTES>()?;
-        let result_object_id = decoder.array::<HASH_BYTES>()?;
-        let result_object = decoder.vector_u32(MAX_OPERATION_OBJECT_BYTES)?.to_vec();
-        if result_object.is_empty() {
-            return Err(StorageError::InvalidEncoding);
-        }
+        let mut decoder = open(TableId::RequestResult, COORDINATOR_RESULT_KIND, body)?;
         let record = Self {
-            request_id,
-            request_object_id,
-            result_object_id,
-            result_object,
+            request_id: decoder.array::<ID_BYTES>()?,
+            request_object_id: decoder.array::<HASH_BYTES>()?,
+            result_object_id: decoder.array::<HASH_BYTES>()?,
+            result_object: take_object(&mut decoder, MAX_RESULT_OBJECT_BYTES)?,
         };
         decoder.finish()?;
         Ok(record)
     }
 }
 
-/// One durable outbox event awaiting its acknowledgement.
+/// A row of `edge_outbox`: an event that an edge has not confirmed yet.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OutboxEventRecord {
-    /// The event identity.
+    /// The ID of the event.
     pub event_id: [u8; ID_BYTES],
-    /// The event object identity.
+    /// The ID of the object with the event.
     pub event_object_id: [u8; HASH_BYTES],
-    /// The exact canonical `FederationEvent` bytes.
+    /// The object `FederationEvent`.
     pub event_object: Vec<u8>,
 }
 
 impl OutboxEventRecord {
-    /// Encodes the wrapped body.
+    /// Writes the body of the row.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         if self.event_object.is_empty() || self.event_object.len() > MAX_EVENT_OBJECT_BYTES {
             return Err(StorageError::LimitExceeded);
         }
-        let mut encoder = Encoder::with_capacity(
-            self.event_object.len().saturating_add(160),
-            MAX_PROTOCOL_BODY_BYTES,
-        )?;
-        encoder.put_u16(FEDERATION_BODY_VERSION)?;
+        let mut encoder = begin(self.event_object.len())?;
         encoder.put_fixed(&self.event_id)?;
         encoder.put_fixed(&self.event_object_id)?;
         encoder.put_vector_u32(&self.event_object)?;
-        wrap(TableId::EdgeOutbox, OUTBOX_EVENT_KIND, encoder.finish())
+        federation_body(TableId::EdgeOutbox, OUTBOX_EVENT_KIND, &encoder.finish())
     }
 
-    /// Decodes one wrapped body.
+    /// Reads the body of the row.
     pub fn decode(body: &[u8]) -> Result<Self, StorageError> {
-        let inner = unwrap(TableId::EdgeOutbox, OUTBOX_EVENT_KIND, body)?;
-        let mut decoder = Decoder::new(&inner);
-        expect_version(&mut decoder)?;
-        let event_id = decoder.array::<ID_BYTES>()?;
-        let event_object_id = decoder.array::<HASH_BYTES>()?;
-        let event_object = decoder.vector_u32(MAX_EVENT_OBJECT_BYTES)?.to_vec();
-        if event_object.is_empty() {
-            return Err(StorageError::InvalidEncoding);
-        }
+        let mut decoder = open(TableId::EdgeOutbox, OUTBOX_EVENT_KIND, body)?;
         let record = Self {
-            event_id,
-            event_object_id,
-            event_object,
+            event_id: decoder.array::<ID_BYTES>()?,
+            event_object_id: decoder.array::<HASH_BYTES>()?,
+            event_object: take_object(&mut decoder, MAX_EVENT_OBJECT_BYTES)?,
         };
         decoder.finish()?;
         Ok(record)
     }
 }
 
-/// One standing projection entry.
+/// A row of `edge_projection`: something that the clients of an edge may know.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectionEntryRecord {
-    /// The entry object identity.
+    /// The ID of the object.
     pub entry_object_id: [u8; HASH_BYTES],
-    /// The exact canonical `FederationProjectionEntry` bytes.
+    /// The object `FederationProjectionEntry`.
     pub entry_object: Vec<u8>,
 }
 
 impl ProjectionEntryRecord {
-    /// Encodes the wrapped body.
+    /// Writes the body of the row.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         if self.entry_object.is_empty() || self.entry_object.len() > MAX_PROJECTION_ENTRY_BYTES {
             return Err(StorageError::LimitExceeded);
         }
-        let mut encoder = Encoder::with_capacity(
-            self.entry_object.len().saturating_add(64),
-            MAX_PROTOCOL_BODY_BYTES,
-        )?;
-        encoder.put_u16(FEDERATION_BODY_VERSION)?;
+        let mut encoder = begin(self.entry_object.len())?;
         encoder.put_fixed(&self.entry_object_id)?;
         encoder.put_vector_u32(&self.entry_object)?;
-        wrap(
+        federation_body(
             TableId::EdgeProjection,
             PROJECTION_ENTRY_KIND,
-            encoder.finish(),
+            &encoder.finish(),
         )
     }
 
-    /// Decodes one wrapped body.
+    /// Reads the body of the row.
     pub fn decode(body: &[u8]) -> Result<Self, StorageError> {
-        let inner = unwrap(TableId::EdgeProjection, PROJECTION_ENTRY_KIND, body)?;
-        let mut decoder = Decoder::new(&inner);
-        expect_version(&mut decoder)?;
-        let entry_object_id = decoder.array::<HASH_BYTES>()?;
-        let entry_object = decoder.vector_u32(MAX_PROJECTION_ENTRY_BYTES)?.to_vec();
+        let mut decoder = open(TableId::EdgeProjection, PROJECTION_ENTRY_KIND, body)?;
+        let record = Self {
+            entry_object_id: decoder.array::<HASH_BYTES>()?,
+            entry_object: take_object(&mut decoder, MAX_PROJECTION_ENTRY_BYTES)?,
+        };
         decoder.finish()?;
-        if entry_object.is_empty() {
-            return Err(StorageError::InvalidEncoding);
-        }
-        Ok(Self {
-            entry_object_id,
-            entry_object,
-        })
+        Ok(record)
     }
 }
 
-/// The lifecycle state of one projection generation.
+/// Whether the edge uses a copy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ProjectionGenerationState {
-    /// Being built or verified; not readable by clients.
+    /// Not yet: it is not complete or not checked.
     Pending,
-    /// The active generation.
+    /// It does.
     Active,
 }
 
@@ -422,30 +373,29 @@ impl ProjectionGenerationState {
     }
 }
 
-/// The marker row that heads one projection generation.
+/// The row of `edge_projection` about a whole copy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectionMarkerRecord {
-    /// The generation state.
+    /// Whether the edge uses it.
     pub state: ProjectionGenerationState,
-    /// The coordinator state generation of the cut.
+    /// The state generation of the coordinator at which it was made.
     pub state_generation: u64,
-    /// The exact entry count.
+    /// How many entries it had then.
     pub entry_count: u64,
-    /// The checked sum of encoded entry bytes.
+    /// The bytes of these entries.
     pub entry_bytes: u64,
-    /// The digest over the projection's entries.
+    /// The digest of these entries.
     pub digest: [u8; HASH_BYTES],
-    /// The snapshot token while a transfer is live.
+    /// The token under which it was sent.
     pub snapshot_token: Option<[u8; HASH_BYTES]>,
-    /// The coordinator recovery epoch the generation was cut under.
+    /// The recovery epoch of the coordinator.
     pub recovery_epoch: [u8; ID_BYTES],
 }
 
 impl ProjectionMarkerRecord {
-    /// Encodes the wrapped body.
+    /// Writes the body of the row.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        let mut encoder = Encoder::with_capacity(192, MAX_PROTOCOL_BODY_BYTES)?;
-        encoder.put_u16(FEDERATION_BODY_VERSION)?;
+        let mut encoder = begin(192)?;
         encoder.put_u16(self.state.wire_value())?;
         encoder.put_u64(self.state_generation)?;
         encoder.put_u64(self.entry_count)?;
@@ -453,18 +403,16 @@ impl ProjectionMarkerRecord {
         encoder.put_fixed(&self.digest)?;
         put_optional_fixed(&mut encoder, self.snapshot_token.as_ref().map(|t| &t[..]))?;
         encoder.put_fixed(&self.recovery_epoch)?;
-        wrap(
+        federation_body(
             TableId::EdgeProjection,
             PROJECTION_MARKER_KIND,
-            encoder.finish(),
+            &encoder.finish(),
         )
     }
 
-    /// Decodes one wrapped body.
+    /// Reads the body of the row.
     pub fn decode(body: &[u8]) -> Result<Self, StorageError> {
-        let inner = unwrap(TableId::EdgeProjection, PROJECTION_MARKER_KIND, body)?;
-        let mut decoder = Decoder::new(&inner);
-        expect_version(&mut decoder)?;
+        let mut decoder = open(TableId::EdgeProjection, PROJECTION_MARKER_KIND, body)?;
         let record = Self {
             state: ProjectionGenerationState::from_wire(decoder.u16()?)?,
             state_generation: decoder.u64()?,
@@ -479,13 +427,12 @@ impl ProjectionMarkerRecord {
     }
 }
 
-/// Builds the `federation_peer` key: the peer Server ID (16 bytes).
+/// The key of a row of `federation_peer`: the ID of the other relay.
 pub fn peer_key(peer: ServerId) -> Result<StoredKey, StorageError> {
     StoredKey::new(peer.as_bytes().to_vec())
 }
 
-/// Builds the `federation_origin` key: `peer || incarnation || origin`
-/// (48 bytes).
+/// The key of a row of `federation_origin`: the edge, its incarnation, the ID of the connection.
 pub fn origin_key(
     peer: ServerId,
     incarnation: ServerIncarnation,
@@ -498,18 +445,18 @@ pub fn origin_key(
     StoredKey::new(key)
 }
 
-/// The parsed components of one origin key.
+/// What an [`origin_key`] says.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OriginKeyParts {
-    /// The owning peer.
+    /// The edge.
     pub peer: ServerId,
-    /// The owning incarnation.
+    /// Its incarnation.
     pub incarnation: ServerIncarnation,
-    /// The origin identity.
+    /// The ID of the connection.
     pub origin_id: [u8; ID_BYTES],
 }
 
-/// Splits one origin key.
+/// Takes an [`origin_key`] apart.
 pub fn parse_origin_key(key: &StoredKey) -> Result<OriginKeyParts, StorageError> {
     let bytes = key.as_bytes();
     if bytes.len() != ORIGIN_KEY_BYTES {
@@ -522,13 +469,12 @@ pub fn parse_origin_key(key: &StoredKey) -> Result<OriginKeyParts, StorageError>
     })
 }
 
-/// Builds the `request_result` key from the complete 64-byte replay key.
+/// The key of a row of `request_result`: the replay key of the request.
 pub fn request_result_key(replay_key: [u8; REPLAY_KEY_BYTES]) -> Result<StoredKey, StorageError> {
     StoredKey::new(replay_key.to_vec())
 }
 
-/// Builds the `edge_outbox` key: `target || projection_generation ||
-/// delivery_sequence` (32 bytes).
+/// The key of a row of `edge_outbox`: the edge, the number of its copy, the number of the event.
 pub fn outbox_key(
     target: ServerId,
     projection_generation: u64,
@@ -541,18 +487,18 @@ pub fn outbox_key(
     StoredKey::new(key)
 }
 
-/// The parsed components of one outbox key.
+/// What an [`outbox_key`] says.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OutboxKeyParts {
-    /// The target edge.
+    /// The edge.
     pub target: ServerId,
-    /// The projection generation.
+    /// The number of its copy.
     pub projection_generation: u64,
-    /// The delivery sequence.
+    /// The number of the event.
     pub delivery_sequence: u64,
 }
 
-/// Splits one outbox key.
+/// Takes an [`outbox_key`] apart.
 pub fn parse_outbox_key(key: &StoredKey) -> Result<OutboxKeyParts, StorageError> {
     let bytes = key.as_bytes();
     if bytes.len() != OUTBOX_KEY_BYTES {
@@ -565,27 +511,8 @@ pub fn parse_outbox_key(key: &StoredKey) -> Result<OutboxKeyParts, StorageError>
     })
 }
 
-/// The inclusive-start, exclusive-end key pair covering outbox sequences
-/// `first..=last` of one target generation.
-pub fn outbox_range(
-    target: ServerId,
-    projection_generation: u64,
-    first: u64,
-    last: u64,
-) -> Result<(StoredKey, StoredKey), StorageError> {
-    if first > last {
-        return Err(StorageError::LimitExceeded);
-    }
-    let start = outbox_key(target, projection_generation, first)?;
-    let end = match last.checked_add(1) {
-        Some(next) => outbox_key(target, projection_generation, next)?,
-        None => successor_key(&outbox_key(target, projection_generation, last)?)?,
-    };
-    Ok((start, end))
-}
-
-/// Builds the `edge_projection` entry key:
-/// `target || generation || kind || primary` (26 + primary bytes).
+/// The key of a row of `edge_projection`: the edge, the number of the copy, the kind of the entry,
+/// and what the entry is about.
 pub fn projection_entry_key(
     target: ServerId,
     projection_generation: u64,
@@ -603,7 +530,7 @@ pub fn projection_entry_key(
     StoredKey::new(key)
 }
 
-/// Builds the marker key that sorts first within one projection generation.
+/// The key of the row about the whole copy. It comes before the keys of all entries.
 pub fn projection_marker_key(
     target: ServerId,
     projection_generation: u64,
@@ -615,20 +542,20 @@ pub fn projection_marker_key(
     StoredKey::new(key)
 }
 
-/// The parsed components of one projection key.
+/// What the key of a row of `edge_projection` says.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectionKeyParts {
-    /// The target edge.
+    /// The edge.
     pub target: ServerId,
-    /// The projection generation.
+    /// The number of the copy.
     pub projection_generation: u64,
-    /// The projection kind, or zero for the marker.
+    /// The kind of the entry, or zero for the row about the whole copy.
     pub kind: u16,
-    /// The primary identity bytes, empty for the marker.
+    /// What the entry is about. Empty for the row about the whole copy.
     pub primary: Vec<u8>,
 }
 
-/// Splits one projection key.
+/// Takes the key of a row of `edge_projection` apart.
 pub fn parse_projection_key(key: &StoredKey) -> Result<ProjectionKeyParts, StorageError> {
     let bytes = key.as_bytes();
     if bytes.len() < PROJECTION_KEY_PREFIX_BYTES {
@@ -650,34 +577,6 @@ pub fn parse_projection_key(key: &StoredKey) -> Result<ProjectionKeyParts, Stora
     })
 }
 
-/// The key pair covering the marker and every entry of one generation.
-pub fn projection_range(
-    target: ServerId,
-    projection_generation: u64,
-) -> Result<(StoredKey, StoredKey), StorageError> {
-    let start = projection_marker_key(target, projection_generation)?;
-    let end = match projection_generation.checked_add(1) {
-        Some(next) => projection_marker_key(target, next)?,
-        None => successor_key(&StoredKey::new({
-            let mut key = target.as_bytes().to_vec();
-            key.extend_from_slice(&[0xff; 8]);
-            key.extend_from_slice(&[0xff; 2]);
-            key
-        })?)?,
-    };
-    Ok((start, end))
-}
-
-/// The smallest key strictly greater than every key with `key` as prefix.
-fn successor_key(key: &StoredKey) -> Result<StoredKey, StorageError> {
-    let mut bytes = key.as_bytes().to_vec();
-    if bytes.len() >= MAX_STORED_KEY_BYTES {
-        return Err(StorageError::LimitExceeded);
-    }
-    bytes.push(0xff);
-    StoredKey::new(bytes)
-}
-
 fn slice_array<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], StorageError> {
     let end = offset.checked_add(N).ok_or(StorageError::Overflow)?;
     bytes
@@ -686,21 +585,29 @@ fn slice_array<const N: usize>(bytes: &[u8], offset: usize) -> Result<[u8; N], S
         .ok_or(StorageError::InvalidEncoding)
 }
 
-fn wrap(table: TableId, kind: u16, inner: Vec<u8>) -> Result<Vec<u8>, StorageError> {
-    ProtocolRecordBody::new(table, kind, 1, inner)?.encode()
+/// Begins a body. An object of `object_bytes` and the other fields will fit into it.
+fn begin(object_bytes: usize) -> Result<Encoder, StorageError> {
+    let bytes = object_bytes.saturating_add(128);
+    let mut encoder = Encoder::with_capacity(bytes, MAX_STORAGE_PLAINTEXT_BYTES)?;
+    encoder.put_u16(FEDERATION_ROW_VERSION)?;
+    Ok(encoder)
 }
 
-fn unwrap(table: TableId, kind: u16, body: &[u8]) -> Result<Vec<u8>, StorageError> {
-    Ok(ProtocolRecordBody::decode(table, kind, body)?
-        .canonical_object()
-        .to_vec())
-}
-
-fn expect_version(decoder: &mut Decoder<'_>) -> Result<(), StorageError> {
-    if decoder.u16()? != FEDERATION_BODY_VERSION {
+fn open(table: TableId, kind: u16, body: &[u8]) -> Result<Decoder<'_>, StorageError> {
+    let mut decoder = Decoder::new(federation_object(table, kind, body)?);
+    if decoder.u16()? != FEDERATION_ROW_VERSION {
         return Err(StorageError::UnsupportedVersion);
     }
-    Ok(())
+    Ok(decoder)
+}
+
+/// Every object has at least one byte.
+fn take_object(decoder: &mut Decoder<'_>, longest: usize) -> Result<Vec<u8>, StorageError> {
+    let object = decoder.vector_u32(longest)?;
+    if object.is_empty() {
+        return Err(StorageError::InvalidEncoding);
+    }
+    Ok(object.to_vec())
 }
 
 fn put_bool(encoder: &mut Encoder, value: bool) -> Result<(), StorageError> {

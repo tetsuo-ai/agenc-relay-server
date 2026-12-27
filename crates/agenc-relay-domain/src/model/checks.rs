@@ -9,29 +9,14 @@ use super::DomainState;
 use super::account::Principal;
 use super::channel::{ChannelState, Visibility};
 use super::limits::{
-    MAX_CHANNELS_PER_SESSION, MAX_CONTACTS_PER_ACCOUNT, MAX_INVITES_NETWORK_WIDE,
-    MAX_MONITORED_NICKNAMES, MAX_RESERVED_NICKNAMES, MAX_SESSIONS_PER_ACCOUNT,
+    MAX_CHANNELS_PER_SESSION, MAX_CONTACTS_PER_ACCOUNT, MAX_MONITORED_NICKNAMES,
+    MAX_RESERVED_NICKNAMES, MAX_SESSIONS_PER_ACCOUNT,
 };
 use super::session::SessionState;
 use crate::DomainError;
 
-pub(super) fn validate_network_invite_count(
-    invite_counts: impl IntoIterator<Item = usize>,
-) -> Result<(), DomainError> {
-    let mut total = 0_usize;
-    for count in invite_counts {
-        total = total
-            .checked_add(count)
-            .ok_or(DomainError::InvariantViolation)?;
-        if total > MAX_INVITES_NETWORK_WIDE {
-            return Err(DomainError::InvariantViolation);
-        }
-    }
-    Ok(())
-}
-
 impl DomainState {
-    /// Checks every cross-index and model invariant without changing state.
+    /// Checks that all parts of the state fit together.
     pub fn validate(&self) -> Result<(), DomainError> {
         self.validate_sessions()?;
         self.validate_channels()?;
@@ -121,7 +106,7 @@ impl DomainState {
         if self.channels.len() != self.channel_names.len() || !listed.eq(&self.listed_channels) {
             return Err(DomainError::InvariantViolation);
         }
-        validate_network_invite_count(self.channels.values().map(|channel| channel.invites.len()))?;
+        let mut invitations = BTreeMap::new();
         for (channel_id, channel) in &self.channels {
             channel.validate()?;
             if channel_id != &channel.channel_id
@@ -130,6 +115,13 @@ impl DomainState {
                 return Err(DomainError::InvariantViolation);
             }
             self.validate_channel_memberships(channel)?;
+            for invite in channel.invites.values() {
+                let key = (invite.target, *channel_id, invite.invite_id);
+                invitations.insert(key, invite.expires_at);
+            }
+        }
+        if invitations != self.invitations {
+            return Err(DomainError::InvariantViolation);
         }
         Ok(())
     }
@@ -148,8 +140,7 @@ impl DomainState {
         }) {
             return Err(DomainError::InvariantViolation);
         }
-        // `ChannelState::validate` already proved every membership is keyed
-        // by its own user, so only the cross-index relations remain.
+        // `ChannelState::validate` has checked the memberships by themselves.
         for (user_id, membership) in &channel.memberships {
             let Some(session) = self.sessions.get(user_id) else {
                 return Err(DomainError::InvariantViolation);

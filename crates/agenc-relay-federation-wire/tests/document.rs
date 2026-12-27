@@ -8,9 +8,8 @@ use std::collections::BTreeSet;
 use agenc_relay_federation_wire::{
     BASE_FEDERATION_PROFILE_SHA256, BASE_FEDERATION_PROFILE_TOKEN, DecodeBudget,
     FEDERATION_COMMAND_FORMS, FEDERATION_EXPORTER_LABEL, FEDERATION_FRAGMENT_TAG_NAME,
-    FEDERATION_OBJECT_HASH_LABEL, FEDERATION_SNAPSHOT_HASH_LABEL, FederationCommandTag,
-    FederationFrame, FederationLine, FragmentTagPolicy, OriginRecord, SchemaObject,
-    federation_object_id, schema_by_name,
+    FEDERATION_OBJECT_HASH_LABEL, FEDERATION_SNAPSHOT_HASH_LABEL, FederationFrame, FederationLine,
+    FragmentTagPolicy, OriginRecord, SchemaObject, federation_object_id, schema_by_name,
 };
 use agenc_relay_types::{
     BASE_FRAGMENT_BYTES, BASE_FRAGMENT_IDLE_SECONDS, BASE_FRAGMENT_TOTAL_SECONDS,
@@ -312,12 +311,13 @@ fn the_example_is_a_line_that_the_code_reads_and_writes() {
     let [sender, command, parameters @ ..] = words.as_slice() else {
         panic!("{words:?}");
     };
-    let tags = [FederationCommandTag::new(
-        FEDERATION_FRAGMENT_TAG_NAME,
-        Some(&tag),
-    )];
-    let parsed = FederationLine::new(Some(sender), &tags, command, parameters);
-    let frame = FederationFrame::parse(parsed, sender).expect("a line of the protocol");
+    let line = FederationLine {
+        sender,
+        fragment: Some(&tag),
+        command,
+        parameters,
+    };
+    let frame = FederationFrame::parse(line, sender).expect("a line of the protocol");
 
     let FederationFrame::OriginAdd {
         descriptor,

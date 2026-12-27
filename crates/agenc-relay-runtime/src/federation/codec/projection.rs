@@ -1,4 +1,4 @@
-//! Projection arm objects for standing entries.
+//! The objects of the entries of a copy, one structure for each kind.
 
 use agenc_relay_domain::federation::ProjectionRecord;
 use agenc_relay_federation_wire::{CodecError, SchemaObject, projection_schema_name};
@@ -10,7 +10,7 @@ use super::{
     session_projection_object, session_projection_of,
 };
 
-/// Returns the registered projection kind of one standing record.
+/// The kind of an entry.
 pub(crate) const fn projection_kind(record: &ProjectionRecord) -> FederationProjectionKind {
     match record {
         ProjectionRecord::Session(_) => FederationProjectionKind::Session,
@@ -21,7 +21,7 @@ pub(crate) const fn projection_kind(record: &ProjectionRecord) -> FederationProj
     }
 }
 
-/// Encodes one standing record as its projection arm.
+/// The object of an entry.
 pub(crate) fn projection_arm_object(record: &ProjectionRecord) -> Result<SchemaObject, CodecError> {
     match record {
         ProjectionRecord::Session(record) => session_projection_object(record),
@@ -32,7 +32,7 @@ pub(crate) fn projection_arm_object(record: &ProjectionRecord) -> Result<SchemaO
     }
 }
 
-/// Decodes one projection arm of the given kind.
+/// Reads the object of an entry of this kind.
 pub(crate) fn projection_record_of(
     kind: FederationProjectionKind,
     arm: &SchemaObject,

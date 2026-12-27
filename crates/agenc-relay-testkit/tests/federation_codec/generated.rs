@@ -1,5 +1,4 @@
-//! Pseudo-random bytes in every schema: the decoder keeps to its budget, and
-//! whatever it accepts has one encoding.
+//! Changed and made-up bytes in every schema. Whatever the decoder accepts has one encoding.
 
 use agenc_relay_federation_wire::{CanonicalEncode, DecodeBudget, SCHEMA_REGISTRY, SchemaObject};
 use agenc_relay_types::BASE_OBJECT_BYTES;
@@ -13,43 +12,46 @@ const LENGTHS: [usize; 24] = [
     65_535, 65_536, 65_537,
 ];
 
+fn largest() -> usize {
+    usize::try_from(BASE_OBJECT_BYTES).unwrap()
+}
+
+fn check(schema: &str, input: &[u8]) {
+    let mut budget = DecodeBudget::new(2 * largest(), VALUES);
+    let Ok(object) = SchemaObject::decode_exact(schema, input, &mut budget) else {
+        return;
+    };
+    let encoded = object.encode_canonical().unwrap();
+    assert_eq!(encoded.as_slice(), input, "{schema}");
+}
+
 #[test]
-fn what_a_schema_accepts_has_one_encoding() {
-    let largest = usize::try_from(BASE_OBJECT_BYTES).unwrap();
-    let lengths: Vec<usize> = LENGTHS
-        .into_iter()
-        .chain([largest - 1, largest, largest + 1])
-        .collect();
+fn a_changed_object_that_is_accepted_has_one_encoding() {
     for vector in vectors::read() {
-        check(vector.schema, &vector.bytes, largest);
-    }
-    for (index, schema) in SCHEMA_REGISTRY.iter().enumerate() {
-        for (position, length) in lengths.iter().enumerate() {
-            check(schema.name, &noise(index, position, *length), largest);
+        let mut bytes = vector.bytes;
+        for position in 0..bytes.len() {
+            let byte = bytes[position];
+            for changed in [0, 1, byte ^ 1, byte ^ 0x80, 0xff] {
+                bytes[position] = changed;
+                check(vector.schema, &bytes);
+            }
+            bytes[position] = byte;
         }
     }
 }
 
-fn check(schema: &str, input: &[u8], largest: usize) {
-    let Some(first) = decode(schema, input, largest) else {
-        return;
-    };
-    let encoded = first.encode_canonical().unwrap();
-    assert!(encoded.len() <= largest, "{schema}");
-    let second = decode(schema, encoded.as_slice(), largest).expect(schema);
-    assert_eq!(
-        second.encode_canonical().unwrap().as_slice(),
-        encoded.as_slice(),
-        "{schema}"
-    );
-}
-
-fn decode(schema: &str, input: &[u8], largest: usize) -> Option<SchemaObject> {
-    let mut budget = DecodeBudget::new(2 * largest, VALUES);
-    let decoded = SchemaObject::decode_exact(schema, input, &mut budget).ok();
-    assert!(budget.remaining_bytes() <= 2 * largest, "{schema}");
-    assert!(budget.remaining_values() <= VALUES, "{schema}");
-    decoded
+#[test]
+fn made_up_bytes_that_are_accepted_have_one_encoding() {
+    let largest = largest();
+    let lengths: Vec<usize> = LENGTHS
+        .into_iter()
+        .chain([largest - 1, largest, largest + 1])
+        .collect();
+    for (index, schema) in SCHEMA_REGISTRY.iter().enumerate() {
+        for (position, length) in lengths.iter().enumerate() {
+            check(schema.name, &noise(index, position, *length));
+        }
+    }
 }
 
 /// Bytes that differ with the schema and the length and are the same in every run.

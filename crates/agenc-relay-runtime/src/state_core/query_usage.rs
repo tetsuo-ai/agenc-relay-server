@@ -1,6 +1,5 @@
-//! Query leases shared by retained query snapshots and local queue admission.
-
-#![forbid(unsafe_code)]
+//! The long answers that this relay keeps for the clients of its edges. They count for the same
+//! limits as those that wait for its own clients.
 
 use agenc_relay_types::UserId;
 
@@ -11,6 +10,7 @@ use crate::connection::ClientQueueSnapshot;
 use crate::runtime_config::RuntimeResourceLimits;
 use crate::sync::{Arc, Mutex, lock};
 
+/// An answer that is kept.
 #[derive(Clone, Copy)]
 struct Record {
     id: u64,
@@ -22,8 +22,8 @@ struct Record {
 #[derive(Default)]
 struct Records {
     entries: Vec<Record>,
-    next_id: u64,
-    // The vector is freed before its retained capacity reservation.
+    last_id: u64,
+    /// The memory of the entries. Rust drops the fields in their order, so that is free before.
     capacity: Option<MemoryPermit>,
 }
 
@@ -32,13 +32,13 @@ struct Shared {
     _allocation: MemoryPermit,
 }
 
-/// The empty ledger allocates nothing. Its shared owner is charged on first use.
+/// All answers that are kept. It takes memory only when there is one for the first time.
 #[derive(Default)]
 pub(crate) struct QueryUsageLedger {
     shared: Mutex<Option<Arc<Shared>>>,
 }
 
-/// Dropping one lease returns only that snapshot's query usage.
+/// An answer counts until this is dropped.
 pub(crate) struct QueryUsageLease {
     id: u64,
     shared: Arc<Shared>,
@@ -54,6 +54,7 @@ impl Drop for QueryUsageLease {
 }
 
 impl QueryUsageLedger {
+    /// The list, which is made when it is needed for the first time.
     fn owner(&self, backing: &BackingReservationPort) -> Result<Arc<Shared>, RuntimeError> {
         let mut shared = lock(&self.shared);
         if let Some(owner) = shared.as_ref() {
@@ -106,19 +107,12 @@ impl Records {
             entries
                 .try_reserve_exact(capacity)
                 .map_err(|_| RuntimeError::MemoryExhausted)?;
-            if entries.capacity() > capacity {
-                return Err(RuntimeError::MemoryExhausted);
-            }
             entries.extend_from_slice(&self.entries);
             self.entries = entries;
             self.capacity = Some(permit);
         }
-        let key = (record.user, record.id);
-        let position = self
-            .entries
-            .partition_point(|entry| (entry.user, entry.id) < key);
-        self.entries.insert(position, record);
-        self.next_id = record.id;
+        self.entries.push(record);
+        self.last_id = record.id;
         Ok(())
     }
 
@@ -138,7 +132,7 @@ impl Records {
     }
 }
 
-/// This short-lived port borrows current queue usage; a retained lease does not.
+/// Counts new answers for one user.
 pub(crate) struct QueryReservationPort<'a> {
     sessions: &'a SessionTable,
     ledger: &'a QueryUsageLedger,
@@ -164,6 +158,8 @@ impl<'a> QueryReservationPort<'a> {
         }
     }
 
+    /// Counts an answer with so many rows and bytes, if the user and all users together may have one
+    /// more.
     pub(crate) fn reserve_snapshot(
         &self,
         rows: usize,
@@ -173,15 +169,6 @@ impl<'a> QueryReservationPort<'a> {
         if rows == 0 {
             return Err(RuntimeError::InvalidValue);
         }
-        let base = self.sessions.base_query_usage(self.user);
-        if !self.limits.admits_query(
-            self.ledger.session(self.user, base),
-            self.sessions.live_queries(),
-            rows,
-            bytes,
-        ) {
-            return Err(RuntimeError::LimitExceeded);
-        }
         let shared = self.ledger.owner(&self.backing)?;
         let mut records = lock(&shared.records);
         let global = records.global(self.sessions.permitted_queries());
@@ -190,7 +177,7 @@ impl<'a> QueryReservationPort<'a> {
             return Err(RuntimeError::LimitExceeded);
         }
         let id = records
-            .next_id
+            .last_id
             .checked_add(1)
             .ok_or(RuntimeError::Overflow)?;
         records.insert(

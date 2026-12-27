@@ -60,10 +60,7 @@ pub(crate) fn classify_recovery_state(
 
 #[cfg(test)]
 mod tests {
-    use agenc_relay_crypto::{
-        RollbackGuardRootKey, StorageIntegrityContext, StorageIntegrityKeys,
-        derive_storage_integrity_keys,
-    };
+    use agenc_relay_crypto::{RollbackGuardRootKey, StorageIntegrityKeys};
     use agenc_relay_types::{DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation};
 
     use super::*;
@@ -87,14 +84,7 @@ mod tests {
                 crate::SCHEMA_GENERATION,
                 RecoveryEpoch::from_bytes([5; 16]),
             )?;
-            let keys = derive_storage_integrity_keys(
-                &RollbackGuardRootKey::from_bytes([8; 32]),
-                StorageIntegrityContext::new(
-                    tbs.network_id,
-                    tbs.server_id,
-                    tbs.database_instance_id,
-                ),
-            )?;
+            let keys = tbs.integrity_keys(&RollbackGuardRootKey::from_bytes([8; 32]))?;
             Ok(Self {
                 header: DatabaseHeader::new(tbs, StorageDigest::from_bytes([6; 32])),
                 keys,

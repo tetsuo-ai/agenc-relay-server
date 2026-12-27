@@ -2,7 +2,6 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::time::Duration;
 
 use agenc_relay_config::{RateTable, SchemaKey};
 use rustix::process::{Resource, Rlimit, setrlimit};
@@ -21,10 +20,7 @@ use crate::runtime_config::{
     RuntimeConfigHandle, RuntimeConfigSnapshot, reload_channel, reload_orders,
 };
 use crate::sync::Arc;
-use crate::test_support::observer;
-
-/// Longer than anything here takes, however much the computer has to do.
-const PATIENCE: Duration = Duration::from_secs(120);
+use crate::test_support::{PATIENCE, observer};
 
 pub(super) const NAME: &str = r#"display_name = "Example""#;
 pub(super) const OTHER_NAME: &str = r#"display_name = "Elsewhere""#;

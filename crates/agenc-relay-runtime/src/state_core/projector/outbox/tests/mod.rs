@@ -1,4 +1,4 @@
-//! A full outbox fences its edge behind a snapshot instead of growing.
+//! An edge that does not take its events gets the whole state later, and no more events until then.
 #![forbid(unsafe_code)]
 
 use super::*;
@@ -8,7 +8,7 @@ use agenc_relay_types::{EventId, NetworkId};
 use std::collections::BTreeMap;
 
 #[test]
-fn an_event_past_the_outbox_budget_fences_the_edge_behind_a_snapshot() -> TestResult {
+fn an_edge_whose_events_have_no_room_gets_the_whole_state_again() -> TestResult {
     let peer = ServerId::from_bytes([2; 16]);
     let mut projector = FederationProjector::new(
         NetworkId::from_bytes([1; 32]),

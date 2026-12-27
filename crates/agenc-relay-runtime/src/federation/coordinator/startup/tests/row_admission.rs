@@ -294,7 +294,7 @@ fn an_origin_row_whose_object_disagrees_with_its_key_fails_the_reload() -> TestR
 }
 
 #[test]
-fn a_result_row_is_retained_only_under_a_replay_key() -> TestResult {
+fn a_result_row_needs_a_replay_key_and_a_result_that_can_be_read() -> TestResult {
     let mut coordinator = owner();
     let table = TableId::RequestResult;
     let body = CoordinatorResultRecord {
@@ -305,19 +305,15 @@ fn a_result_row_is_retained_only_under_a_replay_key() -> TestResult {
     }
     .encode()?;
     let row = value(table, COORDINATOR_RESULT_KIND, body)?;
-    let account_service_key = StoredKey::new(vec![3; 16])?;
-    assert_eq!(
-        take_over(&mut coordinator, table, &account_service_key, &row),
-        Ok(())
-    );
-    assert!(coordinator.retained.is_empty(), "another owner's row");
+    let short_key = StoredKey::new(vec![3; 16])?;
     let replay_key = request_result_key([4; ReplayKey::BYTES])?;
-    assert_eq!(
-        take_over(&mut coordinator, table, &replay_key, &row),
-        Err(invalid_encoding()),
-        "the retained result object must decode"
-    );
-    assert!(coordinator.retained.is_empty());
+    for key in [short_key, replay_key] {
+        assert_eq!(
+            take_over(&mut coordinator, table, &key, &row),
+            Err(invalid_encoding())
+        );
+        assert!(coordinator.retained.is_empty());
+    }
     Ok(())
 }
 

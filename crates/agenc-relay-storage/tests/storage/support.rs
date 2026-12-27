@@ -1,4 +1,4 @@
-//! Fixtures the storage tests share: directories, databases, identities and record bodies.
+//! What the storage tests share: directories, databases, keys, rows and batches.
 
 use std::error::Error;
 use std::fs::{self, OpenOptions};
@@ -12,13 +12,16 @@ use agenc_relay_crypto::{
 };
 use agenc_relay_storage::history_records::HISTORY_COORDINATOR_RESULT_KIND;
 use agenc_relay_storage::{
-    BackupTrustKey, InitialStorageRecord, LoginIndexKeyState, ProtocolRecordBody,
-    SCHEMA_GENERATION, StateDirectory, StorageAccountingLimits, StorageEngineLimits, StorageError,
-    StorageInitializationConfig, StorageInitializationOutcome, StorageOpenConfig, StoredKey,
-    TableId, initialize_storage,
+    BackupTrustKey, CommitOutcome, CommitReceipt, DatabaseHeaderTbs, ExistingRecord,
+    InitialStorageRecord, LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState, PersistentRecordValue,
+    ReadPlan, RecordMutation, SCHEMA_GENERATION, SealedRecord, StateDirectory,
+    StorageAccountingLimits, StorageEngineLimits, StorageError, StorageFaultInjector,
+    StorageInitializationConfig, StorageMutationBatch, StorageMutationHead, StorageOpenConfig,
+    StorageOwner, StoragePort, StoredKey, TableId, federation_body, initialize_storage,
 };
 use agenc_relay_types::{
     AccountRandomId, DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation,
+    TransactionId,
 };
 
 pub(crate) static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -86,7 +89,7 @@ pub(crate) fn domain_body(
             | TableId::EdgeOutbox
             | TableId::EdgeProjection
     ) {
-        ProtocolRecordBody::new(table, kind, 1, bytes)?.encode()
+        federation_body(table, kind, &bytes)
     } else {
         Ok(bytes)
     }
@@ -150,45 +153,15 @@ pub(crate) fn test_limits() -> StorageEngineLimits {
     }
 }
 
-pub(crate) struct InitializedLiveFixture {
-    pub(crate) directory: TestDirectory,
-    pub(crate) logical_database_bytes: u64,
-    pub(crate) backup_stream_bytes: u64,
-}
-
-impl InitializedLiveFixture {
-    pub(crate) fn accounting(&self) -> StorageAccountingLimits {
-        StorageAccountingLimits {
-            current_logical_database_bytes: self.logical_database_bytes,
-            current_bulk_database_bytes: 0,
-            current_backup_stream_bytes: self.backup_stream_bytes,
-            database_max_bytes: test_limits().database_max_bytes,
-            backup_max_bytes: test_limits().backup_max_bytes,
-        }
-    }
-}
-
-pub(crate) fn initialized_live_fixture() -> Result<InitializedLiveFixture, Box<dyn Error>> {
-    let network = NetworkId::from_bytes([201; 32]);
-    let login_key = LoginIndexKey::from_bytes([203; 32]);
-    let key_state = LoginIndexKeyState::stable(1, login_key.key_id(network))?;
-    initialized_live_fixture_from(vec![InitialStorageRecord::new(
-        TableId::LoginIndexKeyState,
-        StoredKey::new(agenc_relay_storage::LOGIN_INDEX_KEY_STATE_KEY.to_vec())?,
-        1,
-        key_state.encode()?,
-    )?])
-}
-
-pub(crate) fn initialized_live_fixture_from(
+/// What a database of these tests is made with.
+pub(crate) fn initialization(
+    state_directory: StateDirectory,
     initial_records: Vec<InitialStorageRecord>,
-) -> Result<InitializedLiveFixture, Box<dyn Error>> {
-    let directory = TestDirectory::create()?;
-    let network = NetworkId::from_bytes([201; 32]);
-    let outcome = initialize_storage(StorageInitializationConfig {
-        state_directory: StateDirectory::open(directory.path())?,
-        header_tbs: agenc_relay_storage::DatabaseHeaderTbs::new(
-            network,
+) -> Result<StorageInitializationConfig, StorageError> {
+    Ok(StorageInitializationConfig {
+        state_directory,
+        header_tbs: DatabaseHeaderTbs::new(
+            NetworkId::from_bytes([201; 32]),
             ServerId::from_bytes([202; 16]),
             ServerIncarnation::from_bytes([204; 16]),
             DatabaseId::from_bytes([205; 16]),
@@ -201,20 +174,125 @@ pub(crate) fn initialized_live_fixture_from(
         initial_records,
         state_generation: 0,
         limits: test_limits(),
-    })?;
-    let StorageInitializationOutcome::Complete {
-        logical_database_bytes,
-        backup_stream_bytes,
-        ..
-    } = outcome
-    else {
-        return Err("live fixture initialization was indeterminate".into());
-    };
-    Ok(InitializedLiveFixture {
-        directory,
-        logical_database_bytes,
-        backup_stream_bytes,
     })
+}
+
+/// The row that every database begins with.
+pub(crate) fn login_key_state() -> Result<InitialStorageRecord, StorageError> {
+    let login_key = LoginIndexKey::from_bytes([203; 32]);
+    let key_id = login_key.key_id(NetworkId::from_bytes([201; 32]));
+    InitialStorageRecord::new(
+        TableId::LoginIndexKeyState,
+        StoredKey::new(LOGIN_INDEX_KEY_STATE_KEY.to_vec())?,
+        1,
+        LoginIndexKeyState::stable(1, key_id)?.encode()?,
+    )
+}
+
+pub(crate) fn new_database() -> Result<TestDirectory, Box<dyn Error>> {
+    let directory = TestDirectory::create()?;
+    let state_directory = StateDirectory::open(directory.path())?;
+    initialize_storage(initialization(state_directory, vec![login_key_state()?])?)?;
+    Ok(directory)
+}
+
+/// Opens the database in this directory and starts its owner.
+pub(crate) fn start(database: &TestDirectory) -> Result<StorageOwner, StorageError> {
+    start_with_faults(database, StorageFaultInjector::disabled())
+}
+
+pub(crate) fn start_with_faults(
+    database: &TestDirectory,
+    faults: StorageFaultInjector,
+) -> Result<StorageOwner, StorageError> {
+    let state_directory = StateDirectory::open_with_faults(database.path(), faults)?;
+    StorageOwner::start(live_open_config(state_directory))
+}
+
+/// What the next batch has to say about the present state of the storage.
+pub(crate) fn present_state(
+    port: &StoragePort,
+) -> Result<(StorageMutationHead, StorageAccountingLimits), StorageError> {
+    let figures = port.try_statistics()?.wait()?;
+    let [
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        state_generation,
+        _,
+        storage_commit_sequence,
+        ..,
+    ] = figures.values();
+    let head = StorageMutationHead {
+        transaction_id: TransactionId::from_bytes([1; 16]),
+        expected_storage_commit_sequence: storage_commit_sequence,
+        expected_state_generation: state_generation,
+        advances_state: true,
+    };
+    let accounting = StorageAccountingLimits {
+        current_logical_database_bytes: figures.logical_database_bytes(),
+        current_bulk_database_bytes: figures.bulk_database_bytes(),
+        current_backup_stream_bytes: figures.backup_stream_bytes(),
+        database_max_bytes: test_limits().database_max_bytes,
+        backup_max_bytes: test_limits().backup_max_bytes,
+    };
+    Ok((head, accounting))
+}
+
+/// Stores these rows with one batch.
+pub(crate) fn commit(
+    port: &StoragePort,
+    mutations: Vec<RecordMutation>,
+) -> Result<CommitReceipt, Box<dyn Error>> {
+    let (head, accounting) = present_state(port)?;
+    let batch = StorageMutationBatch::new(head, accounting, mutations, Vec::new())?;
+    committed(port.try_commit(batch)?.wait()?)
+}
+
+pub(crate) fn committed(outcome: CommitOutcome) -> Result<CommitReceipt, Box<dyn Error>> {
+    match outcome {
+        CommitOutcome::Committed(receipt) => Ok(receipt),
+        CommitOutcome::Rejected(error) => Err(error.into()),
+        CommitOutcome::Indeterminate => Err("nobody can tell whether the batch is stored".into()),
+    }
+}
+
+/// The key of the account with this number.
+pub(crate) fn account_key(number: u32) -> Result<StoredKey, StorageError> {
+    let id = (u128::from(number) << 96).to_be_bytes();
+    StoredKey::new(AccountRandomId::from_bytes(id).to_text().into_bytes())
+}
+
+/// Adds the account with this number.
+pub(crate) fn new_account(number: u32) -> Result<RecordMutation, StorageError> {
+    let body = crate::domain_records::live_body(TableId::Account, 1)?;
+    let row = PersistentRecordValue::new(TableId::Account, 1, 1, 1, None, Vec::new(), body)?;
+    RecordMutation::put(
+        TableId::Account,
+        account_key(number)?,
+        1,
+        None,
+        row.encode()?,
+    )
+}
+
+/// Describes a stored row for the change that replaces or deletes it.
+pub(crate) fn existing(
+    port: &StoragePort,
+    table: TableId,
+    key: &StoredKey,
+) -> Result<ExistingRecord, Box<dyn Error>> {
+    let read = port.try_read(ReadPlan::exact(table, key.clone()))?.wait()?;
+    let record = read.records.first().ok_or("the row is missing")?;
+    let sealed = SealedRecord::decode(&record.sealed_record)?;
+    Ok(ExistingRecord::new(
+        sealed.record_schema(),
+        sealed.record_id()?,
+        record.sealed_record.len(),
+    )?)
 }
 
 pub(crate) fn live_open_config(state_directory: StateDirectory) -> StorageOpenConfig {
@@ -238,8 +316,9 @@ pub(crate) fn key_for(table: TableId) -> Result<StoredKey, Box<dyn Error>> {
         TableId::NicknameReservation | TableId::ChannelName => vec![2; 32],
         TableId::FederationPeer => vec![4; 16],
         TableId::FederationOrigin => vec![5; 48],
-        TableId::RequestResult => vec![6; 16],
-        TableId::EdgeOutbox | TableId::EdgeProjection => vec![7; 10],
+        TableId::RequestResult => vec![6; 64],
+        TableId::EdgeOutbox => vec![7; 32],
+        TableId::EdgeProjection => vec![7; 58],
         TableId::History => agenc_relay_storage::history_records::history_control_key(
             agenc_relay_types::ChannelInstanceId::from_bytes([1; 16]),
         )?

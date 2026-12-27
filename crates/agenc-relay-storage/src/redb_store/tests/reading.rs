@@ -36,7 +36,7 @@ fn readers_of_manifests_start_behind_those_that_a_checkpoint_has_replaced()
 }
 
 #[test]
-fn initialization_and_inventory_reject_invalid_database_shapes() -> Result<(), StorageError> {
+fn a_database_has_no_tables_and_no_meta_rows_but_the_known_ones() -> Result<(), StorageError> {
     let (_directory, store) = open_store("inventory-extra-table")?;
     let rejected = store.initialize_database(
         b"header",
@@ -234,7 +234,7 @@ fn a_range_ends_with_an_error_at_a_page_that_belongs_elsewhere() -> Result<(), S
 }
 
 #[test]
-fn oversized_rows_are_rejected_before_any_read_path_copies_them() -> Result<(), StorageError> {
+fn a_row_that_is_too_large_is_refused_before_it_is_copied() -> Result<(), StorageError> {
     let (_directory, store) = open_store("oversized-rows")?;
     initialize(&store, &[])?;
     let key = [9_u8; 32];

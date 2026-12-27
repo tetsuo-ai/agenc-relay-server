@@ -1,19 +1,22 @@
 //! Tests of the state owner.
 #![forbid(unsafe_code)]
 
-use agenc_relay_client_wire::{FramedLine, parse_message};
+use std::time::Duration;
+
 use tokio::sync::{mpsc, oneshot};
 
-use super::StateCoreExit;
+use self::support::serve;
+use super::client_input::ClientInputPort;
 use super::inbox::{
-    ConnectionOpenOutcome, LifecycleControl, LifecyclePhase, MaintenanceEvent, SourceAddressKey,
-    StateCoreMessage, connection_close_channel, lifecycle_channel,
+    ConnectionOpenOutcome, LifecyclePhase, MaintenanceEvent, SourceAddressKey, StateCoreMessage,
 };
-use crate::cancel::CancellationToken;
+use super::{StateCore, StateCoreExit};
 use crate::connection::{ClientSink, ConnectionGeneration};
 use crate::purpose::ListenerPurpose;
 use crate::sync::Arc;
-use crate::test_support::{FrameSink, StateCoreFixture, TestResult};
+use crate::test_support::{
+    FrameSink, PATIENCE, StateCoreFixture, TestResult, received, varied_entropy,
+};
 
 mod admin_requests;
 mod admin_revision;
@@ -45,73 +48,6 @@ mod stopping;
 mod support;
 mod tidying;
 
-/// Runs the actor with fresh control channels and returns its exit
-/// together with whatever the driver produced. The driver must keep the
-/// inbox sender alive until the actor exits, otherwise the closed inbox
-/// ends the run first.
-async fn run_core<Driver, Output>(
-    registration: bool,
-    driver: impl FnOnce(mpsc::Sender<StateCoreMessage>, LifecycleControl, CancellationToken) -> Driver,
-) -> TestResult<(StateCoreExit, Output)>
-where
-    Driver: Future<Output = TestResult<Output>>,
-{
-    run_core_with(
-        registration,
-        |_| Ok(()),
-        |inbox, lifecycle, token, ()| driver(inbox, lifecycle, token),
-    )
-    .await
-}
-
-/// Like `run_core`, with a setup step that may install private ports on
-/// the fixture before the actor starts and hand them to the driver.
-async fn run_core_with<Ports, Driver, Output>(
-    registration: bool,
-    setup: impl FnOnce(&mut StateCoreFixture) -> TestResult<Ports>,
-    driver: impl FnOnce(
-        mpsc::Sender<StateCoreMessage>,
-        LifecycleControl,
-        CancellationToken,
-        Ports,
-    ) -> Driver,
-) -> TestResult<(StateCoreExit, Output)>
-where
-    Driver: Future<Output = TestResult<Output>>,
-{
-    let mut fixture = if registration {
-        // Distinct bytes per draw so every session seed and transaction
-        // identity differs; a constant script would collide on the second
-        // registration.
-        StateCoreFixture::with_registration_router(
-            (0_u32..65_536)
-                .map(|index| u8::try_from((index * 7 + 3) % 256).unwrap_or_default())
-                .collect(),
-        )?
-    } else {
-        StateCoreFixture::new(Vec::new())?
-    };
-    let ports = setup(&mut fixture)?;
-    let mut parts = fixture.take_run_parts()?;
-    let (inbox, inbox_receiver) = mpsc::channel(8);
-    let (_close_port, close_inbox) = connection_close_channel();
-    let (lifecycle, lifecycle_receiver) = lifecycle_channel();
-    let token = CancellationToken::root();
-    let driven = driver(inbox, lifecycle, token.child()?, ports);
-    let run = parts.state.run(
-        inbox_receiver,
-        close_inbox,
-        lifecycle_receiver,
-        parts.storage,
-        parts.storage_reads,
-        parts.checkpoints,
-        parts.crypto,
-        token,
-    );
-    let (exit, output) = tokio::join!(run, driven);
-    Ok((exit, output?))
-}
-
 async fn send(inbox: &mpsc::Sender<StateCoreMessage>, message: StateCoreMessage) -> TestResult {
     inbox
         .send(message)
@@ -120,34 +56,70 @@ async fn send(inbox: &mpsc::Sender<StateCoreMessage>, message: StateCoreMessage)
     Ok(())
 }
 
-/// Opens one admitted onion connection per sink, acknowledging each.
+/// A new connection of the onion service, and where the state owner says whether it may stay.
+fn opened(
+    sink: Arc<dyn ClientSink>,
+) -> (StateCoreMessage, oneshot::Receiver<ConnectionOpenOutcome>) {
+    let (acknowledgement, outcome) = oneshot::channel();
+    let message = StateCoreMessage::Opened {
+        generation: sink.generation(),
+        purpose: ListenerPurpose::ClientOnion,
+        source: SourceAddressKey::onion_listener(),
+        sink,
+        acknowledgement,
+    };
+    (message, outcome)
+}
+
+/// A line of a client, as the reader of its connection hands it on.
+fn line(
+    generation: ConnectionGeneration,
+    sequence: u64,
+    text: &str,
+) -> TestResult<StateCoreMessage> {
+    Ok(StateCoreMessage::Line {
+        generation,
+        sequence,
+        message: Box::new(received(text.as_bytes())?),
+        place: None,
+    })
+}
+
+/// Opens a connection and returns where its lines come in.
+fn open_input(
+    state: &mut StateCore,
+    generation: ConnectionGeneration,
+) -> TestResult<ClientInputPort> {
+    let (message, mut outcome) = opened(FrameSink::new(generation, true));
+    assert!(state.step_message(message).is_none());
+    match outcome.try_recv()? {
+        ConnectionOpenOutcome::AcceptedInput(port) => Ok(port),
+        _ => Err("the connection has no input of its own".into()),
+    }
+}
+
+/// The connections of so many clients.
+fn connections(count: u64) -> Vec<Arc<FrameSink>> {
+    let numbers = (1..=count).map(ConnectionGeneration::new);
+    numbers.map(|number| FrameSink::new(number, true)).collect()
+}
+
+/// Opens one connection after the other.
 async fn open_connections(
     inbox: &mpsc::Sender<StateCoreMessage>,
     sinks: &[Arc<FrameSink>],
 ) -> TestResult<Vec<ConnectionOpenOutcome>> {
     let mut outcomes = Vec::new();
-    for (index, sink) in sinks.iter().enumerate() {
-        let (acknowledgement, accepted) = oneshot::channel();
-        send(
-            inbox,
-            StateCoreMessage::Opened {
-                generation: ConnectionGeneration::new(u64::try_from(index)? + 1),
-                purpose: ListenerPurpose::ClientOnion,
-                source: SourceAddressKey::onion_listener(),
-                sink: Arc::clone(sink) as Arc<dyn ClientSink>,
-                acknowledgement,
-            },
-        )
-        .await?;
-        outcomes.push(accepted.await?);
+    for sink in sinks {
+        let (message, outcome) = opened(Arc::clone(sink) as Arc<dyn ClientSink>);
+        send(inbox, message).await?;
+        outcomes.push(outcome.await?);
     }
     Ok(outcomes)
 }
 
-/// Feeds `(connection, line)` entries in order. A line of the form
-/// `WAIT <text>` blocks until that connection has received a line
-/// containing `<text>`, which is how the script stays behind durable
-/// commits without racing the actor.
+/// Sends lines, each with the number of its connection. `WAIT text` is no line: the script goes on
+/// when that connection has got a line with this text.
 async fn drive_script(
     inbox: &mpsc::Sender<StateCoreMessage>,
     sinks: &[Arc<FrameSink>],
@@ -158,39 +130,33 @@ async fn drive_script(
         let slot = usize::try_from(*connection)? - 1;
         let sink = sinks.get(slot).ok_or("unknown connection")?;
         let sequence = sequences.get_mut(slot).ok_or("unknown connection")?;
-        if let Some(needle) = line.strip_prefix("WAIT ") {
-            let mut delivered = false;
-            for _ in 0..5_000 {
-                if sink.lines().iter().any(|line| line.contains(needle)) {
-                    delivered = true;
-                    break;
+        if let Some(text) = line.strip_prefix("WAIT ") {
+            let has_come = async {
+                while !sink.has_line(text) {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-            }
-            if !delivered {
+            };
+            if tokio::time::timeout(PATIENCE, has_come).await.is_err() {
                 let lines: Vec<_> = sinks.iter().map(|sink| sink.lines()).collect();
-                return Err(format!(
-                    "connection {connection} never received {needle:?}: {lines:?}"
-                )
-                .into());
+                return Err(format!("client {connection} never got {text:?}: {lines:?}").into());
             }
             continue;
         }
         *sequence += 1;
-        let message = parse_message(FramedLine::new(line)?)?.ok_or("empty line")?;
-        send(
-            inbox,
-            StateCoreMessage::Line {
-                generation: ConnectionGeneration::new(*connection),
-                sequence: *sequence,
-                message: Box::new(message),
-                place: None,
-            },
-        )
-        .await?;
-        // The inbox is held while a batch is pending; pacing keeps the
-        // WAIT markers simple rather than being required for correctness.
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let generation = ConnectionGeneration::new(*connection);
+        send(inbox, self::line(generation, *sequence, line)?).await?;
     }
     Ok(())
+}
+
+/// Lets so many clients follow a script on a new relay, and returns what each of them has got.
+async fn play(count: u64, script: &[(u64, &str)]) -> TestResult<Vec<Vec<String>>> {
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
+    let sinks = connections(count);
+    serve(fixture.take_run_parts()?, async |controls| {
+        open_connections(&controls.inbox, &sinks).await?;
+        drive_script(&controls.inbox, &sinks, script).await
+    })
+    .await?;
+    Ok(sinks.iter().map(|sink| sink.lines()).collect())
 }

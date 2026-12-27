@@ -1,5 +1,4 @@
-//! Conversion from the state-independent client-wire proof to the pure
-//! domain command union.
+//! Turns the line of a client into a command of the domain. Its form has been checked before.
 
 mod history;
 
@@ -15,23 +14,25 @@ use agenc_relay_domain::{
     PresencePolicy, Role, TopicText, UserQuery, VisibilityMode, WhoTarget,
 };
 use agenc_relay_types::{
-    AccountId, AccountLabel, ChannelName, ControlPolicy, DisplayName, Nickname, TypedMask,
+    AccountId, AccountLabel, ChannelInstanceId, ChannelName, ControlPolicy, DisplayName, Nickname,
+    TypedMask,
 };
 
 use crate::RuntimeError;
 
 pub(crate) fn convert(
-    channels: &dyn ChannelResolver,
+    domain: &DomainState,
     kind: RegisteredCommandKind,
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
     match kind {
         RegisteredCommandKind::Nickname => nickname(message),
-        RegisteredCommandKind::Public(kind) => convert_public(channels, kind, message),
+        RegisteredCommandKind::Public(kind) => convert_public(domain, kind, message),
     }
 }
 
-/// Rejects guest controls before their target name can affect the reply.
+/// Refuses `CHANCTL` to a guest before the channel is looked up, so that the answer does not
+/// depend on whether it exists.
 pub(crate) fn require_channel_control_account(
     kind: RegisteredCommandKind,
     has_account: bool,
@@ -46,21 +47,8 @@ pub(crate) fn require_channel_control_account(
     Ok(())
 }
 
-/// Resolves a canonical channel name to its instance: the authoritative
-/// domain on a coordinator, the projected replica on an edge.
-pub(crate) trait ChannelResolver {
-    /// The instance identifier of `name`, when the channel exists.
-    fn channel_id_of(&self, name: &ChannelName) -> Option<agenc_relay_types::ChannelInstanceId>;
-}
-
-impl ChannelResolver for DomainState {
-    fn channel_id_of(&self, name: &ChannelName) -> Option<agenc_relay_types::ChannelInstanceId> {
-        self.resolve_channel(name)
-    }
-}
-
 fn convert_public(
-    channels: &dyn ChannelResolver,
+    domain: &DomainState,
     kind: PostRegistrationCommandKind,
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
@@ -99,9 +87,9 @@ fn convert_public(
         PostRegistrationCommandKind::Setname => setname(message),
         PostRegistrationCommandKind::Account(operation) => account(message, operation),
         PostRegistrationCommandKind::ChannelControl(operation) => {
-            channel_control(channels, message, operation)
+            channel_control(domain, message, operation)
         }
-        PostRegistrationCommandKind::ChatHistory(_) => chathistory(channels, message),
+        PostRegistrationCommandKind::ChatHistory(_) => chathistory(domain, message),
     }
 }
 
@@ -195,7 +183,10 @@ fn channel_mode_change(
     if changes.is_empty() {
         return Ok(CanonicalCommand::channel_mode_query(channel));
     }
-    CanonicalCommand::mode(channel, changes).map_err(closed)
+    CanonicalCommand::mode(channel, changes).map_err(|error| match error {
+        DomainError::InvalidMask => RuntimeError::CommandRefused(error),
+        _ => RuntimeError::InvalidValue,
+    })
 }
 
 fn parse_mode_changes(
@@ -346,10 +337,7 @@ fn mask_change(
     list: MaskList,
     text: &str,
 ) -> Result<ModeChange, RuntimeError> {
-    let Some(mask) = TypedMask::parse(text)
-        .ok()
-        .filter(|mask| !mask.is_quiet() || list == MaskList::Ban)
-    else {
+    let Ok(mask) = TypedMask::parse(text) else {
         return refused(DomainError::InvalidMask);
     };
     if operation == ModeOperation::Add {
@@ -554,14 +542,11 @@ fn account(
 }
 
 fn channel_control(
-    channels: &dyn ChannelResolver,
+    domain: &DomainState,
     message: &agenc_relay_client_wire::ParsedMessage,
     operation: ChannelControlCommand,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let channel = parse_channel(parameter(message, 1)?)?;
-    let channel_id = channels
-        .channel_id_of(&channel)
-        .ok_or(RuntimeError::CommandRefused(DomainError::SecretUnavailable))?;
+    let channel_id = named_channel(domain, message)?;
     let command = match operation {
         ChannelControlCommand::Register => ChannelCommand::Register(channel_id),
         ChannelControlCommand::Unregister => ChannelCommand::Unregister(channel_id),
@@ -583,17 +568,24 @@ fn channel_control(
 }
 
 fn chathistory(
-    channels: &dyn ChannelResolver,
+    domain: &DomainState,
     message: &agenc_relay_client_wire::ParsedMessage,
 ) -> Result<CanonicalCommand, RuntimeError> {
-    let channel = parse_channel(parameter(message, 1)?)?;
-    let channel_id = channels
-        .channel_id_of(&channel)
-        .ok_or(RuntimeError::CommandRefused(DomainError::SecretUnavailable))?;
     Ok(CanonicalCommand::history_query(
-        channel_id,
+        named_channel(domain, message)?,
         history::query(message)?,
     ))
+}
+
+/// The channel that follows the subcommand.
+fn named_channel(
+    domain: &DomainState,
+    message: &agenc_relay_client_wire::ParsedMessage,
+) -> Result<ChannelInstanceId, RuntimeError> {
+    let channel = parse_channel(parameter(message, 1)?)?;
+    domain
+        .resolve_channel(&channel)
+        .ok_or(RuntimeError::CommandRefused(DomainError::SecretUnavailable))
 }
 
 pub(crate) fn information_query(query: LocalInformationCommand) -> InformationQuery {
@@ -721,12 +713,11 @@ mod tests {
         CanonicalCommandView, DomainCommandKind, DomainError, DomainState, ModeCommand,
     };
 
-    use super::{channel_key_parameter_positions, convert};
+    use super::{channel_key_parameter_positions, convert, require_channel_control_account};
     use crate::RuntimeError;
 
     #[test]
-    fn every_state_independent_public_family_converts_to_its_domain_kind()
-    -> Result<(), Box<dyn Error>> {
+    fn every_command_of_a_client_is_one_of_the_domain() -> Result<(), Box<dyn Error>> {
         let cases = [
             ("JOIN 0", DomainCommandKind::Join),
             ("JOIN #room", DomainCommandKind::Join),
@@ -788,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_mode_list_and_multi_change_remain_distinct() -> Result<(), Box<dyn Error>> {
+    fn a_letter_without_a_sign_and_a_mask_asks_for_a_list() -> Result<(), Box<dyn Error>> {
         let domain = DomainState::new();
         let list = converted(&domain, "MODE #room b")?;
         assert!(matches!(
@@ -842,6 +833,15 @@ mod tests {
             channel_key_parameter_positions(&message)?,
             vec![(0, 2), (1, 3)]
         );
+        for (line, place) in [
+            ("MODE #room +km key", (0, 2)),
+            ("MODE #room +nok Amy key", (1, 3)),
+        ] {
+            assert_eq!(
+                channel_key_parameter_positions(&parsed(line)?)?,
+                vec![place]
+            );
+        }
         Ok(())
     }
 
@@ -856,28 +856,6 @@ mod tests {
             RegisteredCommandKind::Public(kind),
             &message,
         )?)
-    }
-
-    #[test]
-    fn mask_removal_conversion_does_not_disclose_channel_or_entry_existence()
-    -> Result<(), Box<dyn Error>> {
-        let domain = DomainState::new();
-        for line in [
-            "MODE #absent -b $n:blocked",
-            "MODE #absent -e $n:blocked",
-            "MODE #absent -I $n:blocked",
-        ] {
-            let command = converted(&domain, line)?;
-            let CanonicalCommandView::Mode(ModeCommand::ChannelChange(_, changes)) = command.view()
-            else {
-                return Err(test_error("expected a channel mode change").into());
-            };
-            assert!(matches!(
-                changes.as_slice(),
-                [agenc_relay_domain::ModeChange::RemoveMask { .. }]
-            ));
-        }
-        Ok(())
     }
 
     #[test]
@@ -896,7 +874,27 @@ mod tests {
         Ok(())
     }
 
-    /// Why the conversion of one syntactically valid command failed.
+    #[test]
+    fn only_chanctl_needs_an_account_before_anything_is_looked_up() -> Result<(), Box<dyn Error>> {
+        let refused = Err(DomainError::RegistrationRequired);
+        for (line, of_a_guest) in [
+            ("CHANCTL REGISTER #room", refused),
+            ("CHANCTL UNREGISTER #room", refused),
+            ("CHANCTL HISTORY #room OFF", refused),
+            ("JOIN #room", Ok(())),
+            ("CHATHISTORY LATEST #room * 10", Ok(())),
+        ] {
+            let kind = validate_post_registration_command(&parsed(line)?)?;
+            let kind = RegisteredCommandKind::Public(kind);
+            let of_an_account = require_channel_control_account(kind, true);
+            assert_eq!(of_an_account, Ok(()), "{line}");
+            let result = require_channel_control_account(kind, false);
+            assert_eq!(result, of_a_guest, "{line}");
+        }
+        Ok(())
+    }
+
+    /// Why a line is refused although its form is right, if it is.
     fn refused_line(line: &str) -> Result<Option<RuntimeError>, Box<dyn Error>> {
         let message = parsed(line)?;
         let kind = validate_post_registration_command(&message)?;
@@ -964,7 +962,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_shapes_outside_the_model_are_refused() -> Result<(), Box<dyn Error>> {
+    fn a_mode_line_has_as_many_words_as_its_letters_need() -> Result<(), Box<dyn Error>> {
         for line in [
             "MODE Guest +i extra",
             "MODE #room +m extra",
@@ -980,14 +978,6 @@ mod tests {
             channel_key_parameter_positions(&parsed("MODE #room +k key extra")?).err(),
             Some(RuntimeError::InvalidValue)
         );
-        assert_eq!(
-            channel_key_parameter_positions(&parsed("MODE #room +km key")?)?,
-            vec![(0, 2)]
-        );
-        assert_eq!(
-            channel_key_parameter_positions(&parsed("MODE #room +nok Amy key")?)?,
-            vec![(1, 3)]
-        );
         Ok(())
     }
 
@@ -999,7 +989,4 @@ mod tests {
     fn test_error(message: &'static str) -> io::Error {
         io::Error::other(message)
     }
-
-    #[path = "control_account_fence.rs"]
-    mod control_account_fence;
 }

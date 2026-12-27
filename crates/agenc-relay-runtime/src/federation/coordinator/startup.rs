@@ -233,17 +233,14 @@ fn restored_origin(object: &OriginRecord, record: &FederationOriginRecord) -> Or
     }
 }
 
-/// The account service keeps its results in the same table, under shorter keys. They are not
-/// the federation's to judge.
 fn admit_result(
     coordinator: &mut FederationCoordinator,
     context: &mut RestoreContext<'_>,
     key: &StoredKey,
     value: &PersistentRecordValue,
 ) -> Result<(), RuntimeError> {
-    let Ok(bytes) = <[u8; ReplayKey::BYTES]>::try_from(key.as_bytes()) else {
-        return Ok(());
-    };
+    let bytes = <[u8; ReplayKey::BYTES]>::try_from(key.as_bytes());
+    let bytes = bytes.map_err(|_| invalid_encoding())?;
     let key = request::operation_key(&ReplayKey::from_bytes(bytes));
     let retained = if value.record_kind() == HISTORY_COORDINATOR_RESULT_KIND {
         history_result(coordinator, context, bytes, value)?

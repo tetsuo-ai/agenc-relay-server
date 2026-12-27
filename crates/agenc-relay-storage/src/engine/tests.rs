@@ -13,31 +13,30 @@ use agenc_relay_types::{
     ServerId, ServerIncarnation, TransactionId,
 };
 
-use super::commit::{backup_charge, row_charges, verify_existing, verify_prepared_accounting};
-use super::figures::{CheckpointOutcome, CheckpointReceipt, RecoveredStorageState};
+use super::commit::{row_charges, verify_existing, verify_prepared_accounting};
+use super::figures::{CheckpointOutcome, CheckpointReceipt};
 use super::limits::{
     MAX_RETAINED_MANIFEST_BYTES, MAX_RETAINED_MANIFESTS, MAX_STORAGE_BYTES,
     MIN_CHECKPOINT_MANIFESTS, MIN_FIXED_RESERVE_BYTES, MIN_STORAGE_BYTES, StorageEngineLimits,
     StorageRuntimeLimits,
 };
 use super::opening::{StorageInspectionConfig, StorageOpenConfig, inspect_storage};
-use super::scan::{
-    record_references, reference_is_legal, validate_recovered_domain_record, verify_hashed_key,
-};
+use super::scan::row_references;
 use super::steps::{
     EngineCommitFailure, NONCE_BLOCK, STEPS_PER_GUARD, draw_nonces_with_faults, rejected,
 };
 use super::*;
+use crate::integrity::backup_charge;
 use crate::records::hashed_row_key;
 use crate::redb_store::{RESERVATION_META_KEY, RedbCommitFailure, RedbWrite};
 use crate::{
     BULK_RECORD_SCHEMA, BackupDestination, CommitOutcome, CommitReceipt, CommittedRecord,
     InitialStorageRecord, InspectionStateDirectory, IntegrityCheckpoint, IntegrityCheckpointTbs,
-    IntegrityManifest, IntegrityManifestTbs, LoginIndexKeyState, LoginIndexStoredKey,
-    LoginIndexValue, LoginIndexValueKind, MAX_NONCE_DRAWS, PersistentRecordValue, RecordMutation,
-    RecordReference, SCHEMA_GENERATION, StateDirectory, StateMetaTbs, StorageAccountingLimits,
-    StorageFaultBoundary, StorageFaultCase, StorageFaultInjector, StorageFaultSite,
-    StorageInitializationConfig, StorageInitializationOutcome, StorageMutationBatch,
+    IntegrityManifest, IntegrityManifestTbs, KEY_CHECK_STORED_KEY, LoginIndexKeyState,
+    LoginIndexStoredKey, LoginIndexValue, LoginIndexValueKind, MAX_NONCE_DRAWS,
+    PersistentRecordValue, RecordMutation, RecordReference, SCHEMA_GENERATION, StateDirectory,
+    StateMetaTbs, StorageAccountingLimits, StorageFaultBoundary, StorageFaultCase,
+    StorageFaultInjector, StorageFaultSite, StorageInitializationConfig, StorageMutationBatch,
     StorageMutationHead, initialize_storage, logical_record_charge,
 };
 
@@ -108,7 +107,7 @@ impl EngineFixture {
             login_state.encode()?,
         )?;
         let limits = engine_limits();
-        let outcome = initialize_storage(StorageInitializationConfig {
+        initialize_storage(StorageInitializationConfig {
             state_directory: StateDirectory::open_with_faults(&self.path, faults)?,
             header_tbs: crate::DatabaseHeaderTbs::new(
                 network,
@@ -124,20 +123,13 @@ impl EngineFixture {
             initial_records: vec![initial],
             state_generation: 0,
             limits,
-        })?;
-        match outcome {
-            StorageInitializationOutcome::Complete { .. } => Ok(()),
-            StorageInitializationOutcome::Indeterminate => Err(StorageError::Unavailable),
-        }
+        })
     }
 
     /// Closes the engine and opens the same directory again, as a restart does.
     pub(crate) fn reopen(&mut self) -> Result<(), StorageError> {
         drop(self.engine.take());
-        self.engine = Some(open_fixture_engine(
-            &self.path,
-            StorageFaultInjector::disabled(),
-        )?);
+        self.engine = Some(reopen(&self.path)?);
         Ok(())
     }
 
@@ -175,20 +167,25 @@ impl Drop for EngineFixture {
     }
 }
 
-fn open_fixture_engine(
-    path: &std::path::Path,
-    faults: StorageFaultInjector,
-) -> Result<StorageEngine, StorageError> {
-    StorageEngine::open(StorageOpenConfig {
+/// What opens the database of an [`EngineFixture`].
+fn open_config<D>(state_directory: D) -> StorageOpenConfig<D> {
+    StorageOpenConfig {
         expected_network_id: NetworkId::from_bytes([21; 32]),
         expected_server_id: ServerId::from_bytes([22; 16]),
-        state_directory: StateDirectory::open_with_faults(path, faults)?,
+        state_directory,
         storage_master_key: StorageMasterKey::from_bytes([27; 32]),
         rollback_guard_root_key: RollbackGuardRootKey::from_bytes([28; 32]),
         login_index_key: LoginIndexKey::from_bytes([23; 32]),
         previous_login_index_key: None,
         limits: engine_limits(),
-    })
+    }
+}
+
+fn open_fixture_engine(
+    path: &std::path::Path,
+    faults: StorageFaultInjector,
+) -> Result<StorageEngine, StorageError> {
+    StorageEngine::open(open_config(StateDirectory::open_with_faults(path, faults)?))
 }
 
 const fn engine_limits() -> StorageEngineLimits {
@@ -250,40 +247,14 @@ fn directory_fingerprint(path: &Path) -> Result<DirectoryFingerprint, StorageErr
 }
 
 fn inspection_config(path: &Path) -> Result<StorageInspectionConfig, StorageError> {
-    Ok(StorageInspectionConfig {
-        expected_network_id: NetworkId::from_bytes([21; 32]),
-        expected_server_id: ServerId::from_bytes([22; 16]),
-        state_directory: InspectionStateDirectory::open(path)?,
-        storage_master_key: StorageMasterKey::from_bytes([27; 32]),
-        rollback_guard_root_key: RollbackGuardRootKey::from_bytes([28; 32]),
-        login_index_key: LoginIndexKey::from_bytes([23; 32]),
-        previous_login_index_key: None,
-        limits: engine_limits(),
-    })
+    InspectionStateDirectory::open(path).map(open_config)
 }
 
-fn assert_recovered_durable_facts_match(
-    actual: RecoveredStorageState,
-    expected: RecoveredStorageState,
-) {
-    assert_eq!(actual.table_record_counts, expected.table_record_counts);
-    assert_eq!(actual.state_generation, expected.state_generation);
-    assert_eq!(
-        actual.storage_commit_sequence,
-        expected.storage_commit_sequence
-    );
-    assert_eq!(actual.manifest_sequence, expected.manifest_sequence);
-    assert_eq!(
-        actual.logical_database_bytes,
-        expected.logical_database_bytes
-    );
-    assert_eq!(actual.backup_stream_bytes, expected.backup_stream_bytes);
-    assert_eq!(actual.database_binding, expected.database_binding);
-    assert_eq!(
-        actual.storage_key_generation,
-        expected.storage_key_generation
-    );
-    assert_eq!(actual.recovery_epoch, expected.recovery_epoch);
+impl StorageEngine {
+    /// Whether the opening had to look at every page.
+    pub(crate) fn was_repaired(&self) -> bool {
+        self.store.was_repaired()
+    }
 }
 
 fn authenticate_state(engine: &mut StorageEngine, state: StateMetaTbs) -> Result<(), StorageError> {
@@ -305,7 +276,7 @@ fn active_checkpoint(engine: &StorageEngine) -> Result<IntegrityCheckpointTbs, S
     let sealed = SealedRecord::decode(&encoded)?;
     let plaintext = sealed.open(
         &engine.master_key,
-        engine.binding,
+        engine.header.tbs().binding(),
         TableId::IntegrityCheckpoint,
         1,
         engine.header.tbs().storage_key_generation,
@@ -324,7 +295,7 @@ fn active_manifest(engine: &StorageEngine) -> Result<IntegrityManifestTbs, Stora
     let sealed = SealedRecord::decode(&encoded)?;
     let plaintext = sealed.open(
         &engine.master_key,
-        engine.binding,
+        engine.header.tbs().binding(),
         TableId::IntegrityManifest,
         1,
         engine.header.tbs().storage_key_generation,
@@ -352,7 +323,7 @@ fn replace_manifest(
     let key = StoredKey::new(sequence.to_be_bytes().to_vec())?;
     let encoded = StorageSealContext::new(
         &engine.master_key,
-        engine.binding,
+        engine.header.tbs().binding(),
         engine.header.tbs().storage_key_generation,
     )?
     .seal(
@@ -504,12 +475,7 @@ fn reopen_config(
     Ok(StorageOpenConfig {
         expected_network_id: network,
         expected_server_id: server,
-        state_directory: StateDirectory::open(path)?,
-        storage_master_key: StorageMasterKey::from_bytes([27; 32]),
-        rollback_guard_root_key: RollbackGuardRootKey::from_bytes([28; 32]),
-        login_index_key: LoginIndexKey::from_bytes([23; 32]),
-        previous_login_index_key: None,
-        limits: engine_limits(),
+        ..open_config(StateDirectory::open(path)?)
     })
 }
 
@@ -523,27 +489,11 @@ fn account_key_for_test(byte: u8) -> Result<StoredKey, StorageError> {
 
 /// Reopens a fixture's directory with a growth cap on every operation.
 fn reopen_with_cap(path: &std::path::Path, cap: u64) -> Result<StorageEngine, StorageError> {
-    StorageEngine::open(StorageOpenConfig {
-        expected_network_id: NetworkId::from_bytes([21; 32]),
-        expected_server_id: ServerId::from_bytes([22; 16]),
-        state_directory: StateDirectory::open_with_faults(
-            path,
-            StorageFaultInjector::disabled().with_growth_cap(cap),
-        )?,
-        storage_master_key: StorageMasterKey::from_bytes([27; 32]),
-        rollback_guard_root_key: RollbackGuardRootKey::from_bytes([28; 32]),
-        login_index_key: LoginIndexKey::from_bytes([23; 32]),
-        previous_login_index_key: None,
-        limits: engine_limits(),
-    })
+    open_fixture_engine(path, StorageFaultInjector::disabled().with_growth_cap(cap))
 }
 
 fn reopen(path: &std::path::Path) -> Result<StorageEngine, StorageError> {
-    StorageEngine::open(reopen_config(
-        path,
-        NetworkId::from_bytes([21; 32]),
-        ServerId::from_bytes([22; 16]),
-    )?)
+    open_fixture_engine(path, StorageFaultInjector::disabled())
 }
 
 fn commit_advancing(engine: &mut StorageEngine, byte: u8) -> Result<CommitReceipt, StorageError> {

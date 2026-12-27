@@ -103,14 +103,36 @@ async fn what_waits_is_lost_with_its_link() -> TestResult {
         fixture.edge.pending.contains_key(&request),
         "the request is sent again over the next link"
     );
-    assert_eq!(fixture.edge.counters.violations, 0);
+    Ok(())
+}
+
+/// The events ahead of it can be lost. The coordinator gives it again over the next link.
+#[tokio::test]
+async fn a_result_that_comes_after_the_end_of_its_link_is_left_alone() -> TestResult {
+    let (mut fixture, request) = asked()?;
+    let result = result_of(&fixture.edge, request, &BUSY)?;
+    let late = FederationInbound {
+        link: fixture.edge.link().ok_or("link")?,
+        peer: COORDINATOR,
+        event: LinkEvent::Object {
+            carrier: ObjectCarrier::Result(result.descriptor),
+            object: result.object,
+        },
+        charge: None,
+    };
+    fixture.receive(0)?;
+    fixture.edge.fail_link(Violation::Phase);
+    let completions = fixture.edge.take_in(fixture.core.context_mut()?, late);
+    assert!(completions.is_empty());
+    assert!(fixture.edge.pending.contains_key(&request));
     Ok(())
 }
 
 /// How many events the open batch has.
-fn batched(edge: &EdgeFederation) -> TestResult<usize> {
+fn batched(edge: &EdgeFederation) -> TestResult<u64> {
+    let first = edge.cursor.map_or(0, |(stored, _)| stored + 1);
     match &edge.commit {
-        Some(PendingCommit::OrdinaryBatch(pending)) => Ok(pending.events),
+        Some(PendingCommit::OrdinaryBatch(pending)) => Ok(pending.cursor.0 + 1 - first),
         _ => Err("the events share a batch".into()),
     }
 }
@@ -285,7 +307,6 @@ async fn an_answer_that_a_batch_has_taken_along_outlives_its_link() -> TestResul
     let answers = fixture.edge.batch_applied(fixture.core.context_mut()?);
     assert!(answers.iter().all(is_ready), "the client has its answer");
     assert_eq!(fixture.edge.pending.len(), 0);
-    assert_eq!(fixture.edge.counters.violations, 0);
     Ok(())
 }
 
@@ -310,7 +331,7 @@ async fn a_result_that_does_not_fit_ends_the_link_after_its_batch() -> TestResul
     assert!(fixture.receive_read_result(result)?.is_empty());
     fixture.receive(1)?;
     fixture.take_up()?;
-    assert_eq!(fixture.edge.counters.violations, 0);
+    assert!(fixture.edge.live.is_some());
     fixture.core.commit_staged_batch().await?;
     let context = fixture.core.context_mut()?;
     assert!(fixture.edge.batch_applied(context).is_empty());

@@ -4,9 +4,9 @@ use agenc_relay_types::{ChannelInstanceId, MessageId, UserId, UtcMillisecond, Ut
 
 use super::mutation::Mutation;
 use super::requests::{ExternalInputs, contains_duplicate};
-use super::{DomainEvent, PlanDecision, PlanParts, RecipientSet, TargetFailure};
+use super::{DomainEvent, PlanDecision, PlanParts, RecipientSet, TargetFailure, rejected_plan};
 use crate::command::MessageTarget;
-use crate::{DomainCommandKind, DomainError, DomainState, MessageKind, SessionState};
+use crate::{DomainError, DomainState, MessageKind, SessionState};
 
 /// Whom a target of a message names.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -17,7 +17,7 @@ pub enum ResolvedMessageTarget {
     User(UserId),
 }
 
-/// One accepted target and its independently derived recipient set.
+/// A target that takes the message, and who gets it there.
 pub struct MessageRoute {
     message_id: MessageId,
     target: ResolvedMessageTarget,
@@ -26,19 +26,19 @@ pub struct MessageRoute {
 }
 
 impl MessageRoute {
-    /// Returns the immutable message identity allocated after policy acceptance.
+    /// The ID of the message at this target.
     #[must_use]
     pub const fn message_id(&self) -> MessageId {
         self.message_id
     }
 
-    /// Returns the target identity resolved at the command revision.
+    /// Whom the target names.
     #[must_use]
     pub const fn target(&self) -> ResolvedMessageTarget {
         self.target
     }
 
-    /// Borrows the exact logical recipients for this target.
+    /// Who gets the message.
     #[must_use]
     pub const fn recipients(&self) -> &RecipientSet {
         &self.recipients
@@ -52,7 +52,7 @@ impl MessageRoute {
     }
 }
 
-/// Complete content and routing data for one accepted message command.
+/// A message with its targets.
 pub struct MessageBatch {
     kind: MessageKind,
     sender: UserId,
@@ -67,13 +67,13 @@ impl MessageBatch {
         self.kind
     }
 
-    /// Returns the immutable sending user.
+    /// Who sends it.
     #[must_use]
     pub const fn sender(&self) -> UserId {
         self.sender
     }
 
-    /// Borrows validated plaintext when the command carries it.
+    /// The text, if it has one.
     #[must_use]
     pub fn body(&self) -> Option<&str> {
         self.body.as_ref().map(crate::MessageText::as_str)
@@ -91,7 +91,8 @@ struct ResolvedMessageRoute {
     recipients: RecipientSet,
 }
 
-pub(super) fn is_target_policy_failure(error: DomainError) -> bool {
+/// Whether a command is refused for one of its targets only, and goes on with the others.
+pub(super) fn concerns_one_target(error: DomainError) -> bool {
     matches!(
         error,
         DomainError::NotFound
@@ -106,6 +107,7 @@ pub(super) fn is_target_policy_failure(error: DomainError) -> bool {
             | DomainError::ChannelFull
             | DomainError::TooManyChannels
             | DomainError::EncryptedChannel
+            | DomainError::ServerBusy
     )
 }
 
@@ -121,7 +123,7 @@ impl DomainState {
         for (index, target) in message.targets().iter().enumerate() {
             match self.authorize_message_target(sender, target, now) {
                 Ok(()) => accepted.push(self.resolve_message_target(target)?),
-                Err(error) if is_target_policy_failure(error) => {
+                Err(error) if concerns_one_target(error) => {
                     failures.push(TargetFailure::message(index, target, error)?);
                 }
                 Err(error) => return Err(error),
@@ -155,18 +157,11 @@ impl DomainState {
         let now = inputs.utc_now.ok_or(DomainError::ExternalInputMismatch)?;
         let (resolved_routes, failures) =
             self.resolve_message_targets(sender, &message, now.second())?;
-        if inputs.message_ids.len() != message.targets().len()
-            || contains_duplicate(&inputs.message_ids)
-        {
+        if contains_duplicate(&inputs.message_ids) {
             return Err(DomainError::ExternalInputMismatch);
         }
-        let kind = match message.kind() {
-            MessageKind::Privmsg => DomainCommandKind::Privmsg,
-            MessageKind::Notice => DomainCommandKind::Notice,
-            MessageKind::Tagmsg => DomainCommandKind::Tagmsg,
-        };
         if resolved_routes.is_empty() {
-            return self.rejected_plan(kind, failures);
+            return rejected_plan(failures);
         }
         let mut events = Vec::new();
         let mut recipients = RecipientSet::new();

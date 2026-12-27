@@ -22,7 +22,7 @@ fn an_audit_record_keeps_its_signed_body_exactly() -> Result<(), StorageError> {
 }
 
 #[test]
-fn audit_kind_registration_keeps_checkpoints_and_unknown_arms_closed() {
+fn the_audit_log_has_two_kinds_of_events_and_one_of_summaries() {
     assert!(record_kind_is_valid(TableId::Audit, 1));
     assert!(!record_kind_is_valid(TableId::Audit, 0));
     assert!(!record_kind_is_valid(TableId::Audit, 3));

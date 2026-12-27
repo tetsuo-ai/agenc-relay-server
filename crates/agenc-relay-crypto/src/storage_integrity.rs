@@ -49,12 +49,6 @@ impl RollbackGuardRootKey {
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(SecretBytes::new(bytes))
     }
-
-    /// Whether both are the same key. The time that this takes does not tell where they differ.
-    #[must_use]
-    pub fn matches(&self, other: &Self) -> bool {
-        bool::from(self.0.as_bytes().ct_eq(other.0.as_bytes()))
-    }
 }
 
 /// The database that [`StorageIntegrityKeys`] are for.
@@ -272,16 +266,6 @@ pub fn integrity_checkpoint_hash(encoded_tbs: &[u8]) -> Result<StorageDigest, Cr
 /// Hashes a tracked row for [`TrackedStateHasher`].
 pub fn tracked_record_commitment(encoded_tuple: &[u8]) -> Result<StorageDigest, CryptoError> {
     labeled_digest(RECORD_COMMITMENT_LABEL, &[encoded_tuple])
-}
-
-/// Computes the digest of all tracked rows at once.
-pub fn tracked_state_digest(commitments: &[StorageDigest]) -> Result<StorageDigest, CryptoError> {
-    let mut hasher = TrackedStateHasher::new();
-    for commitment in commitments {
-        hasher.update(*commitment)?;
-    }
-    let (_record_count, digest) = hasher.finalize();
-    Ok(digest)
 }
 
 /// Computes the digest of all tracked rows, one after the other in the order of their keys.

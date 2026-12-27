@@ -619,12 +619,11 @@ pub(crate) fn requester_nickname(context: &StateCoreContext, requester: UserId) 
         .unwrap_or_else(|| "*".to_owned())
 }
 
-/// What one `900` names for an authenticated session.
+/// What a `900` says about a client that has logged in.
 pub(crate) struct LoggedIn {
-    /// The session's public prefix, `<nick>!<user>@<host>`, rendered by the
-    /// same function as every other prefix of that session.
+    /// How others see the session: `<nick>!<user>@<host>`.
     pub(crate) mask: String,
-    /// The account's public label, or `*` when the account has none.
+    /// The label of the account, or `*` if it has none.
     pub(crate) label: String,
 }
 
@@ -669,7 +668,7 @@ pub(crate) fn account_setting_updated(
     .map_err(|_| RuntimeError::InvalidValue)
 }
 
-/// The same public committed channel-setting receipt on both relay roles.
+/// Says that a setting of a channel is stored.
 pub(crate) fn channel_setting_updated(
     capabilities: &CapabilityState,
     prefix: &str,
@@ -817,11 +816,8 @@ mod tests {
         Ok(())
     }
 
-    /// The floor covers exactly the concealment outcomes of the four
-    /// commands whose answer would otherwise distinguish a missing target
-    /// from a concealed one.
     #[test]
-    fn only_concealment_outcomes_of_the_four_commands_are_floored() -> Result<(), Box<dyn Error>> {
+    fn only_an_answer_that_hides_a_channel_has_to_wait() -> Result<(), Box<dyn Error>> {
         for command in [
             "JOIN #secret",
             "NAMES #secret",
@@ -840,8 +836,7 @@ mod tests {
             ] {
                 assert!(!floored(&request, &[error]), "{command} {error:?}");
             }
-            // A multi-target request is floored only when every outcome is
-            // a concealment, so no other failure is delayed.
+            // With several targets nothing else may wait with them.
             assert!(floored(
                 &request,
                 &[DomainError::NotFound, DomainError::SecretUnavailable]

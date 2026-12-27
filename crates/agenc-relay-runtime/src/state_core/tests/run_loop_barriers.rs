@@ -1,13 +1,12 @@
-//! The running actor: cancellation, quiescence and the phases of a stop.
+//! What happens while the state owner ends: what it still does, and what it does not begin any more.
 #![forbid(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use agenc_relay_crypto::CryptoWorkerError;
 use agenc_relay_storage::{ReadPlan, StoredKey, TableId};
 
-use super::support::{account_plan, run_fixture, run_parts};
+use super::support::{account_plan, run};
 use super::*;
 use crate::bridge::crypto::CryptoJobOutput;
 use crate::bridge::{
@@ -17,30 +16,23 @@ use crate::bridge::{
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::inbox::{CloseReason, LifecycleFailure};
 use crate::state_core::{CommandObservation, CommandRouter, RouteOutcome, StateCoreContext};
-use crate::test_support::varied_entropy;
+use crate::test_support::go_through;
+
+/// Long enough to see that something waits.
+const A_WHILE: Duration = Duration::from_millis(100);
 
 #[tokio::test]
-async fn cancellation_waits_for_the_staged_batch_to_become_durable() -> TestResult {
+async fn what_is_staged_is_stored_before_a_cancelled_core_ends() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
-    let context = fixture.context_mut()?;
-    let plan = account_plan(context, 7)?;
-    context
-        .stage_durable(plan, FanoutRequest::empty(), None)
-        .map_err(|refused| format!("{refused:?}"))?;
-    let (exit, _inbox, state) = run_fixture(&mut fixture, |controls| async move {
+    stage_account(fixture.context_mut()?, 7)?;
+    let (exit, _controls, state) = run(fixture.take_run_parts()?, async |controls| {
         controls.token.cancel();
-        Ok(controls.inbox)
+        Ok(controls)
     })
     .await?;
-    assert!(matches!(exit, StateCoreExit::Cancelled), "{exit:?}");
-    assert!(
-        state
-            .context
-            .domain()
-            .account(agenc_relay_testkit::account_id(7))
-            .is_some(),
-        "the staged account committed before the core stopped"
-    );
+    assert_eq!(exit, StateCoreExit::Cancelled);
+    let account = agenc_relay_testkit::account_id(7);
+    assert!(state.context.domain().account(account).is_some());
     assert!(!state.context.is_storing());
     Ok(())
 }
@@ -48,64 +40,50 @@ async fn cancellation_waits_for_the_staged_batch_to_become_durable() -> TestResu
 #[tokio::test]
 async fn an_idle_core_stops_at_once_when_cancelled() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let (exit, _inbox, state) = run_fixture(&mut fixture, |controls| async move {
+    let (exit, _controls, state) = run(fixture.take_run_parts()?, async |controls| {
         controls.token.cancel();
-        Ok(controls.inbox)
+        Ok(controls)
     })
     .await?;
-    assert!(matches!(exit, StateCoreExit::Cancelled), "{exit:?}");
+    assert_eq!(exit, StateCoreExit::Cancelled);
     assert!(state.context.quiescing);
     Ok(())
 }
 
 #[tokio::test]
-async fn a_connection_opened_after_quiescence_is_never_acknowledged() -> TestResult {
-    let (exit, (_inbox, acknowledged)) = run_core(false, |inbox, lifecycle, _token| async move {
-        lifecycle
-            .request(LifecyclePhase::Quiesce)
-            .await
-            .map_err(|_| "quiesce")?;
-        let (acknowledgement, accepted) = oneshot::channel();
-        send(
-            &inbox,
-            StateCoreMessage::Opened {
-                generation: ConnectionGeneration::new(1),
-                purpose: ListenerPurpose::ClientOnion,
-                source: SourceAddressKey::onion_listener(),
-                sink: FrameSink::new(ConnectionGeneration::new(1), true),
-                acknowledgement,
-            },
-        )
-        .await?;
-        let acknowledged = accepted.await.is_ok();
-        lifecycle
-            .request(LifecyclePhase::Stop)
-            .await
-            .map_err(|_| "stop")?;
-        Ok((inbox, acknowledged))
+async fn a_relay_that_stops_takes_no_new_connection() -> TestResult {
+    let mut fixture = StateCoreFixture::new(Vec::new())?;
+    serve(fixture.take_run_parts()?, async |controls| {
+        go_through(&controls.lifecycle, &[LifecyclePhase::Quiesce]).await?;
+        let (message, outcome) = opened(FrameSink::new(ConnectionGeneration::new(1), true));
+        send(&controls.inbox, message).await?;
+        assert!(outcome.await.is_err());
+        Ok(())
     })
     .await?;
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
-    assert!(!acknowledged, "a quiescing core admits no connection");
     Ok(())
 }
 
 #[tokio::test]
 async fn a_flush_waits_until_all_clients_have_read_everything() -> TestResult {
-    let (exit, (_inbox, flushed)) = run_core(false, |inbox, lifecycle, _token| async move {
-        let sinks = [FrameSink::new(ConnectionGeneration::new(1), true)];
-        open_connections(&inbox, &sinks).await?;
-        assert_eq!(lifecycle.request(LifecyclePhase::Drain).await, Ok(()));
+    let mut fixture = StateCoreFixture::new(Vec::new())?;
+    let (exit, _controls, _state) = run(fixture.take_run_parts()?, async |controls| {
+        let lifecycle = &controls.lifecycle;
+        open_connections(&controls.inbox, &connections(1)).await?;
+        go_through(lifecycle, &[LifecyclePhase::Drain]).await?;
         let mut flushing = Box::pin(lifecycle.request(LifecyclePhase::Flush));
-        let early = tokio::time::timeout(Duration::from_millis(100), &mut flushing).await;
+        let early = tokio::time::timeout(A_WHILE, &mut flushing).await;
         assert!(early.is_err(), "{early:?}");
-        assert_eq!(lifecycle.request(LifecyclePhase::Drain).await, Ok(()));
-        assert_eq!(lifecycle.request(LifecyclePhase::Stop).await, Ok(()));
-        Ok((inbox, flushing.await))
+        go_through(lifecycle, &[LifecyclePhase::Drain, LifecyclePhase::Stop]).await?;
+        assert_eq!(
+            flushing.await,
+            Err(LifecycleFailure),
+            "the relay has stopped"
+        );
+        Ok(controls)
     })
     .await?;
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
-    assert_eq!(flushed, Err(LifecycleFailure), "the state owner has ended");
+    assert_eq!(exit, StateCoreExit::Stopped);
     Ok(())
 }
 
@@ -196,19 +174,15 @@ async fn reads_that_have_to_wait_are_answered_as_well() -> TestResult {
         let key = StoredKey::new(vec![1])?;
         reads.push(context.submit_storage_read(ReadPlan::exact(TableId::OpaqueRecord, key))?);
     }
-    let expected = reads.len();
-    let (exit, (_inbox, mut answers), _state) = run_fixture(&mut fixture, |controls| async move {
+    let (mut answers, _state) = serve(fixture.take_run_parts()?, async |_controls| {
         let mut answers = Vec::new();
-        while answers.len() < expected {
-            let answer = tokio::time::timeout(Duration::from_secs(5), answered.recv()).await;
-            let Ok(Some(read)) = answer else { break };
-            answers.push(read);
+        while answers.len() < reads.len() {
+            let answer = tokio::time::timeout(PATIENCE, answered.recv()).await?;
+            answers.push(answer.ok_or("the router is gone")?);
         }
-        let _stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
-        Ok((controls.inbox, answers))
+        Ok(answers)
     })
     .await?;
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
     answers.sort_unstable();
     assert_eq!(answers, reads);
     Ok(())
@@ -238,20 +212,14 @@ async fn a_router_may_stage_a_plan_for_everything_it_waited_for() -> TestResult 
         })?;
     }
     parts.crypto = completions;
-    let (exit, (_inbox, staged, drained), state) = run_parts(parts, |controls| async move {
-        let mut staged = Vec::new();
-        while staged.len() < 4 {
-            let outcome = tokio::time::timeout(Duration::from_secs(5), outcomes.recv()).await;
-            staged.push(outcome.unwrap_or_default());
+    let ((), state) = serve(parts, async |controls| {
+        for _ in 0..4 {
+            let staged = tokio::time::timeout(PATIENCE, outcomes.recv()).await?;
+            assert_eq!(staged, Some(Ok(())));
         }
-        let drained = controls.lifecycle.request(LifecyclePhase::Drain).await;
-        let _stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
-        Ok((controls.inbox, staged, drained))
+        go_through(&controls.lifecycle, &[LifecyclePhase::Drain]).await
     })
     .await?;
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
-    assert_eq!(staged, vec![Some(Ok(())); 4]);
-    assert_eq!(drained, Ok(()));
     assert_eq!(state.context.head.storage_commit_sequence, before + 5);
     Ok(())
 }
@@ -308,29 +276,23 @@ impl CommandRouter for PatientRouter {
 async fn a_stop_ends_the_wait_for_changes() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     fixture.state_mut()?.router = Box::new(PatientRouter::default());
-    let (exit, _ends, _state) = run_fixture(&mut fixture, |controls| async move {
-        let draining = controls.lifecycle.request(LifecyclePhase::Drain);
-        let drained = tokio::time::timeout(Duration::from_secs(5), draining).await?;
-        assert_eq!(drained, Ok(()));
-        let _stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
-        Ok(controls.inbox)
+    serve(fixture.take_run_parts()?, async |controls| {
+        go_through(&controls.lifecycle, &[LifecyclePhase::Drain]).await
     })
     .await?;
-    assert_eq!(exit, StateCoreExit::Stopped);
     Ok(())
 }
 
 #[tokio::test]
 async fn a_stop_waits_for_the_work_of_the_router() -> TestResult {
-    const A_WHILE: Duration = Duration::from_millis(100);
     for is_cancelled in [false, true] {
         let mut fixture = StateCoreFixture::new(Vec::new())?;
         let is_settled = Arc::new(AtomicBool::new(false));
         fixture.state_mut()?.router = Box::new(WorkingRouter {
             is_settled: Arc::clone(&is_settled),
         });
-        let (exit, _ends, _state) = run_fixture(&mut fixture, |controls| async move {
-            let sinks = [FrameSink::new(ConnectionGeneration::new(1), true)];
+        let (exit, _controls, _state) = run(fixture.take_run_parts()?, async |controls| {
+            let sinks = connections(1);
             open_connections(&controls.inbox, &sinks).await?;
             let mut draining = Box::pin(controls.lifecycle.request(LifecyclePhase::Drain));
             let early = tokio::time::timeout(A_WHILE, &mut draining).await;
@@ -339,22 +301,20 @@ async fn a_stop_waits_for_the_work_of_the_router() -> TestResult {
                 controls.token.cancel();
             }
             // The state owner still works, and its clients know nothing yet.
-            let quiesced = controls.lifecycle.request(LifecyclePhase::Quiesce).await;
-            assert_eq!(quiesced, Ok(()));
+            go_through(&controls.lifecycle, &[LifecyclePhase::Quiesce]).await?;
             assert_eq!(sinks[0].lines(), [""; 0]);
 
             is_settled.store(true, Ordering::SeqCst);
             // It looks again after its next step, as it does after an answer to the router.
             let _woken = controls.lifecycle.request(LifecyclePhase::Quiesce).await;
-            let drained = tokio::time::timeout(Duration::from_secs(5), draining).await?;
-            assert_eq!(drained, Ok(()));
+            assert_eq!(tokio::time::timeout(PATIENCE, draining).await?, Ok(()));
             let lines = sinks[0].lines().concat();
             assert!(lines.contains("Server shutting down"), "{lines}");
             assert_eq!(sinks[0].closed(), Some(CloseReason::Shutdown));
             if !is_cancelled {
-                let _stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
+                go_through(&controls.lifecycle, &[LifecyclePhase::Stop]).await?;
             }
-            Ok(controls.inbox)
+            Ok(controls)
         })
         .await?;
         let expected = if is_cancelled {

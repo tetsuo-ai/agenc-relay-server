@@ -3,8 +3,8 @@
 use agenc_relay_types::{DisplayName, Nickname, UserId};
 
 use super::mutation::{MonitorChange, Mutation};
-use super::{DomainEvent, PlanDecision, RecipientSet, TargetFailure};
-use crate::{DomainCommandKind, DomainError, DomainState, SessionState};
+use super::{DomainEvent, PlanDecision, RecipientSet, TargetFailure, rejected_plan};
+use crate::{DomainError, DomainState, SessionState};
 
 /// Those of the nicknames that the session can watch: the ones that it watches, and others as long
 /// as there is room. The rest become failures.
@@ -84,19 +84,16 @@ impl DomainState {
             MonitorChange::Add(targets) => {
                 let added = nicknames_with_room(session, targets, &mut failures)?;
                 if added.is_empty() {
-                    let kind = DomainCommandKind::Monitor;
-                    return self.rejected_plan(kind, failures);
+                    return rejected_plan(failures);
                 }
                 MonitorChange::Add(added)
             }
             change => change,
         };
-        let mut recipients = RecipientSet::new();
-        recipients.insert(user_id);
         self.command_plan_with_failures(
             vec![Mutation::SetMonitor { user_id, change }],
             Vec::new(),
-            recipients,
+            RecipientSet::new(),
             failures,
         )
     }

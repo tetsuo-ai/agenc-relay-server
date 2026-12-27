@@ -1,26 +1,22 @@
-//! Online backup phases through the real storage owner: the exact
-//! authenticated length, one cut under interleaved commits, refusals at
-//! every pass boundary, the `R(F) + O` admission boundaries, and restart
-//! cleanup.
+//! Backups that the owner of a running storage makes: beside changes, on a full disk, after a
+//! failure and beside a stop.
 
 use std::error::Error;
 use std::fs;
+use std::ops::Range;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use agenc_relay_crypto::{RollbackGuardRootKey, SIGNATURE_BYTES, SigningKey, StorageMasterKey};
 use agenc_relay_storage::{
-    BackupDestination, BackupReceipt, CommitOutcome, FilesystemCause,
-    MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, PersistentRecordValue, RecordMutation, StateDirectory,
-    StorageAccountingLimits, StorageError, StorageFaultBoundary, StorageFaultCase,
-    StorageFaultInjector, StorageFaultSite, StorageMutationBatch, StorageMutationHead,
-    StorageOwner, StoragePort, StoredKey, TableId, verify_backup,
+    BackupDestination, BackupReceipt, FilesystemCause, MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH,
+    StorageError, StorageFaultBoundary, StorageFaultCase, StorageFaultInjector, StorageFaultSite,
+    StoragePort, verify_backup,
 };
-use agenc_relay_types::{AccountRandomId, TransactionId};
 
 use crate::support::{
-    InitializedLiveFixture, TestDirectory, directory_names, initialized_live_fixture,
-    live_open_config, trusted_signer,
+    TestDirectory, commit, directory_names, new_account, new_database, start, start_with_faults,
+    trusted_signer,
 };
 
 const SIGNING_KEY: [u8; 64] = [209; 64];
@@ -34,75 +30,10 @@ fn names_with_prefix(directory: &Path, prefix: &str) -> Result<Vec<String>, Box<
         .collect())
 }
 
-fn account_key(index: u32) -> Result<StoredKey, Box<dyn Error>> {
-    let mut bytes = [0_u8; 16];
-    bytes
-        .get_mut(..4)
-        .ok_or("short account id")?
-        .copy_from_slice(&index.to_be_bytes());
-    Ok(StoredKey::new(
-        AccountRandomId::from_bytes(bytes).to_text().into_bytes(),
-    )?)
-}
-
-fn account_plaintext() -> Result<Vec<u8>, Box<dyn Error>> {
-    Ok(PersistentRecordValue::new(
-        TableId::Account,
-        1,
-        1,
-        1,
-        None,
-        Vec::new(),
-        crate::domain_records::live_body(TableId::Account, 1)?,
-    )?
-    .encode()?)
-}
-
-/// Commits `count` account rows in one batch against the owner's current head.
-fn commit_accounts(
-    port: &StoragePort,
-    first: u32,
-    count: u32,
-    transaction: u8,
-) -> Result<(), Box<dyn Error>> {
-    let values = port.try_statistics()?.wait()?.values();
-    let head = StorageMutationHead {
-        transaction_id: TransactionId::from_bytes([transaction; 16]),
-        expected_storage_commit_sequence: values[8],
-        expected_state_generation: values[6],
-        advances_state: true,
-    };
-    let accounting = StorageAccountingLimits {
-        current_logical_database_bytes: values[0],
-        current_bulk_database_bytes: values[1],
-        current_backup_stream_bytes: values[4],
-        database_max_bytes: values[3],
-        backup_max_bytes: values[5],
-    };
-    let mutations = (first..first + count)
-        .map(|index| {
-            Ok(RecordMutation::put(
-                TableId::Account,
-                account_key(index)?,
-                1,
-                None,
-                account_plaintext()?,
-            )?)
-        })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-    let outcome = port
-        .try_commit(StorageMutationBatch::new(
-            head,
-            accounting,
-            mutations,
-            Vec::new(),
-        )?)?
-        .wait()?;
-    match outcome {
-        CommitOutcome::Committed(_) => Ok(()),
-        CommitOutcome::Rejected(error) => Err(error.into()),
-        CommitOutcome::Indeterminate => Err("indeterminate commit".into()),
-    }
+/// Adds accounts with one batch.
+fn add_accounts(port: &StoragePort, numbers: Range<u32>) -> Result<(), Box<dyn Error>> {
+    commit(port, numbers.map(new_account).collect::<Result<_, _>>()?)?;
+    Ok(())
 }
 
 fn backup(
@@ -137,21 +68,15 @@ fn verified_bytes(path: &Path, receipt: &BackupReceipt) -> Result<Vec<u8>, Box<d
     Ok(bytes)
 }
 
-fn open_owner(fixture: &InitializedLiveFixture) -> Result<StorageOwner, Box<dyn Error>> {
-    Ok(StorageOwner::start(live_open_config(
-        StateDirectory::open(fixture.directory.path())?,
-    ))?)
-}
-
 #[test]
 fn a_backup_that_fits_writes_the_authenticated_length_and_one_cut_survives_interleaved_commits()
 -> Result<(), Box<dyn Error>> {
-    let fixture = initialized_live_fixture()?;
-    let owner = open_owner(&fixture)?;
+    let fixture = new_database()?;
+    let owner = start(&fixture)?;
     let port = owner.port();
     // More rows than one production slice holds, so every pass takes at
     // least two slices under the real budget.
-    commit_accounts(&port, 1, 4_200, 1)?;
+    add_accounts(&port, 0..4_200)?;
     let authenticated_length = port.try_statistics()?.wait()?.backup_stream_bytes();
     let backups = TestDirectory::create()?;
 
@@ -166,8 +91,8 @@ fn a_backup_that_fits_writes_the_authenticated_length_and_one_cut_survives_inter
         1_700_000_000,
         [1; 16],
     )?;
-    for round in 0..3_u32 {
-        commit_accounts(&port, 10_000 + round, 1, 10 + u8::try_from(round)?)?;
+    for number in 10_000..10_003 {
+        add_accounts(&port, number..number + 1)?;
     }
     let interleaved = interleaved.wait()?;
     let interleaved_bytes =
@@ -191,7 +116,7 @@ fn a_backup_that_fits_writes_the_authenticated_length_and_one_cut_survives_inter
         ]
     );
     assert_eq!(
-        names_with_prefix(fixture.directory.path(), SCRATCH_PREFIX)?,
+        names_with_prefix(fixture.path(), SCRATCH_PREFIX)?,
         Vec::<String>::new()
     );
     owner.shutdown()?;
@@ -207,7 +132,7 @@ fn a_refusal_at_each_pass_boundary_leaves_no_temporary_and_the_same_name_retries
         (1, StorageFaultBoundary::After),
         (2, StorageFaultBoundary::Before),
     ] {
-        let fixture = initialized_live_fixture()?;
+        let fixture = new_database()?;
         let faults = StorageFaultInjector::new(
             StorageFaultCase {
                 site: StorageFaultSite::BackupRecord,
@@ -215,12 +140,9 @@ fn a_refusal_at_each_pass_boundary_leaves_no_temporary_and_the_same_name_retries
             },
             u64::MAX,
         )?;
-        let owner = StorageOwner::start(live_open_config(StateDirectory::open_with_faults(
-            fixture.directory.path(),
-            faults.clone(),
-        )?))?;
+        let owner = start_with_faults(&fixture, faults.clone())?;
         let port = owner.port();
-        commit_accounts(&port, 1, 7, 1)?;
+        add_accounts(&port, 0..7)?;
         let backups = TestDirectory::create()?;
         let clean = backup(&port, backups.path(), "clean.backup", 1)?;
         faults.arm_after_current(clean.record_count * pass + 1)?;
@@ -236,7 +158,7 @@ fn a_refusal_at_each_pass_boundary_leaves_no_temporary_and_the_same_name_retries
             "pass {pass}"
         );
         assert_eq!(
-            names_with_prefix(fixture.directory.path(), SCRATCH_PREFIX)?,
+            names_with_prefix(fixture.path(), SCRATCH_PREFIX)?,
             Vec::<String>::new()
         );
         let retry = backup(&port, backups.path(), "retry.backup", 2)?;
@@ -250,8 +172,10 @@ fn a_refusal_at_each_pass_boundary_leaves_no_temporary_and_the_same_name_retries
 
 #[test]
 fn a_backup_leaves_the_room_that_every_change_needs() -> Result<(), Box<dyn Error>> {
-    let fixture = initialized_live_fixture()?;
-    let output_length = fixture.backup_stream_bytes;
+    let fixture = new_database()?;
+    let owner = start(&fixture)?;
+    let output_length = owner.recovered_state().backup_stream_bytes();
+    owner.shutdown()?;
     let needed = output_length + MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH;
     // The free space is made up: the reserve and this much.
     for (label, headroom, admits) in [
@@ -260,10 +184,10 @@ fn a_backup_leaves_the_room_that_every_change_needs() -> Result<(), Box<dyn Erro
         ("plus one", needed + 1, true),
     ] {
         let backups = TestDirectory::create()?;
-        let owner = StorageOwner::start(live_open_config(StateDirectory::open_with_faults(
-            fixture.directory.path(),
+        let owner = start_with_faults(
+            &fixture,
             StorageFaultInjector::disabled().with_capacity_headroom(headroom),
-        )?))?;
+        )?;
         let outcome = backup(&owner.port(), backups.path(), "boundary.backup", 1);
         let _ = owner.shutdown();
         match outcome {
@@ -284,7 +208,7 @@ fn a_backup_leaves_the_room_that_every_change_needs() -> Result<(), Box<dyn Erro
             Vec::<String>::new()
         );
         assert_eq!(
-            names_with_prefix(fixture.directory.path(), SCRATCH_PREFIX)?,
+            names_with_prefix(fixture.path(), SCRATCH_PREFIX)?,
             Vec::<String>::new()
         );
     }
@@ -294,26 +218,26 @@ fn a_backup_leaves_the_room_that_every_change_needs() -> Result<(), Box<dyn Erro
 #[test]
 fn a_restart_between_phases_sweeps_every_temporary_and_the_next_backup_publishes()
 -> Result<(), Box<dyn Error>> {
-    let fixture = initialized_live_fixture()?;
+    let fixture = new_database()?;
     let backups = TestDirectory::create()?;
     // What a kill between phases leaves behind: a backup temporary and a
     // scratch, both random-named under their fixed prefixes.
     for (directory, prefix) in [
         (backups.path(), BACKUP_TEMPORARY_PREFIX),
-        (fixture.directory.path(), SCRATCH_PREFIX),
+        (fixture.path(), SCRATCH_PREFIX),
     ] {
         let stale = directory.join(format!("{prefix}{}", "b".repeat(32)));
         fs::write(&stale, b"left behind")?;
         fs::set_permissions(&stale, fs::Permissions::from_mode(0o600))?;
     }
-    let owner = open_owner(&fixture)?;
+    let owner = start(&fixture)?;
     assert_eq!(
-        names_with_prefix(fixture.directory.path(), SCRATCH_PREFIX)?,
+        names_with_prefix(fixture.path(), SCRATCH_PREFIX)?,
         Vec::<String>::new(),
         "the open did not sweep the stale scratch"
     );
     let port = owner.port();
-    commit_accounts(&port, 1, 5, 1)?;
+    add_accounts(&port, 0..5)?;
     let receipt = backup(&port, backups.path(), "swept.backup", 1)?;
     verified_bytes(&backups.path().join("swept.backup"), &receipt)?;
     assert_eq!(
@@ -344,12 +268,11 @@ fn a_restart_between_phases_sweeps_every_temporary_and_the_next_backup_publishes
         Vec::<String>::new()
     );
     assert_eq!(
-        names_with_prefix(fixture.directory.path(), SCRATCH_PREFIX)?,
+        names_with_prefix(fixture.path(), SCRATCH_PREFIX)?,
         Vec::<String>::new()
     );
-    let owner = open_owner(&fixture)?;
+    let owner = start(&fixture)?;
     let receipt = backup(&owner.port(), backups.path(), "restarted.backup", 3)?;
-    assert_eq!(receipt.record_count, receipt.record_count);
     verified_bytes(&backups.path().join("restarted.backup"), &receipt)?;
     owner.shutdown()?;
     Ok(())

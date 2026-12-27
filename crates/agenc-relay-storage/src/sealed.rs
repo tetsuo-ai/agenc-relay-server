@@ -216,8 +216,7 @@ mod tests {
     use agenc_relay_types::{DatabaseId, NetworkId, ServerId, ServerIncarnation};
 
     #[test]
-    fn decoding_borrows_the_envelope_ciphertext_and_preserves_authentication()
-    -> Result<(), StorageError> {
+    fn a_sealed_row_is_read_without_a_copy_and_opens_only_unchanged() -> Result<(), StorageError> {
         let binding = DatabaseBinding::new(
             NetworkId::from_bytes([1; 32]),
             ServerId::from_bytes([2; 16]),

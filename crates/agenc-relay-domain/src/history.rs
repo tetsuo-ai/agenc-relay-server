@@ -92,18 +92,6 @@ impl HistoryPosition {
         self.channel_sequence
     }
 
-    /// The ID of the message.
-    #[must_use]
-    pub const fn message_id(self) -> MessageId {
-        self.message_id
-    }
-
-    /// When the message arrived.
-    #[must_use]
-    pub const fn received_unix_milliseconds(self) -> u64 {
-        self.received_unix_milliseconds
-    }
-
     fn compare(self, other: Self) -> Ordering {
         (self.channel_sequence, self.message_id.as_bytes())
             .cmp(&(other.channel_sequence, other.message_id.as_bytes()))

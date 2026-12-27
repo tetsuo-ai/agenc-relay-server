@@ -6,7 +6,6 @@ mod measure;
 
 use std::error::Error;
 use std::net::SocketAddr;
-use std::time::Duration;
 
 use agenc_relay_client_wire::WireMessage;
 use agenc_relay_config::ListenerName;
@@ -23,7 +22,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use super::support::{Controls, run_parts};
+use super::support::Controls;
 use super::*;
 use crate::budget::{MEMORY_QUANTUM_BYTES, MemoryBudget};
 use crate::connection::{ConnectionLimits, ServiceObject, ServiceRequest};
@@ -35,14 +34,11 @@ use crate::state_core::inbox::CloseReason;
 use crate::state_core::{
     CommandObservation, CommandRouter, DefaultRouter, RouteOutcome, StateCoreContext,
 };
-use crate::test_support::varied_entropy;
 use crate::tls::HandshakeLimiter;
 
 /// What a client returns, which runs in a task of its own.
 type ClientResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
-/// What a test may take. The machine may be busy with other things.
-const PATIENCE: Duration = Duration::from_secs(120);
 const MAX_CLIENTS: usize = 256;
 /// What the relay's TLS identity is made of.
 const IDENTITY: [u8; 32] = [51; 32];
@@ -167,8 +163,8 @@ where
         download: object(MAX_OBJECT_BYTES).into(),
     });
     let budget = fixture.context_mut()?.backing_budget_for_test();
-    let running = run_parts(fixture.take_run_parts()?, |controls| async move {
-        let listeners = listen(&controls, &budget)?;
+    serve(fixture.take_run_parts()?, async |controls| {
+        let listeners = listen(controls, &budget)?;
         let [(_, BoundAddress::Tcp(address))] = listeners.addresses() else {
             return Err("this is not one TCP listener".into());
         };
@@ -182,12 +178,9 @@ where
         listeners.control().stop_accepting();
         listeners.control().cancel_connections();
         listeners.join().await?;
-        let stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
-        stopped.map_err(|_| "stop")?;
         Ok(ended??.map_err(|error| error.to_string())?)
-    });
-    let (exit, (), _state) = Box::pin(running).await?;
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
+    })
+    .await?;
     Ok(())
 }
 

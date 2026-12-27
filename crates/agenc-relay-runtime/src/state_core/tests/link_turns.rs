@@ -1,15 +1,22 @@
 //! Links that always have something to do take turns with everybody else, and what nobody waits
-//! for comes last.
+//! for comes last. A link waits while something is stored, and while it has no room.
 
 #![forbid(unsafe_code)]
 
 use agenc_relay_admin::StatsSelector;
+use agenc_relay_client_wire::ParsedMessage;
+use agenc_relay_federation_wire::FederationFrame;
+use agenc_relay_types::ServerId;
 
-use super::support::{Controls, account_plan, run_fixture};
+use super::support::account_plan;
 use super::*;
+use crate::federation::link::{LinkHandle, link_queue};
+use crate::federation::{FederationInbound, LinkEvent, LinkId};
 use crate::runtime_config::{RuntimeConfigHandle, RuntimeConfigSnapshot};
 use crate::state_core::fanout::FanoutRequest;
-use crate::state_core::{CommandObservation, CommandRouter, RouteOutcome, StateCoreContext};
+use crate::state_core::{
+    CommandObservation, CommandRouter, DefaultRouter, RouteOutcome, StateCoreContext,
+};
 use crate::test_support::{SteppedClock, golden_snapshot};
 
 const LINES: u64 = 4;
@@ -45,11 +52,11 @@ impl CommandRouter for Busy {
         &mut self,
         context: &mut StateCoreContext,
         generation: ConnectionGeneration,
-        message: agenc_relay_client_wire::ParsedMessage,
+        message: ParsedMessage,
         observation: CommandObservation,
     ) -> RouteOutcome {
         self.note();
-        super::super::DefaultRouter.route(context, generation, message, observation)
+        DefaultRouter.route(context, generation, message, observation)
     }
 
     fn config_reloaded(
@@ -89,15 +96,12 @@ impl CommandRouter for Busy {
     }
 }
 
-/// Runs a state owner that is busy with `work`, until `driver` has done its part.
-async fn run_busy<Driver, Output>(
+/// Runs a state owner that is busy with `work`, until `others` have got what they want.
+async fn run_busy<Output>(
     fixture: &mut StateCoreFixture,
     work: Work,
-    driver: impl FnOnce(mpsc::Receiver<u8>, Controls) -> Driver,
-) -> TestResult<Output>
-where
-    Driver: Future<Output = TestResult<(Output, Controls)>>,
-{
+    others: impl AsyncFnOnce(mpsc::Receiver<u8>) -> TestResult<Output>,
+) -> TestResult<Output> {
     let (noted, notes) = mpsc::channel(8);
     let state = fixture.state_mut()?;
     state
@@ -109,13 +113,8 @@ where
         done: 0,
         noted,
     });
-    let (exit, output, _state) = run_fixture(fixture, |controls| async move {
-        let (output, controls) = driver(notes, controls).await?;
-        let _stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
-        Ok(output)
-    })
-    .await?;
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
+    let parts = fixture.take_run_parts()?;
+    let (output, _state) = serve(parts, async |_controls| others(notes).await).await?;
     Ok(output)
 }
 
@@ -125,32 +124,16 @@ async fn work_done_at_each_line(work: Work) -> TestResult<Vec<u8>> {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let state = fixture.state_mut()?;
     state.install_client_inputs()?;
-    let (acknowledgement, mut accepted) = oneshot::channel();
-    let opened = state.step_message(StateCoreMessage::Opened {
-        generation,
-        purpose: ListenerPurpose::ClientOnion,
-        source: SourceAddressKey::onion_listener(),
-        sink: FrameSink::new(generation, true),
-        acknowledgement,
-    });
-    assert!(opened.is_none());
-    let ConnectionOpenOutcome::AcceptedInput(port) = accepted.try_recv()? else {
-        return Err("input port missing".into());
-    };
+    let port = open_input(state, generation)?;
     for sequence in 1..=LINES {
-        port.send(StateCoreMessage::Line {
-            generation,
-            sequence,
-            message: Box::new(parse_message(FramedLine::new("PING :busy")?)?.ok_or("line")?),
-            place: None,
-        })?;
+        port.send(line(generation, sequence, "PING :busy")?)?;
     }
-    run_busy(&mut fixture, work, |mut notes, controls| async move {
+    run_busy(&mut fixture, work, async |mut notes| {
         let mut done = Vec::new();
         for _ in 0..LINES {
             done.push(notes.recv().await.ok_or("a line")?);
         }
-        Ok((done, controls))
+        Ok(done)
     })
     .await
 }
@@ -158,14 +141,14 @@ async fn work_done_at_each_line(work: Work) -> TestResult<Vec<u8>> {
 #[tokio::test]
 async fn busy_links_and_a_client_take_turns() -> TestResult {
     for work in [Work::OfLinks, Work::OfLinksInBatches, Work::OfLinksInARow] {
-        assert_eq!(Box::pin(work_done_at_each_line(work)).await?, [1, 2, 3, 4]);
+        assert_eq!(work_done_at_each_line(work).await?, [1, 2, 3, 4]);
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn what_nobody_waits_for_is_done_after_all_else() -> TestResult {
-    assert_eq!(Box::pin(work_done_at_each_line(Work::Idle)).await?, [0; 4]);
+    assert_eq!(work_done_at_each_line(Work::Idle).await?, [0; 4]);
     Ok(())
 }
 
@@ -174,7 +157,7 @@ async fn an_administrator_waits_for_one_batch_of_the_links() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let port = fixture.install_admin_port()?;
     let work = Work::OfLinksInARow;
-    let stored = run_busy(&mut fixture, work, |_notes, controls| async move {
+    let stored = run_busy(&mut fixture, work, async |_notes| {
         let mut stored = Vec::new();
         for _ in 0..4 {
             let answer = port
@@ -183,7 +166,7 @@ async fn an_administrator_waits_for_one_batch_of_the_links() -> TestResult {
                 .map_err(|error| format!("{error:?}"))?;
             stored.push(answer.figure(StatsSelector::Storage, "storage_commit_sequence")?);
         }
-        Ok((stored, controls))
+        Ok(stored)
     })
     .await?;
     assert!(stored[3] <= stored[0] + 3, "batches stored: {stored:?}");
@@ -197,11 +180,125 @@ async fn a_reload_does_not_wait_for_a_turn() -> TestResult {
     let (port, _admission) = fixture.install_reload_port(handle)?;
     let next = golden_snapshot("AgenC", Some("Welcome"))?;
     let work = Work::OfLinksInARow;
-    let done = run_busy(&mut fixture, work, |mut notes, controls| async move {
+    let done = run_busy(&mut fixture, work, async |mut notes| {
         assert_eq!(port.apply(next).await, Ok(()));
-        Ok((notes.recv().await.ok_or("no reload")?, controls))
+        Ok(notes.recv().await)
     })
     .await?;
-    assert_eq!(done, 0);
+    assert_eq!(done, Some(0));
+    Ok(())
+}
+
+/// Stores something for each message of a link. It notes whether nothing else was being stored.
+struct Storing {
+    messages: u8,
+    was_free: mpsc::Sender<bool>,
+}
+
+impl CommandRouter for Storing {
+    fn route(
+        &mut self,
+        context: &mut StateCoreContext,
+        generation: ConnectionGeneration,
+        message: ParsedMessage,
+        observation: CommandObservation,
+    ) -> RouteOutcome {
+        DefaultRouter.route(context, generation, message, observation)
+    }
+
+    fn federation_inbound(&mut self, context: &mut StateCoreContext, _message: FederationInbound) {
+        let is_free = !context.is_storing();
+        let _sent = self.was_free.try_send(is_free);
+        if is_free {
+            self.messages += 1;
+            let plan = account_plan(context, self.messages).unwrap();
+            let staged = context.stage_durable(plan, FanoutRequest::empty(), None);
+            assert!(staged.is_ok());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_message_of_a_link_waits_until_the_change_before_it_is_stored() -> TestResult {
+    const MESSAGES: usize = 4;
+    let mut fixture = StateCoreFixture::new(varied_entropy())?;
+    let (link, inbox) = mpsc::channel(MESSAGES);
+    let (was_free, mut notes) = mpsc::channel(MESSAGES);
+    let state = fixture.state_mut()?;
+    state.install_federation_inbox(inbox);
+    state.router = Box::new(Storing {
+        messages: 0,
+        was_free,
+    });
+    for _ in 0..MESSAGES {
+        let message = FederationInbound {
+            link: LinkId::new(1),
+            peer: ServerId::from_bytes([1; 16]),
+            event: LinkEvent::Closed,
+            charge: None,
+        };
+        link.try_send(message).map_err(|_| "the inbox is full")?;
+    }
+    serve(fixture.take_run_parts()?, async |_controls| {
+        for _ in 0..MESSAGES {
+            let was_free = tokio::time::timeout(PATIENCE, notes.recv()).await?;
+            assert_eq!(was_free, Some(true));
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(())
+}
+
+/// Has something to send as soon as its link has room, and says so.
+struct Sending {
+    link: LinkHandle,
+    goes_on: mpsc::Sender<()>,
+}
+
+impl CommandRouter for Sending {
+    fn route(
+        &mut self,
+        context: &mut StateCoreContext,
+        generation: ConnectionGeneration,
+        message: ParsedMessage,
+        observation: CommandObservation,
+    ) -> RouteOutcome {
+        DefaultRouter.route(context, generation, message, observation)
+    }
+
+    fn links_without_room(&self) -> Vec<LinkHandle> {
+        let is_full = !self.link.has_room();
+        is_full.then(|| self.link.clone()).into_iter().collect()
+    }
+
+    fn continue_federation(&mut self, _context: &mut StateCoreContext) {
+        let _sent = self.goes_on.try_send(());
+    }
+}
+
+#[tokio::test]
+async fn a_link_that_has_room_again_gets_what_has_waited_for_it() -> TestResult {
+    let pong = FederationFrame::Pong {
+        peer_server_id: ServerId::from_bytes([1; 16]),
+        nonce: [2; 32],
+    };
+    let line = pong.render("server.example")?;
+    let (link, mut queue) = link_queue(line.as_str().len().try_into()?);
+    assert_eq!(link.send("server.example", &pong), Ok(()));
+    let (goes_on, mut notes) = mpsc::channel(1);
+    let mut fixture = StateCoreFixture::new(Vec::new())?;
+    fixture.state_mut()?.router = Box::new(Sending { link, goes_on });
+    serve(fixture.take_run_parts()?, async |controls| {
+        open_connections(&controls.inbox, &connections(1)).await?;
+        assert!(notes.try_recv().is_err());
+        assert!(queue.recv().await.is_some());
+        assert_eq!(
+            tokio::time::timeout(PATIENCE, notes.recv()).await?,
+            Some(())
+        );
+        Ok(())
+    })
+    .await?;
     Ok(())
 }

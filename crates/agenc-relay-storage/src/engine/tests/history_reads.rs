@@ -1,11 +1,11 @@
-//! Exact multi-key reads preserve order and never return intervening rows.
+//! A read by keys brings these rows in this order and no others.
 #![forbid(unsafe_code)]
 
 use super::*;
 
 #[test]
-fn exact_multi_key_read_preserves_order_omits_missing_and_skips_intervening_rows()
--> Result<(), StorageError> {
+fn a_read_by_keys_finds_those_that_are_there_in_the_order_of_the_keys() -> Result<(), StorageError>
+{
     let mut fixture = EngineFixture::create()?;
     for byte in [1, 2, 3] {
         let engine = fixture.engine_mut()?;

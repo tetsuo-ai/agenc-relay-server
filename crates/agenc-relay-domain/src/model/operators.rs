@@ -7,7 +7,7 @@ use super::{DomainState, next_revision};
 use crate::DomainError;
 
 impl DomainState {
-    /// Applies one committed bounded account suspension.
+    /// Suspends an account until a certain time.
     pub fn admin_suspend_account(
         &mut self,
         account_id: AccountId,
@@ -24,7 +24,7 @@ impl DomainState {
         Ok(())
     }
 
-    /// Removes one committed account suspension.
+    /// Ends the suspension of an account.
     pub fn admin_restore_account(&mut self, account_id: AccountId) -> Result<(), DomainError> {
         let revision = next_revision(self.revision)?;
         let account = self
@@ -39,7 +39,7 @@ impl DomainState {
         Ok(())
     }
 
-    /// Returns whether account authority is suspended at `now`.
+    /// Whether an account is suspended at `now`.
     #[must_use]
     pub fn account_is_suspended(&self, account_id: AccountId, now: UtcSecond) -> bool {
         self.accounts
@@ -47,8 +47,7 @@ impl DomainState {
             .is_some_and(|account| account.is_suspended(now))
     }
 
-    /// Returns whether the verified audit chain retains a suspension entry,
-    /// including one whose bounded effect has already expired.
+    /// Whether an account still has a suspension, even one that has run out.
     #[must_use]
     pub fn account_has_admin_suspension(&self, account_id: AccountId) -> bool {
         self.accounts
@@ -56,8 +55,8 @@ impl DomainState {
             .is_some_and(|account| account.admin_suspension_expires_at.is_some())
     }
 
-    /// Applies one committed channel-delivery quarantine. The channel keeps its revision, because
-    /// the edges do not hear of a quarantine and would refuse every event with a newer one.
+    /// Closes a registered channel. It keeps its revision, because the edges do not hear of this
+    /// and would refuse every event with a newer one.
     pub fn admin_quarantine_channel(
         &mut self,
         channel_id: ChannelInstanceId,
@@ -75,7 +74,7 @@ impl DomainState {
         Ok(())
     }
 
-    /// Returns whether new delivery to a channel is quarantined.
+    /// Whether an operator has closed the channel.
     #[must_use]
     pub fn channel_is_quarantined(&self, channel_id: ChannelInstanceId) -> bool {
         self.channels
@@ -83,7 +82,7 @@ impl DomainState {
             .is_some_and(|channel| channel.admin_quarantined)
     }
 
-    /// Counts one committed purge of a plaintext history. No channel changes with it.
+    /// Gives the deletion of a history its revision. No channel changes with it.
     pub fn admin_purge_history(&mut self) -> Result<(), DomainError> {
         self.revision = next_revision(self.revision)?;
         Ok(())

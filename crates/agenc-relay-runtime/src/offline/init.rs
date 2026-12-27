@@ -8,7 +8,7 @@ use agenc_relay_config::{
     read_protected_bytes,
 };
 use agenc_relay_crypto::{OsEntropy, SealingPublicKey};
-use agenc_relay_storage::{StateDirectory, StorageError, StorageInitializationOutcome};
+use agenc_relay_storage::{StateDirectory, StorageError};
 use agenc_relay_types::{
     DatabaseId, NetworkId, OperatorId, RecoveryEpoch, ServerId, ServerIncarnation, ServerName,
 };
@@ -108,20 +108,15 @@ fn install(
     let staging = Staging::create(targets)?;
     keys.write(&staging.directory("keys"))?;
     write_trust_manifests(&staging.directory("trust"), &keys)?;
-    let created = open_state(&staging.directory("state"))
-        .and_then(|state| create_database(state, &config, &identity, &keys));
-    let failed = |reason: &str| {
-        Err(OfflineError::refused(format!(
-            "cannot create a database in {}: {reason}",
-            request.data_dir.display()
-        )))
-    };
-    match created {
-        Ok(StorageInitializationOutcome::Complete { .. }) => {}
-        // Nobody can tell what was written, but no relay uses it yet.
-        Ok(StorageInitializationOutcome::Indeterminate) => return failed("the disk failed"),
-        Err(error) => return failed(&describe_storage_error(error)),
-    }
+    open_state(&staging.directory("state"))
+        .and_then(|state| create_database(state, &config, &identity, &keys))
+        .map_err(|error| {
+            OfflineError::refused(format!(
+                "cannot create a database in {}: {}",
+                request.data_dir.display(),
+                describe_storage_error(error)
+            ))
+        })?;
     write_new(
         staging.operator_key_file(),
         keys.operator_signing.expose_seed().as_slice(),

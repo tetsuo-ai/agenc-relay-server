@@ -26,8 +26,8 @@ use agenc_relay_storage::{
     IntegrityRecordMutation, IntegrityRecordVersion, LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState,
     NonceReservationState, NonceReservationTbs, RollbackGuard, RollbackGuardTbs, SCHEMA_GENERATION,
     StateDirectory, StateMeta, StateMetaTbs, StorageEngineLimits, StorageError,
-    StorageInitializationConfig, StorageInitializationOutcome, StorageOpenConfig, StorageOwner,
-    StorageSealContext, StoredKey, TableId, initialize_storage,
+    StorageInitializationConfig, StorageOpenConfig, StorageOwner, StorageSealContext, StoredKey,
+    TableId, initialize_storage,
 };
 use agenc_relay_types::{
     ChannelInstanceId, DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation,
@@ -307,8 +307,8 @@ fn row_seeds(identity: &CodecIdentity) -> SeedResult<Vec<Seed>> {
     login_key.extend_from_slice(&[0x63; 32]);
     Ok(vec![
         ("sealed-record-valid", seed(6, &sealed)),
-        // The envelope codec does not open the AEAD, so a flipped ciphertext
-        // byte is still an accepted canonical frame for this target.
+        // This target reads a sealed row and does not open it, so it takes one with a changed byte
+        // in the ciphertext.
         (
             "sealed-record-flipped-ciphertext",
             tampered(seed(6, &sealed)),
@@ -360,7 +360,7 @@ fn seed_database(state: &Path) -> SeedResult<()> {
         1,
         key_state.encode()?,
     )?;
-    let outcome = initialize_storage(StorageInitializationConfig {
+    initialize_storage(StorageInitializationConfig {
         state_directory: StateDirectory::open(state)?,
         header_tbs: DatabaseHeaderTbs::new(
             network,
@@ -377,9 +377,6 @@ fn seed_database(state: &Path) -> SeedResult<()> {
         state_generation: 0,
         limits: LIMITS,
     })?;
-    if !matches!(outcome, StorageInitializationOutcome::Complete { .. }) {
-        return Err("seed database initialization was indeterminate".into());
-    }
     Ok(())
 }
 

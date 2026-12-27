@@ -361,7 +361,7 @@ fn federation_objects() -> Vec<Seed> {
 fn federation_fragments() -> Vec<Seed> {
     let object = federation_object("FederationOrigin");
     let fragments = split_fragments(federation_object_id(&object), &object).unwrap();
-    let text = fragments[0].to_text().unwrap();
+    let text = fragments[0].to_text();
     let id = "AQEBAQEBAQEBAQEBAQEBAQ";
     let acknowledged = format!(":core.example FACK {id} 77 {id}");
     let resumed = format!(":core.example FRESUME {id} 0 * *");

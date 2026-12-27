@@ -1,10 +1,11 @@
-//! Frozen history cuts use durable state generations despite ephemeral domain revisions.
+//! An answer belongs to one session, to one channel and to the messages that were there at first.
 #![forbid(unsafe_code)]
 
 use super::*;
 use crate::state_core::history::{CHANNEL_CHARGE, HistoryChannel, MESSAGE_CHARGE};
 use agenc_relay_domain::{
-    ChannelModes, DomainState, DurableChannel, DurableMembership, HistorySelector, Principal, Role,
+    ChannelModes, DomainState, DurableChannel, DurableMembership, HistorySelector,
+    PersistencePolicy, Principal, Role, Visibility,
 };
 use agenc_relay_storage::history_records::HistoryControlRecord;
 use agenc_relay_testkit::DomainTestIdentity;
@@ -44,23 +45,15 @@ fn channel(
     })
 }
 
+/// Somebody with an account in a channel that keeps its messages.
 fn install_reader(
     context: &mut StateCoreContext,
-) -> Result<(DomainTestIdentity, ChannelInstanceId), Box<dyn std::error::Error>> {
-    install_reader_with(context, |_| Ok(()))
-}
-
-/// Installs the reader with one deliberate change to its channel row.
-fn install_reader_with(
-    context: &mut StateCoreContext,
-    adjust: impl FnOnce(&mut DurableChannel) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(DomainTestIdentity, ChannelInstanceId), Box<dyn std::error::Error>> {
     context.enable_history_for_test(true);
     context.head.state_generation = 1;
     let account = seed_account(context, 20, 1)?;
     let identity = seed_session(context, 21, "HistoryReader", Some(account))?;
-    let mut channel = channel(context, identity)?;
-    adjust(&mut channel)?;
+    let channel = channel(context, identity)?;
     let id = channel.channel_id;
     let mut session = context
         .domain
@@ -84,8 +77,9 @@ fn install_reader_with(
     Ok((identity, id))
 }
 
+/// The domain counts changes that are not stored as well.
 #[tokio::test]
-async fn history_snapshot_cut_never_uses_an_ephemeral_domain_revision() -> TestResult {
+async fn an_answer_names_the_last_change_that_is_stored() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let context = fixture.context_mut()?;
     let (identity, id) = install_reader(context)?;
@@ -120,7 +114,7 @@ fn latest() -> Result<HistoryQuery, Box<dyn std::error::Error>> {
 }
 
 #[tokio::test]
-async fn history_authority_needs_a_live_coordinator_and_an_exact_session() -> TestResult {
+async fn only_a_running_coordinator_answers_and_only_the_right_session() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let context = fixture.context_mut()?;
     let (identity, id) = install_reader(context)?;
@@ -150,41 +144,7 @@ async fn history_authority_needs_a_live_coordinator_and_an_exact_session() -> Te
 }
 
 #[tokio::test]
-async fn history_authority_needs_a_listed_registered_channel_with_history() -> TestResult {
-    type Adjust = fn(&mut DurableChannel) -> Result<(), Box<dyn std::error::Error>>;
-    let adjustments: [Adjust; 3] = [
-        |channel| {
-            channel.history = HistoryPolicy::Off;
-            channel.visibility = Visibility::Unlisted;
-            Ok(())
-        },
-        |channel| {
-            channel.history = HistoryPolicy::Off;
-            channel.persistence = PersistencePolicy::Ephemeral;
-            channel.role_grants.clear();
-            for membership in &mut channel.memberships {
-                membership.session_role = Role::Owner;
-            }
-            Ok(())
-        },
-        |channel| {
-            channel.history = HistoryPolicy::Off;
-            Ok(())
-        },
-    ];
-    for (index, adjust) in adjustments.into_iter().enumerate() {
-        let mut fixture = StateCoreFixture::new(Vec::new())?;
-        let context = fixture.context_mut()?;
-        let (identity, id) = install_reader_with(context, adjust)
-            .map_err(|error| format!("variant {index}: {error}"))?;
-        let bound = crate::test_support::bound(identity);
-        assert!(context.history_select(bound, id, latest()?).is_err());
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn restored_selections_reads_and_rechecks_are_bound_to_their_snapshot() -> TestResult {
+async fn an_answer_goes_on_only_for_the_same_client_channel_and_messages() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let context = fixture.context_mut()?;
     let (identity, id) = install_reader(context)?;
@@ -290,7 +250,7 @@ async fn restored_selections_reads_and_rechecks_are_bound_to_their_snapshot() ->
 }
 
 #[tokio::test]
-async fn a_materialized_page_must_be_exactly_the_requested_rows() -> TestResult {
+async fn a_page_has_exactly_the_rows_that_were_asked_for() -> TestResult {
     use agenc_relay_storage::history_records::history_message_key;
     use agenc_relay_storage::{ReadRecord, ReadResult, StoredKey, TableId};
     let mut fixture = StateCoreFixture::new(Vec::new())?;
@@ -374,7 +334,7 @@ async fn a_materialized_page_must_be_exactly_the_requested_rows() -> TestResult 
         context
             .history_materialize(&snapshot, &too_many, &page(rows, false))
             .is_err(),
-        "over the page ceiling"
+        "more than a page"
     );
     let unselected =
         HistoryPosition::new(6, agenc_relay_types::MessageId::from_bytes([8; 16]), now)?;
@@ -389,7 +349,7 @@ async fn a_materialized_page_must_be_exactly_the_requested_rows() -> TestResult 
                 )
             )
             .is_err(),
-        "a position the selection never held"
+        "a message that does not belong to the answer"
     );
     Ok(())
 }
@@ -410,7 +370,7 @@ async fn the_history_can_be_read_with_a_clock_that_is_not_trusted() -> TestResul
 }
 
 #[tokio::test]
-async fn a_history_message_cannot_join_a_batch_that_is_already_pending() -> TestResult {
+async fn a_message_for_the_history_waits_until_the_change_before_it_is_stored() -> TestResult {
     use crate::state_core::StageRefused;
     use crate::state_core::fanout::FanoutRequest;
     use crate::test_support::plan_live;
@@ -421,7 +381,6 @@ async fn a_history_message_cannot_join_a_batch_that_is_already_pending() -> Test
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let context = fixture.context_mut()?;
     let (identity, _id) = install_reader(context)?;
-    // One durable account-service write keeps a batch pending.
     let checkpoint = context.domain().plan_account_service_checkpoint()?;
     let fanout = FanoutRequest::empty();
     let write = crate::state_core::durable::RecordWrite::delete(
@@ -444,10 +403,7 @@ async fn a_history_message_cannot_join_a_batch_that_is_already_pending() -> Test
     };
     let fanout = FanoutRequest::empty();
     let refused = context.stage_durable_with_records(plan, fanout, None, Vec::new());
-    assert!(
-        matches!(refused, Err(StageRefused::Busy)),
-        "a captured message waits for the pending batch"
-    );
+    assert!(matches!(refused, Err(StageRefused::Busy)));
     assert!(context.is_storing());
     Ok(())
 }

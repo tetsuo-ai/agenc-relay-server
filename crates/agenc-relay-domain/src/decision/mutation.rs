@@ -3,8 +3,7 @@
 use std::collections::BTreeSet;
 
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, ControlPolicy, DisplayName, EntryId, InviteId, Nickname,
-    Revision, UserId, UtcSecond,
+    AccountId, ChannelInstanceId, DisplayName, InviteId, Nickname, Revision, UserId,
 };
 
 use super::accounts::AccountChange;
@@ -14,15 +13,14 @@ use super::{ApplyReceipt, MutationPlan, PlanEffects, RecipientSet};
 use crate::federation::record::ProjectedModeChange;
 use crate::model::Invite;
 use crate::modes::mode_changes;
-use crate::persist::{
-    DurableAccount, DurableChannel, DurableSession, DurableWrite, duplicate_typed_mask,
-};
+use crate::persist::DurableWrite;
 use crate::presence::{PlannedState, presence_changes};
 use crate::{
     AccountState, ChannelCommand, ChannelTopic, DomainError, DomainState, Membership, ModeChange,
     PersistencePolicy, Principal, SessionState,
 };
 
+#[derive(Clone)]
 pub(super) enum Mutation {
     InsertAccount(AccountState),
     InsertSession(SessionState),
@@ -62,14 +60,7 @@ pub(super) enum Mutation {
         channel_id: ChannelInstanceId,
         topic: ChannelTopic,
     },
-    ApplyModes {
-        channel_id: ChannelInstanceId,
-        setter: Principal,
-        changes: Vec<ModeChange>,
-        entry_ids: Vec<EntryId>,
-        key_verifiers: Vec<crate::ChannelKeyVerifier>,
-        created_at: Option<UtcSecond>,
-    },
+    ApplyModes(ChannelInstanceId, ModeBatch),
     ChannelSetting(ChannelCommand),
     CreateInvite {
         channel_id: ChannelInstanceId,
@@ -80,108 +71,14 @@ pub(super) enum Mutation {
     EventOnly,
 }
 
-impl Mutation {
-    /// Copies every arm that can change persisted state; process-local arms
-    /// become no-ops in the projection scratch state.
-    pub(super) fn duplicate_for_projection(&self) -> Result<Self, DomainError> {
-        Ok(match self {
-            Self::InsertAccount(account) => Self::InsertAccount(account.clone()),
-            Self::InsertSession(session) => {
-                Self::InsertSession(DurableSession::from_state(session).into_state()?)
-            }
-            Self::ChangeAccount { account_id, change } => Self::ChangeAccount {
-                account_id: *account_id,
-                change: change.clone(),
-            },
-            Self::DeleteAccount(account_id) => Self::DeleteAccount(*account_id),
-            Self::Rename { user_id, nickname } => Self::Rename {
-                user_id: *user_id,
-                nickname: nickname.clone(),
-            },
-            Self::SetAway { user_id, away } => Self::SetAway {
-                user_id: *user_id,
-                away: away
-                    .as_ref()
-                    .map(|away| {
-                        crate::AwayText::try_from_str(
-                            away.as_str(),
-                            ControlPolicy::PermitHorizontalTab,
-                        )
-                    })
-                    .transpose()?,
-            },
-            Self::SetDisplayName {
-                user_id,
-                display_name,
-            } => Self::SetDisplayName {
-                user_id: *user_id,
-                display_name: display_name.clone(),
-            },
-            Self::JoinNew(channel) => Self::JoinNew(channel.duplicate()?),
-            Self::JoinExisting {
-                channel_id,
-                membership,
-                consumed_invite,
-            } => Self::JoinExisting {
-                channel_id: *channel_id,
-                membership: *membership,
-                consumed_invite: *consumed_invite,
-            },
-            Self::Part {
-                channel_id,
-                user_id,
-            } => Self::Part {
-                channel_id: *channel_id,
-                user_id: *user_id,
-            },
-            Self::CloseSessions(users) => Self::CloseSessions(users.clone()),
-            Self::CreateInvite {
-                channel_id,
-                invite,
-                replaced,
-            } => Self::CreateInvite {
-                channel_id: *channel_id,
-                invite: invite.clone(),
-                replaced: replaced.clone(),
-            },
-            Self::SetTopic { channel_id, topic } => Self::SetTopic {
-                channel_id: *channel_id,
-                topic: topic.duplicate()?,
-            },
-            Self::ApplyModes {
-                channel_id,
-                setter,
-                changes,
-                entry_ids,
-                key_verifiers,
-                created_at,
-            } => Self::ApplyModes {
-                channel_id: *channel_id,
-                setter: *setter,
-                changes: changes
-                    .iter()
-                    .map(duplicate_mode_change)
-                    .collect::<Result<Vec<_>, _>>()?,
-                entry_ids: entry_ids.clone(),
-                key_verifiers: key_verifiers.clone(),
-                created_at: *created_at,
-            },
-            Self::ChannelSetting(command) => Self::ChannelSetting(*command),
-            Self::ExpireInvites(channel_id, expired) => {
-                Self::ExpireInvites(*channel_id, expired.clone())
-            }
-            _ => Self::EventOnly,
-        })
-    }
-}
-
+#[derive(Clone)]
 pub(super) enum MonitorChange {
     Add(Vec<Nickname>),
     Remove(Vec<Nickname>),
     Clear,
 }
 
-/// The persisted entities a mutation list can change.
+/// The accounts, sessions and channels that a list of mutations can change.
 struct TouchedEntities {
     accounts: BTreeSet<AccountId>,
     sessions: BTreeSet<UserId>,
@@ -216,15 +113,12 @@ impl TouchedEntities {
             }
             Mutation::DeleteAccount(account_id) => {
                 self.accounts.insert(*account_id);
+                let channels = state.channels.values();
+                let with_role =
+                    channels.filter(|channel| channel.role_grants.contains_key(account_id));
                 self.channels
-                    .extend(state.channels.values().filter_map(|channel| {
-                        (channel.role_grants.contains_key(account_id)
-                            || channel
-                                .invites
-                                .values()
-                                .any(|invite| invite.target == Principal::Account(*account_id)))
-                        .then_some(channel.channel_id)
-                    }));
+                    .extend(with_role.map(|channel| channel.channel_id));
+                self.note_invitations(state, Principal::Account(*account_id));
             }
             Mutation::Rename { user_id, .. }
             | Mutation::SetAway { user_id, .. }
@@ -256,11 +150,9 @@ impl TouchedEntities {
             | Mutation::ExpireInvites(channel_id, _) => {
                 self.channels.insert(*channel_id);
             }
-            Mutation::ApplyModes {
-                channel_id,
-                changes,
-                ..
-            } => self.note_mode_changes(*channel_id, changes),
+            Mutation::ApplyModes(channel_id, batch) => {
+                self.note_mode_changes(*channel_id, &batch.changes);
+            }
             Mutation::ChannelSetting(command) => {
                 self.channels.insert(channel_command_id(*command));
             }
@@ -270,23 +162,18 @@ impl TouchedEntities {
 
     fn note_closed_sessions(&mut self, state: &DomainState, users: &[UserId]) {
         self.sessions.extend(users);
-        let mut guests = BTreeSet::new();
         for session in users.iter().filter_map(|user| state.sessions.get(user)) {
             self.channels.extend(&session.joined_channels);
             if session.account_id.is_none() {
-                guests.insert(Principal::Guest(session.user_id));
+                self.note_invitations(state, Principal::Guest(session.user_id));
             }
         }
-        if guests.is_empty() {
-            return;
-        }
-        let invites_one = |channel: &&crate::ChannelState| {
-            let mut invites = channel.invites.values();
-            invites.any(|invite| guests.contains(&invite.target))
-        };
-        let inviting = state.channels.values().filter(invites_one);
+    }
+
+    fn note_invitations(&mut self, state: &DomainState, person: Principal) {
+        let invitations = state.invitations_of(person);
         self.channels
-            .extend(inviting.map(|channel| channel.channel_id));
+            .extend(invitations.map(|(channel_id, _, _)| channel_id));
     }
 
     fn note_mode_changes(&mut self, channel_id: ChannelInstanceId, changes: &[ModeChange]) {
@@ -302,78 +189,67 @@ impl TouchedEntities {
         self.accounts.is_empty() && self.sessions.is_empty() && self.channels.is_empty()
     }
 
-    /// Builds a state holding only duplicates of the touched entities and the
-    /// nickname index entries the mode arms resolve.
-    fn scratch(&self, state: &DomainState) -> Result<DomainState, DomainError> {
+    /// A state with copies of what the mutations touch, and of the nicknames that a change of
+    /// roles looks up.
+    fn scratch(&self, state: &DomainState) -> DomainState {
         let mut scratch = DomainState::at_revision(state.revision);
-        for account_id in &self.accounts {
-            if let Some(account) = state.accounts.get(account_id) {
-                scratch.insert_account(account.clone());
-            }
+        for account in self.accounts.iter().filter_map(|id| state.accounts.get(id)) {
+            scratch.insert_account(account.clone());
         }
-        for user_id in &self.sessions {
-            if let Some(session) = state.sessions.get(user_id) {
-                scratch.insert_session(DurableSession::from_state(session).into_state()?);
-            }
+        for session in self.sessions.iter().filter_map(|id| state.sessions.get(id)) {
+            scratch.insert_session(session.clone());
         }
-        for channel_id in &self.channels {
-            if let Some(channel) = state.channels.get(channel_id) {
-                scratch.insert_channel(channel.duplicate()?);
-            }
+        for channel in self.channels.iter().filter_map(|id| state.channels.get(id)) {
+            scratch.insert_channel(channel.clone());
         }
         for target in &self.role_targets {
             if let Some(user_id) = state.nicknames.get(target) {
                 scratch.nicknames.insert(target.clone(), *user_id);
             }
         }
-        Ok(scratch)
+        scratch
     }
 
     fn writes(&self, before: &DomainState, after: &DomainState) -> Vec<DurableWrite> {
         let mut writes = Vec::new();
         for account_id in &self.accounts {
             let previous = before.durable_account(*account_id);
-            let next = after.durable_account(*account_id);
-            match (previous, next) {
-                (previous, Some(next)) if account_differs(previous.as_ref(), &next) => {
-                    writes.push(DurableWrite::PutAccount(next));
-                }
-                (Some(_), None) => writes.push(DurableWrite::DeleteAccount(*account_id)),
-                _ => {}
+            let Some(next) = after.durable_account(*account_id) else {
+                writes.extend(previous.map(|_| DurableWrite::DeleteAccount(*account_id)));
+                continue;
+            };
+            if previous.is_none_or(|previous| !previous.same_content(&next)) {
+                writes.push(DurableWrite::PutAccount(next));
             }
         }
         for user_id in &self.sessions {
             let previous = before.durable_session(*user_id);
-            let next = after.durable_session(*user_id);
-            match (previous, next) {
-                (previous, Some(next)) if session_differs(previous.as_ref(), &next) => {
-                    writes.push(DurableWrite::PutSession(next));
-                }
-                (Some(previous), None) => {
-                    writes.push(DurableWrite::DeleteSession(previous.session_id));
-                }
-                _ => {}
+            let Some(next) = after.durable_session(*user_id) else {
+                writes.extend(previous.map(|old| DurableWrite::DeleteSession(old.session_id)));
+                continue;
+            };
+            if previous.is_none_or(|previous| !previous.same_content(&next)) {
+                writes.push(DurableWrite::PutSession(next));
             }
         }
         for channel_id in &self.channels {
             let previous = before.durable_channel(*channel_id);
-            let next = after.durable_channel(*channel_id);
-            match (previous, next) {
-                (previous, Some(next)) if channel_differs(previous.as_ref(), &next) => {
-                    writes.push(DurableWrite::PutChannel(next));
-                }
-                (Some(previous), None) => writes.push(DurableWrite::DeleteChannel {
+            let Some(next) = after.durable_channel(*channel_id) else {
+                writes.extend(previous.map(|old| DurableWrite::DeleteChannel {
                     channel_id: *channel_id,
-                    name: previous.name,
-                }),
-                _ => {}
+                    name: old.name,
+                }));
+                continue;
+            };
+            if previous.is_none_or(|previous| !previous.same_content(&next)) {
+                writes.push(DurableWrite::PutChannel(next));
             }
         }
         writes
     }
 }
 
-/// The entities a plan writes to storage or retires there.
+/// The accounts, sessions and channels that a plan stores or deletes.
 #[derive(Default)]
 struct WrittenEntities {
     accounts: BTreeSet<AccountId>,
@@ -400,31 +276,18 @@ impl WrittenEntities {
     }
 }
 
-/// The revisions of the entities a plan touches but does not write.
+/// The revisions of what a plan touches but does not store.
 ///
-/// Such an entity keeps its persisted content, so its live revision must stay
-/// the persisted one: an edge that holds it learns of no change and names the
-/// revision it holds in its next request.
+/// Its stored content stays the same, so its revision has to stay too: an edge with a copy hears of
+/// no change, and names the revision of its copy in the next request.
 struct HeldRevisions {
     accounts: Vec<(AccountId, Revision)>,
     sessions: Vec<(UserId, Revision)>,
     channels: Vec<(ChannelInstanceId, Revision)>,
 }
 
-fn account_differs(previous: Option<&DurableAccount>, next: &DurableAccount) -> bool {
-    previous.is_none_or(|previous| !previous.same_content(next))
-}
-
-fn session_differs(previous: Option<&DurableSession>, next: &DurableSession) -> bool {
-    previous.is_none_or(|previous| !previous.same_content(next))
-}
-
-fn channel_differs(previous: Option<&DurableChannel>, next: &DurableChannel) -> bool {
-    previous.is_none_or(|previous| !previous.same_content(next))
-}
-
-/// The sessions whose view of others, or others' view of them, a plan can
-/// change. An account setting is delivered to every session of the account.
+/// The sessions that others may see differently after the plan, and those that may see others
+/// differently. A setting of an account counts for each of its sessions.
 fn presence_subjects(mutations: &[Mutation], recipients: &RecipientSet) -> BTreeSet<UserId> {
     let mut subjects = BTreeSet::new();
     for mutation in mutations {
@@ -452,37 +315,6 @@ fn presence_subjects(mutations: &[Mutation], recipients: &RecipientSet) -> BTree
     subjects
 }
 
-fn duplicate_mode_change(change: &ModeChange) -> Result<ModeChange, DomainError> {
-    Ok(match change {
-        ModeChange::Visibility { operation, mode } => ModeChange::Visibility {
-            operation: *operation,
-            mode: *mode,
-        },
-        ModeChange::InviteOnly(value) => ModeChange::InviteOnly(*value),
-        ModeChange::Moderated(value) => ModeChange::Moderated(*value),
-        ModeChange::TopicProtected(value) => ModeChange::TopicProtected(*value),
-        ModeChange::JoinKey(value) => ModeChange::JoinKey(*value),
-        ModeChange::MemberLimit(value) => ModeChange::MemberLimit(*value),
-        ModeChange::Role {
-            operation,
-            target,
-            role,
-        } => ModeChange::Role {
-            operation: *operation,
-            target: target.clone(),
-            role: *role,
-        },
-        ModeChange::AddMask { list, mask } => ModeChange::AddMask {
-            list: *list,
-            mask: duplicate_typed_mask(mask)?,
-        },
-        ModeChange::RemoveMask { list, mask } => ModeChange::RemoveMask {
-            list: *list,
-            mask: duplicate_typed_mask(mask)?,
-        },
-    })
-}
-
 impl DomainState {
     /// Applies a plan that was made for this state.
     pub fn apply(&mut self, plan: MutationPlan) -> Result<ApplyReceipt, DomainError> {
@@ -498,8 +330,6 @@ impl DomainState {
         Ok(ApplyReceipt {
             revision: plan.resulting_revision,
             events: plan.events,
-            failures: plan.failures,
-            message_batch: plan.message_batch,
         })
     }
 
@@ -520,7 +350,7 @@ impl DomainState {
             channels: touched
                 .channels
                 .difference(&written.channels)
-                .filter_map(|id| Some((*id, self.durable_channel(*id)?.revision)))
+                .filter_map(|id| Some((*id, self.channels.get(id)?.revision)))
                 .collect(),
         }
     }
@@ -543,22 +373,21 @@ impl DomainState {
         }
     }
 
-    /// Runs the persisted-entity arms of a plan against duplicated entities and
-    /// reports every projection that changed, what the watchers of nicknames
-    /// learn and what the members of a channel see of its modes.
+    /// Tries the mutations on copies of what they touch. Says what has to be stored, what those who
+    /// watch a nickname learn, and what the members of a channel see of its modes.
     pub(super) fn effects_of(
         &self,
         mutations: &[Mutation],
         recipients: &RecipientSet,
         revision: Revision,
-    ) -> Result<PlanEffects, DomainError> {
+    ) -> PlanEffects {
         let touched = TouchedEntities::collect(self, mutations);
         if touched.is_empty() {
-            return Ok(PlanEffects::default());
+            return PlanEffects::default();
         }
-        let mut scratch = touched.scratch(self)?;
+        let mut scratch = touched.scratch(self);
         for mutation in mutations {
-            scratch.apply_mutation(mutation.duplicate_for_projection()?, revision);
+            scratch.apply_mutation(mutation.clone(), revision);
         }
         let durable_writes = touched.writes(self, &scratch);
         let planned = PlannedState {
@@ -567,18 +396,18 @@ impl DomainState {
             sessions: &touched.sessions,
             accounts: &touched.accounts,
         };
-        Ok(PlanEffects {
+        PlanEffects {
             durable_writes,
             presence_changes: presence_changes(&planned, &presence_subjects(mutations, recipients)),
             mode_changes: self.changed_modes(&scratch, mutations),
-        })
+        }
     }
 
     fn changed_modes(&self, after: &Self, mutations: &[Mutation]) -> Vec<ProjectedModeChange> {
         mutations
             .iter()
             .filter_map(|mutation| match mutation {
-                Mutation::ApplyModes { channel_id, .. }
+                Mutation::ApplyModes(channel_id, _)
                 | Mutation::ChannelSetting(ChannelCommand::Register(channel_id)) => self
                     .channels
                     .get(channel_id)
@@ -601,9 +430,7 @@ impl DomainState {
             }
             Mutation::Rename { user_id, nickname } => self.apply_nick(user_id, nickname, revision),
             Mutation::SetAway { user_id, away } => self.apply_away(user_id, away, revision),
-            Mutation::SetMonitor { user_id, change } => {
-                self.apply_monitor(user_id, change, revision);
-            }
+            Mutation::SetMonitor { user_id, change } => self.apply_monitor(user_id, change),
             Mutation::SetDisplayName {
                 user_id,
                 display_name,
@@ -626,25 +453,8 @@ impl DomainState {
             Mutation::SetTopic { channel_id, topic } => {
                 self.apply_topic(channel_id, topic, revision);
             }
-            Mutation::ApplyModes {
-                channel_id,
-                setter,
-                changes,
-                entry_ids,
-                key_verifiers,
-                created_at,
-            } => {
-                self.apply_modes(
-                    channel_id,
-                    ModeBatch {
-                        setter,
-                        changes,
-                        entry_ids,
-                        key_verifiers,
-                        created_at,
-                    },
-                    revision,
-                );
+            Mutation::ApplyModes(channel_id, batch) => {
+                self.apply_modes(channel_id, batch, revision);
             }
             Mutation::ChannelSetting(command) => self.apply_channel_setting(command, revision),
             Mutation::CreateInvite {
@@ -652,21 +462,11 @@ impl DomainState {
                 invite,
                 replaced,
             } => {
-                if let Some(channel) = self.channels.get_mut(&channel_id) {
-                    for other in &replaced {
-                        channel.invites.remove(other);
-                    }
-                    channel.invites.insert(invite.invite_id, invite);
-                    channel.revision = revision;
-                }
+                self.remove_invites(channel_id, &replaced, revision);
+                self.insert_invite(channel_id, invite, revision);
             }
             Mutation::ExpireInvites(channel_id, expired) => {
-                if let Some(channel) = self.channels.get_mut(&channel_id) {
-                    for invite in &expired {
-                        channel.invites.remove(invite);
-                    }
-                    channel.revision = revision;
-                }
+                self.remove_invites(channel_id, &expired, revision);
             }
             Mutation::EventOnly => {}
         }
@@ -694,12 +494,7 @@ impl DomainState {
         }
     }
 
-    pub(super) fn apply_monitor(
-        &mut self,
-        user_id: UserId,
-        change: MonitorChange,
-        _revision: Revision,
-    ) {
+    pub(super) fn apply_monitor(&mut self, user_id: UserId, change: MonitorChange) {
         let Some(session) = self.sessions.get_mut(&user_id) else {
             return;
         };
@@ -738,15 +533,12 @@ impl DomainState {
 
     pub(super) fn apply_join_new(&mut self, mut channel: crate::ChannelState, revision: Revision) {
         channel.revision = revision;
-        let channel_id = channel.channel_id;
-        let name = channel.name.clone();
         for user_id in channel.memberships.keys() {
             if let Some(session) = self.sessions.get_mut(user_id) {
-                session.joined_channels.insert(channel_id);
+                session.joined_channels.insert(channel.channel_id);
                 session.revision = revision;
             }
         }
-        self.channel_names.insert(name, channel_id);
         self.insert_channel(channel);
     }
 
@@ -763,10 +555,10 @@ impl DomainState {
         }
         if let Some(channel) = self.channels.get_mut(&channel_id) {
             channel.memberships.insert(membership.user_id, membership);
-            if let Some(invite_id) = consumed_invite {
-                channel.invites.remove(&invite_id);
-            }
             channel.revision = revision;
+        }
+        if let Some(invite_id) = consumed_invite {
+            self.remove_invites(channel_id, &[invite_id], revision);
         }
     }
 
@@ -786,14 +578,7 @@ impl DomainState {
             channel.memberships.is_empty() && channel.persistence == PersistencePolicy::Ephemeral
         });
         if destroy {
-            self.destroy_channel(channel_id);
-        }
-    }
-
-    pub(super) fn destroy_channel(&mut self, channel_id: ChannelInstanceId) {
-        if let Some(channel) = self.channels.remove(&channel_id) {
-            self.channel_names.remove(&channel.name);
-            self.listed_channels.remove(&channel_id);
+            self.remove_channel(channel_id);
         }
     }
 

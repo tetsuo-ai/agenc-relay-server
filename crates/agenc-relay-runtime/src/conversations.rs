@@ -66,8 +66,8 @@ pub(crate) use update::Update;
 const STARTED_AT_ONCE: usize = 64;
 /// Messages that are stored in one batch.
 const MESSAGES_PER_BATCH: usize = 1_024;
-/// The bytes of these messages.
-const MESSAGE_BYTES_PER_BATCH: usize = 8 * 1_024 * 1_024;
+/// The bytes of these messages. The logs of their conversations have to fit into the batch too.
+const MESSAGE_BYTES_PER_BATCH: usize = 6 * 1_024 * 1_024;
 // Storage has to take them: an entry for each message, and the log of its conversation.
 const _: () = assert!(2 * MESSAGES_PER_BATCH <= MAX_BULK_ROWS);
 /// What storage reads for the service at the same time. Others need it too.

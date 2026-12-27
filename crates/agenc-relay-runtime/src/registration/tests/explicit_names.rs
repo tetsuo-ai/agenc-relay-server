@@ -1,6 +1,5 @@
-//! Explicit NAMES, WHO and LIST replies larger than one response batch,
-//! through the state core and the production registration router at the
-//! response batch ceiling a configured node uses by default (65,536 bytes).
+//! Answers to NAMES, WHO and LIST that are too long to be sent at once. A relay sends them in
+//! pages.
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeSet;
@@ -12,9 +11,7 @@ use agenc_relay_types::{ChannelName, ControlPolicy, Nickname};
 use super::support::{Node, TestResult, batch_opened_with, batched, lines_through, saw};
 use super::*;
 use crate::state_core::StateCoreContext;
-use crate::test_support::{
-    FrameSink, apply_live_plan, plan_live, seed_channels, seed_member, seed_session,
-};
+use crate::test_support::{FrameSink, apply_live_plan, plan_live, seed_channels, seed_session};
 
 /// Registers connection 1 as `alice` and joins it to `channels`, until it has all their names.
 async fn member(
@@ -46,8 +43,8 @@ fn names_line(line: &str) -> TestResult<(&str, Vec<&str>)> {
     Ok((channel, text.split(' ').collect()))
 }
 
-/// Every NAMES token of `reply` is a framed mask that its channel lists
-/// once, and no line lists more than 512; returns how many there are.
+/// How many people the 353 lines of `reply` name, each with the whole mask. No channel names one
+/// twice, and no line has more than 512.
 fn framed_tokens(reply: &[String]) -> TestResult<usize> {
     let mut seen = BTreeSet::new();
     for line in reply.iter().filter(|line| line.contains(" 353 ")) {
@@ -67,21 +64,17 @@ fn framed_tokens(reply: &[String]) -> TestResult<usize> {
     Ok(seen.len())
 }
 
-/// With `userhost-in-names` the names of 1,400 members take about 69 KB, more than one response
-/// batch. They arrive in pages, every member once and one 366, and the command sent behind the
-/// NAMES runs afterwards.
+/// With `userhost-in-names` the names of 1,400 members take about 69 KB, more than is sent at once.
+/// The command behind the NAMES runs when all pages have been sent.
 #[tokio::test]
-async fn an_explicit_names_beyond_one_response_batch_arrives_in_pages() -> TestResult {
+async fn the_names_of_a_large_channel_arrive_in_pages() -> TestResult {
     let mut node = Node::new()?;
     seed_channels(node.context()?, &["#paged"], 1_399)?;
     let sink = member(&mut node, "userhost-in-names", &["#paged"]).await?;
     let before = sink.lines().len();
     node.line(1, "NAMES #paged")?;
     node.line(1, "TIME")?;
-    assert!(
-        node.is_open(1)?,
-        "a NAMES beyond one response batch keeps its connection"
-    );
+    assert!(node.is_open(1)?, "the connection has ended");
     node.deliver_until(&sink, " 391 alice ")?;
     let reply = lines_through(&sink.lines(), before, " 391 alice ")?;
     let (time, names) = reply.split_last().ok_or("no reply")?;
@@ -96,17 +89,15 @@ async fn an_explicit_names_beyond_one_response_batch_arrives_in_pages() -> TestR
     );
     assert_eq!(framed_tokens(chunks)?, 1_400);
     let rendered: usize = chunks.iter().map(|line| line.len() + 2).sum();
-    assert!(rendered > 65_536, "the reply is only {rendered} bytes");
+    assert!(rendered > 65_536, "the answer has only {rendered} bytes");
     assert!(node.is_open(1)?);
     assert!(!node.holds_seed(1)?);
     Ok(())
 }
 
-/// A labeled explicit NAMES in pages keeps one `labeled-response` batch from
-/// its first page to its last, opened with the request's label; a NAMES that
-/// fits one response batch is sent whole, in a batch of the same form.
+/// All pages are in one batch that has the label of the command.
 #[tokio::test]
-async fn a_labeled_names_in_pages_keeps_one_batch_and_a_small_one_is_sent_whole() -> TestResult {
+async fn the_pages_of_an_answer_with_a_label_are_in_one_batch() -> TestResult {
     let mut node = Node::new()?;
     seed_channels(node.context()?, &["#paged"], 1_399)?;
     let sink = member(
@@ -145,33 +136,10 @@ async fn a_labeled_names_in_pages_keeps_one_batch_and_a_small_one_is_sent_whole(
     Ok(())
 }
 
-/// Many ordinary JOIN plans on one domain create channels with distinct identities.
+/// Without a name the command is for all channels of the client. Twenty with 72 members each are
+/// too much to be sent at once. No list ends before all people are named.
 #[tokio::test]
-async fn independently_seeded_names_channels_have_distinct_live_identities() -> TestResult {
-    let mut node = Node::new()?;
-    let context = node.context()?;
-    let mut ids = BTreeSet::new();
-    for index in 1..=33 {
-        let name = ChannelName::parse(&format!("#independent{index:02}"))?;
-        seed_member(context, index, std::slice::from_ref(&name))?;
-        assert!(
-            ids.insert(
-                context
-                    .domain()
-                    .resolve_channel(&name)
-                    .ok_or("missing seeded channel")?
-            )
-        );
-    }
-    assert_eq!(ids.len(), 33);
-    Ok(())
-}
-
-/// A bare `NAMES` lists every joined channel in one reply. Twenty channels of
-/// 71 seeded members and the requester exceed one response batch together;
-/// every 366 follows every 353, on the last page.
-#[tokio::test]
-async fn a_bare_names_across_joined_channels_arrives_in_pages() -> TestResult {
+async fn the_names_of_all_channels_of_a_client_arrive_in_pages() -> TestResult {
     let names: Vec<String> = (0..20).map(|index| format!("#p{index:02}")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let mut node = Node::new()?;
@@ -198,16 +166,13 @@ async fn a_bare_names_across_joined_channels_arrives_in_pages() -> TestResult {
     assert_eq!(ended, names.iter().copied().collect());
     assert_eq!(framed_tokens(chunks)?, 20 * 72, "lines: {chunks:?}");
     let rendered: usize = reply.iter().map(|line| line.len() + 2).sum();
-    assert!(rendered > 65_536, "the reply is only {rendered} bytes");
+    assert!(rendered > 65_536, "the answer has only {rendered} bytes");
     Ok(())
 }
 
-/// A NAMES deferred behind a refusal held by the secret-lookup response floor
-/// runs when the floor's timer resumes its connection, and its snapshot opens
-/// in that same step: no later line or commit is needed to answer it or the
-/// command behind it.
+/// Nothing else has to happen for the lines behind an answer that has to wait.
 #[tokio::test]
-async fn a_paged_names_released_by_a_response_floor_opens_in_that_step() -> TestResult {
+async fn a_long_answer_begins_with_the_end_of_one_that_has_to_wait() -> TestResult {
     let mut node = Node::new()?;
     seed_channels(node.context()?, &["#paged"], 1_399)?;
     let sink = member(&mut node, "userhost-in-names", &["#paged"]).await?;
@@ -227,9 +192,9 @@ async fn a_paged_names_released_by_a_response_floor_opens_in_that_step() -> Test
         .position(|line| line.contains(" 353 alice = #paged "));
     assert!(
         refused.is_some() && refused < first,
-        "the refusal, then the first page in the same step: {after:?}"
+        "the refusal, and then the first page: {after:?}"
     );
-    assert!(!node.holds_seed(1)?, "the NAMES snapshot opened");
+    assert!(!node.holds_seed(1)?);
     node.deliver_until(&sink, " 391 alice ")?;
     let reply = lines_through(&sink.lines(), before, " 391 alice ")?;
     assert_eq!(
@@ -256,10 +221,9 @@ fn batched_answer(node: &mut Node, sink: &FrameSink, line: &str) -> TestResult<V
     batched(reply, "long")
 }
 
-/// A WHO has a line for each member, so the one of a large channel has more
-/// lines than one send accepts.
+/// A WHO has a line for each member, and only so many lines are sent at once.
 #[tokio::test]
-async fn a_who_of_a_large_channel_arrives_in_pages_of_one_batch() -> TestResult {
+async fn a_who_of_a_large_channel_arrives_in_pages() -> TestResult {
     let mut node = Node::new()?;
     seed_channels(node.context()?, &["#paged"], 1_399)?;
     let sink = member(
@@ -313,10 +277,9 @@ fn change(
     apply_live_plan(context, plan)
 }
 
-/// Eighty topics of 1,000 bytes have few lines, but more bytes than one
-/// response batch.
+/// Eighty topics of 1,000 bytes are few lines, but too many bytes to be sent at once.
 #[tokio::test]
-async fn a_list_with_long_topics_arrives_in_pages_of_one_batch() -> TestResult {
+async fn a_list_with_long_topics_arrives_in_pages() -> TestResult {
     let mut node = Node::new()?;
     let names = seed_topics(node.context()?, 20)?;
     let sink = member(
@@ -342,7 +305,7 @@ async fn a_list_with_long_topics_arrives_in_pages_of_one_batch() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_paged_who_without_a_free_query_snapshot_is_refused_as_busy() -> TestResult {
+async fn a_long_answer_is_refused_if_there_is_no_room_to_keep_it() -> TestResult {
     let mut node = Node::new()?;
     seed_channels(node.context()?, &["#paged"], 1_399)?;
     let sink = member(

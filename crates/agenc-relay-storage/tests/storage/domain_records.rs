@@ -1,4 +1,4 @@
-//! Persisted-domain body codecs: golden vectors, round trips, and rejections.
+//! The bodies of stored accounts, sessions and channels: their bytes, and what is refused.
 
 use std::error::Error;
 
@@ -398,7 +398,7 @@ fn an_account_takes_the_same_space_with_and_without_a_suspension() -> Result<(),
 }
 
 #[test]
-fn minimal_bodies_match_their_golden_vectors() -> Result<(), Box<dyn Error>> {
+fn the_smallest_bodies_have_these_bytes() -> Result<(), Box<dyn Error>> {
     let account = AccountRecordBody::encode(&minimal_account(7))?;
     let mut expected = vec![0, 1];
     expected.extend_from_slice(&[7; 16]);
@@ -459,7 +459,7 @@ fn minimal_bodies_match_their_golden_vectors() -> Result<(), Box<dyn Error>> {
 }
 
 #[test]
-fn full_bodies_round_trip_and_admit_through_the_envelope() -> Result<(), Box<dyn Error>> {
+fn full_bodies_are_read_back_and_fit_into_a_row() -> Result<(), Box<dyn Error>> {
     let account = full_account()?;
     let encoded = AccountRecordBody::encode(&account)?;
     assert!(AccountRecordBody::decode(&encoded)? == account);
@@ -552,8 +552,8 @@ fn channel_name_body_requires_an_explicit_channel_identity() -> Result<(), Box<d
 }
 
 #[test]
-fn every_strict_table_rejects_truncation_trailing_bytes_version_and_opaque_bodies()
--> Result<(), Box<dyn Error>> {
+fn a_body_that_is_cut_off_or_longer_or_of_another_version_is_refused() -> Result<(), Box<dyn Error>>
+{
     let bodies = [
         (
             TableId::Account,
@@ -594,7 +594,8 @@ fn every_strict_table_rejects_truncation_trailing_bytes_version_and_opaque_bodie
 }
 
 #[test]
-fn decoders_reject_each_closed_enum_ordering_and_ceiling_violation() -> Result<(), Box<dyn Error>> {
+fn a_body_with_an_unknown_value_a_wrong_order_or_too_much_is_refused() -> Result<(), Box<dyn Error>>
+{
     let mut account = full_account()?;
     account.contacts.reverse();
     assert_eq!(
@@ -729,7 +730,7 @@ fn decoders_reject_each_closed_enum_ordering_and_ceiling_violation() -> Result<(
 }
 
 #[test]
-fn body_ceilings_are_derived_from_the_domain_limits() {
+fn the_longest_bodies_follow_from_the_limits_of_the_domain() {
     assert_eq!(MAX_ACCOUNT_RECORD_BODY_BYTES, 17_339);
     assert_eq!(MAX_SESSION_RECORD_BODY_BYTES, 4_599);
     assert_eq!(MAX_CHANNEL_RECORD_BODY_BYTES, 4_775_789);
@@ -745,7 +746,7 @@ fn many_ids(count: usize) -> impl Iterator<Item = [u8; 16]> {
 }
 
 #[test]
-fn the_largest_account_and_session_fit_their_ceilings_exactly() -> Result<(), Box<dyn Error>> {
+fn the_largest_account_and_session_are_as_long_as_allowed() -> Result<(), Box<dyn Error>> {
     let mut account = full_account()?;
     account.label = Some(AccountLabel::parse(&"a".repeat(32))?);
     account.devices = DeviceList::new(

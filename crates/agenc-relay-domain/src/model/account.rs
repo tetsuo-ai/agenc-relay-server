@@ -6,17 +6,17 @@ use agenc_relay_types::{
     AccountId, AccountLabel, DeviceList, Generation, Nickname, Revision, UserId, UtcSecond,
 };
 
-/// Domain authority carried by one session or durable channel creator.
+/// Somebody who can hold a right: a guest as long as they are there, or an account.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum Principal {
-    /// Authority belonging only to one live guest user.
+    /// A guest. The user ID ends with the session.
     Guest(UserId),
-    /// Authority belonging to one immutable account.
+    /// An account, whichever of its sessions acts.
     Account(AccountId),
 }
 
 impl Principal {
-    /// Returns the account authority when this principal is authenticated.
+    /// The account, if it is not a guest.
     #[must_use]
     pub const fn account_id(self) -> Option<AccountId> {
         match self {
@@ -26,36 +26,36 @@ impl Principal {
     }
 }
 
-/// Account-wide presence visibility.
+/// Who can see that the owner of an account is there.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum PresencePolicy {
-    /// Presence may be projected under the documented visibility rules.
+    /// Everybody.
     Public,
-    /// Presence is visible only through shared or mutual-contact context.
+    /// Those in a common channel, and contacts who have each other.
     Private,
 }
 
-/// Policy for direct messages sent by guests.
+/// Whether guests can write to an account.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum GuestDirectMessagePolicy {
-    /// Permit a guest sender.
+    /// They can.
     Allow,
-    /// Reject every guest sender.
+    /// They cannot.
     Deny,
 }
 
-/// Policy for direct messages sent by another account.
+/// Which accounts can write to an account.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum DirectMessagePolicy {
-    /// Permit every authenticated sender.
+    /// Every account.
     Allow,
-    /// Permit only accounts in the recipient's unilateral contact set.
+    /// Only those that it has as contacts.
     Contacts,
-    /// Reject messages from other accounts.
+    /// None but itself.
     Deny,
 }
 
-/// One account's public and authorization-relevant domain state.
+/// An account, and what its owner has set.
 #[derive(Clone)]
 pub struct AccountState {
     pub(crate) account_id: AccountId,
@@ -74,7 +74,7 @@ pub struct AccountState {
 }
 
 impl AccountState {
-    /// Creates an account with the default policies.
+    /// A new account with the settings that a relay has by default.
     ///
     /// `root` is the fingerprint of the key that signs the account's list of devices.
     #[must_use]
@@ -95,7 +95,7 @@ impl AccountState {
         )
     }
 
-    /// Creates an account with the policies that the operator chose for new accounts.
+    /// A new account with the settings that the operator chose for new accounts.
     #[must_use]
     pub fn with_policies(
         account_id: AccountId,
@@ -123,7 +123,7 @@ impl AccountState {
         }
     }
 
-    /// Returns the immutable account authority.
+    /// The ID of the account. It never changes.
     #[must_use]
     pub const fn account_id(&self) -> AccountId {
         self.account_id
@@ -147,37 +147,38 @@ impl AccountState {
         &self.devices
     }
 
-    /// Borrows the optional public label.
+    /// The name that others see, if it has one.
     #[must_use]
     pub const fn label(&self) -> Option<&AccountLabel> {
         self.label.as_ref()
     }
 
-    /// Returns the account-session fence.
+    /// The number of its password: 1 at first, and one more with each change. A login with an older
+    /// number does not count any more.
     #[must_use]
     pub const fn session_generation(&self) -> Generation {
         self.session_generation
     }
 
-    /// Returns the account revision.
+    /// The revision of the last change.
     #[must_use]
     pub const fn revision(&self) -> Revision {
         self.revision
     }
 
-    /// Returns the account-wide presence policy.
+    /// Who can see that its owner is there.
     #[must_use]
     pub const fn presence_policy(&self) -> PresencePolicy {
         self.presence
     }
 
-    /// Returns the guest direct-message policy.
+    /// Whether guests can write to it.
     #[must_use]
     pub const fn guest_direct_message_policy(&self) -> GuestDirectMessagePolicy {
         self.guest_direct_messages
     }
 
-    /// Returns the authenticated direct-message policy.
+    /// Which accounts can write to it.
     #[must_use]
     pub const fn direct_message_policy(&self) -> DirectMessagePolicy {
         self.direct_messages
@@ -197,12 +198,12 @@ impl AccountState {
 }
 
 impl AccountState {
-    /// Iterates reserved nicknames in canonical order.
+    /// The nicknames that nobody else can take, in their order.
     pub fn reserved_nicknames(&self) -> impl Iterator<Item = &Nickname> {
         self.reserved_nicknames.iter()
     }
 
-    /// Iterates unilateral contacts in ascending Account ID order.
+    /// Its contacts, in the order of their IDs. They need not have it as a contact.
     pub fn contacts(&self) -> impl Iterator<Item = AccountId> + '_ {
         self.contacts.iter().copied()
     }

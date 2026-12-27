@@ -1,15 +1,12 @@
-//! The edge role of the federation profile.
+//! The edge's side of the link to the coordinator.
 //!
-//! An edge owns client connections and a read-only replica of the
-//! coordinator's projection for this server. Every global mutation or query
-//! becomes a `FederationRequest`; the coordinator's events drive the
-//! replica and the client-visible lines. The registration router hosts one
-//! instance and forwards the seams that differ from a coordinator: session
-//! open and close, registered commands, and connection origins.
+//! An edge has clients, and a copy of what they can see. Only the events of the coordinator change
+//! this copy, and they bring the clients their lines. What a client asks for becomes a request to
+//! the coordinator. The router that registers the clients has one [`EdgeFederation`] and calls it
+//! wherever an edge does something else than a coordinator.
 //!
-//! An edge stores its replica and nothing about its connections, because
-//! none of them outlives the process. After a restart it declares none, and
-//! the coordinator ends what they had.
+//! An edge stores its copy and nothing about its connections, because none of them outlives the
+//! process. After a restart it declares none, and the coordinator ends the sessions that they had.
 
 mod answer;
 mod arrivals;
@@ -60,17 +57,17 @@ use commit::PendingCommit;
 pub use request::{EdgeAnswer, EdgeCompletion};
 pub use startup::{EdgeRestoreCause, EdgeRestoreRefusal, EdgeRestoreStep};
 
-/// The fixed edge identity and its coordinator.
+/// Who the edge is, and who its coordinator.
 pub struct EdgeConfig {
     /// The permanent network identity.
     pub network_id: NetworkId,
-    /// This edge's Server ID.
+    /// The ID of this edge.
     pub server_id: ServerId,
-    /// The local server name used as the prefix of rendered lines.
+    /// The name of this edge, with which its lines to the coordinator begin.
     pub server_name: String,
     /// The incarnation of this edge's database. Only a restore from a backup changes it.
     pub incarnation: ServerIncarnation,
-    /// The configured coordinator.
+    /// The coordinator from the configuration.
     pub coordinator: PeerIdentity,
 }
 
@@ -82,54 +79,40 @@ struct CoordinatorDatabase {
     recovery_epoch: RecoveryEpoch,
 }
 
-/// One authenticated live link to the coordinator.
+/// The link in use.
 struct LiveLink {
     link: LinkId,
     handle: LinkHandle,
     coordinator: CoordinatorDatabase,
 }
 
-/// Where the link is in the synchronization protocol.
+/// How far the edge has come with its link.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
-    /// No authenticated link.
+    /// There is no link.
     Down,
-    /// Every connection is being declared. The coordinator says when it is ready.
-    Origins,
-    /// FRESUME sent, answer pending.
+    /// The edge has said how far its copy goes, and waits for the answer.
     Resuming,
-    /// A snapshot is being received or installed.
+    /// A snapshot is being received or stored.
     Snapshot,
-    /// Events flow and requests are accepted.
+    /// The edge declares its connections. The coordinator says when it has them all.
+    Origins,
+    /// Requests and events go over the link.
     Active,
 }
 
-/// Counters exposed through STATS FEDERATION on an edge.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct EdgeCounters {
-    /// Requests sent to the coordinator.
-    pub requests_sent: u64,
-    /// Results applied.
-    pub results_applied: u64,
-    /// Events applied to the replica.
-    pub events_applied: u64,
-    /// Snapshots installed.
-    pub snapshots_installed: u64,
-    /// Protocol violations that closed the link.
-    pub violations: u64,
-}
-
-/// The edge's federation state machine.
+/// The state of the edge's side of the link.
 pub struct EdgeFederation {
     config: EdgeConfig,
     live: Option<LiveLink>,
     phase: Phase,
-    /// What the events of an open batch changed can be taken back.
+    /// The copy. What the events of an open batch have changed in it can be taken back.
     replica: EdgeReplica,
     /// The generation of the last snapshot. If that was never active, there may still be rows of it.
     last_generation: u64,
-    /// Whether rows of earlier projection generations may be left.
+    /// Whether there may be rows of earlier copies.
     has_old_rows: bool,
+    /// The number and the ID of the last event in the copy.
     cursor: Option<(u64, EventId)>,
     /// What the replica is a copy of. Nothing before the first snapshot, and after one that could
     /// not be stored.
@@ -143,7 +126,8 @@ pub struct EdgeFederation {
     commit: Option<PendingCommit>,
     arrivals: arrivals::Arrivals,
     snapshot: Option<sync::SnapshotInstall>,
-    counters: EdgeCounters,
+    /// How many answers of the coordinator there were since the start.
+    results_applied: u64,
     readiness: Option<Arc<ReadinessGate>>,
 }
 
@@ -168,28 +152,20 @@ impl EdgeFederation {
             commit: None,
             arrivals: arrivals::Arrivals::default(),
             snapshot: None,
-            counters: EdgeCounters::default(),
+            results_applied: 0,
             readiness: None,
         }
     }
 
-    /// Returns the STATS counters.
-    #[must_use]
-    pub const fn counters(&self) -> EdgeCounters {
-        self.counters
-    }
-
-    /// Reports the coordinator link state through the process readiness
-    /// gate: an edge is ready only while its link is ACTIVE.
+    /// Lets the edge say whether the relay is ready: only while its link works.
     #[must_use]
     pub fn with_readiness(mut self, readiness: Arc<ReadinessGate>) -> Self {
         self.readiness = Some(readiness);
         self
     }
 
-    /// The six `STATS FEDERATION` values from the edge's view: its one
-    /// coordinator, whether the link is ACTIVE, no quarantines, the pending
-    /// request count, no outbox bytes, and results applied.
+    /// The figures of `STATS FEDERATION`. An edge has one coordinator and never locks it out. It
+    /// does not count the bytes of its waiting requests.
     #[must_use]
     pub fn federation_stats(&self) -> [u64; 6] {
         [
@@ -198,7 +174,7 @@ impl EdgeFederation {
             0,
             u64::try_from(self.pending.len()).unwrap_or(u64::MAX),
             0,
-            self.counters.results_applied,
+            self.results_applied,
         ]
     }
 
@@ -212,8 +188,8 @@ impl EdgeFederation {
         PeerLinks::from([(self.config.coordinator.server_id(), link)])
     }
 
-    /// Mirrors the phase into the readiness gate after every transition.
-    pub(super) fn note_phase(&self) {
+    fn enter(&mut self, phase: Phase) {
+        self.phase = phase;
         let Some(readiness) = &self.readiness else {
             return;
         };
@@ -224,7 +200,7 @@ impl EdgeFederation {
         }
     }
 
-    /// Reports whether the coordinator link accepts global work.
+    /// Whether the coordinator can be asked now.
     #[must_use]
     pub fn network_available(&self) -> bool {
         self.phase == Phase::Active && self.live.is_some()
@@ -237,16 +213,13 @@ impl EdgeFederation {
         self.commit.is_none()
     }
 
-    /// Borrows the replica.
+    /// The copy of what the clients of this edge can see.
     #[must_use]
     pub const fn replica(&self) -> &EdgeReplica {
         &self.replica
     }
 
-    /// What a `900` names for one authenticated session this edge homes,
-    /// read from the session projection its coordinator installed. A session
-    /// the replica does not hold, or one without an account, has no
-    /// logged-in state.
+    /// What the line `900` says to a client that is logged in.
     pub(crate) fn logged_in(
         &self,
         user_id: UserId,
@@ -268,7 +241,7 @@ impl EdgeFederation {
         })
     }
 
-    /// Lets a router test install the projections a coordinator would send.
+    /// Lets a test of the router fill the copy.
     #[cfg(test)]
     pub(crate) fn replica_mut(&mut self) -> &mut EdgeReplica {
         &mut self.replica
@@ -291,13 +264,10 @@ impl EdgeFederation {
     ) -> Vec<EdgeCompletion> {
         let FederationInbound {
             link,
-            peer,
             event,
             charge,
+            ..
         } = message;
-        if peer != self.config.coordinator.server_id() {
-            return Vec::new();
-        }
         match event {
             LinkEvent::Established { session, handle } => {
                 self.link_established(session, handle);
@@ -323,9 +293,8 @@ impl EdgeFederation {
         }
     }
 
-    /// Applies a handler's outcome: sends what waited for room on the link, or
-    /// fails the link on a violation. A handler may retire the link itself
-    /// when a write finds the link task gone; a failure after that is moot.
+    /// Goes on after a message of the link: sends what has waited for room, or ends the link for a
+    /// violation. The link can have ended by itself meanwhile.
     fn settle(
         &mut self,
         link: LinkId,
@@ -345,7 +314,7 @@ impl EdgeFederation {
         }
     }
 
-    /// The queue of the link.
+    /// Where the lines and calls for the coordinator go.
     pub(crate) fn queue(&self) -> Option<&LinkHandle> {
         self.live.as_ref().map(|live| &live.handle)
     }
@@ -382,8 +351,7 @@ impl EdgeFederation {
             return;
         }
         self.live = None;
-        self.phase = Phase::Down;
-        self.note_phase();
+        self.enter(Phase::Down);
         if sync::pending_generation(self).is_none() {
             self.snapshot = None;
         }
@@ -410,7 +378,6 @@ impl EdgeFederation {
     /// Ends the link for something that the relay does not put up with. The dial owner makes a new
     /// one.
     fn fail_link(&mut self, violation: Violation) {
-        self.counters.violations = self.counters.violations.saturating_add(1);
         if let Some(live) = self.live.as_ref() {
             live.handle.close(LinkCloseReason::Violation(violation));
             let link = live.link;
@@ -569,9 +536,8 @@ impl EdgeFederation {
             && request::send_login(self, context, generation, attempt, question).is_ok()
     }
 
-    /// Requests a session for a connection that completed local registration; `logged_in` says
-    /// whether the coordinator has accepted its login. Returns whether the request was accepted
-    /// for sending.
+    /// Asks the coordinator for the session of a client that has named itself. `logged_in` says
+    /// whether the coordinator has accepted its login. Returns `false` if it cannot be asked now.
     pub fn open_session(
         &mut self,
         context: &mut StateCoreContext,

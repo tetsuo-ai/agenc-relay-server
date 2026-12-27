@@ -4,8 +4,8 @@
 
 use super::*;
 use crate::federation::record::ProjectedModeChange;
-use crate::{ChannelCommand, ModeChange, ModeOperation, Role, VisibilityMode};
-use agenc_relay_types::{AccountId, ChannelMode, ModeDirection};
+use crate::{ChannelCommand, MaskList, ModeChange, ModeOperation, Role, VisibilityMode};
+use agenc_relay_types::{AccountId, ChannelMode, ModeDirection, TypedMask};
 
 /// The registered channel `#roles`: `user1` on edge A owns it, `user2` on
 /// edge B and `user3` on edge A are two sessions of one other account.
@@ -210,5 +210,36 @@ fn changes_beyond_the_limit_of_an_event_go_into_another() -> Result<(), DomainEr
         ])
     })?;
     assert_eq!(events.iter().map(Vec::len).collect::<Vec<_>>(), [6, 2]);
+    Ok(())
+}
+
+/// Here the event that makes the channel unlisted is not the one that says that it is secret no
+/// longer. An edge stores the channel after each of them, and could not read it with both modes.
+#[test]
+fn a_channel_is_never_unlisted_and_secret_between_two_events() -> Result<(), DomainError> {
+    let mut roles = roles()?;
+    roles.change(|| Ok(vec![visibility(VisibilityMode::Secret)]))?;
+    let events = roles.change(|| {
+        let mut changes = Vec::new();
+        for mask in ["$n:one", "$n:two", "$n:three", "$n:four"] {
+            changes.push(ModeChange::AddMask {
+                list: MaskList::Ban,
+                mask: TypedMask::parse(mask)?,
+            });
+        }
+        changes.push(ModeChange::InviteOnly(true));
+        changes.push(visibility(VisibilityMode::Unlisted));
+        Ok(changes)
+    })?;
+    let [_, last] = events.as_slice() else {
+        return Err(DomainError::InvariantViolation);
+    };
+    assert!(
+        *last
+            == [ProjectedModeChange::Simple {
+                direction: ModeDirection::Remove,
+                mode: ChannelMode::Secret,
+            }]
+    );
     Ok(())
 }

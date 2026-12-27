@@ -1,4 +1,5 @@
-//! Coordinator history metadata, durable admission, and bounded authenticated reads.
+//! The message history of the channels. The messages are in the database, and the relay knows where
+//! each of them lies and when its time is over.
 
 mod capture;
 mod index;
@@ -24,7 +25,9 @@ const MAX_CHANNELS: usize = 4_096;
 const MAX_MESSAGES: u64 = 262_144;
 /// One channel gets at most this part of the messages, so that it cannot take the place of all.
 const CHANNEL_SHARE: u64 = 4;
+/// How many bytes one channel can have in the database.
 const MAX_CHANNEL_BYTES: u64 = 67_108_864;
+/// The same for all channels together.
 const MAX_TOTAL_BYTES: u64 = 1_073_741_824;
 /// The index of the messages gets at most this part of the memory of the relay.
 const INDEX_SHARE: u64 = 8;
@@ -33,26 +36,36 @@ const INDEX_SHARE: u64 = 8;
 const MESSAGE_CHARGE: u64 = 512;
 /// The same for one channel, with the room for its first messages.
 const CHANNEL_CHARGE: u64 = 2_048;
+/// What it takes to write or read one message.
 const DECODE_WORKING_CHARGE: u64 = 262_144;
+/// What it takes to change what is known of one channel.
 const CONTROL_WORKING_CHARGE: u64 = 32_768;
 
 pub(crate) struct HistoryState {
+    /// Whether the network allows a history. Messages from before stay until their time is over.
     enabled: bool,
+    /// Only the coordinator keeps messages.
     coordinator: bool,
+    /// How long messages are kept if an owner does not say it.
     default: HistoryPolicy,
     budget: Arc<MemoryBudget>,
     maximum_messages: u64,
     message_count: u64,
+    /// What the messages take in the database.
     logical_bytes: u64,
     channels: BTreeMap<ChannelInstanceId, HistoryChannel>,
+    /// How many questions are being answered.
     queries: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct HistoryChannel {
+    /// The row of the channel: how many messages there are, and up to where they are purged.
     control: HistoryControlRecord,
+    /// The messages by their number.
     rows: BTreeMap<u64, HistoryRow>,
     /// When the time of the first message is over, in Unix milliseconds. This follows from `rows`.
     first_expiry: Option<u64>,
+    /// How many answers to edges show messages of the channel and can still be asked for again.
     available_results: u64,
     _permit: MemoryPermit,
 }
@@ -130,7 +143,7 @@ impl HistoryRow {
     }
 }
 
-/// How many messages fit into the part of the memory that the index can have.
+/// How many messages fit into the memory that the index can have.
 fn maximum_messages(pool: u64) -> u64 {
     MAX_MESSAGES.min(pool / INDEX_SHARE / MESSAGE_CHARGE)
 }
@@ -140,6 +153,7 @@ pub(crate) fn has_room(messages: u64, pool: u64) -> bool {
     messages <= maximum_messages(pool)
 }
 
+/// What is asked for does not fit what the relay knows.
 fn corrupt() -> RuntimeError {
     RuntimeError::Storage(agenc_relay_storage::StorageError::StaleState)
 }

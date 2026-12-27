@@ -48,7 +48,10 @@ fn replicate(
         *outcome = events_for(projection, *edge)
             .into_iter()
             .try_for_each(|event| replica.apply(event, revision.get()).map(|_| ()))
-            .and_then(|()| replica.validate());
+            .and_then(|()| {
+                let entries = replica.entries().collect();
+                EdgeReplica::new(*edge).install(1, entries)
+            });
     }
     Ok(outcomes)
 }
@@ -447,15 +450,13 @@ fn a_repeated_setting_keeps_the_revisions_that_edges_hold() -> Result<(), Domain
                     .session(bob)
                     .map(crate::SessionState::revision)
             );
-            assert_eq!(
-                replica
-                    .account(account)
-                    .map(|record| record.account_revision),
-                harness
-                    .state
-                    .account(account)
-                    .map(crate::AccountState::revision)
-            );
+            let copied = replica.record(&ProjectionKey::Account(account));
+            let revision = copied.and_then(|record| match record {
+                ProjectionRecord::Account(record) => Some(record.account_revision),
+                _ => None,
+            });
+            let account = harness.state.account(account);
+            assert_eq!(revision, account.map(crate::AccountState::revision));
         }
     }
     Ok(())

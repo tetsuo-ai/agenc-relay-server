@@ -4,33 +4,35 @@
 use super::*;
 
 #[test]
-fn operational_limits_validate_hard_bounds_and_replace_atomically() -> Result<(), DomainError> {
-    let lowered = OperationalLimits::new(OperationalLimitValues {
-        sessions_per_account: 2,
-        channels_per_session: 3,
-        members_per_channel: 4,
-        channels: 5,
-        invites_per_channel: 6,
-        invites_per_principal: 7,
-        invites_global: 8,
-        contacts_per_account: 9,
-    })?;
+fn an_operator_sets_each_limit_from_one_up_to_the_highest() {
+    let limits: [fn(&mut OperationalLimitValues) -> &mut usize; 8] = [
+        |limits| &mut limits.sessions_per_account,
+        |limits| &mut limits.channels_per_session,
+        |limits| &mut limits.members_per_channel,
+        |limits| &mut limits.channels,
+        |limits| &mut limits.invites_per_channel,
+        |limits| &mut limits.invites_per_principal,
+        |limits| &mut limits.invites_global,
+        |limits| &mut limits.contacts_per_account,
+    ];
+    for limit in limits {
+        let mut values = OperationalLimits::HARD_MAX.values();
+        let highest = *limit(&mut values);
+        for (value, is_allowed) in [(0, false), (1, true), (highest, true), (highest + 1, false)] {
+            *limit(&mut values) = value;
+            assert_eq!(OperationalLimits::new(values).is_ok(), is_allowed);
+        }
+    }
+}
+
+#[test]
+fn the_highest_limits_count_until_an_operator_sets_others() -> Result<(), DomainError> {
     let mut state = DomainState::new();
     assert_eq!(state.operational_limits(), OperationalLimits::HARD_MAX);
-    state.set_operational_limits(lowered);
-    assert_eq!(state.operational_limits(), lowered);
-
-    let mut invalid = lowered.values();
-    invalid.sessions_per_account = 0;
-    assert_eq!(
-        OperationalLimits::new(invalid),
-        Err(DomainError::InvalidArgument)
-    );
-    invalid = OperationalLimits::HARD_MAX.values();
-    invalid.channels = MAX_CHANNELS.saturating_add(1);
-    assert_eq!(
-        OperationalLimits::new(invalid),
-        Err(DomainError::InvalidArgument)
-    );
+    let mut values = OperationalLimits::HARD_MAX.values();
+    values.channels = MAX_CHANNELS - 1;
+    let limits = OperationalLimits::new(values)?;
+    state.set_operational_limits(limits);
+    assert_eq!(state.operational_limits(), limits);
     Ok(())
 }

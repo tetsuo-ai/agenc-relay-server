@@ -298,7 +298,7 @@ fn observed_room(world: &World, people: &[DomainTestIdentity], name: &str) -> Ro
         limit: state.member_limit().map(usize::from),
         ..Room::default()
     };
-    for (_, invited) in state.pending_invites() {
+    for (_, invited) in world.invited(name) {
         let mut principals = people.iter().map(|who| match who.account_id {
             Some(account) => Principal::Account(account),
             None => Principal::Guest(who.user_id),
@@ -311,7 +311,7 @@ fn observed_room(world: &World, people: &[DomainTestIdentity], name: &str) -> Ro
             panic!("only nicknames are banned here");
         };
         let person = PEOPLE.iter().position(|name| glob.is_match(name));
-        let list = if entry.is_quiet() {
+        let list = if entry.mask().is_quiet() {
             &mut room.muted
         } else {
             &mut room.banned

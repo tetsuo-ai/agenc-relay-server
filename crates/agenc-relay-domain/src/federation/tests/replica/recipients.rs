@@ -48,6 +48,21 @@ fn a_presence_change_is_for_the_watchers_it_names() -> TestResult {
 }
 
 #[test]
+fn whoever_shared_a_channel_with_a_session_hears_that_it_has_ended() -> TestResult {
+    let (mut replica, alice, _bob) = replica()?;
+    let hidden = ProjectedEvent::SessionHidden {
+        source: source(&session(3, REMOTE, None)?),
+        last_revision: revision(1),
+        kind: SessionHideKind::ClientQuit,
+        channels: vec![(ChannelInstanceId::from_bytes([7; 16]), revision(4))],
+        reason: "left".to_owned(),
+    };
+    let outcome = replica.apply(&hidden, 4)?;
+    assert_eq!(outcome.local_recipients, BTreeSet::from([alice.user_id]));
+    Ok(())
+}
+
+#[test]
 fn the_channel_hears_of_an_invitation_only_when_it_is_new() -> TestResult {
     for (created, recipients) in [(4, &[1, 2][..]), (3, &[2][..])] {
         let (mut replica, alice, bob) = replica()?;

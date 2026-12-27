@@ -28,11 +28,7 @@ pub(crate) fn seed_channels(
 }
 
 /// Brings a user without a connection into the channels. Its nickname is `n` and seven digits.
-pub(crate) fn seed_member(
-    context: &mut StateCoreContext,
-    index: u16,
-    channels: &[ChannelName],
-) -> TestResult {
+fn seed_member(context: &mut StateCoreContext, index: u16, channels: &[ChannelName]) -> TestResult {
     let mut identity_bytes = [0; 16];
     identity_bytes[..2].copy_from_slice(&index.to_be_bytes());
     identity_bytes[15] = 0xa5;

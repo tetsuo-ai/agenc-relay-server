@@ -87,7 +87,7 @@ fn a_relay_signs_only_with_a_key_that_its_manifest_trusts_today() -> TestResult 
         let own = signer.own_key(&config)?;
         for keys in [
             vec![(another_key(), ALWAYS)],
-            vec![(own.clone(), (0, now - hour))],
+            vec![(own.clone(), (0, now))],
             vec![(own.clone(), (now + hour, now + 2 * hour))],
         ] {
             signer.trust(&config, &keys)?;

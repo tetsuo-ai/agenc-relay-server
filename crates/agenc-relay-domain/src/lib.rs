@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Pure protocol state, authorization, plans, projections, and events.
+//! The rules of plain chat: who may do what, what it changes, and who hears of it.
 //!
-//! This crate owns no sockets, executors, storage handles, clocks, or random
-//! generators. Callers provide validated commands and explicit external
-//! values, then apply the resulting revision-bound plans.
+//! Nothing here talks to a network, a disk or a clock, and nothing here is random. A command
+//! becomes a plan for the present state. Whoever uses the crate stores what the plan writes, and
+//! applies it.
 
 mod command;
 mod decision;

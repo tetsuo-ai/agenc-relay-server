@@ -212,9 +212,7 @@ def length_width(maximum: int) -> str:
 def render_field_kind(specification: str) -> str:
     """The type of a field."""
     integers = {
-        "uint8": "FieldKind::Uint8",
         "uint16": "FieldKind::Uint16",
-        "uint24": "FieldKind::Uint24",
         "uint32": "FieldKind::Uint32",
         "uint64": "FieldKind::Uint64",
     }
@@ -424,7 +422,7 @@ def minimal_schema_vectors(registry: str) -> list[tuple[str, bytes]]:
         specification: str,
         active: tuple[str, ...],
     ) -> bytes:
-        integer = re.fullmatch(r"uint(8|16|24|32|64)", specification)
+        integer = re.fullmatch(r"uint(16|32|64)", specification)
         if integer is not None:
             width = int(integer.group(1)) // 8
             value = semantic_integers.get((schema_name, field_name), 0)

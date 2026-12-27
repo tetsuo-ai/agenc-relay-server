@@ -464,7 +464,8 @@ mod tests {
 
     use super::*;
     use crate::connection::sink::{
-        ClientQueueReservation, QueueReservationLedger, TentativeClientQueueReservation,
+        ClientQueueReservation, QueryTotals, QueueReservationLedger,
+        TentativeClientQueueReservation,
     };
 
     #[derive(Clone, Copy)]
@@ -667,6 +668,41 @@ mod tests {
     }
 
     #[test]
+    fn a_line_that_nobody_gets_takes_no_memory() -> Result<(), FanoutRefused> {
+        let live = RecordingSink::new(1, ReserveMode::Admit);
+        let closed = RecordingSink::new(2, ReserveMode::Closed);
+        let request = FanoutRequest::new(
+            vec![live.target(), closed.target()],
+            vec![
+                FanoutFrame::new(message("hello")?, vec![0])?,
+                FanoutFrame::new(message("bye")?, vec![1])?,
+            ],
+        )?;
+        let budget = MemoryBudget::new(4_096);
+        assert_eq!(reserve(&request, &budget)?.reserved_sinks(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_question_counts_as_long_as_the_last_lines_of_its_answer_wait() -> Result<(), FanoutRefused>
+    {
+        let sink = RecordingSink::new(1, ReserveMode::Admit);
+        let request = FanoutRequest::new(
+            vec![sink.target()],
+            vec![FanoutFrame::new(message("the end")?, vec![0])?],
+        )?;
+        let budget = MemoryBudget::new(8_192);
+        let memory = budget.try_acquire(4_096)?;
+        let totals = Arc::new(QueryTotals::default());
+        let question = QuerySnapshotPermit::new(3, memory, Arc::clone(&totals));
+        let reservation = reserve_query(&request, &budget, MAX_DEMAND_BYTES, question)?;
+        assert_eq!((totals.rows(), totals.bytes()), (3, 4_096));
+        drop(reservation);
+        assert_eq!((totals.rows(), totals.bytes()), (0, 0));
+        Ok(())
+    }
+
+    #[test]
     fn a_line_for_two_clients_is_written_once() -> Result<(), FanoutRefused> {
         let first = RecordingSink::new(1, ReserveMode::Admit);
         let second = RecordingSink::new(2, ReserveMode::Admit);
@@ -798,6 +834,12 @@ mod tests {
                 vec![FanoutFrame::new(message("beyond")?, vec![1])?],
             ),
             Err(RuntimeError::InvalidValue)
+        ));
+        let line = |_| Ok(FanoutFrame::new(message("many")?, vec![0])?);
+        let too_many: Result<_, FanoutRefused> = (0..=MAX_FANOUT_FRAMES).map(line).collect();
+        assert!(matches!(
+            FanoutRequest::new(vec![first.target()], too_many?),
+            Err(RuntimeError::LimitExceeded)
         ));
         let budget = MemoryBudget::new(4_096);
         let single = FanoutRequest::new(

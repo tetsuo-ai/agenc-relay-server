@@ -5,14 +5,13 @@ use agenc_relay_types::{
 };
 
 use super::masks::effective_mask;
-use super::settings::history_setting_is_allowed;
 use crate::command::CanonicalCommandData;
 use crate::{
     CanonicalCommand, CommandEnvelope, DomainError, DomainState, HistoryPolicy, ModeCommand,
     Principal, Role, SessionState,
 };
 
-/// A canonical command proven against the current session fence.
+/// A command that its sender may give, at least for some of its targets.
 pub struct AuthorizedCommand {
     pub(super) user_id: UserId,
     pub(super) principal: Principal,
@@ -21,29 +20,16 @@ pub struct AuthorizedCommand {
 }
 
 impl AuthorizedCommand {
-    /// Discards the authorization proof and returns the canonical command.
-    /// The caller must authorize it again before planning at another revision.
+    /// The command alone. It has to be allowed again before it is planned with another state.
     #[must_use]
     pub fn into_command(self) -> CanonicalCommand {
         self.command
     }
 
-    /// Borrows the canonical command.
+    /// The command.
     #[must_use]
     pub const fn command(&self) -> &CanonicalCommand {
         &self.command
-    }
-
-    /// Returns the exact live user authority.
-    #[must_use]
-    pub const fn user_id(&self) -> UserId {
-        self.user_id
-    }
-
-    /// Returns account or guest authority without conversion.
-    #[must_use]
-    pub const fn principal(&self) -> Principal {
-        self.principal
     }
 }
 
@@ -59,8 +45,8 @@ pub(super) fn require_role(actual: Role, required: Role) -> Result<(), DomainErr
 }
 
 impl DomainState {
-    /// Validates session fences and authorization. What the command costs is for the runtime to
-    /// charge.
+    /// Whether somebody may give this command. Refusals that depend on a target of several come with
+    /// the plan. What the command costs is for the runtime to charge.
     pub fn authorize(&self, envelope: CommandEnvelope) -> Result<AuthorizedCommand, DomainError> {
         let principal = self.authorize_inner(&envelope)?;
         Ok(AuthorizedCommand {
@@ -128,6 +114,7 @@ impl DomainState {
         }
     }
 
+    /// The channel of that name, if the session may know of it.
     pub(super) fn privacy_safe_channel<'a>(
         &'a self,
         session: &SessionState,
@@ -143,7 +130,7 @@ impl DomainState {
             .ok_or(DomainError::SecretUnavailable)
     }
 
-    /// The channel of that name, when the session is in it.
+    /// The channel of that name, if the session is in it.
     pub(super) fn occupied_channel<'a>(
         &'a self,
         session: &SessionState,
@@ -240,13 +227,11 @@ impl DomainState {
         }
     }
 
-    /// Checks that a session may read the retained history of a channel now.
+    /// Whether a session may read the history of a channel now.
     ///
-    /// # Errors
-    ///
-    /// Returns `SecretUnavailable` for a channel that is absent or hidden from
-    /// the session, `Forbidden` for a session outside the channel and
-    /// `BadState` for a channel without history or one that an operator has closed.
+    /// It gets `SecretUnavailable` if the channel does not exist or is hidden from it, `Forbidden`
+    /// if it is not in the channel, and `BadState` if the channel keeps no messages or an operator
+    /// has closed it.
     pub fn authorize_history(
         &self,
         session: &SessionState,
@@ -259,9 +244,6 @@ impl DomainState {
             return Err(DomainError::Forbidden);
         }
         if channel.history == HistoryPolicy::Off || channel.admin_quarantined {
-            return Err(DomainError::BadState);
-        }
-        if !history_setting_is_allowed(channel, channel.history) {
             return Err(DomainError::BadState);
         }
         Ok(())

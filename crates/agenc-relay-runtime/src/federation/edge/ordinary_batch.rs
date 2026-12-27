@@ -1,4 +1,4 @@
-//! Events that are stored together, with one receipt for all of them.
+//! Several events that are stored in one batch.
 
 mod backing;
 mod prepare;
@@ -18,11 +18,10 @@ const MAX_RECIPIENTS: usize = 16_384;
 
 pub(super) struct Pending {
     /// The last event of the batch.
-    cursor: (u64, EventId),
-    pub(super) events: usize,
+    pub(super) cursor: (u64, EventId),
     following: Vec<Following>,
     held: Vec<HeldLine>,
-    // Covers new preparation containers and rows until their shared receipt.
+    /// The memory for the rows and lines of the batch. It is given back when they are stored.
     _backing: MemoryPermit,
 }
 
@@ -43,7 +42,6 @@ impl Following {
 
 pub(super) enum Refused {
     Resource,
-    Busy,
     /// The batch may have only so many events. What follows them has to wait until they are stored.
     EndsBefore(usize),
     Protocol(Violation),
@@ -67,16 +65,15 @@ impl From<Violation> for Refused {
 impl From<CheckpointRefused> for Refused {
     fn from(error: CheckpointRefused) -> Self {
         match error {
-            CheckpointRefused::Resource => Self::Resource,
-            CheckpointRefused::Busy => Self::Busy,
+            CheckpointRefused::Resource | CheckpointRefused::Busy => Self::Resource,
             CheckpointRefused::Invalid => Self::Protocol(Violation::Consistency),
         }
     }
 }
 
-/// Tries only a contiguous prefix; one remaining event keeps its
-/// original admission and slow-consumer policy. No prefix is consumed on refusal.
-/// Results between the events go with the batch.
+/// Stores as many of the waiting events as possible, and the results between them. If there is not
+/// enough memory for all, it tries half of them. Returns `false` if only the first event is left to
+/// be stored, which then goes its own way. Until a batch is open, nothing is taken from the queue.
 pub(super) fn try_stage(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
@@ -87,7 +84,6 @@ pub(super) fn try_stage(
             Ok(()) => return Ok(true),
             Err(Refused::Resource) => count /= 2,
             Err(Refused::EndsBefore(events)) => count = events,
-            Err(Refused::Busy) => return Ok(true),
             Err(Refused::Protocol(violation)) => return Err(violation),
         }
     }
@@ -103,10 +99,6 @@ pub(super) fn committed(
     edge.replica.keep();
     echo::keep(edge, pending.held);
     edge.cursor = Some(pending.cursor);
-    edge.counters.events_applied = edge
-        .counters
-        .events_applied
-        .saturating_add(u64::try_from(pending.events).unwrap_or(u64::MAX));
     outgoing::acknowledge(edge);
     let mut completions = Vec::new();
     for following in pending.following {

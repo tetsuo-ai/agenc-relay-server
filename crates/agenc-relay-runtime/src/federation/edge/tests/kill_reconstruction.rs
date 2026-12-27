@@ -34,7 +34,6 @@ fn assert_restored(edge: &EdgeFederation, fixture: &StateCoreFixture) -> TestRes
     Ok(())
 }
 
-/// One session projection record under a seed-derived identity.
 fn load_session(seed: u8, nickname: &str) -> TestResult<SessionRecord> {
     session_record(
         SessionId::from_bytes([seed; 16]),
@@ -45,7 +44,7 @@ fn load_session(seed: u8, nickname: &str) -> TestResult<SessionRecord> {
     )
 }
 
-/// Builds one delivered projection event at `sequence`.
+/// An event as it comes over the link.
 fn delivered(
     event: &ProjectedEvent,
     sequence: u64,
@@ -119,9 +118,7 @@ async fn an_edge_that_is_killed_knows_everything_that_it_has_stored() -> TestRes
     Ok(())
 }
 
-/// A coordinator row that names a pending projection generation, with no
-/// marker row for that generation. The restore cannot prove which projection
-/// the generation held, so it must refuse, and the refusal must say so.
+/// The row of the coordinator names a new copy, and that copy has no marker.
 fn peer_row_naming_a_pending_generation() -> TestResult<Vec<InitialStorageRecord>> {
     use agenc_relay_storage::federation_records::{
         FederationPeerRecord, PEER_RECORD_KIND, PeerPhase, peer_key,
@@ -157,7 +154,7 @@ fn peer_row_naming_a_pending_generation() -> TestResult<Vec<InitialStorageRecord
 }
 
 #[tokio::test]
-async fn a_refused_edge_restore_names_the_reconstruction_and_the_record_family() -> TestResult {
+async fn an_edge_does_not_start_if_its_new_copy_has_no_marker() -> TestResult {
     let fixture = StateCoreFixture::with_registration_router_and_records(
         varied_entropy(),
         peer_row_naming_a_pending_generation()?,
@@ -166,7 +163,7 @@ async fn a_refused_edge_restore_names_the_reconstruction_and_the_record_family()
     let refusal = fixture
         .restore_edge_refusal(&mut edge)?
         .err()
-        .ok_or("the restore accepted a pending generation it cannot prove")?;
+        .ok_or("the edge has started")?;
     assert_eq!(refusal.step, EdgeRestoreStep::ProjectionInstall);
     assert_eq!(
         refusal.error,

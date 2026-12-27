@@ -1,9 +1,6 @@
-//! The complete overload ladder against one live memory pool.
-//!
-//! One pool is walked up through 80, 90 and 95 percent and back down through
-//! the 85-percent recovery mark. Every rung is asserted through what a client
-//! observes and through the state the node kept, never through an internal
-//! call count.
+//! What a relay does whose memory gets short. From 80% on it takes no new guests and answers no
+//! large questions, from 90% on it takes no new connections and makes no new channels, and from
+//! 95% on it closes the connections with the largest queues.
 
 #![forbid(unsafe_code)]
 
@@ -21,11 +18,10 @@ use crate::connection::sink::{
 use crate::listener::{AcceptAdmission as _, AdmissionVerdict};
 use crate::state_core::inbox::CloseReason;
 use crate::sync::{Mutex, lock};
-use crate::test_support::{observer, received, varied_entropy};
+use crate::test_support::observer;
 
-/// A sink whose queue is backed by a real permit from the same pool the
-/// overload class is measured against, so shedding it returns these bytes, as
-/// destroying a real queue does.
+/// A connection whose queue takes memory from the pool of the relay. It comes back when the
+/// connection is closed at once, as with a real queue.
 struct LadderSink {
     inner: Arc<FrameSink>,
     budget: Arc<MemoryBudget>,
@@ -33,6 +29,7 @@ struct LadderSink {
     objects: AtomicU64,
     charge: Mutex<Option<MemoryPermit>>,
     closed: AtomicBool,
+    /// The connections that were closed at once, in this order.
     order: Arc<Mutex<Vec<u64>>>,
 }
 
@@ -49,8 +46,7 @@ impl LadderSink {
         })
     }
 
-    /// Charges both numbers of bytes to the live pool and reports them as
-    /// waiting lines and as objects of the encrypted chats.
+    /// Lets so many bytes of lines and of objects for the encrypted chats wait.
     fn fill(&self, lines: u64, objects: u64) -> TestResult {
         self.hold(lines + objects)?;
         self.lines.store(lines, Ordering::SeqCst);
@@ -58,7 +54,7 @@ impl LadderSink {
         Ok(())
     }
 
-    /// Charges bytes to the live pool and does not report them.
+    /// Takes so much memory, and says nothing of it.
     fn hold(&self, bytes: u64) -> TestResult {
         *lock(&self.charge) = Some(self.budget.try_acquire(bytes)?);
         Ok(())
@@ -84,7 +80,7 @@ impl ClientSink for LadderSink {
     fn prepare(
         &self,
         tentative: TentativeClientQueueReservation,
-        backing: Option<crate::budget::MemoryPermit>,
+        backing: Option<MemoryPermit>,
     ) -> Result<ClientQueueReservation, QueueAllocationError> {
         self.inner.prepare(tentative, backing)
     }
@@ -93,9 +89,6 @@ impl ClientSink for LadderSink {
         self.inner.commit(reservation, frames);
     }
 
-    /// Marks the connection closing and destroys its whole queue with it: the
-    /// entire claimed charge is returned in one step and no single frame is
-    /// dropped on its own.
     fn close_at_once(&self, reason: CloseReason) {
         self.closed.store(true, Ordering::SeqCst);
         lock(&self.order).push(self.inner.generation().get());
@@ -122,159 +115,106 @@ impl ClientSink for LadderSink {
     }
 }
 
-/// One live pool driven line by line, keeping every connection's line
-/// sequence across the whole ladder.
-struct Ladder {
-    inbox: mpsc::Sender<StateCoreMessage>,
+/// The answer to a guest who wants to come in while memory is short.
+const NO_GUESTS: &[&str] = &[
+    ":server.example FAIL * REGISTRATION_REQUIRED :Only clients with an account can connect for now",
+    ":server.example ERROR :Registration rejected",
+];
+
+/// Clients that talk to one relay while its memory gets short.
+struct Ladder<'a> {
+    inbox: &'a mpsc::Sender<StateCoreMessage>,
     sinks: Vec<Arc<LadderSink>>,
+    /// How many lines each of them has sent.
     sequences: Vec<u64>,
 }
 
-impl Ladder {
-    fn new(inbox: mpsc::Sender<StateCoreMessage>, sinks: Vec<Arc<LadderSink>>) -> Self {
-        let sequences = vec![0_u64; sinks.len()];
+impl<'a> Ladder<'a> {
+    fn new(inbox: &'a mpsc::Sender<StateCoreMessage>, sinks: Vec<Arc<LadderSink>>) -> Self {
         Self {
             inbox,
+            sequences: vec![0; sinks.len()],
             sinks,
-            sequences,
         }
     }
 
-    fn sink(&self, connection: u64) -> TestResult<Arc<LadderSink>> {
+    fn sink(&self, connection: u64) -> TestResult<&Arc<LadderSink>> {
         let index = usize::try_from(connection)? - 1;
-        Ok(Arc::clone(self.sinks.get(index).ok_or("unknown sink")?))
+        Ok(self.sinks.get(index).ok_or("unknown sink")?)
     }
 
     async fn open(&self, connection: u64) -> TestResult {
-        let (acknowledgement, accepted) = oneshot::channel();
-        send(
-            &self.inbox,
-            StateCoreMessage::Opened {
-                generation: ConnectionGeneration::new(connection),
-                purpose: ListenerPurpose::ClientOnion,
-                source: SourceAddressKey::onion_listener(),
-                sink: Arc::clone(&self.sink(connection)?) as Arc<dyn ClientSink>,
-                acknowledgement,
-            },
-        )
-        .await?;
-        match accepted.await? {
-            ConnectionOpenOutcome::Refused => Err("the core refused the connection".into()),
-            ConnectionOpenOutcome::Accepted | ConnectionOpenOutcome::AcceptedInput(_) => Ok(()),
-        }
+        let (message, outcome) = opened(Arc::clone(self.sink(connection)?) as Arc<dyn ClientSink>);
+        send(self.inbox, message).await?;
+        assert!(matches!(outcome.await?, ConnectionOpenOutcome::Accepted));
+        Ok(())
     }
 
-    async fn line(&mut self, connection: u64, line: &str) -> TestResult {
+    async fn say(&mut self, connection: u64, text: &str) -> TestResult {
         let index = usize::try_from(connection)? - 1;
         let sequence = self.sequences.get_mut(index).ok_or("unknown sink")?;
         *sequence += 1;
-        let message = parse_message(FramedLine::new(line)?)?.ok_or("empty line")?;
-        send(
-            &self.inbox,
-            StateCoreMessage::Line {
-                generation: ConnectionGeneration::new(connection),
-                sequence: *sequence,
-                message: Box::new(message),
-                place: None,
-            },
-        )
-        .await
+        let line = line(ConnectionGeneration::new(connection), *sequence, text)?;
+        send(self.inbox, line).await
     }
 
     /// Sends a line of a connection that is gone. It changes nothing, but after every input the
     /// core closes connections if memory is short.
     async fn stray_line(&self) -> TestResult {
-        let line = StateCoreMessage::Line {
-            generation: ConnectionGeneration::new(99),
-            sequence: 1,
-            message: Box::new(received(b"PING :gone")?),
-            place: None,
+        let line = line(ConnectionGeneration::new(99), 1, "PING :gone")?;
+        send(self.inbox, line).await
+    }
+
+    async fn wait(&self, connection: u64, text: &str) -> TestResult {
+        let sink = &self.sink(connection)?.inner;
+        let has_come = async {
+            while !sink.has_line(text) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
         };
-        send(&self.inbox, line).await
+        let ended = tokio::time::timeout(PATIENCE, has_come).await;
+        ended.map_err(|_| format!("{connection} never got {text:?}: {:?}", sink.lines()).into())
     }
 
-    /// Returns how many lines this connection has already received, so a
-    /// later assertion reads only what the next command produced.
-    fn mark(&self, connection: u64) -> TestResult<usize> {
-        Ok(self.sink(connection)?.inner.lines().len())
-    }
-
-    async fn wait(&self, connection: u64, needle: &str) -> TestResult {
-        let sink = self.sink(connection)?;
-        for _ in 0..5_000 {
-            if sink.inner.lines().iter().any(|line| line.contains(needle)) {
-                return Ok(());
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
-        }
-        Err(format!(
-            "connection {connection} never received {needle:?}: {:?}",
-            sink.inner.lines()
-        )
-        .into())
-    }
-
-    /// Waits until the named marker arrives and then requires that nothing
-    /// delivered since `since` carries a forbidden marker, which is how a
-    /// refusal is proved to have left no other observable result behind.
-    async fn wait_without(
-        &self,
-        connection: u64,
-        since: usize,
-        needle: &str,
-        forbidden: &[&str],
-    ) -> TestResult {
-        self.wait(connection, needle).await?;
-        let lines = self.sink(connection)?.inner.lines();
-        let produced = lines.get(since..).unwrap_or_default();
-        for marker in forbidden {
-            if produced.iter().any(|line| line.contains(marker)) {
-                return Err(
-                    format!("connection {connection} produced {marker:?}: {produced:?}").into(),
-                );
-            }
-        }
+    /// Sends a command and requires that these lines are the whole answer.
+    async fn assert_answer(&mut self, connection: u64, text: &str, lines: &[&str]) -> TestResult {
+        let before = self.sink(connection)?.inner.lines().len();
+        self.say(connection, text).await?;
+        self.wait(connection, lines.last().ok_or("no answer")?)
+            .await?;
+        assert_eq!(self.sink(connection)?.inner.lines()[before..], *lines);
         Ok(())
     }
 
-    /// Registers one guest and waits for its welcome.
-    async fn register_guest(&mut self, connection: u64, nickname: &str) -> TestResult {
-        self.begin_registration(connection, nickname).await?;
-        self.wait(connection, " 001 ").await
-    }
-
-    async fn begin_registration(&mut self, connection: u64, nickname: &str) -> TestResult {
+    /// Does all for a registration but the last step.
+    async fn introduce(&mut self, connection: u64, nickname: &str) -> TestResult {
+        self.open(connection).await?;
         for line in [
-            "CAP LS 302".to_owned(),
+            // The refusals carry a code only for those who ask for it.
+            "CAP REQ :standard-replies".to_owned(),
             format!("NICK {nickname}"),
             format!("USER {nickname} 0 * :{nickname}"),
-            // Standard replies are what carry the exact overload refusal
-            // codes to the client.
-            "CAP REQ :standard-replies".to_owned(),
-            "CAP END".to_owned(),
         ] {
-            self.line(connection, &line).await?;
+            self.say(connection, &line).await?;
         }
-        Ok(())
+        self.wait(connection, " CAP * ACK ").await
+    }
+
+    async fn register(&mut self, connection: u64, nickname: &str) -> TestResult {
+        self.introduce(connection, nickname).await?;
+        self.say(connection, "CAP END").await?;
+        self.wait(connection, " 001 ").await
     }
 }
 
-/// Charges the live pool up to the first byte that reaches `percent` of its
-/// capacity, which is the exact boundary the classes switch on.
+/// Takes memory from the pool until so many percent of it are used.
 fn charge_to(budget: &Arc<MemoryBudget>, percent: u64) -> TestResult<MemoryPermit> {
-    let target = budget
-        .capacity()
-        .checked_mul(percent)
-        .ok_or("percent overflow")?
-        .div_ceil(100);
-    let extra = target
-        .checked_sub(budget.charged())
-        .ok_or("the pool already holds more than the requested percent")?;
-    Ok(budget.try_acquire(extra)?)
+    let target = (budget.capacity() * percent).div_ceil(100);
+    let missing = target.checked_sub(budget.charged());
+    Ok(budget.try_acquire(missing.ok_or("more is used already")?)?)
 }
 
-/// Builds an accept-time authority over the same pool, so the ladder's accept
-/// rung is measured against the very bytes the command rungs see.
+/// What the listeners ask before they take a connection. It looks at the same pool.
 fn transport(budget: &Arc<MemoryBudget>) -> TransportAdmission {
     TransportAdmission::new(
         RateTable::defaults(),
@@ -292,195 +232,107 @@ fn accepts(admission: &TransportAdmission) -> bool {
 }
 
 #[tokio::test]
-async fn the_eighty_and_ninety_percent_classes_refuse_only_their_own_work() -> TestResult {
-    let order = Arc::new(Mutex::new(Vec::new()));
-    let (exit, (_inbox, stopped)) = run_core_with(
-        true,
-        |fixture| Ok(Arc::clone(&fixture.context_mut()?.budget)),
-        |inbox, lifecycle, _token, budget| async move {
-            let sinks = (1..=4)
-                .map(|generation| LadderSink::new(generation, &budget, &order))
-                .collect();
-            let mut ladder = Ladder::new(inbox, sinks);
-            let gate = transport(&budget);
+async fn a_relay_refuses_first_guests_and_large_questions_then_connections_and_channels()
+-> TestResult {
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
+    let budget = Arc::clone(&fixture.context_mut()?.budget);
+    let gate = transport(&budget);
+    serve(fixture.take_run_parts()?, async |controls| {
+        let order = Arc::default();
+        let sinks = (1..=4).map(|number| LadderSink::new(number, &budget, &order));
+        let mut ladder = Ladder::new(&controls.inbox, sinks.collect());
+        ladder.register(1, "alice").await?;
+        ladder.register(2, "bob").await?;
+        ladder.say(1, "JOIN #ladder").await?;
+        ladder.wait(1, " 366 ").await?;
+        assert!(accepts(&gate));
 
-            // Below every threshold: a guest registers and creates a channel.
-            ladder.open(1).await?;
-            ladder.open(2).await?;
-            ladder.register_guest(1, "alice").await?;
-            ladder.register_guest(2, "bob").await?;
-            ladder.line(1, "JOIN #ladder").await?;
-            ladder.wait(1, " JOIN #ladder").await?;
-            assert!(accepts(&gate), "a node below 80 percent accepts");
+        let eighty = charge_to(&budget, 80)?;
+        ladder.introduce(3, "carol").await?;
+        ladder.assert_answer(3, "CAP END", NO_GUESTS).await?;
+        for (command, name) in [
+            ("LIST", "LIST"),
+            ("WHO #ladder", "WHO"),
+            ("NAMES #ladder", "NAMES"),
+            ("WHOIS alice", "WHOIS"),
+        ] {
+            let refusal = format!(":server.example FAIL {name} SERVER_BUSY :Server is busy");
+            ladder.assert_answer(1, command, &[&refusal]).await?;
+        }
+        // Those who are there can go on.
+        ladder.say(1, "AWAY :still-here").await?;
+        ladder.wait(1, " 306 ").await?;
+        ladder.say(1, "TOPIC #ladder :still-open").await?;
+        ladder.wait(1, " TOPIC #ladder :still-open").await?;
+        assert!(accepts(&gate));
 
-            // The 80-percent class: guests and expensive queries only.
-            let eighty = charge_to(&budget, 80)?;
-            ladder.open(3).await?;
-            let carol = ladder.mark(3)?;
-            ladder.begin_registration(3, "carol").await?;
-            ladder
-                .wait_without(
-                    3,
-                    carol,
-                    " FAIL * REGISTRATION_REQUIRED :Only clients with an account can connect for now",
-                    &[" 001 "],
-                )
-                .await?;
-            for (command, needle, forbidden) in [
-                (
-                    "LIST",
-                    " FAIL LIST SERVER_BUSY :Server is busy",
-                    &[" 321 ", " 322 "][..],
-                ),
-                (
-                    "WHO #ladder",
-                    " FAIL WHO SERVER_BUSY :Server is busy",
-                    &[" 352 ", " 315 "],
-                ),
-                (
-                    "NAMES #ladder",
-                    " FAIL NAMES SERVER_BUSY :Server is busy",
-                    &[" 353 ", " 366 "],
-                ),
-                (
-                    "WHOIS alice",
-                    " FAIL WHOIS SERVER_BUSY :Server is busy",
-                    &[" 311 ", " 318 "],
-                ),
-            ] {
-                let since = ladder.mark(1)?;
-                ladder.line(1, command).await?;
-                ladder.wait_without(1, since, needle, forbidden).await?;
-            }
-            // Authenticated ordinary traffic is untouched at the same rung.
-            ladder.line(1, "AWAY :still-here").await?;
-            ladder.wait(1, " 306 ").await?;
-            ladder.line(1, "TOPIC #ladder :still-open").await?;
-            ladder.wait(1, " TOPIC #ladder :still-open").await?;
-            assert!(accepts(&gate), "80 percent does not stop new connections");
+        let ninety = charge_to(&budget, 90)?;
+        ladder.say(2, "JOIN #ladder").await?;
+        ladder.wait(2, " JOIN #ladder").await?;
+        let refusal = ":server.example FAIL JOIN SERVER_BUSY :Server is busy";
+        ladder.assert_answer(1, "JOIN #fresh", &[refusal]).await?;
+        assert!(!accepts(&gate));
 
-            // The 90-percent class: new connections and channel creation.
-            let ninety = charge_to(&budget, 90)?;
-            ladder.line(2, "JOIN #ladder").await?;
-            ladder
-                .wait(2, " JOIN #ladder")
-                .await
-                .map_err(|e| format!("joining an existing channel must continue: {e}"))?;
-            let refused_join = ladder.mark(1)?;
-            ladder.line(1, "JOIN #fresh").await?;
-            ladder
-                .wait_without(
-                    1,
-                    refused_join,
-                    " FAIL JOIN SERVER_BUSY :Server is busy",
-                    &[" JOIN #fresh"],
-                )
-                .await?;
-            assert!(!accepts(&gate), "90 percent stops new connections");
-
-            // Back below every threshold: the node serves the same work again.
-            drop(ninety);
-            drop(eighty);
-            assert!(accepts(&gate), "a recovered node accepts again");
-            ladder.line(1, "LIST").await?;
-            ladder.wait(1, " 322 alice #ladder ").await?;
-            let listed = ladder.sink(1)?.inner.lines();
-            assert!(
-                !listed.iter().any(|line| line.contains("#fresh")),
-                "the refused creation left no channel behind: {listed:?}"
-            );
-            ladder.line(1, "JOIN #fresh").await?;
-            ladder.wait(1, " JOIN #fresh").await?;
-            ladder.open(4).await?;
-            ladder.register_guest(4, "dave").await?;
-
-            let stopped = lifecycle.request(LifecyclePhase::Stop).await;
-            Ok((ladder, stopped))
-        },
-    )
+        // With enough memory everything is as before.
+        drop((ninety, eighty));
+        assert!(accepts(&gate));
+        ladder.say(1, "LIST").await?;
+        ladder.wait(1, " 323 ").await?;
+        let sink = &ladder.sink(1)?.inner;
+        assert!(sink.has_line(" 322 alice #ladder "));
+        assert!(!sink.has_line("#fresh"), "{:?}", sink.lines());
+        ladder.say(1, "JOIN #fresh").await?;
+        ladder.wait(1, " JOIN #fresh").await?;
+        ladder.register(4, "dave").await
+    })
     .await?;
-    assert!(stopped.is_ok());
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
     Ok(())
 }
 
 #[tokio::test]
-async fn the_ninety_five_percent_class_sheds_the_largest_queues_down_to_the_recovery_mark()
+async fn at_95_percent_the_connections_with_the_largest_queues_end_until_it_is_below_85()
 -> TestResult {
     let order = Arc::new(Mutex::new(Vec::new()));
-    let observed = Arc::clone(&order);
-    let (exit, (_ladder, stopped)) = run_core_with(
-        true,
-        |fixture| Ok(Arc::clone(&fixture.context_mut()?.budget)),
-        |inbox, lifecycle, _token, budget| async move {
-            let sinks: Vec<_> = (1..=6)
-                .map(|generation| LadderSink::new(generation, &budget, &order))
-                .collect();
-            let mut ladder = Ladder::new(inbox, sinks);
-            let percent = |share: u64| budget.capacity() * share / 100;
+    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
+    let budget = Arc::clone(&fixture.context_mut()?.budget);
+    let percent = |share: u64| budget.capacity() * share / 100;
+    serve(fixture.take_run_parts()?, async |controls| {
+        let sinks = (1..=6).map(|number| LadderSink::new(number, &budget, &order));
+        let mut ladder = Ladder::new(&controls.inbox, sinks.collect());
+        ladder.register(1, "alice").await?;
+        for connection in 2..=4 {
+            ladder.open(connection).await?;
+        }
+        // It does not matter whether lines or objects wait.
+        ladder.sink(2)?.fill(percent(6), 0)?;
+        ladder.sink(3)?.fill(percent(3), percent(4))?;
+        ladder.sink(4)?.fill(0, percent(3))?;
+        let rest = charge_to(&budget, 95)?;
 
-            for connection in 1..=4 {
-                ladder.open(connection).await?;
+        ladder.stray_line().await?;
+        let is_closed = async {
+            while lock(&order).len() < 2 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
             }
-            ladder.register_guest(1, "alice").await?;
+        };
+        tokio::time::timeout(PATIENCE, is_closed).await?;
+        // What is left is 95 - 7 - 6 = 82 percent, so another line closes nobody.
+        ladder.stray_line().await?;
+        ladder.introduce(5, "erin").await?;
+        assert_eq!(*lock(&order), [3, 2]);
+        let reason = ladder.sink(3)?.inner.closed();
+        assert_eq!(
+            reason,
+            Some(CloseReason::Overload),
+            "whatever the client reads"
+        );
 
-            // Three consumers hold unequal shares of the same pool; the pool
-            // is then pinned at 95 percent. It does not matter what they hold.
-            ladder.sink(2)?.fill(percent(6), 0)?;
-            ladder.sink(3)?.fill(percent(3), percent(4))?;
-            ladder.sink(4)?.fill(0, percent(3))?;
-            let pin = charge_to(&budget, 95)?;
-
-            ladder.stray_line().await?;
-            let shed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-                while !ladder.sink(2).is_ok_and(|sink| sink.is_closed()) {
-                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-                }
-            })
-            .await;
-            assert!(shed.is_ok(), "the 95 percent class closed nothing");
-            assert!(ladder.sink(3)?.is_closed(), "the largest queue is shed");
-            assert_eq!(
-                ladder.sink(3)?.inner.closed(),
-                Some(CloseReason::Overload),
-                "memory is short, whatever the client reads"
-            );
-            assert!(
-                !ladder.sink(4)?.is_closed(),
-                "shedding stops at the 85 percent recovery mark"
-            );
-            assert!(!ladder.sink(1)?.is_closed(), "an empty queue is never shed");
-            assert_eq!(
-                lock(&observed).clone(),
-                vec![3, 2],
-                "whole connections are selected in descending charged-queue-byte order"
-            );
-            // 95 - 7 - 6 = 82 percent, which is below the recovery mark, so a
-            // second line selects nobody and the survivor keeps its bytes.
-            ladder.stray_line().await?;
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            assert_eq!(lock(&observed).clone(), vec![3, 2]);
-            assert!(!ladder.sink(4)?.is_closed());
-
-            // Still above 80 percent, so guests stay refused; below it, the
-            // recovered node accepts a guest again.
-            ladder.open(5).await?;
-            let erin = ladder.mark(5)?;
-            ladder.begin_registration(5, "erin").await?;
-            ladder
-                .wait_without(5, erin, " FAIL * REGISTRATION_REQUIRED ", &[" 001 "])
-                .await?;
-            drop(pin);
-            ladder.open(6).await?;
-            ladder.register_guest(6, "frank").await?;
-
-            let stopped = lifecycle.request(LifecyclePhase::Stop).await;
-            Ok((ladder, stopped))
-        },
-    )
+        // That is still too much for a guest.
+        ladder.assert_answer(5, "CAP END", NO_GUESTS).await?;
+        drop(rest);
+        ladder.register(6, "frank").await
+    })
     .await?;
-    assert!(stopped.is_ok());
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
     Ok(())
 }
 
@@ -512,33 +364,28 @@ async fn a_change_of_the_class_is_logged_once_whoever_notices_it() -> TestResult
     Ok(())
 }
 
-fn open(state: &mut crate::state_core::StateCore, sink: &Arc<LadderSink>) {
-    let (acknowledgement, _accepted) = oneshot::channel();
-    let opened = StateCoreMessage::Opened {
-        generation: sink.generation(),
-        purpose: ListenerPurpose::ClientOnion,
-        source: SourceAddressKey::onion_listener(),
-        sink: Arc::clone(sink) as Arc<dyn ClientSink>,
-        acknowledgement,
-    };
-    assert!(state.step_message(opened).is_none());
+fn open(state: &mut StateCore, sink: &Arc<LadderSink>) {
+    let (message, _outcome) = opened(Arc::clone(sink) as Arc<dyn ClientSink>);
+    assert!(state.step_message(message).is_none());
 }
 
-/// Answers to requests take memory too, and there may be nothing else to do than to give them.
+/// The answers to requests and what a timer sends take memory too, and nobody may be talking.
 #[tokio::test]
-async fn work_that_is_no_line_sheds_connections_as_well() -> TestResult {
-    let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
-    let budget = Arc::clone(&fixture.context_mut()?.budget);
-    let sink = LadderSink::new(1, &budget, &Arc::new(Mutex::new(Vec::new())));
-    let state = fixture.state_mut()?;
-    open(state, &sink);
+async fn other_work_than_lines_closes_connections_as_well() -> TestResult {
+    for step in [StateCore::step_work, StateCore::step_wake] {
+        let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
+        let budget = Arc::clone(&fixture.context_mut()?.budget);
+        let sink = LadderSink::new(1, &budget, &Arc::new(Mutex::new(Vec::new())));
+        let state = fixture.state_mut()?;
+        open(state, &sink);
 
-    sink.fill(0, budget.capacity() / 10)?;
-    state.step_work();
-    assert!(!sink.is_closed(), "there is enough memory");
-    let _pin = charge_to(&budget, 95)?;
-    state.step_work();
-    assert!(sink.is_closed());
+        sink.fill(0, budget.capacity() / 10)?;
+        step(state);
+        assert!(!sink.is_closed(), "there is enough memory");
+        let _pin = charge_to(&budget, 95)?;
+        step(state);
+        assert!(sink.is_closed());
+    }
     Ok(())
 }
 

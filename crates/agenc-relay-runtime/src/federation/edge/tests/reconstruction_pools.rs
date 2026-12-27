@@ -1,16 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! The restore's own admission ceilings.
-//!
-//! A restore must be able to rebuild every state the live path can admit. An
-//! edge holds the active projection generation and, from the moment a
-//! snapshot install begins until retention has swept the superseded rows, a
-//! pending one, and `sync.rs` admits each of them up to the fixed
-//! standing-projection ceilings. One shared pool the size of a single
-//! generation therefore refused a durable state that crossed no admission
-//! ceiling at all, so each family now carries its own pool. Every pool still
-//! fails closed at its own ceiling, and it says so as a ceiling rather than as
-//! stale durable state.
+//! How large the copies may be that an edge reads when it starts. A running edge can store a copy in
+//! use and a new one, each as large as a copy may be, so each has a limit of its own.
 
 use super::{EdgeRestoreCause, MAX_COPY_BYTES, MAX_EDGE_ENTRIES, Restore};
 use crate::RuntimeError;
@@ -18,20 +9,17 @@ use crate::RuntimeError;
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
-fn both_projection_generations_fit_beside_one_another() -> TestResult {
+fn the_copy_in_use_and_the_new_one_can_both_be_as_large_as_a_copy_may_be() -> TestResult {
     let mut restore = Restore::default();
     let mut cause = EdgeRestoreCause::Unclassified;
     restore.charge_generation(false, MAX_COPY_BYTES, &mut cause)?;
-    // One shared pool refused here, although the live path admits each
-    // generation up to this ceiling and both generations' rows are durable at
-    // once across a snapshot install.
     restore.charge_generation(true, MAX_COPY_BYTES, &mut cause)?;
     assert_eq!(cause, EdgeRestoreCause::Unclassified);
     Ok(())
 }
 
 #[test]
-fn each_pool_fails_closed_at_its_own_ceiling_and_names_the_ceiling() -> TestResult {
+fn a_copy_with_too_many_bytes_is_refused_by_its_name() -> TestResult {
     let mut restore = Restore::default();
     let mut cause = EdgeRestoreCause::Unclassified;
     restore.charge_generation(false, MAX_COPY_BYTES, &mut cause)?;
@@ -53,7 +41,7 @@ fn each_pool_fails_closed_at_its_own_ceiling_and_names_the_ceiling() -> TestResu
 }
 
 #[test]
-fn each_generation_admits_its_whole_admitted_entry_count_before_it_refuses() -> TestResult {
+fn a_copy_with_too_many_entries_is_refused_by_its_name() -> TestResult {
     let mut restore = Restore::default();
     let mut cause = EdgeRestoreCause::Unclassified;
     for _ in 0..MAX_EDGE_ENTRIES {

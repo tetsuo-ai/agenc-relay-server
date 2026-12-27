@@ -39,9 +39,7 @@ fn longest(schema: &str) -> Option<usize> {
     let fields = schema_by_name(schema)?.fields.iter();
     let lengths = fields.map(|field| {
         Some(match field.kind {
-            FieldKind::Uint8 => 1,
             FieldKind::Uint16 | FieldKind::Enumeration { .. } => 2,
-            FieldKind::Uint24 => 3,
             FieldKind::Uint32 => 4,
             FieldKind::Uint64 => 8,
             FieldKind::FixedOpaque { length } => length,

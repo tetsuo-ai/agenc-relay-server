@@ -20,8 +20,9 @@ use rustix::fs::{Advice, fadvise};
 use crate::bounded::LIVE_DATABASE_REGION_BYTES;
 #[cfg(test)]
 use crate::disk_log::DiskEvent;
-use crate::scratch::{SCRATCH_SLICE_BYTES, SCRATCH_SLICE_ROWS};
-use crate::{StorageError, StorageFaultInjector, TableId};
+use crate::{
+    DATABASE_HEADER_BYTES, NONCE_RESERVATION_BYTES, StorageError, StorageFaultInjector, TableId,
+};
 
 mod faults;
 mod reading;
@@ -44,10 +45,19 @@ const META_TABLE: TableDefinition<'static, &'static [u8], &'static [u8]> =
 pub(crate) const HEADER_META_KEY: &[u8] = b"header/v1";
 pub(crate) const RESERVATION_META_KEY: &[u8] = b"nonce-reservation/v1";
 
+/// What the header and the control record count against the limit of the database: their keys and
+/// contents, and the length of each of these (4).
+pub(crate) const META_ROWS_CHARGE: u64 = (4 * 4
+    + HEADER_META_KEY.len()
+    + DATABASE_HEADER_BYTES
+    + RESERVATION_META_KEY.len()
+    + NONCE_RESERVATION_BYTES) as u64;
+
 pub(crate) struct RedbStore {
     database: RedbDatabase,
     faults: StorageFaultInjector,
     publishing: Arc<AtomicBool>,
+    #[cfg(test)]
     repaired: Arc<AtomicBool>,
 }
 
@@ -79,12 +89,6 @@ impl RedbDatabase {
             .begin_write()
             .map_err(|_| StorageError::DatabaseRejected)
     }
-}
-
-/// Whether so many rows, or so many bytes of them, are enough for one transaction of a scratch
-/// database.
-fn slice_is_full(rows: usize, bytes: usize) -> bool {
-    rows >= SCRATCH_SLICE_ROWS || bytes >= SCRATCH_SLICE_BYTES
 }
 
 impl RedbStore {
@@ -136,13 +140,15 @@ impl RedbStore {
             database: RedbDatabase::Writable(database),
             faults,
             publishing,
+            #[cfg(test)]
             repaired,
         })
     }
 
-    /// Reports whether redb had to look at every page to find the free ones. It need not after a
-    /// close that has stored them.
-    pub(crate) fn opened_after_repair(&self) -> bool {
+    /// Whether redb had to look at every page to find the free ones. It need not after a close that
+    /// has stored them.
+    #[cfg(test)]
+    pub(crate) fn was_repaired(&self) -> bool {
         self.repaired.load(Ordering::Acquire)
     }
 
@@ -172,6 +178,7 @@ impl RedbStore {
             database: RedbDatabase::ReadOnly(database),
             faults: StorageFaultInjector::disabled(),
             publishing: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
             repaired: Arc::new(AtomicBool::new(false)),
         })
     }

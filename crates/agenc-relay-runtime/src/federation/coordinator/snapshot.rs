@@ -18,7 +18,7 @@ use agenc_relay_storage::{PersistentRecordValue, TableId};
 use agenc_relay_types::ServerId;
 
 use super::outbox::{self, OutboxState};
-use super::{Delivery, FederationCoordinator, PendingCommit, Violation, send_object};
+use super::{Delivery, FederationCoordinator, PendingCommit, Violation};
 use crate::federation::codec::projection::{projection_arm_object, projection_kind};
 use crate::federation::{LinkId, MAX_COPY_BYTES};
 use crate::state_core::StateCoreContext;
@@ -274,7 +274,7 @@ pub(super) fn continue_send(
             fragment,
         };
         let name = &coordinator.config.server_name;
-        if let Err(failure) = send_object(&live.handle, name, encoded, frame) {
+        if let Err(failure) = live.handle.send_in_parts(name, encoded, frame) {
             let link = live.link;
             coordinator.send_failed(context, link, peer, failure);
             return;

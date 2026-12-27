@@ -1,60 +1,40 @@
-//! Typed parse and render for every federation line.
+//! The lines between relays: what each one says, and how it is read and written.
 //!
-//! A frame is the exact parameter tuple of one registered command form. The
-//! parser proves prefix, tag policy, arity, token grammar, and the equality of
-//! a fragment's object ID with its descriptor before a link owner sees the
-//! value. The renderer produces the one canonical line, including CRLF, and
-//! refuses any line above the physical ceiling.
+//! [`FederationFrame::parse`] takes the words of a line. What it accepts is the only way to write
+//! the frame, so [`FederationFrame::render`] gives the same line again.
 
 use std::error::Error;
-use std::fmt::{self, Write as _};
+use std::fmt;
 
 use agenc_relay_types::{
     EventId, OriginId, RecoveryEpoch, RequestId, ServerId, ServerIncarnation, ServerName,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use zeroize::{Zeroize as _, Zeroizing};
+use zeroize::Zeroizing;
 
 use crate::codec::CodecError;
 use crate::objects::{FederationHello, ReplayKey};
 use crate::text::{
-    FEDERATION_FRAGMENT_TAG_NAME, FederationCommandTag, FederationCommandTags, FederationFragment,
-    FederationHash32, FederationId16, FederationTextError, StarCursor, StarId,
-    parse_federation_u32, parse_federation_u64, validate_federation_command,
+    FEDERATION_FRAGMENT_TAG_NAME, FederationFragment, FederationHash32, FederationTextError,
+    command_form, parse_fixed, parse_number,
 };
 
-/// Complete FHELLO line ceiling including CRLF.
-///
-/// Every rendered frame fits its ceiling by construction: the server name is
-/// at most 127 bytes, every token has a fixed maximum width, and one fragment
-/// carries at most 2,940 bytes. The crate's tests render each form at its
-/// maximum width against this value and the ceiling of every other line,
-/// `CLIENT_PHYSICAL_LINE_BYTES`.
-pub const FHELLO_LINE_BYTES: usize = 7_565;
-const CRLF: &str = "\r\n";
-
-/// Closed failures from federation frame parsing or rendering.
+/// Why a line cannot be read or written.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FrameError {
-    /// A text token or command form was invalid.
+    /// Its words are wrong.
     Text(FederationTextError),
-    /// The FHELLO payload did not decode to one valid hello object.
+    /// The greeting is no `FederationHello`.
     Codec(CodecError),
-    /// The line had no source prefix.
-    MissingPrefix,
-    /// The prefix was not the authenticated peer's configured name.
+    /// It names another relay as its sender.
     WrongPrefix,
-    /// The fragment tag named a different object than the descriptor.
+    /// The tag and the parameters name different objects.
     ObjectIdMismatch,
-    /// A `*`/value cursor pair was not both present or both absent.
+    /// Only one half of a cursor is a star.
     CursorShape,
-    /// A server name is not a valid federation prefix.
+    /// This is no name of a relay.
     InvalidServerName,
-    /// A checked calculation overflowed.
-    Overflow,
-    /// A bounded allocation failed.
-    AllocationFailed,
 }
 
 impl fmt::Display for FrameError {
@@ -62,15 +42,12 @@ impl fmt::Display for FrameError {
         match self {
             Self::Text(error) => error.fmt(formatter),
             Self::Codec(error) => error.fmt(formatter),
-            Self::MissingPrefix => formatter.write_str("federation line has no server prefix"),
             Self::WrongPrefix => formatter.write_str("federation prefix is not the peer name"),
             Self::ObjectIdMismatch => {
                 formatter.write_str("federation fragment and descriptor object IDs differ")
             }
             Self::CursorShape => formatter.write_str("federation cursor pair is inconsistent"),
             Self::InvalidServerName => formatter.write_str("federation server name is invalid"),
-            Self::Overflow => formatter.write_str("federation frame calculation overflowed"),
-            Self::AllocationFailed => formatter.write_str("federation frame allocation failed"),
         }
     }
 }
@@ -89,58 +66,40 @@ impl From<CodecError> for FrameError {
     }
 }
 
-/// One decoded line offered to the federation frame parser.
+/// The words of a line.
 #[derive(Clone, Copy)]
 pub struct FederationLine<'a> {
-    prefix: Option<&'a str>,
-    tags: &'a [FederationCommandTag<'a>],
-    command: &'a str,
-    parameters: &'a [&'a str],
+    /// The name of the relay that sends it.
+    pub sender: &'a str,
+    /// The value of the tag, if it has one.
+    pub fragment: Option<&'a str>,
+    /// The command.
+    pub command: &'a str,
+    /// What follows the command.
+    pub parameters: &'a [&'a str],
 }
 
-impl<'a> FederationLine<'a> {
-    /// Borrows the already split parts of one line.
-    #[must_use]
-    pub const fn new(
-        prefix: Option<&'a str>,
-        tags: &'a [FederationCommandTag<'a>],
-        command: &'a str,
-        parameters: &'a [&'a str],
-    ) -> Self {
-        Self {
-            prefix,
-            tags,
-            command,
-            parameters,
-        }
-    }
-}
-
-/// The descriptor of one FREQUEST or FRESULT line.
-///
-/// FREQUEST names the coordinator in `addressed_server_id`; FRESULT names the
-/// home edge. The remaining fields repeat the object's replay key, request
-/// identity, and object identity.
+/// The parameters of `FREQUEST` and `FRESULT`. All but the first one repeat what the object says.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OperationDescriptor {
-    /// The first descriptor parameter.
+    /// The relay that receives the line.
     pub addressed_server_id: ServerId,
-    /// The edge incarnation that owns the origin.
+    /// The identity of the database of the edge.
     pub server_incarnation: ServerIncarnation,
-    /// The connection-scoped origin.
+    /// The connection of the client.
     pub origin_id: OriginId,
-    /// The origin generation.
+    /// 0 before the client has a session, 1 with it.
     pub origin_generation: u64,
-    /// The operation sequence within the generation.
+    /// The number of the operation in this generation.
     pub operation_sequence: u64,
-    /// The request identity.
+    /// The random name of the request.
     pub request_id: RequestId,
-    /// The carried object's identity.
+    /// The object that the line carries.
     pub object_id: FederationHash32,
 }
 
 impl OperationDescriptor {
-    /// Whether the parameters of the line are those of its object.
+    /// Whether the object says the same.
     #[must_use]
     pub fn describes(
         &self,
@@ -157,253 +116,253 @@ impl OperationDescriptor {
     }
 }
 
-/// The descriptor of one FEVENT line.
+/// The parameters of `FEVENT`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EventDescriptor {
-    /// The edge the event is addressed to.
+    /// The edge that receives the line.
     pub target_server_id: ServerId,
-    /// The contiguous delivery sequence.
+    /// The number of the event.
     pub delivery_sequence: u64,
-    /// The event identity.
+    /// The random name of the event.
     pub event_id: EventId,
-    /// The carried object's identity.
+    /// The object that the line carries.
     pub object_id: FederationHash32,
 }
 
-/// The descriptor of one FORIGIN ADD or UPDATE line.
+/// The parameters of `FORIGIN ADD` and `FORIGIN UPDATE`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OriginDescriptor {
-    /// The coordinator the origin is declared to.
+    /// The coordinator, which receives the line.
     pub coordinator_server_id: ServerId,
-    /// The declaring edge incarnation.
+    /// The identity of the database of the edge.
     pub server_incarnation: ServerIncarnation,
-    /// The origin identity.
+    /// The connection of the client.
     pub origin_id: OriginId,
-    /// The declared generation.
+    /// 0 without a session, 1 with it.
     pub generation: u64,
-    /// The carried object's identity.
+    /// The object that the line carries.
     pub object_id: FederationHash32,
 }
 
-/// A retained delivery cursor or its explicit absence.
+/// The last event that an edge has stored for its copy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryCursor {
-    /// `* *`: no prior event in the projection.
+    /// `* *`: there was none yet.
     Empty,
-    /// The exact last delivery sequence and event identity.
+    /// This one.
     At {
-        /// The last delivery sequence.
+        /// Its number.
         delivery_sequence: u64,
-        /// The event identity at that sequence.
+        /// Its random name.
         event_id: EventId,
     },
 }
 
-/// The identity echoed by FSNAPSHOT BEGIN, READY, and ACTIVE.
+/// What names a copy in `FSNAPSHOT BEGIN`, `READY` and `ACTIVE`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SnapshotIdentity {
-    /// The one-use random token.
+    /// A random name, used once.
     pub snapshot_token: FederationHash32,
-    /// The coordinator recovery epoch on this link.
+    /// The identity of the unbroken history of the coordinator.
     pub recovery_epoch: RecoveryEpoch,
-    /// The projection generation being installed.
+    /// The number of the copy.
     pub projection_generation: u64,
-    /// The global state generation of the cut.
+    /// The state of the coordinator that the copy shows.
     pub state_generation: u64,
-    /// The digest over the ordered entry object IDs.
+    /// The digest of its entries.
     pub snapshot_digest: FederationHash32,
 }
 
-/// Every registered federation line as a typed value.
+/// A line. The document says in section 3.2 who sends which one, and with which parameters.
 pub enum FederationFrame {
     /// `FHELLO <peer-server-id> <base64url-FederationHello>`.
     Hello {
-        /// The peer the sender expects.
+        /// The relay that receives the line.
         peer_server_id: ServerId,
-        /// The decoded signed hello.
+        /// What the sender says of itself.
         hello: FederationHello,
     },
     /// `FREADY <peer-server-id> <hello-nonce>`.
     Ready {
-        /// The peer the sender expects.
+        /// The relay that receives the line.
         peer_server_id: ServerId,
-        /// The receiver's echoed hello nonce.
+        /// The nonce from the hello of the receiver.
         hello_nonce: [u8; 32],
     },
     /// `FPING <peer-server-id> <nonce>`.
     Ping {
-        /// The peer the sender expects.
+        /// The relay that receives the line.
         peer_server_id: ServerId,
-        /// The random keepalive nonce.
+        /// Random.
         nonce: [u8; 32],
     },
     /// `FPONG <peer-server-id> <nonce>`.
     Pong {
-        /// The peer the sender expects.
+        /// The relay that receives the line.
         peer_server_id: ServerId,
-        /// The echoed keepalive nonce.
+        /// The one from the `FPING`.
         nonce: [u8; 32],
     },
-    /// One FREQUEST fragment.
+    /// `FREQUEST` with a part of a request.
     Request {
-        /// The repeated descriptor.
+        /// The parameters, the same for all parts of the object.
         descriptor: OperationDescriptor,
-        /// This line's fragment.
+        /// The part of the object.
         fragment: FederationFragment,
     },
-    /// One FRESULT fragment.
+    /// `FRESULT` with a part of a result.
     Result {
-        /// The repeated descriptor.
+        /// The parameters, the same for all parts of the object.
         descriptor: OperationDescriptor,
-        /// This line's fragment.
+        /// The part of the object.
         fragment: FederationFragment,
     },
-    /// One FEVENT fragment.
+    /// `FEVENT` with a part of an event.
     Event {
-        /// The repeated descriptor.
+        /// The parameters, the same for all parts of the object.
         descriptor: EventDescriptor,
-        /// This line's fragment.
+        /// The part of the object.
         fragment: FederationFragment,
     },
     /// `FACK <coordinator-id> <delivery-sequence> <event-id>`.
     Ack {
-        /// The coordinator being acknowledged.
+        /// The coordinator, which receives the line.
         coordinator_server_id: ServerId,
-        /// The cumulative acknowledged sequence.
+        /// The number of the last event that is stored.
         delivery_sequence: u64,
-        /// The event identity at that sequence.
+        /// Its random name.
         event_id: EventId,
     },
     /// `FORIGIN RESET <coordinator-id> <server-incarnation>`.
     OriginReset {
-        /// The coordinator addressed.
+        /// The coordinator, which receives the line.
         coordinator_server_id: ServerId,
-        /// The declaring edge incarnation.
+        /// The identity of the database of the edge.
         server_incarnation: ServerIncarnation,
     },
-    /// One FORIGIN ADD fragment.
+    /// `FORIGIN ADD` with a part of a connection.
     OriginAdd {
-        /// The repeated descriptor.
+        /// The parameters, the same for all parts of the object.
         descriptor: OriginDescriptor,
-        /// This line's fragment.
+        /// The part of the object.
         fragment: FederationFragment,
     },
-    /// One FORIGIN UPDATE fragment.
+    /// `FORIGIN UPDATE` with a part of a connection.
     OriginUpdate {
-        /// The repeated descriptor.
+        /// The parameters, the same for all parts of the object.
         descriptor: OriginDescriptor,
-        /// This line's fragment.
+        /// The part of the object.
         fragment: FederationFragment,
     },
     /// `FORIGIN END <coordinator-id> <server-incarnation>`.
     OriginEnd {
-        /// The coordinator addressed.
+        /// The coordinator, which receives the line.
         coordinator_server_id: ServerId,
-        /// The edge incarnation that has declared all of its origins.
+        /// The identity of the database of the edge.
         server_incarnation: ServerIncarnation,
     },
     /// `FORIGIN DEL ...`.
     OriginDel {
-        /// The coordinator addressed.
+        /// The coordinator, which receives the line.
         coordinator_server_id: ServerId,
-        /// The declaring edge incarnation.
+        /// The identity of the database of the edge.
         server_incarnation: ServerIncarnation,
-        /// The deleted origin.
+        /// The connection that is gone.
         origin_id: OriginId,
-        /// The generation at deletion.
+        /// Its last generation.
         generation: u64,
-        /// The next operation sequence retained for replay checking.
+        /// The number that the next request would have had.
         next_operation_sequence: u64,
     },
     /// `FORIGIN ACK ...`.
     OriginAck {
-        /// The edge addressed.
+        /// The edge, which receives the line.
         edge_server_id: ServerId,
-        /// The edge incarnation.
+        /// The identity of the database of the edge.
         server_incarnation: ServerIncarnation,
-        /// The acknowledged origin.
+        /// The connection.
         origin_id: OriginId,
-        /// The acknowledged generation.
+        /// Its generation.
         generation: u64,
-        /// The acknowledged object, or `*` for a deletion.
+        /// The object that is confirmed, or nothing for the end of the connection.
         object_id: Option<FederationHash32>,
     },
     /// `FORIGIN READY <edge-id> <server-incarnation>`.
     OriginReady {
-        /// The edge addressed.
+        /// The edge, which receives the line.
         edge_server_id: ServerId,
-        /// The edge incarnation.
+        /// The identity of the database of the edge.
         server_incarnation: ServerIncarnation,
     },
     /// `FRESUME <coordinator-id> <projection-generation> <cursor>`.
     Resume {
-        /// The coordinator addressed.
+        /// The coordinator, which receives the line.
         coordinator_server_id: ServerId,
-        /// The edge's installed projection generation.
+        /// The number of its copy, 0 without one.
         projection_generation: u64,
-        /// The edge's durable delivery cursor.
+        /// The last event that it has stored.
         cursor: DeliveryCursor,
     },
     /// `FRESUME OK <edge-id> <projection-generation> <next-delivery-sequence>`.
     ResumeOk {
-        /// The edge addressed.
+        /// The edge, which receives the line.
         edge_server_id: ServerId,
-        /// The confirmed projection generation.
+        /// The number of the copy.
         projection_generation: u64,
-        /// The next sequence the coordinator will send.
+        /// The number of the next event.
         next_delivery_sequence: u64,
     },
     /// `FRESUME SNAPSHOT <edge-id>`.
     ResumeSnapshot {
-        /// The edge addressed.
+        /// The edge, which receives the line.
         edge_server_id: ServerId,
     },
     /// `FSNAPSHOT BEGIN ...`.
     SnapshotBegin {
-        /// The edge the snapshot is built for.
+        /// The edge, which receives the line.
         edge_server_id: ServerId,
-        /// The complete snapshot identity.
+        /// The copy that follows.
         identity: SnapshotIdentity,
-        /// The exact entry count.
+        /// How many entries it has.
         entry_count: u64,
     },
-    /// One FSNAPSHOT ENTRY fragment.
+    /// `FSNAPSHOT ENTRY` with a part of an entry.
     SnapshotEntry {
-        /// The edge addressed.
+        /// The edge, which receives the line.
         edge_server_id: ServerId,
-        /// The snapshot token.
+        /// The random name of the copy.
         snapshot_token: FederationHash32,
-        /// The zero-based entry index.
+        /// The number of the entry, from 0.
         entry_index: u32,
-        /// The carried object's identity.
+        /// The entry.
         object_id: FederationHash32,
-        /// This line's fragment.
+        /// The part of the object.
         fragment: FederationFragment,
     },
     /// `FSNAPSHOT END <edge-id> <snapshot-token>`.
     SnapshotEnd {
-        /// The edge addressed.
+        /// The edge, which receives the line.
         edge_server_id: ServerId,
-        /// The snapshot token.
+        /// The random name of the copy.
         snapshot_token: FederationHash32,
     },
     /// `FSNAPSHOT READY <coordinator-id> ...`.
     SnapshotReady {
-        /// The coordinator addressed.
+        /// The coordinator, which receives the line.
         coordinator_server_id: ServerId,
-        /// The echoed identity.
+        /// The copy, as `BEGIN` has named it.
         identity: SnapshotIdentity,
     },
     /// `FSNAPSHOT ACTIVE <edge-id> ...`.
     SnapshotActive {
-        /// The edge addressed.
+        /// The edge, which receives the line.
         edge_server_id: ServerId,
-        /// The echoed identity.
+        /// The copy, as `BEGIN` has named it.
         identity: SnapshotIdentity,
     },
 }
 
-/// Content-free classification of one frame for logging and dispatch.
+/// Which line a frame is, without what it says.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FederationFrameKind {
     /// FHELLO.
@@ -455,36 +414,6 @@ pub enum FederationFrameKind {
 }
 
 impl FederationFrameKind {
-    /// Returns the registered command form name.
-    #[must_use]
-    pub const fn form(self) -> &'static str {
-        match self {
-            Self::Hello => "FHELLO",
-            Self::Ready => "FREADY",
-            Self::Ping => "FPING",
-            Self::Pong => "FPONG",
-            Self::Request => "FREQUEST",
-            Self::Result => "FRESULT",
-            Self::Event => "FEVENT",
-            Self::Ack => "FACK",
-            Self::OriginReset => "FORIGIN_RESET",
-            Self::OriginAdd => "FORIGIN_ADD",
-            Self::OriginUpdate => "FORIGIN_UPDATE",
-            Self::OriginEnd => "FORIGIN_END",
-            Self::OriginDel => "FORIGIN_DEL",
-            Self::OriginAck => "FORIGIN_ACK",
-            Self::OriginReady => "FORIGIN_READY",
-            Self::Resume => "FRESUME",
-            Self::ResumeOk => "FRESUME_OK",
-            Self::ResumeSnapshot => "FRESUME_SNAPSHOT",
-            Self::SnapshotBegin => "FSNAPSHOT_BEGIN",
-            Self::SnapshotEntry => "FSNAPSHOT_ENTRY",
-            Self::SnapshotEnd => "FSNAPSHOT_END",
-            Self::SnapshotReady => "FSNAPSHOT_READY",
-            Self::SnapshotActive => "FSNAPSHOT_ACTIVE",
-        }
-    }
-
     const fn command(self) -> (&'static str, Option<&'static str>) {
         match self {
             Self::Hello => ("FHELLO", None),
@@ -514,51 +443,26 @@ impl FederationFrameKind {
     }
 }
 
-/// Move-only rendered federation line that erases its backing allocation.
-///
-/// The text may carry a complete request, result, or event fragment; it is
-/// borrowed only at the transport boundary and is neither `Clone` nor `Debug`.
-#[must_use = "a rendered federation line must be sent or explicitly dropped"]
-pub struct FederationLineText {
-    text: String,
-}
+/// A line with its CR LF. It can contain a part of an object with secrets, so its memory is erased.
+#[must_use]
+pub struct FederationLineText(Zeroizing<String>);
 
 impl FederationLineText {
-    /// Borrows the complete line including CRLF.
+    /// The line.
     #[must_use]
     pub fn as_str(&self) -> &str {
-        &self.text
+        &self.0
     }
 
-    /// Returns the complete line including CRLF.
+    /// The line, for whoever writes it.
     #[must_use]
-    pub fn into_text(mut self) -> Zeroizing<String> {
-        Zeroizing::new(std::mem::take(&mut self.text))
-    }
-
-    /// Returns the encoded byte length including CRLF.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.text.len()
-    }
-
-    /// Reports whether the line is empty; a rendered line never is.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.text.is_empty()
-    }
-}
-
-impl Drop for FederationLineText {
-    fn drop(&mut self) {
-        let remaining = self.text.capacity().saturating_sub(self.text.len());
-        self.text.extend(std::iter::repeat_n('\0', remaining));
-        self.text.as_mut_str().zeroize();
+    pub fn into_text(self) -> Zeroizing<String> {
+        self.0
     }
 }
 
 impl FederationFrame {
-    /// Returns the content-free classification of this frame.
+    /// Which line this is.
     #[must_use]
     pub const fn kind(&self) -> FederationFrameKind {
         match self {
@@ -588,7 +492,7 @@ impl FederationFrame {
         }
     }
 
-    /// Borrows the fragment of an object-bearing frame.
+    /// The part of an object, if the line carries one.
     #[must_use]
     pub const fn fragment(&self) -> Option<&FederationFragment> {
         match self {
@@ -602,57 +506,37 @@ impl FederationFrame {
         }
     }
 
-    /// Parses one line whose prefix must equal the authenticated peer name.
+    /// Reads a line of the relay with this name.
     pub fn parse(line: FederationLine<'_>, expected_prefix: &str) -> Result<Self, FrameError> {
-        let prefix = line.prefix.ok_or(FrameError::MissingPrefix)?;
-        if prefix != expected_prefix {
+        if line.sender != expected_prefix {
             return Err(FrameError::WrongPrefix);
         }
-        let tags = FederationCommandTags::parse(line.tags)?;
-        let descriptor = validate_federation_command(line.command, line.parameters, &tags)?;
-        let skip = usize::from(descriptor.subcommand.is_some());
-        let parameters = line
-            .parameters
-            .get(skip..)
-            .ok_or(FederationTextError::WrongArity)?;
-        let mut cursor = Parameters {
-            parameters,
-            next: 0,
-        };
-        let frame = parse_form(descriptor.form, &mut cursor, tags)?;
-        cursor.finish()?;
-        Ok(frame)
+        let form = command_form(line.command, line.parameters, line.fragment.is_some())?;
+        let fragment = line.fragment.map(FederationFragment::parse).transpose()?;
+        let mut parameters = line.parameters.iter();
+        if form.subcommand.is_some() {
+            parameters.next();
+        }
+        parse_form(form.form, &mut Parameters(parameters), fragment)
     }
 
-    /// Renders the one canonical line including CRLF.
+    /// Writes the line of the relay with this name.
     pub fn render(&self, server_name: &str) -> Result<FederationLineText, FrameError> {
-        validate_server_name(server_name)?;
-        let mut text = String::new();
-        if let Some(fragment) = self.fragment() {
-            let fragment_text = fragment.to_text()?;
-            reserve(
-                &mut text,
-                2 + FEDERATION_FRAGMENT_TAG_NAME.len() + fragment_text.len(),
-            )?;
-            text.push('@');
-            text.push_str(FEDERATION_FRAGMENT_TAG_NAME);
-            text.push('=');
-            text.push_str(fragment_text.as_str());
-            text.push(' ');
-        }
+        ServerName::validate(server_name).map_err(|_| FrameError::InvalidServerName)?;
         let (command, subcommand) = self.kind().command();
-        reserve(&mut text, 1 + server_name.len() + 1 + command.len())?;
-        text.push(':');
-        text.push_str(server_name);
-        text.push(' ');
-        text.push_str(command);
+        let mut line = format!(":{server_name} {command}");
         if let Some(subcommand) = subcommand {
-            push_parameter(&mut text, subcommand)?;
+            push_parameter(&mut line, subcommand);
         }
-        self.render_parameters(&mut text)?;
-        reserve(&mut text, CRLF.len())?;
-        text.push_str(CRLF);
-        Ok(FederationLineText { text })
+        self.render_parameters(&mut line)?;
+        line.push_str("\r\n");
+        if let Some(fragment) = self.fragment() {
+            // The part of the object is written once and never moves, or a copy of it would stay in
+            // the memory.
+            let tag = fragment.to_text();
+            line = ["@", FEDERATION_FRAGMENT_TAG_NAME, "=", &tag, " ", &line].concat();
+        }
+        Ok(FederationLineText(Zeroizing::new(line)))
     }
 
     fn render_parameters(&self, text: &mut String) -> Result<(), FrameError> {
@@ -661,9 +545,9 @@ impl FederationFrame {
                 peer_server_id,
                 hello,
             } => {
-                push_id(text, peer_server_id.as_bytes())?;
+                push_id(text, peer_server_id.as_bytes());
                 let encoded = hello.encode()?;
-                push_parameter(text, &URL_SAFE_NO_PAD.encode(encoded.as_slice()))
+                push_parameter(text, &URL_SAFE_NO_PAD.encode(encoded.as_slice()));
             }
             Self::Ready {
                 peer_server_id,
@@ -677,32 +561,32 @@ impl FederationFrame {
                 peer_server_id,
                 nonce,
             } => {
-                push_id(text, peer_server_id.as_bytes())?;
-                push_hash(text, nonce)
+                push_id(text, peer_server_id.as_bytes());
+                push_hash(text, nonce);
             }
             Self::Request { descriptor, .. } | Self::Result { descriptor, .. } => {
-                push_id(text, descriptor.addressed_server_id.as_bytes())?;
-                push_id(text, descriptor.server_incarnation.as_bytes())?;
-                push_id(text, descriptor.origin_id.as_bytes())?;
-                push_u64(text, descriptor.origin_generation)?;
-                push_u64(text, descriptor.operation_sequence)?;
-                push_id(text, descriptor.request_id.as_bytes())?;
-                push_hash(text, descriptor.object_id.as_bytes())
+                push_id(text, descriptor.addressed_server_id.as_bytes());
+                push_id(text, descriptor.server_incarnation.as_bytes());
+                push_id(text, descriptor.origin_id.as_bytes());
+                push_u64(text, descriptor.origin_generation);
+                push_u64(text, descriptor.operation_sequence);
+                push_id(text, descriptor.request_id.as_bytes());
+                push_hash(text, descriptor.object_id.as_bytes());
             }
             Self::Event { descriptor, .. } => {
-                push_id(text, descriptor.target_server_id.as_bytes())?;
-                push_u64(text, descriptor.delivery_sequence)?;
-                push_id(text, descriptor.event_id.as_bytes())?;
-                push_hash(text, descriptor.object_id.as_bytes())
+                push_id(text, descriptor.target_server_id.as_bytes());
+                push_u64(text, descriptor.delivery_sequence);
+                push_id(text, descriptor.event_id.as_bytes());
+                push_hash(text, descriptor.object_id.as_bytes());
             }
             Self::Ack {
                 coordinator_server_id,
                 delivery_sequence,
                 event_id,
             } => {
-                push_id(text, coordinator_server_id.as_bytes())?;
-                push_u64(text, *delivery_sequence)?;
-                push_id(text, event_id.as_bytes())
+                push_id(text, coordinator_server_id.as_bytes());
+                push_u64(text, *delivery_sequence);
+                push_id(text, event_id.as_bytes());
             }
             Self::OriginReset {
                 coordinator_server_id: server_id,
@@ -716,15 +600,15 @@ impl FederationFrame {
                 edge_server_id: server_id,
                 server_incarnation,
             } => {
-                push_id(text, server_id.as_bytes())?;
-                push_id(text, server_incarnation.as_bytes())
+                push_id(text, server_id.as_bytes());
+                push_id(text, server_incarnation.as_bytes());
             }
             Self::OriginAdd { descriptor, .. } | Self::OriginUpdate { descriptor, .. } => {
-                push_id(text, descriptor.coordinator_server_id.as_bytes())?;
-                push_id(text, descriptor.server_incarnation.as_bytes())?;
-                push_id(text, descriptor.origin_id.as_bytes())?;
-                push_u64(text, descriptor.generation)?;
-                push_hash(text, descriptor.object_id.as_bytes())
+                push_id(text, descriptor.coordinator_server_id.as_bytes());
+                push_id(text, descriptor.server_incarnation.as_bytes());
+                push_id(text, descriptor.origin_id.as_bytes());
+                push_u64(text, descriptor.generation);
+                push_hash(text, descriptor.object_id.as_bytes());
             }
             Self::OriginDel {
                 coordinator_server_id,
@@ -733,11 +617,11 @@ impl FederationFrame {
                 generation,
                 next_operation_sequence,
             } => {
-                push_id(text, coordinator_server_id.as_bytes())?;
-                push_id(text, server_incarnation.as_bytes())?;
-                push_id(text, origin_id.as_bytes())?;
-                push_u64(text, *generation)?;
-                push_u64(text, *next_operation_sequence)
+                push_id(text, coordinator_server_id.as_bytes());
+                push_id(text, server_incarnation.as_bytes());
+                push_id(text, origin_id.as_bytes());
+                push_u64(text, *generation);
+                push_u64(text, *next_operation_sequence);
             }
             Self::OriginAck {
                 edge_server_id,
@@ -746,10 +630,10 @@ impl FederationFrame {
                 generation,
                 object_id,
             } => {
-                push_id(text, edge_server_id.as_bytes())?;
-                push_id(text, server_incarnation.as_bytes())?;
-                push_id(text, origin_id.as_bytes())?;
-                push_u64(text, *generation)?;
+                push_id(text, edge_server_id.as_bytes());
+                push_id(text, server_incarnation.as_bytes());
+                push_id(text, origin_id.as_bytes());
+                push_u64(text, *generation);
                 match object_id {
                     Some(object_id) => push_hash(text, object_id.as_bytes()),
                     None => push_parameter(text, "*"),
@@ -760,18 +644,18 @@ impl FederationFrame {
                 projection_generation,
                 cursor,
             } => {
-                push_id(text, coordinator_server_id.as_bytes())?;
-                push_u64(text, *projection_generation)?;
-                push_cursor(text, *cursor)
+                push_id(text, coordinator_server_id.as_bytes());
+                push_u64(text, *projection_generation);
+                push_cursor(text, *cursor);
             }
             Self::ResumeOk {
                 edge_server_id,
                 projection_generation,
                 next_delivery_sequence,
             } => {
-                push_id(text, edge_server_id.as_bytes())?;
-                push_u64(text, *projection_generation)?;
-                push_u64(text, *next_delivery_sequence)
+                push_id(text, edge_server_id.as_bytes());
+                push_u64(text, *projection_generation);
+                push_u64(text, *next_delivery_sequence);
             }
             Self::ResumeSnapshot { edge_server_id } => push_id(text, edge_server_id.as_bytes()),
             Self::SnapshotBegin {
@@ -779,13 +663,13 @@ impl FederationFrame {
                 identity,
                 entry_count,
             } => {
-                push_id(text, edge_server_id.as_bytes())?;
-                push_hash(text, identity.snapshot_token.as_bytes())?;
-                push_id(text, identity.recovery_epoch.as_bytes())?;
-                push_u64(text, identity.projection_generation)?;
-                push_u64(text, identity.state_generation)?;
-                push_u64(text, *entry_count)?;
-                push_hash(text, identity.snapshot_digest.as_bytes())
+                push_id(text, edge_server_id.as_bytes());
+                push_hash(text, identity.snapshot_token.as_bytes());
+                push_id(text, identity.recovery_epoch.as_bytes());
+                push_u64(text, identity.projection_generation);
+                push_u64(text, identity.state_generation);
+                push_u64(text, *entry_count);
+                push_hash(text, identity.snapshot_digest.as_bytes());
             }
             Self::SnapshotEntry {
                 edge_server_id,
@@ -794,54 +678,48 @@ impl FederationFrame {
                 object_id,
                 ..
             } => {
-                push_id(text, edge_server_id.as_bytes())?;
-                push_hash(text, snapshot_token.as_bytes())?;
-                push_u64(text, u64::from(*entry_index))?;
-                push_hash(text, object_id.as_bytes())
+                push_id(text, edge_server_id.as_bytes());
+                push_hash(text, snapshot_token.as_bytes());
+                push_u64(text, u64::from(*entry_index));
+                push_hash(text, object_id.as_bytes());
             }
             Self::SnapshotEnd {
                 edge_server_id,
                 snapshot_token,
             } => {
-                push_id(text, edge_server_id.as_bytes())?;
-                push_hash(text, snapshot_token.as_bytes())
+                push_id(text, edge_server_id.as_bytes());
+                push_hash(text, snapshot_token.as_bytes());
             }
             Self::SnapshotReady {
                 coordinator_server_id,
                 identity,
             } => {
-                push_id(text, coordinator_server_id.as_bytes())?;
-                push_snapshot_echo(text, identity)
+                push_id(text, coordinator_server_id.as_bytes());
+                push_snapshot_echo(text, identity);
             }
             Self::SnapshotActive {
                 edge_server_id,
                 identity,
             } => {
-                push_id(text, edge_server_id.as_bytes())?;
-                push_snapshot_echo(text, identity)
+                push_id(text, edge_server_id.as_bytes());
+                push_snapshot_echo(text, identity);
             }
         }
+        Ok(())
     }
 }
 
-struct Parameters<'a> {
-    parameters: &'a [&'a str],
-    next: usize,
-}
+/// The parameters that nobody has read yet.
+struct Parameters<'a>(std::slice::Iter<'a, &'a str>);
 
-impl Parameters<'_> {
-    fn take(&mut self) -> Result<&str, FrameError> {
-        let value = self
-            .parameters
-            .get(self.next)
-            .copied()
-            .ok_or(FederationTextError::WrongArity)?;
-        self.next = self.next.saturating_add(1);
-        Ok(value)
+impl<'a> Parameters<'a> {
+    fn take(&mut self) -> Result<&'a str, FrameError> {
+        let word = self.0.next().copied();
+        Ok(word.ok_or(FederationTextError::WrongArity)?)
     }
 
     fn id16(&mut self) -> Result<[u8; 16], FrameError> {
-        Ok(*FederationId16::parse(self.take()?)?.as_bytes())
+        Ok(parse_fixed(self.take()?)?)
     }
 
     fn hash32(&mut self) -> Result<FederationHash32, FrameError> {
@@ -849,25 +727,21 @@ impl Parameters<'_> {
     }
 
     fn u64(&mut self) -> Result<u64, FrameError> {
-        Ok(parse_federation_u64(self.take()?)?)
+        Ok(parse_number(self.take()?)?)
     }
 
     fn u32(&mut self) -> Result<u32, FrameError> {
-        Ok(parse_federation_u32(self.take()?)?)
+        Ok(parse_number(self.take()?)?)
     }
 
     fn cursor(&mut self) -> Result<DeliveryCursor, FrameError> {
-        let sequence = StarCursor::parse(self.take()?)?;
-        let event = StarId::parse(self.take()?)?;
-        match (sequence, event) {
-            (StarCursor::Star, StarId::Star) => Ok(DeliveryCursor::Empty),
-            (StarCursor::Value(delivery_sequence), StarId::Value(event_id)) => {
-                Ok(DeliveryCursor::At {
-                    delivery_sequence,
-                    event_id: EventId::from_bytes(*event_id.as_bytes()),
-                })
-            }
-            _ => Err(FrameError::CursorShape),
+        match (self.take()?, self.take()?) {
+            ("*", "*") => Ok(DeliveryCursor::Empty),
+            ("*", _) | (_, "*") => Err(FrameError::CursorShape),
+            (sequence, event) => Ok(DeliveryCursor::At {
+                delivery_sequence: parse_number(sequence)?,
+                event_id: EventId::from_bytes(parse_fixed(event)?),
+            }),
         }
     }
 
@@ -902,19 +776,12 @@ impl Parameters<'_> {
             object_id: self.hash32()?,
         })
     }
-
-    fn finish(&self) -> Result<(), FrameError> {
-        if self.next == self.parameters.len() {
-            return Ok(());
-        }
-        Err(FederationTextError::WrongArity.into())
-    }
 }
 
 fn parse_form(
     form: &str,
     cursor: &mut Parameters<'_>,
-    tags: FederationCommandTags,
+    fragment: Option<FederationFragment>,
 ) -> Result<FederationFrame, FrameError> {
     Ok(match form {
         "FHELLO" => {
@@ -939,7 +806,7 @@ fn parse_form(
         },
         "FREQUEST" => {
             let descriptor = cursor.operation_descriptor()?;
-            let fragment = take_fragment(tags, descriptor.object_id)?;
+            let fragment = take_fragment(fragment, descriptor.object_id)?;
             FederationFrame::Request {
                 descriptor,
                 fragment,
@@ -947,7 +814,7 @@ fn parse_form(
         }
         "FRESULT" => {
             let descriptor = cursor.operation_descriptor()?;
-            let fragment = take_fragment(tags, descriptor.object_id)?;
+            let fragment = take_fragment(fragment, descriptor.object_id)?;
             FederationFrame::Result {
                 descriptor,
                 fragment,
@@ -960,7 +827,7 @@ fn parse_form(
                 event_id: EventId::from_bytes(cursor.id16()?),
                 object_id: cursor.hash32()?,
             };
-            let fragment = take_fragment(tags, descriptor.object_id)?;
+            let fragment = take_fragment(fragment, descriptor.object_id)?;
             FederationFrame::Event {
                 descriptor,
                 fragment,
@@ -977,7 +844,7 @@ fn parse_form(
         },
         "FORIGIN_ADD" => {
             let descriptor = cursor.origin_descriptor()?;
-            let fragment = take_fragment(tags, descriptor.object_id)?;
+            let fragment = take_fragment(fragment, descriptor.object_id)?;
             FederationFrame::OriginAdd {
                 descriptor,
                 fragment,
@@ -985,7 +852,7 @@ fn parse_form(
         }
         "FORIGIN_UPDATE" => {
             let descriptor = cursor.origin_descriptor()?;
-            let fragment = take_fragment(tags, descriptor.object_id)?;
+            let fragment = take_fragment(fragment, descriptor.object_id)?;
             FederationFrame::OriginUpdate {
                 descriptor,
                 fragment,
@@ -1054,7 +921,7 @@ fn parse_form(
             let snapshot_token = cursor.hash32()?;
             let entry_index = cursor.u32()?;
             let object_id = cursor.hash32()?;
-            let fragment = take_fragment(tags, object_id)?;
+            let fragment = take_fragment(fragment, object_id)?;
             FederationFrame::SnapshotEntry {
                 edge_server_id,
                 snapshot_token,
@@ -1094,69 +961,55 @@ fn decode_hello(token: &str) -> Result<FederationHello, FrameError> {
 }
 
 fn take_fragment(
-    tags: FederationCommandTags,
+    fragment: Option<FederationFragment>,
     object_id: FederationHash32,
 ) -> Result<FederationFragment, FrameError> {
-    let fragment = tags
-        .into_fragment()
-        .ok_or(FederationTextError::WrongTagPolicy)?;
+    let fragment = fragment.ok_or(FederationTextError::WrongTagPolicy)?;
     if fragment.object_id() != object_id {
         return Err(FrameError::ObjectIdMismatch);
     }
     Ok(fragment)
 }
 
-fn validate_server_name(server_name: &str) -> Result<(), FrameError> {
-    ServerName::validate(server_name).map_err(|_| FrameError::InvalidServerName)
-}
-
-fn reserve(text: &mut String, additional: usize) -> Result<(), FrameError> {
-    text.try_reserve(additional)
-        .map_err(|_| FrameError::AllocationFailed)
-}
-
-fn push_parameter(text: &mut String, parameter: &str) -> Result<(), FrameError> {
-    reserve(text, 1 + parameter.len())?;
+fn push_parameter(text: &mut String, parameter: &str) {
     text.push(' ');
     text.push_str(parameter);
-    Ok(())
 }
 
-fn push_id(text: &mut String, id: &[u8; 16]) -> Result<(), FrameError> {
-    push_parameter(text, &FederationId16::from_bytes(*id).to_text())
+fn push_id(text: &mut String, id: &[u8; 16]) {
+    push_parameter(text, &URL_SAFE_NO_PAD.encode(id));
 }
 
-fn push_hash(text: &mut String, hash: &[u8; 32]) -> Result<(), FrameError> {
-    push_parameter(text, &FederationHash32::from_bytes(*hash).to_text())
+fn push_hash(text: &mut String, hash: &[u8; 32]) {
+    push_parameter(text, &URL_SAFE_NO_PAD.encode(hash));
 }
 
-fn push_u64(text: &mut String, value: u64) -> Result<(), FrameError> {
-    reserve(text, 21)?;
-    write!(text, " {value}").map_err(|_| FrameError::Overflow)
+fn push_u64(text: &mut String, value: u64) {
+    push_parameter(text, &value.to_string());
 }
 
-fn push_cursor(text: &mut String, cursor: DeliveryCursor) -> Result<(), FrameError> {
+fn push_cursor(text: &mut String, cursor: DeliveryCursor) {
     match cursor {
         DeliveryCursor::Empty => {
-            push_parameter(text, "*")?;
-            push_parameter(text, "*")
+            push_parameter(text, "*");
+            push_parameter(text, "*");
         }
         DeliveryCursor::At {
             delivery_sequence,
             event_id,
         } => {
-            push_u64(text, delivery_sequence)?;
-            push_id(text, event_id.as_bytes())
+            push_u64(text, delivery_sequence);
+            push_id(text, event_id.as_bytes());
         }
     }
 }
 
-fn push_snapshot_echo(text: &mut String, identity: &SnapshotIdentity) -> Result<(), FrameError> {
-    push_hash(text, identity.snapshot_token.as_bytes())?;
-    push_id(text, identity.recovery_epoch.as_bytes())?;
-    push_u64(text, identity.projection_generation)?;
-    push_u64(text, identity.state_generation)?;
-    push_hash(text, identity.snapshot_digest.as_bytes())
+fn push_snapshot_echo(text: &mut String, identity: &SnapshotIdentity) {
+    push_hash(text, identity.snapshot_token.as_bytes());
+    push_id(text, identity.recovery_epoch.as_bytes());
+    push_u64(text, identity.projection_generation);
+    push_u64(text, identity.state_generation);
+    push_hash(text, identity.snapshot_digest.as_bytes());
 }
 
 #[cfg(test)]

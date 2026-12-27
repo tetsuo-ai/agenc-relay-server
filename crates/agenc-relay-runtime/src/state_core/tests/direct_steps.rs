@@ -1,5 +1,4 @@
-//! Single inbox steps: default replies, dropped lines, refused opens and
-//! close notices the session table never admitted.
+//! Single steps of the state owner, without the loop.
 #![forbid(unsafe_code)]
 
 use std::fs;
@@ -17,34 +16,25 @@ use crate::observe::log::{FileLogOwner, SECONDS_PER_HOUR};
 use crate::observe::metrics::Metrics;
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::inbox::{CloseReason, PhysicalCloseNotice};
-use crate::state_core::{
-    CommandObservation, CorruptionCause, StagedOrigin, StateCore, client_input,
-};
+use crate::state_core::{CommandObservation, CorruptionCause, StagedOrigin, client_input};
 use crate::test_support::{SteppedClock, bind_live_session, seed_session};
-
-fn line(text: &str) -> TestResult<agenc_relay_client_wire::ParsedMessage> {
-    Ok(parse_message(FramedLine::new(text)?)?.ok_or("empty line")?)
-}
 
 fn open(
     state: &mut StateCore,
     generation: u64,
-    admit: bool,
 ) -> TestResult<(Arc<FrameSink>, ConnectionOpenOutcome)> {
+    let sink = FrameSink::new(ConnectionGeneration::new(generation), true);
+    let (message, mut outcome) = opened(Arc::clone(&sink) as Arc<dyn ClientSink>);
+    assert_eq!(state.step_message(message), None);
+    Ok((sink, outcome.try_recv()?))
+}
+
+/// Hands the state owner the first line of a connection.
+fn say(state: &mut StateCore, generation: u64, text: &str) -> TestResult {
     let generation = ConnectionGeneration::new(generation);
-    let sink = FrameSink::new(generation, admit);
-    let (acknowledgement, mut accepted) = oneshot::channel();
-    let exit = state.step_message(StateCoreMessage::Opened {
-        generation,
-        purpose: ListenerPurpose::ClientOnion,
-        source: SourceAddressKey::onion_listener(),
-        sink: Arc::clone(&sink) as Arc<dyn ClientSink>,
-        acknowledgement,
-    });
-    if exit.is_some() {
-        return Err(format!("open ended the core: {exit:?}").into());
-    }
-    Ok((sink, accepted.try_recv()?))
+    let end = state.route_line(generation, 1, received(text.as_bytes())?, None);
+    assert_eq!(end, None);
+    Ok(())
 }
 
 /// The end of a connection that has sent nothing.
@@ -73,12 +63,7 @@ fn the_default_router_tells_a_registered_session_its_command_is_unknown() -> Tes
         CapabilityState::default(),
         true,
     )?;
-    let state = fixture.state_mut()?;
-    assert!(
-        state
-            .route_line(ConnectionGeneration::new(1), 1, line("BOGUS now")?, None)
-            .is_none()
-    );
+    say(fixture.state_mut()?, 1, "BOGUS now")?;
     assert_eq!(
         sink.lines(),
         [":server.example 421 * BOGUS :Unknown command"]
@@ -86,28 +71,16 @@ fn the_default_router_tells_a_registered_session_its_command_is_unknown() -> Tes
     Ok(())
 }
 
-/// Charges the whole remaining memory budget, largest pieces first.
-fn exhaust_budget(state: &StateCore) -> Vec<crate::budget::MemoryPermit> {
-    (0..40_u32)
-        .rev()
-        .filter_map(|shift| state.context.reserve_output_backing(1_usize << shift).ok())
-        .collect()
-}
-
 #[test]
-fn a_default_reply_the_memory_budget_cannot_hold_is_observed_busy() -> TestResult {
+fn a_command_whose_answer_has_no_memory_counts_as_one_of_a_busy_relay() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let observed = observe(fixture.state_mut()?);
     let state = fixture.state_mut()?;
-    let (sink, outcome) = open(state, 1, true)?;
+    let (sink, outcome) = open(state, 1)?;
     assert!(matches!(outcome, ConnectionOpenOutcome::Accepted));
-    let hog = exhaust_budget(state);
-    assert!(!hog.is_empty());
-    assert!(
-        state
-            .route_line(ConnectionGeneration::new(1), 1, line("PING :probe")?, None)
-            .is_none()
-    );
+    let budget = Arc::clone(&state.context.budget);
+    let _all = budget.try_acquire(budget.available())?;
+    say(state, 1, "PING :probe")?;
     assert!(sink.lines().is_empty());
     assert_eq!(observed.rate("client_commands_busy_60s")?, 1);
     assert_eq!(observed.rate("client_commands_60s")?, 1);
@@ -119,32 +92,20 @@ fn a_default_reply_the_memory_budget_cannot_hold_is_observed_busy() -> TestResul
 fn a_connection_that_has_given_up_waiting_is_not_kept() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let state = fixture.state_mut()?;
-    let generation = ConnectionGeneration::new(1);
-    let (acknowledgement, _) = oneshot::channel();
-    let exit = state.step_message(StateCoreMessage::Opened {
-        generation,
-        purpose: ListenerPurpose::ClientTls,
-        source: SourceAddressKey::ipv4([192, 0, 2, 1]).prefix_key(),
-        sink: FrameSink::new(generation, true),
-        acknowledgement,
-    });
-    assert!(exit.is_none());
+    let (message, _) = opened(FrameSink::new(ConnectionGeneration::new(1), true));
+    assert_eq!(state.step_message(message), None);
     assert!(state.context.sessions.is_empty());
     Ok(())
 }
 
 #[test]
-fn a_line_is_dropped_unrouted_once_the_core_quiesces() -> TestResult {
+fn a_relay_that_stops_carries_out_no_more_lines() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let observed = observe(fixture.state_mut()?);
     let state = fixture.state_mut()?;
-    let (sink, _outcome) = open(state, 1, true)?;
+    let (sink, _outcome) = open(state, 1)?;
     state.context.quiescing = true;
-    assert!(
-        state
-            .route_line(ConnectionGeneration::new(1), 1, line("PING :late")?, None)
-            .is_none()
-    );
+    say(state, 1, "PING :late")?;
     assert!(sink.lines().is_empty());
     assert_eq!(observed.rate("client_commands_60s")?, 0);
     Ok(())
@@ -154,47 +115,41 @@ fn a_line_is_dropped_unrouted_once_the_core_quiesces() -> TestResult {
 fn a_line_for_a_connection_nobody_opened_is_dropped() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let observed = observe(fixture.state_mut()?);
-    let state = fixture.state_mut()?;
-    assert!(
-        state
-            .route_line(ConnectionGeneration::new(9), 1, line("PING :ghost")?, None)
-            .is_none()
-    );
+    say(fixture.state_mut()?, 9, "PING :ghost")?;
     assert_eq!(observed.rate("client_commands_60s")?, 0);
     Ok(())
 }
 
 #[test]
-fn an_open_beyond_the_client_input_capacity_is_refused() -> TestResult {
+fn a_connection_that_finds_no_place_is_refused() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let state = fixture.state_mut()?;
     state.client_inputs = Some(client_input::ClientInputs::new(
         1,
         state.context.backing_reservations(),
     )?);
-    let (_first_sink, first) = open(state, 1, true)?;
+    let (_sink, first) = open(state, 1)?;
     assert!(matches!(first, ConnectionOpenOutcome::AcceptedInput(_)));
-    let (_second_sink, second) = open(state, 2, true)?;
+    let (_sink, second) = open(state, 2)?;
     assert!(matches!(second, ConnectionOpenOutcome::Refused));
     assert_eq!(state.context.sessions().len(), 1);
-    drop(first);
     Ok(())
 }
 
 #[test]
-fn a_second_open_of_a_live_generation_is_refused() -> TestResult {
+fn a_connection_cannot_be_opened_twice() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let state = fixture.state_mut()?;
-    let (_sink, first) = open(state, 1, true)?;
+    let (_sink, first) = open(state, 1)?;
     assert!(matches!(first, ConnectionOpenOutcome::Accepted));
-    let (_duplicate, second) = open(state, 1, true)?;
+    let (_sink, second) = open(state, 1)?;
     assert!(matches!(second, ConnectionOpenOutcome::Refused));
     assert_eq!(state.context.sessions().len(), 1);
     Ok(())
 }
 
 #[test]
-fn a_close_notice_for_a_connection_nobody_opened_ends_the_core() -> TestResult {
+fn the_end_of_a_connection_that_nobody_opened_ends_the_core() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let state = fixture.state_mut()?;
     assert!(is_connection_state_failure(
@@ -207,10 +162,10 @@ fn a_close_notice_for_a_connection_nobody_opened_ends_the_core() -> TestResult {
 }
 
 #[test]
-fn a_close_notice_releases_its_connection_exactly_once() -> TestResult {
+fn a_connection_ends_once() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let state = fixture.state_mut()?;
-    let (_sink, _outcome) = open(state, 1, true)?;
+    let (_sink, _outcome) = open(state, 1)?;
     assert!(state.step_physical_close(close_notice(1)?).is_none());
     assert_eq!(state.context.sessions().len(), 0);
     assert!(is_connection_state_failure(
@@ -246,7 +201,7 @@ async fn a_batch_goes_to_storage_once() -> TestResult {
 }
 
 #[test]
-fn a_batch_without_transaction_entropy_ends_the_core_as_an_observed_error() -> TestResult {
+fn a_core_that_gets_no_random_bytes_ends_and_counts_the_command_as_failed() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let observed = observe(fixture.state_mut()?);
     let state = fixture.state_mut()?;
@@ -330,7 +285,7 @@ fn a_rate_goes_on_after_the_last_connection_of_a_network() -> TestResult {
     let clock = SteppedClock::start();
     fixture.context_mut()?.use_clock_for_test(&clock)?;
     let state = fixture.state_mut()?;
-    let (_sink, _outcome) = open(state, 1, true)?;
+    let (_sink, _outcome) = open(state, 1)?;
     let connection = state
         .context
         .sessions

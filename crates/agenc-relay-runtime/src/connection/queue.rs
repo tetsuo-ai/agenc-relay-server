@@ -27,8 +27,9 @@ use crate::sync::{Arc, Mutex, lock};
 
 /// So many groups can wait without memory for their places. The memory of the connection covers it.
 const FREE_PLACES: usize = 16;
-/// What the place of every further group costs.
-pub(crate) const PLACE_CHARGE: u64 = MEMORY_QUANTUM_BYTES;
+/// What the place of every further group costs. The list of the groups can have four times as many
+/// places as there are groups, and twice as many more for the moment in which it gets shorter.
+pub(crate) const PLACE_CHARGE: u64 = 512;
 
 /// How much can wait for a client.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

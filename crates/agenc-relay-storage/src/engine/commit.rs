@@ -4,19 +4,19 @@
 use agenc_relay_crypto::{OsEntropy, StorageDigest};
 use agenc_relay_types::TransactionId;
 
+use super::StorageEngine;
 use super::ledger::verification_failure;
 use super::limits::{MAX_RETAINED_MANIFEST_BYTES, MAX_RETAINED_MANIFESTS};
 use super::steps::{EngineCommitFailure, indeterminate, rejected};
-use super::{BACKUP_RECORD_LENGTH_PREFIX_BYTES, STATE_META_KEY, StorageEngine};
+use crate::integrity::BACKUP_ROW_OVERHEAD_BYTES;
 use crate::mutation::StoredBytes;
-use crate::redb_store::{BulkChange, HEADER_META_KEY, RESERVATION_META_KEY, RedbWrite};
+use crate::redb_store::{BulkChange, RedbWrite};
 use crate::{
     BULK_RECORD_SCHEMA, CommitOutcome, CommitReceipt, CommittedRecord, ExistingRecord,
     IntegrityManifest, IntegrityManifestTbs, IntegrityRecordMutation, IntegrityRecordVersion,
-    NonceReservationState, RecordMutation, SealedRecord, StateMeta, StateMetaTbs,
-    StorageAccountingLimits, StorageError, StorageFaultBoundary, StorageFaultSite,
-    StorageMutationBatch, StorageMutationHead, StoredKey, TableId, logical_meta_charge,
-    logical_record_charge,
+    NonceReservationState, RecordMutation, STATE_META_STORED_KEY, SealedRecord, StateMeta,
+    StateMetaTbs, StorageAccountingLimits, StorageError, StorageFaultBoundary, StorageFaultSite,
+    StorageMutationBatch, StorageMutationHead, StoredKey, TableId,
 };
 
 /// The sealed tracked rows of one batch.
@@ -65,13 +65,6 @@ pub(super) struct PreparedState {
     pub(super) reservation: NonceReservationState,
 }
 
-/// Converts one logical record charge into its backup stream charge.
-pub(super) fn backup_charge(logical_charge: u64) -> Result<u64, StorageError> {
-    logical_charge
-        .checked_add(BACKUP_RECORD_LENGTH_PREFIX_BYTES)
-        .ok_or(StorageError::Overflow)
-}
-
 /// Returns what rows count against the limits of the database and of a backup, given their number
 /// and the bytes of their keys and sealed records.
 pub(super) fn row_charges(rows: u64, bytes: u64) -> Result<(u64, u64), StorageError> {
@@ -81,68 +74,36 @@ pub(super) fn row_charges(rows: u64, bytes: u64) -> Result<(u64, u64), StorageEr
         .and_then(|overhead| overhead.checked_add(bytes))
         .ok_or(StorageError::Overflow)?;
     let backup = rows
-        .checked_mul(BACKUP_RECORD_LENGTH_PREFIX_BYTES)
-        .and_then(|prefixes| prefixes.checked_add(logical))
+        .checked_mul(BACKUP_ROW_OVERHEAD_BYTES)
+        .and_then(|overhead| overhead.checked_add(logical))
         .ok_or(StorageError::Overflow)?;
     Ok((logical, backup))
 }
 
-/// Returns what the two control records count against the database limit.
-pub(super) fn meta_records_charge() -> Result<u64, StorageError> {
-    let header = logical_meta_charge(HEADER_META_KEY.len(), crate::DATABASE_HEADER_BYTES)?;
-    let reservation =
-        logical_meta_charge(RESERVATION_META_KEY.len(), crate::NONCE_RESERVATION_BYTES)?;
-    header
-        .checked_add(reservation)
-        .ok_or(StorageError::Overflow)
-}
-
-/// Rejects prepared rows whose exact sealed bytes disagree with the batch estimate.
+/// Refuses sealed rows that do not come to what their batch has counted.
 ///
-/// `StorageMutationBatch` predicts the successor accounting from the envelope and manifest
-/// layouts before anything is sealed. Startup and backup later require byte-exact equality
-/// between StateMeta and the stored rows, so a wrong prediction must fail here instead of
-/// producing an authenticated StateMeta that no later open can reconcile.
+/// A batch counts its rows before they are sealed. A start and a backup compare what was counted
+/// with the stored rows, so a difference has to show before anything is stored.
 pub(super) fn verify_prepared_accounting(
     batch: &StorageMutationBatch,
     rows: &PreparedRows,
 ) -> Result<(), StorageError> {
-    let mut logical = batch.expected_logical_database_bytes();
-    let mut backup = batch.expected_backup_stream_bytes();
+    let mut bytes = batch.expected();
     for (mutation, value) in batch.mutations().iter().zip(&rows.values) {
-        let key_bytes = mutation.key().as_bytes().len();
+        let key_len = mutation.key().as_bytes().len();
         if let Some(before) = mutation.before() {
-            let before_bytes = usize::try_from(before.sealed_record_bytes())
+            let before_len = usize::try_from(before.sealed_record_bytes())
                 .map_err(|_| StorageError::Overflow)?;
-            let charge = logical_record_charge(key_bytes, before_bytes)?;
-            logical = logical
-                .checked_sub(charge)
-                .ok_or(StorageError::StaleState)?;
-            backup = backup
-                .checked_sub(backup_charge(charge)?)
-                .ok_or(StorageError::StaleState)?;
+            bytes = bytes.minus(StoredBytes::of_row(key_len, before_len)?)?;
         }
         if let Some(value) = value {
-            let charge = logical_record_charge(key_bytes, value.len())?;
-            logical = logical.checked_add(charge).ok_or(StorageError::Overflow)?;
-            backup = backup
-                .checked_add(backup_charge(charge)?)
-                .ok_or(StorageError::Overflow)?;
+            bytes = bytes.plus(StoredBytes::of_row(key_len, value.len())?)?;
         }
     }
-    if let Some(manifest) = &rows.manifest {
-        let charge = logical_record_charge(manifest.key.len(), manifest.record.len())?;
-        logical = logical.checked_add(charge).ok_or(StorageError::Overflow)?;
-        backup = backup
-            .checked_add(backup_charge(charge)?)
-            .ok_or(StorageError::Overflow)?;
+    if let Some(PreparedManifest { key, record, .. }) = &rows.manifest {
+        bytes = bytes.plus(StoredBytes::of_row(key.len(), record.len())?)?;
     }
-    if (logical, backup)
-        != (
-            batch.resulting_logical_database_bytes(),
-            batch.resulting_backup_stream_bytes(),
-        )
-    {
+    if bytes != batch.resulting().all {
         return Err(StorageError::StaleState);
     }
     Ok(())
@@ -257,7 +218,7 @@ impl StorageEngine {
             .map_err(rejected)?;
         transaction.write(&[RedbWrite {
             table: TableId::StateMeta,
-            key: STATE_META_KEY,
+            key: STATE_META_STORED_KEY,
             value: Some(&next.record),
         }])?;
         let replaced_manifests_left = self.replaced_manifests_left
@@ -300,9 +261,8 @@ impl StorageEngine {
         let state = self.state_meta.tbs();
         if batch.expected_storage_commit_sequence() != state.storage_commit_sequence
             || batch.expected_state_generation() != state.state_generation
-            || batch.expected_logical_database_bytes() != state.logical_database_bytes
+            || batch.expected() != self.accounting().records()
             || batch.expected_bulk_database_bytes() != state.bulk_database_bytes
-            || batch.expected_backup_stream_bytes() != state.backup_stream_bytes
         {
             return Err(StorageError::StaleState);
         }
@@ -537,7 +497,7 @@ impl StorageEngine {
             TableId::StateMeta,
             1,
             nonce,
-            &StoredKey::new(STATE_META_KEY.to_vec())?,
+            &StoredKey::new(STATE_META_STORED_KEY.to_vec())?,
             &state_meta.encode()?,
         )?;
         let record_id = sealed.record_id()?;

@@ -1,4 +1,4 @@
-//! Immutable message facts admitted under an explicit retention policy.
+//! The row of a message in the history of a channel.
 
 use agenc_relay_domain::MessageKind;
 use agenc_relay_domain::federation::SourceView;
@@ -16,35 +16,36 @@ const MAX_TAG_KEY_BYTES: usize = 255;
 const MAX_TAG_VALUE_BYTES: usize = 256;
 const MAX_MESSAGE_BYTES: usize = 512;
 
-/// One immutable history message. Debug intentionally omits this body-bearing type.
+/// A message as the members of the channel got it. It has no `Debug`, so that its text never gets
+/// into a log.
 #[derive(Clone, Eq, PartialEq)]
 pub struct HistoryMessageRecord {
-    /// Exact channel instance whose policy admitted the write.
+    /// The channel.
     pub channel_id: ChannelInstanceId,
-    /// Positive authoritative accepting state generation.
+    /// The generation of the relay in which the message was accepted. Its key has this number.
     pub channel_sequence: u64,
-    /// Message identity from the original delivery.
+    /// The ID of the message.
     pub message_id: MessageId,
-    /// Original authoritative receive time, never recomputed during replay.
+    /// When the relay received it.
     pub received_unix_milliseconds: u64,
-    /// Original receive time plus the chosen policy duration.
+    /// When its time is over.
     pub expires_unix_milliseconds: u64,
-    /// One of 3,600, 86,400, or 604,800 seconds.
+    /// The time between the two: an hour, a day or a week.
     pub retention_seconds: u32,
-    /// Exact public channel spelling at acceptance.
+    /// The name of the channel at that time.
     pub channel_name: ChannelName,
-    /// Public source view at acceptance, including the then-current account label.
+    /// How the sender looked to others at that time.
     pub sender: SourceView,
-    /// Only channel-wide PRIVMSG and NOTICE are retained.
+    /// Only `PRIVMSG` and `NOTICE` are kept.
     pub kind: MessageKind,
-    /// Sorted, unique ordinary transferable client tags; no server correlation tags.
+    /// The tags of the client, sorted by key.
     pub tags: Vec<(String, String)>,
-    /// Original bounded message text.
+    /// The text.
     pub body: String,
 }
 
 impl HistoryMessageRecord {
-    /// Checks immutable retention arithmetic and the closed message shape.
+    /// Checks that these values are possible together.
     pub fn validate(&self) -> Result<(), StorageError> {
         if self.channel_sequence == 0
             || !matches!(self.retention_seconds, 3_600 | 86_400 | 604_800)
@@ -73,7 +74,7 @@ impl HistoryMessageRecord {
                 .any(|byte| matches!(byte, 0 | b'\r' | b'\n'))
     }
 
-    /// Encodes the body; key and expiry-envelope binding are checked separately.
+    /// Writes the body of the row.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
         self.validate()?;
         let mut encoder =
@@ -101,7 +102,7 @@ impl HistoryMessageRecord {
         Ok(encoder.finish())
     }
 
-    /// Decodes one complete body, rejecting oversized vectors before allocation.
+    /// Reads the body of the row.
     pub fn decode(body: &[u8]) -> Result<Self, StorageError> {
         if body.len() > MAX_HISTORY_RECORD_BYTES {
             return Err(StorageError::LimitExceeded);

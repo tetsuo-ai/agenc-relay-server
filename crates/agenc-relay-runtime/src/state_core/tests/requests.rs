@@ -1,24 +1,19 @@
 //! Requests for the encrypted chats beside the lines of the chat.
 #![forbid(unsafe_code)]
 
-use std::time::Duration;
-
 use agenc_relay_admin::StatsSelector;
 use agenc_relay_types::{MonotonicTick, ServerId};
 
-use super::support::{account_plan, run_parts};
+use super::support::account_plan;
 use super::*;
 use crate::connection::{ServiceObject, ServiceRequest};
 use crate::federation::{FederationInbound, LinkEvent, LinkId};
 use crate::runtime_config::{RuntimeConfigHandle, RuntimeConfigSnapshot};
-use crate::state_core::client_input::ClientInputPort;
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::inbox::{CloseReason, SERVICE_REQUEST_CAPACITY, connection_close_channel};
 use crate::state_core::timers::{TimedId, TimerEntry, TimerKind};
-use crate::state_core::{
-    CommandObservation, CommandRouter, RouteOutcome, StateCore, StateCoreContext,
-};
-use crate::test_support::{RunParts, begun, golden_snapshot, report_closed, varied_entropy};
+use crate::state_core::{CommandObservation, CommandRouter, RouteOutcome, StateCoreContext};
+use crate::test_support::{RunParts, begun, golden_snapshot, report_closed};
 
 const CONNECTION: ConnectionGeneration = ConnectionGeneration::new(1);
 const OTHER_CONNECTION: ConnectionGeneration = ConnectionGeneration::new(2);
@@ -113,22 +108,6 @@ struct Prepared {
     events: mpsc::Receiver<Event>,
 }
 
-fn open(state: &mut StateCore, generation: ConnectionGeneration) -> TestResult<ClientInputPort> {
-    let (acknowledgement, mut accepted) = oneshot::channel();
-    let opened = StateCoreMessage::Opened {
-        generation,
-        purpose: ListenerPurpose::ClientOnion,
-        source: SourceAddressKey::onion_listener(),
-        sink: FrameSink::new(generation, true),
-        acknowledgement,
-    };
-    assert!(state.step_message(opened).is_none());
-    match accepted.try_recv()? {
-        ConnectionOpenOutcome::AcceptedInput(port) => Ok(port),
-        _ => Err("the connection has no input".into()),
-    }
-}
-
 impl Prepared {
     fn new(work: usize, stages: fn(Event) -> bool) -> TestResult<Self> {
         let mut fixture = StateCoreFixture::with_registration_router(varied_entropy())?;
@@ -143,7 +122,10 @@ impl Prepared {
             work,
             next_account: 0,
         });
-        let ports = [open(state, CONNECTION)?, open(state, OTHER_CONNECTION)?];
+        let ports = [
+            open_input(state, CONNECTION)?,
+            open_input(state, OTHER_CONNECTION)?,
+        ];
         Ok(Self {
             fixture,
             ports,
@@ -157,13 +139,8 @@ impl Prepared {
         for _ in 0..count {
             let connections = [CONNECTION, OTHER_CONNECTION].into_iter().zip(&self.ports);
             let (generation, port) = connections.cycle().nth(self.lines % 2).ok_or("no port")?;
-            let line = FramedLine::new("PING :here")?;
-            port.send(StateCoreMessage::Line {
-                generation,
-                sequence: u64::try_from(self.lines / 2 + 1)?,
-                message: Box::new(parse_message(line)?.ok_or("no line")?),
-                place: None,
-            })?;
+            let sequence = u64::try_from(self.lines / 2 + 1)?;
+            port.send(line(generation, sequence, "PING :here")?)?;
             self.lines += 1;
         }
         Ok(())
@@ -199,8 +176,7 @@ impl Prepared {
 
     /// Lets the state owner run until it has done so much.
     async fn run(mut self, count: usize) -> TestResult<Vec<Event>> {
-        let parts = self.fixture.take_run_parts()?;
-        Box::pin(run(parts, self.events, count)).await
+        run(self.fixture.take_run_parts()?, self.events, count).await
     }
 }
 
@@ -210,20 +186,15 @@ async fn run(
     mut events: mpsc::Receiver<Event>,
     count: usize,
 ) -> TestResult<Vec<Event>> {
-    let running = run_parts(parts, |controls| async move {
-        // The state owner stops when nobody can send it anything any more.
-        let controls = controls;
+    let (seen, _state) = serve(parts, async |_controls| {
         let mut seen = Vec::new();
         while seen.len() < count {
-            let next = tokio::time::timeout(Duration::from_secs(60), events.recv());
-            seen.push(next.await?.ok_or("the state owner has stopped")?);
+            let next = tokio::time::timeout(PATIENCE, events.recv()).await?;
+            seen.push(next.ok_or("the state owner has stopped")?);
         }
-        let stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
-        stopped.map_err(|_| "stop")?;
         Ok(seen)
-    });
-    let (exit, seen, _state) = Box::pin(running).await?;
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
+    })
+    .await?;
     Ok(seen)
 }
 
@@ -383,16 +354,8 @@ async fn an_operator_sees_how_many_lines_and_requests_wait() -> TestResult {
     let admin = prepared.fixture.install_admin_port()?;
     let question = begun(async move { admin.snapshot().await }).await;
     let parts = prepared.fixture.take_run_parts()?;
-    let (exit, shown, _state) = run_parts(parts, |controls| async move {
-        let shown = question.await;
-        let stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
-        stopped.map_err(|_| "stop")?;
-        let shown = shown.map_err(|failure| format!("{failure:?}"))?;
-        Ok((shown, controls.inbox))
-    })
-    .await?;
-    let (shown, _inbox) = shown;
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
+    let (shown, _state) = serve(parts, async |_controls| Ok(question.await)).await?;
+    let shown = shown.map_err(|failure| format!("{failure:?}"))?;
     assert_eq!(shown.figure(StatsSelector::Queues, "waiting_input")?, 11);
     Ok(())
 }
@@ -413,13 +376,7 @@ fn everything_that_comes_in_counts_while_it_waits() -> TestResult {
     count(&mut prepared)?;
     prepared.send_lines(1)?;
     count(&mut prepared)?;
-    let message = parse_message(FramedLine::new("PING :here")?)?;
-    inbox.try_send(StateCoreMessage::Line {
-        generation: CONNECTION,
-        sequence: 2,
-        message: Box::new(message.ok_or("no line")?),
-        place: None,
-    })?;
+    inbox.try_send(line(CONNECTION, 2, "PING :here")?)?;
     count(&mut prepared)?;
     prepared.send_requests(1)?;
     count(&mut prepared)?;

@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
 
-//! Canonical federation codecs and the schemas of the federation registry.
+//! What relays send each other: the lines, the objects in them, and the greeting.
 //!
-//! This crate validates complete borrowed objects before dispatch, types the
-//! line forms, reassembles fragmented objects under the fixed link
-//! ceilings, and checks the hello tuple. It holds no sockets, clocks, keys,
-//! or policy; the runtime supplies those.
+//! The formats are those of `docs/federation-protocol.md`. The registry in
+//! `protocol/federation.registry` has the structures, and code is generated from it. This crate
+//! knows no connections, no time and no keys. The runtime has those.
 
 mod assembly;
 mod codec;
@@ -27,9 +26,8 @@ pub use codec::{
     CanonicalBytes, CanonicalEncode, CodecError, DecodeBudget, SchemaObject, WireValue,
 };
 pub use frames::{
-    DeliveryCursor, EventDescriptor, FHELLO_LINE_BYTES, FederationFrame, FederationFrameKind,
-    FederationLine, FederationLineText, FrameError, OperationDescriptor, OriginDescriptor,
-    SnapshotIdentity,
+    DeliveryCursor, EventDescriptor, FederationFrame, FederationFrameKind, FederationLine,
+    FederationLineText, FrameError, OperationDescriptor, OriginDescriptor, SnapshotIdentity,
 };
 pub use hashes::{BASE_FEDERATION_PROFILE_SHA256, BASE_FEDERATION_PROFILE_TOKEN};
 pub use hello::{HelloExpectation, HelloRejection, verify_hello_tuple};
@@ -40,15 +38,15 @@ pub use objects::{
     HELLO_SIGNATURE_BYTES, HELLO_SIGNING_KEY_BYTES, HelloTbs, OriginAccount, OriginRecord,
     OriginSession, ProjectionEntryHeader, ReplayKey, RequestHeader, ResultHeader, decode_event_arm,
     decode_projection_arm, decode_request_operation, decode_result_arm, event_schema_name,
-    exporter_context, federation_object_id, opcode_registry_name, operation_schema_name,
-    permitted_success_results, projection_schema_name, result_kind_permitted,
-    result_kind_registry_name, result_mapping_value, result_schema_name, snapshot_digest,
+    exporter_context, federation_object_id, operation_schema_name, projection_schema_name,
+    result_kind_permitted, result_schema_name, snapshot_digest,
 };
-/// Field accessors and builders over validated schema objects.
+/// Reads the fields of an object by their names.
 pub mod access {
+    pub use crate::codec::opaque;
     pub use crate::objects::{
-        expect_schema, field, fixed, opaque, opaque_field, optional_fixed, structure, text,
-        unsigned, unsigned_u16, unsigned_u32, vector,
+        expect_schema, field, fixed, opaque_field, optional_fixed, structure, text, unsigned,
+        unsigned_u16, unsigned_u32, vector,
     };
 }
 pub use schema::{
@@ -56,7 +54,5 @@ pub use schema::{
 };
 pub use text::{
     FEDERATION_COMMAND_FORMS, FEDERATION_FRAGMENT_TAG_NAME, FederationCommandDescriptor,
-    FederationCommandTag, FederationCommandTags, FederationFragment, FederationFragmentText,
-    FederationHash32, FederationId16, FederationTextError, FragmentTagPolicy, StarCursor, StarId,
-    parse_federation_u32, parse_federation_u64, validate_federation_command,
+    FederationFragment, FederationHash32, FederationTextError, FragmentTagPolicy,
 };

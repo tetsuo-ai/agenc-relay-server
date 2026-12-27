@@ -1,4 +1,4 @@
-//! Canonical commands accepted by domain authorization.
+//! The commands of plain chat, after their text has been checked.
 
 use agenc_relay_types::{
     AccountId, AccountLabel, BoundedUtf8, ChannelInstanceId, ChannelName, DisplayName, Nickname,
@@ -18,19 +18,17 @@ const MAX_MONITOR_COMMAND_TARGETS: usize = 20;
 const MAX_WHOWAS_RESULTS: u8 = 10;
 const MAX_ISON_TARGETS: usize = 15;
 const MAX_USERHOST_TARGETS: usize = 5;
-const MAX_CHATHISTORY_RESULTS: u8 = 100;
 const MAX_MESSAGE_TEXT_BYTES: usize = 512;
 
-/// A validated IRC message body.
+/// The text of a message.
 ///
-/// Client framing has already excluded NUL, carriage return, and line feed.
-/// Other control bytes remain ordinary text so CTCP `ACTION` and IRC text
-/// formatting survive without being interpreted by the server.
+/// It can have control characters besides NUL and line breaks, so that an `ACTION` and the
+/// formatting of IRC arrive as they were sent.
 #[must_use]
 pub struct MessageText(String);
 
 impl MessageText {
-    /// Validates and copies one bounded message body.
+    /// Takes a text of at most 512 bytes.
     pub fn parse(input: &str) -> Result<Self, DomainError> {
         if input.len() > MAX_MESSAGE_TEXT_BYTES
             || input
@@ -47,111 +45,109 @@ impl MessageText {
         Ok(Self(text))
     }
 
-    /// Borrows the exact validated message text.
+    /// The text as it was written.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
 
-    /// Reports whether this body is empty, as permitted only for `NOTICE`.
+    /// Whether the text is empty, which only that of a `NOTICE` can be.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 }
 
-/// A validated PART or KICK reason.
+/// The reason of a `PART` or `KICK`.
 pub type DepartureReason = BoundedUtf8<0, 256>;
 
-/// Every post-registration command family consumed or answered by the domain.
+/// Which command somebody gives.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum DomainCommandKind {
-    /// Change the mutable routing nickname.
+    /// Change the nickname.
     Nick,
-    /// Join one or more channels or part all channels.
+    /// Join channels, or leave all.
     Join,
-    /// Leave one or more channels.
+    /// Leave channels.
     Part,
-    /// Read or change user/channel modes.
+    /// Read or change modes.
     Mode,
-    /// Read or change a channel topic.
+    /// Read or set a topic.
     Topic,
-    /// Read a visibility-filtered membership list.
+    /// Read who is in a channel.
     Names,
-    /// Read the bounded public channel directory.
+    /// Read which channels there are.
     List,
-    /// Create one single-use invitation.
+    /// Invite somebody.
     Invite,
-    /// Remove one or more lower-role members.
+    /// Remove people from a channel.
     Kick,
-    /// Route nonempty plaintext content.
+    /// Send a text.
     Privmsg,
-    /// Route optional plaintext content without automatic errors.
+    /// Send a text that nothing answers with an error.
     Notice,
-    /// Route one tag-only message.
+    /// Send only tags.
     Tagmsg,
-    /// Return the configured message of the day.
+    /// Read the message of the day.
     Motd,
-    /// Return privacy-safe aggregate counts.
+    /// Read how many clients and channels there are.
     Lusers,
-    /// Return the protocol version surface.
+    /// Read the version.
     Version,
-    /// Return rounded UTC time.
+    /// Read the time.
     Time,
-    /// Return local public administrator information.
+    /// Read who runs the relay.
     Admin,
-    /// Return privacy-safe implementation information.
+    /// Read what the relay says of itself.
     Info,
-    /// Return public server names and availability.
+    /// Read which relays the network has.
     Links,
-    /// Query shared-context users.
+    /// Read about one person or the members of a channel.
     Who,
-    /// Query one visibility-authorized user.
+    /// Read all that one person shows.
     Whois,
-    /// Query bounded disconnected-session history.
+    /// Read who had a nickname before.
     Whowas,
-    /// Set or clear away state.
+    /// Say that one is away, or back.
     Away,
-    /// Query visible online nicknames.
+    /// Ask who of some people is there.
     Ison,
-    /// Query visible user masks.
+    /// Ask for the masks of some people.
     Userhost,
-    /// Manage the bounded monitor set.
+    /// Watch who comes and goes.
     Monitor,
-    /// Change a prepared display name.
+    /// Change the real name.
     Setname,
-    /// Read or change the settings of the own account.
+    /// Change the settings of the own account.
     Acct,
-    /// Read authenticated account settings.
+    /// Read the settings of the own account.
     AcctSettings,
-    /// Change owner-controlled channel policy.
+    /// Register a channel, or set how long its messages are kept.
     Chanctl,
-    /// Query optional pinned plaintext history.
+    /// Read the history of a channel.
     Chathistory,
 }
 
-impl DomainCommandKind {}
-
-/// One channel target with only the fact of a supplied join key retained.
+/// A channel to join, and whether a key came with it. The key itself never gets here.
 pub struct ChannelTarget {
     name: ChannelName,
     key_supplied: bool,
 }
 
 impl ChannelTarget {
-    /// Creates one canonical channel target.
+    /// A channel to join.
     #[must_use]
     pub const fn new(name: ChannelName, key_supplied: bool) -> Self {
         Self { name, key_supplied }
     }
 
-    /// Borrows the canonical channel name.
+    /// The name of the channel.
     #[must_use]
     pub const fn name(&self) -> &ChannelName {
         &self.name
     }
 
-    /// Reports whether the wire command supplied a nonempty key.
+    /// Whether a key came with it.
     #[must_use]
     pub const fn key_supplied(&self) -> bool {
         self.key_supplied
@@ -162,12 +158,12 @@ impl ChannelTarget {
     }
 }
 
-/// One canonical message target.
+/// Whom a message is for.
 #[derive(Clone)]
 pub enum MessageTarget {
-    /// A channel name whose current instance is resolved at the command revision.
+    /// The members of a channel.
     Channel(ChannelName),
-    /// A nickname resolved to one current User ID at the command revision.
+    /// Whoever has this nickname.
     User(Nickname),
 }
 
@@ -182,7 +178,7 @@ pub enum MessageKind {
     Tagmsg,
 }
 
-/// A completely shape-checked message command.
+/// A message and whom it is for.
 pub struct MessageCommand {
     kind: MessageKind,
     targets: Vec<MessageTarget>,
@@ -190,7 +186,7 @@ pub struct MessageCommand {
 }
 
 impl MessageCommand {
-    /// Validates target count, duplicate identity, and body semantics.
+    /// Takes up to four different targets, and a text if this kind of message has one.
     pub fn new(
         kind: MessageKind,
         mut targets: Vec<MessageTarget>,
@@ -205,22 +201,16 @@ impl MessageCommand {
         })
     }
 
-    /// Returns the exact routing behavior.
+    /// What kind of message it is.
     #[must_use]
     pub const fn kind(&self) -> MessageKind {
         self.kind
     }
 
-    /// Borrows the canonical target vector.
+    /// Whom it is for, channels first, both in the order of the names.
     #[must_use]
     pub fn targets(&self) -> &[MessageTarget] {
         &self.targets
-    }
-
-    /// Borrows validated plaintext when this command carries it.
-    #[must_use]
-    pub fn body(&self) -> Option<&str> {
-        self.body.as_ref().map(MessageText::as_str)
     }
 
     pub(crate) fn into_kind_and_body(self) -> (MessageKind, Option<MessageText>) {
@@ -306,27 +296,27 @@ fn compare_message_targets(left: &MessageTarget, right: &MessageTarget) -> std::
     }
 }
 
-/// Add or remove direction for one mode operation.
+/// Whether a mode is set or taken away.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ModeOperation {
-    /// Add or raise the selected mode.
+    /// `+`
     Add,
-    /// Remove or lower the selected mode.
+    /// `-`
     Remove,
 }
 
-/// One typed mask list.
+/// A list of masks of a channel.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaskList {
-    /// Join ban or quiet mute entries.
+    /// `b`: who cannot join, or cannot speak.
     Ban,
-    /// Ban exceptions.
+    /// `e`: for whom an entry in `b` does not count.
     Exception,
-    /// Invite-only exceptions.
+    /// `I`: who can join in spite of `i`.
     InviteException,
 }
 
-/// One mutually exclusive channel-discovery letter mode.
+/// The modes that hide a channel. It has at most one of them.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VisibilityMode {
     /// The `p` mode: the channel does not exist for anybody who is not in it.
@@ -335,59 +325,60 @@ pub enum VisibilityMode {
     Secret,
 }
 
-/// One typed channel mode change.
+/// One change of the modes of a channel.
+#[derive(Clone, Eq, PartialEq)]
 pub enum ModeChange {
-    /// Apply one `p` or `s` discovery-mode direction.
+    /// `p` or `s`.
     Visibility {
-        /// Add or remove direction.
+        /// Whether it is set or taken away.
         operation: ModeOperation,
-        /// Exact discovery letter selected by the command.
+        /// Which of the two.
         mode: VisibilityMode,
     },
-    /// Toggle invite-only membership.
+    /// `i`: whether only people who are invited can join.
     InviteOnly(bool),
-    /// Toggle moderated speaking.
+    /// `m`: whether only people with a role can speak.
     Moderated(bool),
-    /// Toggle protected plaintext topics.
+    /// `t`: whether it takes a role to change the topic.
     TopicProtected(bool),
-    /// Install or remove an externally managed channel-key verifier.
+    /// `k`: whether it takes a key to join. The key itself never gets here.
     JoinKey(bool),
-    /// Set or clear the simultaneous-membership limit.
+    /// `l`: how many people can be in the channel.
     MemberLimit(Option<u16>),
-    /// Raise or lower one live target's exact highest role.
+    /// The role of a member.
     Role {
-        /// Add or remove direction.
+        /// Whether it is given or taken away.
         operation: ModeOperation,
-        /// Current nickname resolved at the command revision.
+        /// Whose role it is.
         target: Nickname,
-        /// Exact prefix role being changed.
+        /// Which role.
         role: Role,
     },
-    /// Add one typed mask after an Entry ID is supplied. A mask that the list has stays as it is.
+    /// Add a mask to a list. A mask that the list has stays as it is.
     AddMask {
-        /// Selected list.
+        /// Which list.
         list: MaskList,
-        /// Canonical typed mask.
+        /// The mask.
         mask: TypedMask,
     },
-    /// Remove one typed mask, if the list has it.
+    /// Remove a mask from a list, if the list has it.
     RemoveMask {
-        /// Selected list.
+        /// Which list.
         list: MaskList,
-        /// Canonical typed mask.
+        /// The mask.
         mask: TypedMask,
     },
 }
 
-/// One validated user or channel MODE operation.
+/// What a `MODE` asks for.
 pub enum ModeCommand {
     /// Read the modes of one user, which are always `+i`.
     UserQuery(Nickname),
-    /// Read one channel's visible mode state.
+    /// Read the modes of a channel.
     ChannelQuery(ChannelName),
-    /// Read one authorized typed mode list.
+    /// Read a list of masks.
     ChannelList(ChannelName, MaskList),
-    /// Apply an atomic channel mode vector.
+    /// Make all of these changes, or none.
     ChannelChange(ChannelName, Vec<ModeChange>),
 }
 
@@ -397,188 +388,168 @@ pub enum AccountCommand {
     Label(Option<AccountLabel>),
     /// Set public or private presence.
     Presence(PresencePolicy),
-    /// Set guest direct-message policy.
+    /// Set whether guests can send direct messages.
     GuestDirectMessages(GuestDirectMessagePolicy),
-    /// Set authenticated direct-message policy.
+    /// Set which accounts can send direct messages.
     DirectMessages(DirectMessagePolicy),
-    /// Add one immutable Account ID to the unilateral contact set.
+    /// Add an account to the contacts.
     ContactAdd(AccountId),
-    /// Remove one immutable Account ID from the contact set.
+    /// Take an account out of the contacts.
     ContactRemove(AccountId),
-    /// Reserve one routing nickname.
+    /// Reserve a nickname.
     NickReserve(Nickname),
-    /// Release one routing nickname reservation.
+    /// Give a reserved nickname up.
     NickRelease(Nickname),
 }
 
-/// Owner-controlled channel policy command.
+/// What the owner of a channel asks for with `CHANCTL`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChannelCommand {
-    /// Preserve an ephemeral instance through zero membership.
+    /// Keep the channel when nobody is in it.
     Register(ChannelInstanceId),
-    /// Return a registered channel to ephemeral lifetime.
+    /// Let the channel end with its last member again.
     Unregister(ChannelInstanceId),
-    /// Set the closed optional plaintext-history policy.
+    /// Set how long messages are kept.
     History(ChannelInstanceId, HistoryPolicy),
-    /// Resolve `ON` against the authoritative coordinator configuration before planning.
+    /// Keep messages for as long as the configuration of the coordinator says.
     HistoryDefault(ChannelInstanceId),
 }
 
-/// Presence and monitor command families.
+/// What an `AWAY` or a `MONITOR` asks for.
 pub enum PresenceCommand {
-    /// Set or clear a bounded away message.
+    /// Be away with this text, or be back.
     Away(Option<AwayText>),
-    /// Add bounded canonical nicknames to the monitor set.
+    /// Watch these nicknames too.
     MonitorAdd(Vec<Nickname>),
-    /// Remove canonical nicknames from the monitor set.
+    /// Stop watching these nicknames.
     MonitorRemove(Vec<Nickname>),
-    /// Clear the monitor set.
+    /// Stop watching all of them.
     MonitorClear,
-    /// Read the monitor set.
+    /// Read which nicknames are watched.
     MonitorList,
-    /// Read authorized presence for monitored targets.
+    /// Read who of them is there.
     MonitorStatus,
 }
 
-/// Optional exact WHO target.
+/// Whom a `WHO` asks about.
 pub enum WhoTarget {
-    /// One exact visible nickname.
+    /// One person.
     Nickname(Nickname),
-    /// One exact visible channel.
+    /// The members of a channel.
     Channel(ChannelName),
 }
 
-/// Privacy-filtered user query.
+/// A question about people.
 pub enum UserQuery {
-    /// WHO for the requester or one exact target.
+    /// `WHO` for a target, or for oneself.
     Who(Option<WhoTarget>),
-    /// WHOIS for one canonical nickname.
+    /// `WHOIS` for one person.
     Whois(Nickname),
-    /// WHOWAS for one nickname and bounded count.
+    /// `WHOWAS` for a nickname, and how many entries are wanted.
     Whowas(Nickname, u8),
-    /// ISON for up to fifteen nicknames.
+    /// `ISON` for up to 15 nicknames.
     Ison(Vec<Nickname>),
-    /// USERHOST for up to five nicknames.
+    /// `USERHOST` for up to 5 nicknames.
     Userhost(Vec<Nickname>),
 }
 
-/// Privacy-safe local information query.
+/// A question about the relay.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InformationQuery {
-    /// Message of the day.
+    /// The message of the day.
     Motd,
-    /// Aggregate local counts.
+    /// How many clients and channels there are.
     Lusers,
-    /// Protocol version surface.
+    /// The version.
     Version,
-    /// Rounded UTC second.
+    /// The time.
     Time,
-    /// Public administrator information.
+    /// Who runs the relay.
     Admin,
-    /// Safe implementation information.
+    /// What the relay says of itself.
     Info,
-    /// Public server names and availability.
+    /// The relays of the network.
     Links,
 }
 
-/// A command whose complete syntax and command-level semantics are proven.
+/// A command whose parameters are right by themselves. It may still be refused.
 pub struct CanonicalCommand(CanonicalCommandData);
 
 pub(crate) enum CanonicalCommandData {
-    /// Change the routing nickname.
     Nick(Nickname),
-    /// Join a bounded number of channels.
     Join(Vec<ChannelTarget>),
-    /// Leave a bounded number of channels.
     Part(Vec<ChannelName>, Option<DepartureReason>),
-    /// Leave every current channel.
     PartAll,
-    /// Read or change one user or channel mode surface.
     Mode(ModeCommand),
-    /// Read the visible topic.
     TopicQuery(ChannelName),
-    /// Set one validated plaintext topic.
     TopicSet(ChannelName, TopicText),
-    /// Read membership for zero or more bounded channels.
     Names(Vec<ChannelName>),
-    /// Read the bounded listed-channel directory, optionally filtered by names.
     List(Vec<ChannelName>),
-    /// Invite one currently resolved nickname.
     Invite(Nickname, ChannelName),
-    /// Remove up to four lower-role users from one channel.
     Kick(ChannelName, Vec<Nickname>, Option<DepartureReason>),
-    /// Route plaintext or tag-only content.
     Message(MessageCommand),
-    /// Answer a local information query.
     Information(InformationQuery),
-    /// Answer a privacy-filtered user query.
     UserQuery(UserQuery),
-    /// Change or query presence state.
     Presence(PresenceCommand),
-    /// Change the prepared display name.
     Setname(DisplayName),
-    /// Read the settings of the own account.
     AccountSettings,
-    /// Change one setting of the own account.
     Account(AccountCommand),
-    /// Change owner-controlled channel policy.
     Channel(ChannelCommand),
-    /// Query optional channel history at a previously validated selector.
     Chathistory(ChannelInstanceId, crate::HistoryQuery),
 }
 
-/// A borrowed, read-only view of one validated canonical command.
+/// What a command says.
 pub enum CanonicalCommandView<'a> {
-    /// Change the routing nickname.
+    /// Change the nickname.
     Nick(&'a Nickname),
-    /// Join canonical channel targets.
+    /// Join channels.
     Join(&'a [ChannelTarget]),
-    /// Leave canonical channels with an optional reason.
+    /// Leave channels, maybe with a reason.
     Part(&'a [ChannelName], Option<&'a DepartureReason>),
-    /// Leave every current channel.
+    /// Leave all channels.
     PartAll,
     /// Read or change modes.
     Mode(&'a ModeCommand),
-    /// Read one visible topic.
+    /// Read a topic.
     TopicQuery(&'a ChannelName),
-    /// Set one plaintext topic.
+    /// Set a topic. An empty text clears it.
     TopicSet(&'a ChannelName, &'a TopicText),
-    /// Read visible memberships.
+    /// Read who is in these channels.
     Names(&'a [ChannelName]),
-    /// Read the listed-channel directory.
+    /// Read about these channels, or about those that everybody can see.
     List(&'a [ChannelName]),
-    /// Invite one nickname to one channel.
+    /// Invite somebody into a channel.
     Invite(&'a Nickname, &'a ChannelName),
-    /// Remove canonical nickname targets from one channel.
+    /// Remove people from a channel, maybe with a reason.
     Kick(&'a ChannelName, &'a [Nickname], Option<&'a DepartureReason>),
-    /// Route one validated message.
+    /// Send a message.
     Message(&'a MessageCommand),
-    /// Answer one local information query.
+    /// Ask about the relay.
     Information(InformationQuery),
-    /// Answer one user query.
+    /// Ask about people.
     UserQuery(&'a UserQuery),
-    /// Change or query presence.
+    /// Be away or back, or watch who comes and goes.
     Presence(&'a PresenceCommand),
-    /// Change the prepared display name.
+    /// Change the real name.
     Setname(&'a DisplayName),
     /// Read the settings of the own account.
     AccountSettings,
-    /// Change one setting of the own account.
+    /// Change a setting of the own account.
     Account(&'a AccountCommand),
-    /// Change owner-controlled channel state.
+    /// Register a channel, or set how long its messages are kept.
     Channel(ChannelCommand),
-    /// Read bounded channel history.
+    /// Read the history of a channel.
     Chathistory(ChannelInstanceId, crate::HistoryQuery),
 }
 
 impl CanonicalCommand {
-    /// Creates one nickname change.
+    /// Changes the nickname.
     #[must_use]
     pub const fn nick(nickname: Nickname) -> Self {
         Self(CanonicalCommandData::Nick(nickname))
     }
 
-    /// Creates a JOIN with no duplicate canonical names.
+    /// Joins up to 20 different channels.
     pub fn join(mut targets: Vec<ChannelTarget>) -> Result<Self, DomainError> {
         if targets.is_empty() || targets.len() > MAX_CHANNEL_TARGETS {
             return Err(DomainError::LimitExceeded);
@@ -588,7 +559,7 @@ impl CanonicalCommand {
         Ok(Self(CanonicalCommandData::Join(targets)))
     }
 
-    /// Creates a PART with no duplicate canonical names.
+    /// Leaves up to 20 different channels.
     pub fn part(
         mut channels: Vec<ChannelName>,
         reason: Option<DepartureReason>,
@@ -601,36 +572,41 @@ impl CanonicalCommand {
         Ok(Self(CanonicalCommandData::Part(channels, reason)))
     }
 
-    /// Creates a part-all operation.
+    /// Leaves all channels.
     #[must_use]
     pub const fn part_all() -> Self {
         Self(CanonicalCommandData::PartAll)
     }
 
-    /// Creates an atomic bounded channel mode vector.
+    /// Makes up to six changes of a channel. No mode is set or taken away twice.
     pub fn mode(channel: ChannelName, changes: Vec<ModeChange>) -> Result<Self, DomainError> {
         if changes.is_empty() || changes.len() > MAX_MODE_CHANGES {
             return Err(DomainError::LimitExceeded);
         }
-        validate_singleton_modes(&changes)?;
-        if changes
-            .iter()
-            .any(|change| matches!(change, ModeChange::MemberLimit(Some(0))))
-        {
-            return Err(DomainError::InvalidArgument);
+        refuse_repeated_modes(&changes)?;
+        for change in &changes {
+            match change {
+                ModeChange::MemberLimit(Some(0)) => return Err(DomainError::InvalidArgument),
+                ModeChange::AddMask { list, mask } | ModeChange::RemoveMask { list, mask }
+                    if mask.is_quiet() && *list != MaskList::Ban =>
+                {
+                    return Err(DomainError::InvalidMask);
+                }
+                _ => {}
+            }
         }
         Ok(Self(CanonicalCommandData::Mode(
             ModeCommand::ChannelChange(channel, changes),
         )))
     }
 
-    /// Creates one user-mode query.
+    /// Reads the modes of a person.
     #[must_use]
     pub const fn user_mode_query(nickname: Nickname) -> Self {
         Self(CanonicalCommandData::Mode(ModeCommand::UserQuery(nickname)))
     }
 
-    /// Creates one channel-mode query.
+    /// Reads the modes of a channel.
     #[must_use]
     pub const fn channel_mode_query(channel: ChannelName) -> Self {
         Self(CanonicalCommandData::Mode(ModeCommand::ChannelQuery(
@@ -638,7 +614,7 @@ impl CanonicalCommand {
         )))
     }
 
-    /// Creates one typed channel-mode-list query.
+    /// Reads a list of masks.
     #[must_use]
     pub const fn channel_mode_list(channel: ChannelName, list: MaskList) -> Self {
         Self(CanonicalCommandData::Mode(ModeCommand::ChannelList(
@@ -646,37 +622,37 @@ impl CanonicalCommand {
         )))
     }
 
-    /// Creates one visible-topic query.
+    /// Reads a topic.
     #[must_use]
     pub const fn topic_query(channel: ChannelName) -> Self {
         Self(CanonicalCommandData::TopicQuery(channel))
     }
 
-    /// Creates one plaintext topic change.
+    /// Sets a topic. An empty text clears it.
     #[must_use]
     pub const fn topic_set(channel: ChannelName, topic: TopicText) -> Self {
         Self(CanonicalCommandData::TopicSet(channel, topic))
     }
 
-    /// Creates a bounded NAMES query.
+    /// Reads who is in up to 20 different channels.
     pub fn names(mut channels: Vec<ChannelName>) -> Result<Self, DomainError> {
         validate_optional_channel_targets(&mut channels)?;
         Ok(Self(CanonicalCommandData::Names(channels)))
     }
 
-    /// Creates a bounded LIST query.
+    /// Reads about up to 20 different channels, or about those that everybody can see.
     pub fn list(mut channels: Vec<ChannelName>) -> Result<Self, DomainError> {
         validate_optional_channel_targets(&mut channels)?;
         Ok(Self(CanonicalCommandData::List(channels)))
     }
 
-    /// Creates one invitation command.
+    /// Invites somebody into a channel.
     #[must_use]
     pub const fn invite(target: Nickname, channel: ChannelName) -> Self {
         Self(CanonicalCommandData::Invite(target, channel))
     }
 
-    /// Creates a bounded KICK with no duplicate target nicknames.
+    /// Removes up to four different people from a channel.
     pub fn kick(
         channel: ChannelName,
         mut targets: Vec<Nickname>,
@@ -692,19 +668,19 @@ impl CanonicalCommand {
         Ok(Self(CanonicalCommandData::Kick(channel, targets, reason)))
     }
 
-    /// Creates one already shape-checked message command.
+    /// Sends a message.
     #[must_use]
     pub const fn message(message: MessageCommand) -> Self {
         Self(CanonicalCommandData::Message(message))
     }
 
-    /// Creates one privacy-safe local information query.
+    /// Asks about the relay.
     #[must_use]
     pub const fn information(query: InformationQuery) -> Self {
         Self(CanonicalCommandData::Information(query))
     }
 
-    /// Creates one bounded privacy-filtered user query.
+    /// Asks about people.
     pub fn user_query(mut query: UserQuery) -> Result<Self, DomainError> {
         match &mut query {
             UserQuery::Whowas(_, count) if !(1..=MAX_WHOWAS_RESULTS).contains(count) => {
@@ -721,7 +697,7 @@ impl CanonicalCommand {
         Ok(Self(CanonicalCommandData::UserQuery(query)))
     }
 
-    /// Creates one bounded presence or monitor operation.
+    /// Is away or back, or watches who comes and goes.
     pub fn presence(mut command: PresenceCommand) -> Result<Self, DomainError> {
         match &mut command {
             PresenceCommand::MonitorAdd(targets) | PresenceCommand::MonitorRemove(targets) => {
@@ -738,51 +714,37 @@ impl CanonicalCommand {
         Ok(Self(CanonicalCommandData::Presence(command)))
     }
 
-    /// Creates one display-name change.
+    /// Changes the real name.
     #[must_use]
     pub const fn setname(display_name: DisplayName) -> Self {
         Self(CanonicalCommandData::Setname(display_name))
     }
 
-    /// Creates one query for the settings of the own account.
+    /// Reads the settings of the own account.
     #[must_use]
     pub const fn account_settings() -> Self {
         Self(CanonicalCommandData::AccountSettings)
     }
 
-    /// Creates one change of the own account.
+    /// Changes a setting of the own account.
     #[must_use]
     pub const fn account(command: AccountCommand) -> Self {
         Self(CanonicalCommandData::Account(command))
     }
 
-    /// Creates one owner-controlled channel control.
+    /// Registers a channel, or sets how long its messages are kept.
     #[must_use]
     pub const fn channel(command: ChannelCommand) -> Self {
         Self(CanonicalCommandData::Channel(command))
     }
 
-    /// Creates one bounded history query.
-    pub const fn chathistory(
-        channel_id: ChannelInstanceId,
-        count: u8,
-    ) -> Result<Self, DomainError> {
-        if count == 0 || count > MAX_CHATHISTORY_RESULTS {
-            return Err(DomainError::LimitExceeded);
-        }
-        match crate::HistoryQuery::new(crate::HistorySelector::Latest(None), count as u16) {
-            Ok(query) => Ok(Self::history_query(channel_id, query)),
-            Err(_) => Err(DomainError::LimitExceeded),
-        }
-    }
-
-    /// Creates a history command without discarding its validated selector.
+    /// Reads the history of a channel.
     #[must_use]
     pub const fn history_query(channel_id: ChannelInstanceId, query: crate::HistoryQuery) -> Self {
         Self(CanonicalCommandData::Chathistory(channel_id, query))
     }
 
-    /// Resolves `CHANCTL HISTORY ON` using the authoritative configured policy.
+    /// Puts the time of the configuration in the place of a `CHANCTL HISTORY ON`.
     pub fn resolve_history_default(self, default: HistoryPolicy) -> Result<Self, DomainError> {
         match self.0 {
             CanonicalCommandData::Channel(ChannelCommand::HistoryDefault(channel_id)) => {
@@ -795,7 +757,7 @@ impl CanonicalCommand {
         }
     }
 
-    /// Returns the closed command family used for rate and policy decisions.
+    /// Which command it is.
     #[must_use]
     pub fn kind(&self) -> DomainCommandKind {
         match &self.0 {
@@ -829,7 +791,7 @@ impl CanonicalCommand {
         }
     }
 
-    /// Borrows every validated command field without exposing construction.
+    /// What the command says.
     #[must_use]
     pub fn view(&self) -> CanonicalCommandView<'_> {
         match &self.0 {
@@ -938,57 +900,27 @@ fn validate_channel_target_names<'a>(
     Ok(())
 }
 
-fn validate_singleton_modes(changes: &[ModeChange]) -> Result<(), DomainError> {
+fn refuse_repeated_modes(changes: &[ModeChange]) -> Result<(), DomainError> {
     for (index, change) in changes.iter().enumerate() {
         let Some(remaining) = changes.get(index + 1..) else {
             return Err(DomainError::InvariantViolation);
         };
-        if remaining
-            .iter()
-            .any(|other| same_vector_mode(change, other))
-        {
+        if remaining.iter().any(|other| same_mode(change, other)) {
             return Err(DomainError::InvalidArgument);
         }
     }
     Ok(())
 }
 
-fn same_vector_mode(left: &ModeChange, right: &ModeChange) -> bool {
+/// Whether two changes set, or take away, the same mode or role. An entry of a list can be there
+/// twice, because it does nothing the second time.
+fn same_mode(left: &ModeChange, right: &ModeChange) -> bool {
     match (left, right) {
-        (
-            ModeChange::Visibility {
-                operation: left_operation,
-                mode: left_mode,
-            },
-            ModeChange::Visibility {
-                operation: right_operation,
-                mode: right_mode,
-            },
-        ) => left_operation == right_operation && left_mode == right_mode,
-        (ModeChange::InviteOnly(left), ModeChange::InviteOnly(right))
-        | (ModeChange::Moderated(left), ModeChange::Moderated(right))
-        | (ModeChange::TopicProtected(left), ModeChange::TopicProtected(right))
-        | (ModeChange::JoinKey(left), ModeChange::JoinKey(right)) => left == right,
         (ModeChange::MemberLimit(left), ModeChange::MemberLimit(right)) => {
             left.is_some() == right.is_some()
         }
-        (
-            ModeChange::Role {
-                operation: left_operation,
-                target: left_target,
-                role: left_role,
-            },
-            ModeChange::Role {
-                operation: right_operation,
-                target: right_target,
-                role: right_role,
-            },
-        ) => {
-            left_operation == right_operation
-                && left_target == right_target
-                && left_role == right_role
-        }
-        _ => false,
+        (ModeChange::AddMask { .. } | ModeChange::RemoveMask { .. }, _) => false,
+        _ => left == right,
     }
 }
 
@@ -1000,7 +932,7 @@ fn has_duplicate_nicknames(targets: &[Nickname]) -> bool {
     })
 }
 
-/// A canonical command bound to one exact live session and state revision.
+/// A command, whose it is, and the state that it was made for.
 pub struct CommandEnvelope {
     session_id: SessionId,
     user_id: UserId,
@@ -1009,7 +941,7 @@ pub struct CommandEnvelope {
 }
 
 impl CommandEnvelope {
-    /// Binds a canonical command to explicit session and state fences.
+    /// A command of a session. It counts only as long as the state has this revision.
     #[must_use]
     pub const fn new(
         session_id: SessionId,
@@ -1043,499 +975,5 @@ impl CommandEnvelope {
 
     pub(crate) fn into_command(self) -> CanonicalCommand {
         self.command
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn channel(name: &str) -> Result<ChannelName, DomainError> {
-        Ok(ChannelName::parse(name)?)
-    }
-
-    fn nickname(name: &str) -> Result<Nickname, DomainError> {
-        Ok(Nickname::parse(name)?)
-    }
-
-    fn body(text: &str) -> Result<MessageText, DomainError> {
-        MessageText::parse(text)
-    }
-
-    #[test]
-    fn message_shapes_reject_counts_bodies_and_duplicates() -> Result<(), DomainError> {
-        assert_eq!(
-            MessageCommand::new(MessageKind::Privmsg, Vec::new(), Some(body("hello")?)).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        let too_many = (0..=MAX_MESSAGE_TARGETS)
-            .map(|index| nickname(&format!("user{index}")).map(MessageTarget::User))
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(
-            MessageCommand::new(MessageKind::Notice, too_many, None).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert_eq!(
-            MessageCommand::new(
-                MessageKind::Privmsg,
-                vec![MessageTarget::User(nickname("target")?)],
-                None,
-            )
-            .err(),
-            Some(DomainError::InvalidArgument)
-        );
-        assert_eq!(
-            MessageCommand::new(
-                MessageKind::Privmsg,
-                vec![MessageTarget::User(nickname("target")?)],
-                Some(body("")?),
-            )
-            .err(),
-            Some(DomainError::InvalidArgument)
-        );
-        assert_eq!(
-            MessageCommand::new(
-                MessageKind::Tagmsg,
-                vec![MessageTarget::User(nickname("target")?)],
-                Some(body("not allowed")?),
-            )
-            .err(),
-            Some(DomainError::InvalidArgument)
-        );
-        assert_eq!(
-            MessageCommand::new(MessageKind::Tagmsg, Vec::new(), None).err(),
-            Some(DomainError::LimitExceeded)
-        );
-
-        let duplicate_users = vec![
-            MessageTarget::User(nickname("Same")?),
-            MessageTarget::User(nickname("same")?),
-        ];
-        assert_eq!(
-            MessageCommand::new(MessageKind::Notice, duplicate_users, None).err(),
-            Some(DomainError::DuplicateTarget)
-        );
-        let duplicate_channels = vec![
-            MessageTarget::Channel(channel("#Same")?),
-            MessageTarget::Channel(channel("#same")?),
-        ];
-        assert_eq!(
-            MessageCommand::new(MessageKind::Notice, duplicate_channels, None).err(),
-            Some(DomainError::DuplicateTarget)
-        );
-        let valid = MessageCommand::new(
-            MessageKind::Notice,
-            vec![
-                MessageTarget::Channel(channel("#channel")?),
-                MessageTarget::User(nickname("target")?),
-            ],
-            None,
-        )?;
-        assert_eq!(valid.kind(), MessageKind::Notice);
-        assert_eq!(valid.targets().len(), 2);
-        assert_eq!(valid.body(), None);
-        Ok(())
-    }
-
-    #[test]
-    fn message_text_preserves_ctcp_action_and_irc_formatting_controls() -> Result<(), DomainError> {
-        let action = MessageCommand::new(
-            MessageKind::Privmsg,
-            vec![MessageTarget::User(nickname("target")?)],
-            Some(body("\u{1}ACTION waves\u{1}")?),
-        )?;
-        assert_eq!(action.body(), Some("\u{1}ACTION waves\u{1}"));
-
-        let formatted = body("\u{2}bold\u{2}\t\u{85}")?;
-        assert_eq!(formatted.as_str(), "\u{2}bold\u{2}\t\u{85}");
-        for rejected in ["nul\0byte", "carriage\rreturn", "line\nfeed"] {
-            assert_eq!(
-                MessageText::parse(rejected).err(),
-                Some(DomainError::InvalidArgument)
-            );
-        }
-        assert_eq!(
-            MessageText::parse(&"x".repeat(MAX_MESSAGE_TEXT_BYTES + 1)).err(),
-            Some(DomainError::InvalidArgument)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn plaintext_ctcp_dcc_is_rejected_without_blocking_other_ctcp() -> Result<(), DomainError> {
-        let target = || nickname("target").map(MessageTarget::User);
-        for unsafe_body in [
-            "\u{1}DCC SEND secret 127.0.0.1 1\u{1}",
-            "prefix \u{1}dcc\tchat chat 1 2\u{1}",
-            "\u{1}DcC\u{1}",
-            "\u{1}DCC",
-        ] {
-            assert_eq!(
-                MessageCommand::new(
-                    MessageKind::Privmsg,
-                    vec![target()?],
-                    Some(body(unsafe_body)?),
-                )
-                .err(),
-                Some(DomainError::UnsafeCtcp)
-            );
-        }
-        let action = MessageCommand::new(
-            MessageKind::Notice,
-            vec![target()?],
-            Some(body("\u{1}ACTION discusses DCC safely\u{1}")?),
-        )?;
-        assert_eq!(action.body(), Some("\u{1}ACTION discusses DCC safely\u{1}"));
-        let unrelated = MessageCommand::new(
-            MessageKind::Privmsg,
-            vec![target()?],
-            Some(body("\u{1}DCCX is not the DCC command\u{1}")?),
-        )?;
-        assert_eq!(
-            unrelated.body(),
-            Some("\u{1}DCCX is not the DCC command\u{1}")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn channel_target_commands_reject_limits_and_duplicates() -> Result<(), DomainError> {
-        assert_eq!(
-            CanonicalCommand::join(Vec::new()).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        let too_many = (0..=MAX_CHANNEL_TARGETS)
-            .map(|index| {
-                channel(&format!("#join{index}"))
-                    .map(|name| ChannelTarget::new(name, index % 2 == 0))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(
-            CanonicalCommand::join(too_many).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert_eq!(
-            CanonicalCommand::join(vec![
-                ChannelTarget::new(channel("#Same")?, false),
-                ChannelTarget::new(channel("#same")?, true),
-            ])
-            .err(),
-            Some(DomainError::DuplicateTarget)
-        );
-        assert_eq!(
-            CanonicalCommand::part(Vec::new(), None).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        let too_many = (0..=MAX_CHANNEL_TARGETS)
-            .map(|index| channel(&format!("#part{index}")))
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(
-            CanonicalCommand::part(too_many, None).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert_eq!(
-            CanonicalCommand::part(vec![channel("#Same")?, channel("#same")?], None).err(),
-            Some(DomainError::DuplicateTarget)
-        );
-        assert!(CanonicalCommand::part(vec![channel("#valid-part")?], None).is_ok());
-        Ok(())
-    }
-
-    #[test]
-    fn mode_and_kick_vectors_reject_limits_and_repeated_operations() -> Result<(), DomainError> {
-        let channel = channel("#modes")?;
-        assert_eq!(
-            CanonicalCommand::mode(channel.clone(), Vec::new()).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert_eq!(
-            CanonicalCommand::mode(
-                channel.clone(),
-                vec![ModeChange::InviteOnly(true), ModeChange::InviteOnly(true)],
-            )
-            .err(),
-            Some(DomainError::InvalidArgument)
-        );
-        assert!(
-            CanonicalCommand::mode(
-                channel.clone(),
-                vec![ModeChange::InviteOnly(true), ModeChange::InviteOnly(false)],
-            )
-            .is_ok()
-        );
-        assert!(
-            CanonicalCommand::mode(
-                channel.clone(),
-                vec![
-                    ModeChange::Visibility {
-                        operation: ModeOperation::Add,
-                        mode: VisibilityMode::Unlisted,
-                    },
-                    ModeChange::Visibility {
-                        operation: ModeOperation::Add,
-                        mode: VisibilityMode::Secret,
-                    },
-                ],
-            )
-            .is_ok()
-        );
-        let role_target = nickname("target")?;
-        let role = || ModeChange::Role {
-            operation: ModeOperation::Add,
-            target: role_target.clone(),
-            role: Role::Operator,
-        };
-        assert_eq!(
-            CanonicalCommand::mode(channel.clone(), vec![role(), role()]).err(),
-            Some(DomainError::InvalidArgument)
-        );
-        // A list has an entry only once, however often it is added.
-        let ban = || {
-            Ok::<_, DomainError>(ModeChange::AddMask {
-                list: MaskList::Ban,
-                mask: TypedMask::parse("$n:blocked")?,
-            })
-        };
-        assert!(CanonicalCommand::mode(channel.clone(), vec![ban()?, ban()?]).is_ok());
-        let too_many = vec![
-            ModeChange::Visibility {
-                operation: ModeOperation::Remove,
-                mode: VisibilityMode::Unlisted,
-            },
-            ModeChange::InviteOnly(true),
-            ModeChange::Moderated(true),
-            ModeChange::TopicProtected(true),
-            ModeChange::JoinKey(true),
-            ModeChange::MemberLimit(Some(10)),
-            role(),
-        ];
-        assert_eq!(
-            CanonicalCommand::mode(channel.clone(), too_many).err(),
-            Some(DomainError::LimitExceeded)
-        );
-
-        assert_eq!(
-            CanonicalCommand::kick(channel.clone(), Vec::new(), None).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert_eq!(
-            CanonicalCommand::kick(
-                channel.clone(),
-                vec![nickname("Same")?, nickname("same")?],
-                None,
-            )
-            .err(),
-            Some(DomainError::DuplicateTarget)
-        );
-        let too_many = (0..=MAX_KICK_TARGETS)
-            .map(|index| nickname(&format!("kick{index}")))
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(
-            CanonicalCommand::kick(channel, too_many, None).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert!(
-            CanonicalCommand::mode(
-                ChannelName::parse("#valid-mode")?,
-                vec![ModeChange::Moderated(true)],
-            )
-            .is_ok()
-        );
-        assert!(
-            CanonicalCommand::kick(
-                ChannelName::parse("#valid-kick")?,
-                vec![nickname("valid-target")?],
-                None,
-            )
-            .is_ok()
-        );
-
-        assert!(same_vector_mode(
-            &ModeChange::Role {
-                operation: ModeOperation::Add,
-                target: nickname("identical")?,
-                role: Role::Voice,
-            },
-            &ModeChange::Role {
-                operation: ModeOperation::Add,
-                target: nickname("identical")?,
-                role: Role::Voice,
-            },
-        ));
-        assert!(!same_vector_mode(
-            &ModeChange::Role {
-                operation: ModeOperation::Add,
-                target: nickname("left")?,
-                role: Role::Voice,
-            },
-            &ModeChange::Role {
-                operation: ModeOperation::Remove,
-                target: nickname("left")?,
-                role: Role::Voice,
-            },
-        ));
-        assert!(!same_vector_mode(
-            &ModeChange::Role {
-                operation: ModeOperation::Add,
-                target: nickname("left")?,
-                role: Role::Voice,
-            },
-            &ModeChange::Role {
-                operation: ModeOperation::Add,
-                target: nickname("right")?,
-                role: Role::Voice,
-            },
-        ));
-        assert!(!same_vector_mode(
-            &ModeChange::Role {
-                operation: ModeOperation::Add,
-                target: nickname("left")?,
-                role: Role::Voice,
-            },
-            &ModeChange::Role {
-                operation: ModeOperation::Add,
-                target: nickname("left")?,
-                role: Role::Operator,
-            },
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn account_commands_read_or_change_the_own_account() {
-        let read = CanonicalCommand::account_settings();
-        assert_eq!(read.kind(), DomainCommandKind::AcctSettings);
-        assert!(matches!(read.view(), CanonicalCommandView::AccountSettings));
-        let change = CanonicalCommand::account(AccountCommand::Label(None));
-        assert_eq!(change.kind(), DomainCommandKind::Acct);
-        assert!(matches!(
-            change.view(),
-            CanonicalCommandView::Account(AccountCommand::Label(None))
-        ));
-    }
-
-    #[test]
-    fn query_and_monitor_constructors_enforce_protocol_bounds() -> Result<(), DomainError> {
-        assert_eq!(
-            CanonicalCommand::user_mode_query(nickname("mode-user")?).kind(),
-            DomainCommandKind::Mode
-        );
-        assert_eq!(
-            CanonicalCommand::channel_mode_query(channel("#mode-query")?).kind(),
-            DomainCommandKind::Mode
-        );
-        assert_eq!(
-            CanonicalCommand::channel_mode_list(channel("#mode-list")?, MaskList::Ban).kind(),
-            DomainCommandKind::Mode
-        );
-        assert_eq!(
-            CanonicalCommand::user_query(UserQuery::Who(Some(WhoTarget::Nickname(nickname(
-                "who-target",
-            )?))))?
-            .kind(),
-            DomainCommandKind::Who
-        );
-
-        let twenty_channels = (0..MAX_CHANNEL_TARGETS)
-            .map(|index| channel(&format!("#query{index}")))
-            .collect::<Result<Vec<_>, _>>()?;
-        assert!(CanonicalCommand::names(twenty_channels.clone()).is_ok());
-        assert!(CanonicalCommand::list(twenty_channels).is_ok());
-        let twenty_one_channels = (0..=MAX_CHANNEL_TARGETS)
-            .map(|index| channel(&format!("#query{index}")))
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(
-            CanonicalCommand::names(twenty_one_channels.clone()).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert_eq!(
-            CanonicalCommand::list(twenty_one_channels).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert_eq!(
-            CanonicalCommand::names(vec![channel("#same")?, channel("#SAME")?]).err(),
-            Some(DomainError::DuplicateTarget)
-        );
-
-        assert_eq!(
-            CanonicalCommand::user_query(UserQuery::Whowas(nickname("old")?, 0)).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert_eq!(
-            CanonicalCommand::user_query(UserQuery::Whowas(
-                nickname("old")?,
-                MAX_WHOWAS_RESULTS + 1,
-            ))
-            .err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert!(
-            CanonicalCommand::user_query(UserQuery::Whowas(nickname("old")?, MAX_WHOWAS_RESULTS,))
-                .is_ok()
-        );
-
-        let nicknames = |count: usize| {
-            let names = (0..count).map(|index| nickname(&format!("nick{index}")));
-            names.collect::<Result<Vec<_>, _>>()
-        };
-        let ison = |count| CanonicalCommand::user_query(UserQuery::Ison(nicknames(count)?));
-        assert!(ison(15).is_ok());
-        assert_eq!(ison(16).err(), Some(DomainError::LimitExceeded));
-        let most = nicknames(MAX_MONITOR_COMMAND_TARGETS)?;
-        assert!(CanonicalCommand::presence(PresenceCommand::MonitorAdd(most)).is_ok());
-        let too_many = nicknames(MAX_MONITOR_COMMAND_TARGETS + 1)?;
-        assert_eq!(
-            CanonicalCommand::presence(PresenceCommand::MonitorRemove(too_many)).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert_eq!(
-            CanonicalCommand::user_query(UserQuery::Ison(Vec::new())).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert_eq!(
-            CanonicalCommand::presence(PresenceCommand::MonitorAdd(Vec::new())).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert_eq!(
-            CanonicalCommand::presence(PresenceCommand::MonitorAdd(vec![
-                nickname("same")?,
-                nickname("SAME")?,
-            ]))
-            .err(),
-            Some(DomainError::DuplicateTarget)
-        );
-
-        let five_userhost = (0..MAX_USERHOST_TARGETS)
-            .map(|index| nickname(&format!("host{index}")))
-            .collect::<Result<Vec<_>, _>>()?;
-        assert!(CanonicalCommand::user_query(UserQuery::Userhost(five_userhost)).is_ok());
-        let six_userhost = (0..=MAX_USERHOST_TARGETS)
-            .map(|index| nickname(&format!("host{index}")))
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(
-            CanonicalCommand::user_query(UserQuery::Userhost(six_userhost)).err(),
-            Some(DomainError::LimitExceeded)
-        );
-
-        assert_eq!(
-            CanonicalCommand::chathistory(ChannelInstanceId::from_bytes([1; 16]), 0).err(),
-            Some(DomainError::LimitExceeded)
-        );
-        assert!(
-            CanonicalCommand::chathistory(
-                ChannelInstanceId::from_bytes([1; 16]),
-                MAX_CHATHISTORY_RESULTS,
-            )
-            .is_ok()
-        );
-        assert_eq!(
-            CanonicalCommand::chathistory(
-                ChannelInstanceId::from_bytes([1; 16]),
-                MAX_CHATHISTORY_RESULTS + 1,
-            )
-            .err(),
-            Some(DomainError::LimitExceeded)
-        );
-        Ok(())
     }
 }

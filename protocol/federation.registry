@@ -101,7 +101,7 @@ schema|operation.session_open|logged_in:enum(Presence),nickname:opaque<1..32>,re
 schema|result.answered|empty
 schema|result.failed|reply_code:opaque<1..64>
 schema|result.history_expired|original_result_object_id:opaque[32]
-schema|result.history_page|channel_instance_id:opaque[16],channel_name:struct(FederationChannelName),authorization:struct(FederationHistoryAuthorization),snapshot_token:opaque[32],snapshot_state_generation:uint64,page_sequence:uint32,next_cursor:opaque<0..32>,messages:vector(FederationHistoryMessage)<0..100>
+schema|result.history_page|channel_instance_id:opaque[16],channel_name:struct(FederationChannelName),authorization:struct(FederationHistoryAuthorization),snapshot_token:opaque[32],snapshot_state_generation:uint64,page_sequence:uint32,next_cursor:opaque<0..32>,messages:vector(FederationHistoryMessage)<0..7>
 schema|result.login_answered|outcome:enum(LoginOutcome),answer:opaque<0..8192>
 schema|result.reply_page|snapshot_token:opaque[32],page_sequence:uint32,next_cursor:opaque<0..32>
 schema|result.session_registered|session_id:opaque[16],user_id:opaque[16],account_id:opaque<0..24>,account_session_generation:uint64

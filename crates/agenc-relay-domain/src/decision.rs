@@ -17,8 +17,8 @@ use crate::federation::record::ProjectedModeChange;
 use crate::persist::DurableWrite;
 use crate::presence::PresenceChange;
 use crate::{
-    CanonicalCommand, ChannelTopic, DomainCommandKind, DomainError, DomainState, ModeCommand,
-    PresenceCommand, TopicText,
+    CanonicalCommand, ChannelTopic, DomainError, DomainState, ModeCommand, PresenceCommand,
+    TopicText,
 };
 
 mod accounts;
@@ -37,13 +37,13 @@ mod settings;
 pub use authority::AuthorizedCommand;
 pub use charges::{RateBucket, RateCharge, is_expensive_query};
 pub(crate) use invitations::INVITE_LIFETIME_SECONDS;
-use messages::is_target_policy_failure;
+use messages::concerns_one_target;
 pub use messages::{MessageBatch, MessageRoute, ResolvedMessageTarget};
 use mutation::{MonitorChange, Mutation};
+use requests::validate_external_inputs;
 pub use requests::{EntropyPurpose, ExternalInputRequest, ExternalInputs};
-use requests::{take_one, validate_external_inputs};
 
-/// Logical recipients in deterministic User-ID order.
+/// Who gets to know of a change, in the order of the user IDs.
 pub struct RecipientSet(BTreeSet<UserId>);
 
 impl RecipientSet {
@@ -55,34 +55,22 @@ impl RecipientSet {
         self.0.insert(user_id);
     }
 
-    /// Iterates recipients in canonical order.
+    /// One after the other.
     pub fn iter(&self) -> impl Iterator<Item = UserId> + '_ {
         self.0.iter().copied()
     }
-
-    /// Returns the exact recipient count.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Reports whether no protocol sink receives this result.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
 }
 
-/// One canonical target whose target-local policy check failed.
+/// A target for which a command is refused.
 pub enum FailedTarget {
-    /// A canonical channel name.
+    /// A channel.
     Channel(ChannelName),
-    /// A canonical nickname.
+    /// A person.
     User(Nickname),
 }
 
 impl FailedTarget {
-    /// Returns the channel name or nickname as it is shown to clients.
+    /// The name as clients see it.
     #[must_use]
     pub fn name(&self) -> &str {
         match self {
@@ -91,16 +79,7 @@ impl FailedTarget {
         }
     }
 
-    /// Borrows a failed channel target when this is a channel operation.
-    #[must_use]
-    pub const fn channel(&self) -> Option<&ChannelName> {
-        match self {
-            Self::Channel(name) => Some(name),
-            Self::User(_) => None,
-        }
-    }
-
-    /// Borrows a failed nickname target when this is a user operation.
+    /// The nickname, if it is a person.
     #[must_use]
     pub const fn user(&self) -> Option<&Nickname> {
         match self {
@@ -110,7 +89,7 @@ impl FailedTarget {
     }
 }
 
-/// One bounded per-target policy failure in canonical command order.
+/// A target for which a command is refused, and why. The others may be all right.
 pub struct TargetFailure {
     target_index: u8,
     target: FailedTarget,
@@ -158,73 +137,73 @@ impl TargetFailure {
         })
     }
 
-    /// Returns the target's stable position in the canonical command vector.
+    /// Which target of the command it is, counted from 0.
     #[must_use]
     pub const fn target_index(&self) -> u8 {
         self.target_index
     }
 
-    /// Borrows the canonical target without exposing private lookup state.
+    /// The target.
     #[must_use]
     pub const fn target(&self) -> &FailedTarget {
         &self.target
     }
 
-    /// Returns the closed target-local rejection class.
+    /// Why it is refused.
     #[must_use]
     pub const fn error(&self) -> DomainError {
         self.error
     }
 }
 
-/// A semantic event emitted only after a plan is applied.
+/// One thing that a plan does.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DomainEvent {
-    /// One immutable account authority entered the domain state.
+    /// There is a new account.
     AccountCreated(AccountId),
-    /// One independently identified session entered the state.
+    /// There is a new session.
     SessionOpened(UserId),
-    /// One account left the domain state. Its sessions are hidden in the same plan.
+    /// An account is gone. The same plan ends its sessions.
     AccountDeleted(AccountId),
-    /// The password of one account changed. Its sessions are hidden in the same plan.
+    /// An account has a new password. The same plan ends its sessions.
     AccountCredentialReplaced(AccountId),
-    /// One account has a new root key. Its sessions are hidden in the same plan.
+    /// An account has a new root key. The same plan ends its sessions.
     AccountRootReplaced(AccountId),
-    /// One device left the list of its account. Its session is hidden in the same plan.
+    /// A device is no longer in the list of its account. The same plan ends its session.
     DeviceDropped(AccountId, DeviceId),
-    /// One session and all live memberships were removed.
+    /// A session is gone, and its memberships with it.
     SessionHidden(UserId),
-    /// One nickname mapping changed without changing User ID.
+    /// Somebody has another nickname.
     NicknameChanged(UserId),
-    /// One prepared per-session display name changed without changing routing identity.
+    /// Somebody has another real name.
     DisplayNameChanged(UserId),
-    /// One per-session away value changed.
+    /// Somebody is away, or back.
     AwayChanged(UserId),
-    /// One channel instance was created.
+    /// There is a new channel.
     ChannelCreated(ChannelInstanceId),
-    /// One channel instance was destroyed and cannot be reused.
+    /// A channel is gone.
     ChannelDestroyed(ChannelInstanceId),
-    /// One live membership was added.
+    /// Somebody has joined a channel.
     Joined(ChannelInstanceId, UserId),
-    /// One live membership was removed.
+    /// Somebody is no longer in a channel.
     Parted(ChannelInstanceId, UserId),
-    /// One plaintext topic assignment changed.
+    /// Somebody has set the topic of a channel.
     TopicChanged(ChannelInstanceId, MessageId),
-    /// One atomic channel-mode vector changed policy.
+    /// Somebody has changed the modes of a channel.
     ChannelModesChanged(ChannelInstanceId),
-    /// One accepted message received an immutable identity.
+    /// Somebody has sent a message.
     MessageAccepted(MessageId, UserId),
-    /// One single-use invitation was created.
+    /// Somebody is invited into a channel.
     InviteCreated(ChannelInstanceId, InviteId),
-    /// One expired invitation was removed by bounded timer maintenance.
+    /// An invitation has run out.
     InviteExpired(ChannelInstanceId, InviteId),
-    /// One setting or the list of devices of an account changed.
+    /// A setting of an account is different, or its list of devices.
     AccountUpdated(AccountId),
-    /// One owner-controlled channel setting changed.
+    /// A channel is registered or no longer registered, or keeps its messages for another time.
     ChannelPolicyChanged(ChannelInstanceId),
 }
 
-/// A complete state transition with no runtime or storage handles.
+/// A change that is allowed. Nothing has changed yet.
 pub struct MutationPlan {
     expected_revision: Revision,
     resulting_revision: Revision,
@@ -254,46 +233,44 @@ struct PlanParts {
 }
 
 impl MutationPlan {
-    /// Borrows the logical persisted writes this plan produces, in canonical order.
-    ///
-    /// The set is derived from the same apply logic that later executes the plan,
-    /// so a plan whose entities keep their persisted content yields nothing.
+    /// The rows that have to be stored with it. They come from carrying out the plan on a copy, so
+    /// a row that stays as it is is not among them.
     #[must_use]
     pub fn durable_writes(&self) -> &[DurableWrite] {
         &self.effects.durable_writes
     }
 
-    /// Borrows what the watchers of nicknames learn from this plan.
+    /// What the watchers of nicknames learn from it.
     #[must_use]
     pub fn presence_changes(&self) -> &[PresenceChange] {
         &self.effects.presence_changes
     }
 
-    /// Borrows what a `MODE` changes on its channel, as the members see it.
+    /// What a `MODE` changes in its channel, as the members see it.
     #[must_use]
     pub fn mode_changes(&self) -> &[ProjectedModeChange] {
         &self.effects.mode_changes
     }
 
-    /// Returns the state revision this plan was validated against.
+    /// The revision of the state that it was made for.
     #[must_use]
     pub const fn expected_revision(&self) -> Revision {
         self.expected_revision
     }
 
-    /// Returns the exact successor revision.
+    /// The revision that the state has afterwards.
     #[must_use]
     pub const fn resulting_revision(&self) -> Revision {
         self.resulting_revision
     }
 
-    /// Borrows semantic events in final output order.
+    /// What it does, one thing after the other.
     #[must_use]
     pub fn events(&self) -> &[DomainEvent] {
         &self.events
     }
 
-    /// Borrows the nickname that a user takes, if the plan gives it one.
+    /// The nickname that somebody takes with it.
     #[must_use]
     pub fn new_nickname(&self, user: UserId) -> Option<&Nickname> {
         self.mutations.iter().find_map(|mutation| match mutation {
@@ -302,54 +279,39 @@ impl MutationPlan {
         })
     }
 
-    /// Borrows deterministic logical recipients.
+    /// Who gets to know of it.
     #[must_use]
     pub const fn recipients(&self) -> &RecipientSet {
         &self.recipients
     }
 
-    /// Borrows target-local policy failures in canonical command order.
+    /// The targets for which the command is refused.
     #[must_use]
     pub fn failures(&self) -> &[TargetFailure] {
         &self.failures
     }
 
-    /// Borrows complete accepted message data when this is a message plan.
+    /// The message, if it is one.
     #[must_use]
     pub const fn message_batch(&self) -> Option<&MessageBatch> {
         self.message_batch.as_ref()
     }
 }
 
-/// A read-only decision pinned to one immutable state revision.
+/// A question that is allowed. The answer is read from the state.
 pub struct QueryPlan {
     expected_revision: Revision,
-    kind: DomainCommandKind,
     requester: UserId,
     command: CanonicalCommand,
 }
 
-/// A command with no authorized target and therefore no state transition.
+/// A command that is refused for each of its targets.
 pub struct RejectedPlan {
-    expected_revision: Revision,
-    kind: DomainCommandKind,
     failures: Vec<TargetFailure>,
 }
 
 impl RejectedPlan {
-    /// Returns the immutable revision used for every target-local check.
-    #[must_use]
-    pub const fn expected_revision(&self) -> Revision {
-        self.expected_revision
-    }
-
-    /// Returns the closed command family.
-    #[must_use]
-    pub const fn kind(&self) -> DomainCommandKind {
-        self.kind
-    }
-
-    /// Borrows the complete nonempty canonical target-failure vector.
+    /// All targets, and why each is refused.
     #[must_use]
     pub fn failures(&self) -> &[TargetFailure] {
         &self.failures
@@ -357,40 +319,34 @@ impl RejectedPlan {
 }
 
 impl QueryPlan {
-    /// Returns the immutable revision read by this query.
+    /// The revision of the state that has allowed it.
     #[must_use]
     pub const fn expected_revision(&self) -> Revision {
         self.expected_revision
     }
 
-    /// Returns the closed command family.
-    #[must_use]
-    pub const fn kind(&self) -> DomainCommandKind {
-        self.kind
-    }
-
-    /// Returns the requesting live User ID.
+    /// Who asks.
     #[must_use]
     pub const fn requester(&self) -> UserId {
         self.requester
     }
 
-    /// Borrows the complete canonical query, including its bounded selector.
+    /// The question.
     #[must_use]
     pub const fn command(&self) -> &CanonicalCommand {
         &self.command
     }
 }
 
-/// Planning result before any side effect occurs.
+/// What becomes of a command that somebody may give.
 pub enum PlanDecision {
-    /// The caller must satisfy this exact external request vector and retry.
+    /// It needs these things from outside. The caller gets them and asks again.
     NeedsExternal(Vec<ExternalInputRequest>),
-    /// A revision-bound state mutation is ready for runtime reservation.
+    /// It changes something.
     Mutation(MutationPlan),
-    /// A revision-bound privacy-filtered query is ready.
+    /// It only reads.
     Query(QueryPlan),
-    /// Every syntactically valid target failed target-local policy checks.
+    /// It is refused for each of its targets.
     Rejected(RejectedPlan),
 }
 
@@ -398,43 +354,25 @@ pub enum PlanDecision {
 pub struct ApplyReceipt {
     revision: Revision,
     events: Vec<DomainEvent>,
-    failures: Vec<TargetFailure>,
-    message_batch: Option<MessageBatch>,
 }
 
 impl ApplyReceipt {
-    /// Returns the resulting authoritative revision.
+    /// The revision that the state has now.
     #[must_use]
     pub const fn revision(&self) -> Revision {
         self.revision
     }
 
-    /// Borrows emitted events in deterministic order.
+    /// What it has done, one thing after the other.
     #[must_use]
     pub fn events(&self) -> &[DomainEvent] {
         &self.events
     }
-
-    /// Borrows target-local failures committed alongside the successful subset.
-    #[must_use]
-    pub fn failures(&self) -> &[TargetFailure] {
-        &self.failures
-    }
-
-    /// Borrows the committed message batch for renderer/storage handoff.
-    #[must_use]
-    pub const fn message_batch(&self) -> Option<&MessageBatch> {
-        self.message_batch.as_ref()
-    }
 }
 
 impl DomainState {
-    /// Plans one revision-fenced account-service persistence checkpoint.
-    ///
-    /// The runtime must attach at least one validated account-service row to
-    /// this plan before staging it. The marker keeps the domain revision and
-    /// storage generation advancing together without inventing a domain
-    /// entity for an authentication transaction or sealed response.
+    /// A plan that changes nothing here. It gives the next revision to rows that the service for
+    /// accounts stores and that this state does not have.
     pub fn plan_account_service_checkpoint(&self) -> Result<MutationPlan, DomainError> {
         self.assemble_plan(PlanParts {
             mutations: vec![Mutation::EventOnly],
@@ -445,7 +383,7 @@ impl DomainState {
         })
     }
 
-    /// Computes or completes a pure command plan from explicit external inputs.
+    /// Makes a plan of a command, or says what it needs from outside for that.
     pub fn plan_authorized(
         &self,
         authorized: AuthorizedCommand,
@@ -479,12 +417,9 @@ impl DomainState {
             command,
             ..
         } = authorized;
-        let kind = command.kind();
         match command.into_data() {
             CanonicalCommandData::Nick(nickname) => self.plan_nick(user_id, nickname),
-            CanonicalCommandData::Join(targets) => {
-                self.plan_join(user_id, principal, targets, inputs)
-            }
+            CanonicalCommandData::Join(targets) => self.plan_join(user_id, targets, inputs),
             CanonicalCommandData::Part(channels, _) => self.plan_part(user_id, channels),
             CanonicalCommandData::PartAll => self.plan_part_all(user_id),
             CanonicalCommandData::TopicSet(name, topic) => {
@@ -521,11 +456,10 @@ impl DomainState {
                 if let CanonicalCommandData::Names(channels) = &other
                     && let Some(failure) = self.unavailable_names_target(user_id, channels)?
                 {
-                    return self.rejected_plan(kind, vec![failure]);
+                    return rejected_plan(vec![failure]);
                 }
                 Ok(PlanDecision::Query(QueryPlan {
                     expected_revision: self.revision,
-                    kind,
                     requester: user_id,
                     command: CanonicalCommand::from_data(other),
                 }))
@@ -543,7 +477,7 @@ impl DomainState {
         for (index, name) in channels.iter().enumerate() {
             match self.privacy_safe_channel(session, name) {
                 Ok(_) => {}
-                Err(error) if is_target_policy_failure(error) => {
+                Err(error) if concerns_one_target(error) => {
                     return TargetFailure::channel(index, name.clone(), error).map(Some);
                 }
                 Err(error) => return Err(error),
@@ -564,7 +498,8 @@ impl DomainState {
             .get(&name)
             .copied()
             .ok_or(DomainError::NotFound)?;
-        let message_id = take_one(&mut inputs.message_ids)?;
+        let message_id = inputs.message_ids.pop();
+        let message_id = message_id.ok_or(DomainError::ExternalInputMismatch)?;
         let set_at = inputs.utc_now.ok_or(DomainError::ExternalInputMismatch)?;
         let topic = ChannelTopic {
             text,
@@ -580,10 +515,10 @@ impl DomainState {
         )
     }
 
-    /// Fixes the revisions of one plan and derives what follows from its mutations.
+    /// Gives a plan its revisions and finds out what follows from its mutations.
     fn assemble_plan(&self, parts: PlanParts) -> Result<MutationPlan, DomainError> {
         let resulting_revision = crate::model::next_revision(self.revision)?;
-        let effects = self.effects_of(&parts.mutations, &parts.recipients, resulting_revision)?;
+        let effects = self.effects_of(&parts.mutations, &parts.recipients, resulting_revision);
         Ok(MutationPlan {
             expected_revision: self.revision,
             resulting_revision,
@@ -621,21 +556,6 @@ impl DomainState {
         })?))
     }
 
-    fn rejected_plan(
-        &self,
-        kind: DomainCommandKind,
-        failures: Vec<TargetFailure>,
-    ) -> Result<PlanDecision, DomainError> {
-        if failures.is_empty() {
-            return Err(DomainError::InvariantViolation);
-        }
-        Ok(PlanDecision::Rejected(RejectedPlan {
-            expected_revision: self.revision,
-            kind,
-            failures,
-        }))
-    }
-
     fn channel_recipients(
         &self,
         channel_id: ChannelInstanceId,
@@ -665,6 +585,13 @@ impl DomainState {
         }
         Ok(recipients)
     }
+}
+
+fn rejected_plan(failures: Vec<TargetFailure>) -> Result<PlanDecision, DomainError> {
+    if failures.is_empty() {
+        return Err(DomainError::InvariantViolation);
+    }
+    Ok(PlanDecision::Rejected(RejectedPlan { failures }))
 }
 
 #[cfg(test)]

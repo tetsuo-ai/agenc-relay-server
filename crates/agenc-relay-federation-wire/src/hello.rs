@@ -7,41 +7,41 @@ use agenc_relay_types::{FederationRole, NetworkId, ServerId};
 
 use crate::objects::HelloTbs;
 
-/// Everything the receiver already knows before reading a peer hello.
+/// What the receiver knows before it reads the hello.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HelloExpectation {
-    /// The receiver's configured role.
+    /// The role of the receiver.
     pub local_role: FederationRole,
-    /// The configured network identity.
+    /// The network of the receiver.
     pub network_id: NetworkId,
-    /// The receiver's Server ID.
+    /// The receiver.
     pub local_server_id: ServerId,
-    /// The authenticated peer's configured Server ID.
+    /// The peer that the key of the connection belongs to.
     pub peer_server_id: ServerId,
-    /// The receiver's own exporter output for this connection.
+    /// What the TLS exporter of this connection gives the receiver.
     pub tls_exporter: [u8; 32],
-    /// The federation profile hash.
+    /// The hash of the registry of the receiver.
     pub profile_hash: [u8; 32],
 }
 
-/// The one field that disqualified a peer hello.
+/// The first field that is wrong.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HelloRejection {
-    /// The peer did not claim the inverse of the local role.
+    /// The peer has the same role as the receiver.
     Role,
-    /// The network identity differs.
+    /// The peer belongs to another network.
     Network,
-    /// The sender is not the authenticated peer.
+    /// The hello is of another relay than the key of the connection.
     SenderId,
-    /// The sender expected a different receiver.
+    /// The hello is meant for another relay.
     ExpectedPeerId,
-    /// The exporter outputs differ.
+    /// The hello is of another connection.
     Exporter,
-    /// The profile hash differs.
+    /// The peer has another registry.
     ProfileHash,
 }
 
-/// Checks a hello against the receiver's expectation.
+/// Compares a hello with what the receiver knows.
 pub fn verify_hello_tuple(
     tbs: &HelloTbs,
     expectation: &HelloExpectation,

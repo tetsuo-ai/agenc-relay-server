@@ -1,4 +1,4 @@
-//! Typed history records at the storage trust boundary.
+//! The rows of the history: under which key they lie, and what is refused.
 
 use agenc_relay_domain::MessageKind;
 use agenc_relay_storage::history_records::*;
@@ -23,7 +23,7 @@ pub(crate) fn result_body() -> Result<Vec<u8>, StorageError> {
 }
 
 #[test]
-fn history_rows_bind_their_channel_sequence_expiry_and_complete_body() -> Result<(), StorageError> {
+fn a_message_lies_under_its_channel_and_number_and_ends_at_its_time() -> Result<(), StorageError> {
     let message = message()?;
     let body = message.encode()?;
     assert!(HistoryMessageRecord::decode(&body)? == message);
@@ -65,7 +65,7 @@ fn history_rows_bind_their_channel_sequence_expiry_and_complete_body() -> Result
 }
 
 #[test]
-fn history_control_rejects_inconsistent_counts_and_purge_cursors() -> Result<(), StorageError> {
+fn the_numbers_of_a_history_and_of_its_purge_fit_together() -> Result<(), StorageError> {
     let mut control = HistoryControlRecord::empty(ChannelInstanceId::from_bytes([1; 16]), 7)?;
     assert!(HistoryControlRecord::decode(&control.encode()?)? == control);
     control.retained_message_count = 1;
@@ -111,7 +111,7 @@ fn a_purge_does_not_make_the_control_of_a_history_larger() -> Result<(), Storage
 }
 
 #[test]
-fn exact_key_reads_reject_empty_duplicate_and_excessive_selection() -> Result<(), StorageError> {
+fn a_read_names_between_one_and_a_hundred_different_keys() -> Result<(), StorageError> {
     assert!(ReadPlan::exact_keys(TableId::History, Vec::new()).is_err());
     let key = || history_control_key(ChannelInstanceId::from_bytes([1; 16]));
     assert!(ReadPlan::exact_keys(TableId::History, vec![key()?, key()?]).is_err());
@@ -128,8 +128,7 @@ fn exact_key_reads_reject_empty_duplicate_and_excessive_selection() -> Result<()
 }
 
 #[test]
-fn history_result_records_retain_only_bounded_reconstruction_metadata() -> Result<(), StorageError>
-{
+fn a_history_result_lies_under_the_key_of_its_request_and_has_limits() -> Result<(), StorageError> {
     let mut record = coordinator_result();
     let encoded = record.encode()?;
     assert_eq!(HistoryCoordinatorResultRecord::decode(&encoded)?, record);
@@ -195,7 +194,7 @@ fn invalid_message(adjust: impl FnOnce(&mut HistoryMessageRecord)) -> Result<boo
 }
 
 #[test]
-fn history_messages_reject_each_shape_violation() -> Result<(), StorageError> {
+fn only_a_message_that_somebody_can_send_is_stored() -> Result<(), StorageError> {
     assert!(invalid_message(|record| record.channel_sequence = 0)?);
     assert!(invalid_message(|record| record.retention_seconds = 10)?);
     assert!(invalid_message(|record| record.body = String::new())?);
@@ -216,7 +215,7 @@ fn history_messages_reject_each_shape_violation() -> Result<(), StorageError> {
 }
 
 #[test]
-fn history_message_tags_are_bounded_clean_and_sorted() -> Result<(), StorageError> {
+fn the_tags_of_a_stored_message_are_short_clean_and_in_order() -> Result<(), StorageError> {
     let long_key = format!("+{}", "k".repeat(255));
     let bad_tags: [Vec<(String, String)>; 6] = [
         vec![(long_key, "v".into())],
@@ -233,7 +232,7 @@ fn history_message_tags_are_bounded_clean_and_sorted() -> Result<(), StorageErro
 }
 
 #[test]
-fn history_message_decoding_bounds_the_body_and_the_tag_count() -> Result<(), StorageError> {
+fn a_stored_message_that_is_too_long_or_has_too_many_tags_is_refused() -> Result<(), StorageError> {
     assert_eq!(
         HistoryMessageRecord::decode(&vec![0; 1 << 20]).err(),
         Some(StorageError::LimitExceeded)
@@ -260,8 +259,7 @@ fn history_message_decoding_bounds_the_body_and_the_tag_count() -> Result<(), St
 }
 
 #[test]
-fn history_page_metadata_rejects_each_name_cut_deadline_and_row_bound() -> Result<(), StorageError>
-{
+fn the_numbers_and_times_of_a_history_page_fit_together() -> Result<(), StorageError> {
     assert!(page().validate().is_ok());
     let row = *page()
         .selected
@@ -311,7 +309,7 @@ fn history_page_metadata_rejects_each_name_cut_deadline_and_row_bound() -> Resul
 }
 
 #[test]
-fn history_control_rejects_each_accounting_and_purge_bound() -> Result<(), StorageError> {
+fn a_history_and_its_purge_stay_within_their_limits() -> Result<(), StorageError> {
     let base = || -> Result<HistoryControlRecord, StorageError> {
         let mut control = HistoryControlRecord::empty(ChannelInstanceId::from_bytes([1; 16]), 7)?;
         control.high_water_sequence = 10;

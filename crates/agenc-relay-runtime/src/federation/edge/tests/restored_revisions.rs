@@ -38,7 +38,10 @@ fn deliver(edge: &mut EdgeFederation, sequence: u64, event: ProjectedEvent) -> T
         .map_err(|error| format!("delivery {sequence}: {error:?}").into())
 }
 
-async fn joined_restart(coalesce: bool) -> TestResult<(StateCoreFixture, EdgeFederation)> {
+/// An edge that has stored a join, alone or together with other events, and has started again.
+async fn joined_restart(
+    is_stored_with_others: bool,
+) -> TestResult<(StateCoreFixture, EdgeFederation)> {
     let mut core = StateCoreFixture::new(varied_entropy())?;
     let (mut edge, _queue) = synchronized_edge();
     edge.replica.install(1, Vec::<ProjectionRecord>::new())?;
@@ -74,7 +77,7 @@ async fn joined_restart(coalesce: bool) -> TestResult<(StateCoreFixture, EdgeFed
     )?;
     commit_edge_batches(&mut edge, &mut core).await?;
     deliver(&mut edge, 2, presence_event(MEMBER)?)?;
-    if !coalesce {
+    if !is_stored_with_others {
         commit_edge_batches(&mut edge, &mut core).await?;
     }
     deliver(
@@ -95,11 +98,11 @@ async fn joined_restart(coalesce: bool) -> TestResult<(StateCoreFixture, EdgeFed
             display_name: DisplayName::prepare("Kept")?,
         },
     )?;
-    if !coalesce {
+    if !is_stored_with_others {
         commit_edge_batches(&mut edge, &mut core).await?;
     }
     deliver(&mut edge, 4, presence_event(MEMBER)?)?;
-    if coalesce {
+    if is_stored_with_others {
         edge.continue_work(core.context_mut()?);
         assert!(matches!(edge.commit, Some(PendingCommit::OrdinaryBatch(_))));
     }
@@ -125,8 +128,11 @@ async fn joined_restart(coalesce: bool) -> TestResult<(StateCoreFixture, EdgeFed
     Ok((core, restarted))
 }
 
-async fn message_after_restart(coalesce: bool) -> TestResult {
-    let (mut core, mut edge) = joined_restart(coalesce).await?;
+/// A message says which revision its channel has.
+async fn message_after_restart(is_stored_with_others: bool) -> TestResult {
+    let (mut core, mut edge) = joined_restart(is_stored_with_others).await?;
+    let session = edge.replica.session(MEMBER).ok_or("restored session")?;
+    assert_eq!(session.session_revision, Revision::new(13));
     let _queue = resync_snapshot_link(&mut edge);
     edge.phase = Phase::Origins;
     deliver(
@@ -149,37 +155,12 @@ async fn message_after_restart(coalesce: bool) -> TestResult {
 }
 
 #[tokio::test]
-async fn a_single_join_receipt_preserves_the_channel_revision_for_replay() -> TestResult {
+async fn a_restarted_edge_knows_the_revisions_after_a_join_that_was_stored_alone() -> TestResult {
     message_after_restart(false).await
 }
 
 #[tokio::test]
-async fn a_batched_join_receipt_preserves_the_channel_revision_for_replay() -> TestResult {
+async fn a_restarted_edge_knows_the_revisions_after_a_join_that_was_stored_with_others()
+-> TestResult {
     message_after_restart(true).await
-}
-
-#[tokio::test]
-async fn a_single_join_receipt_preserves_the_home_session_revision() -> TestResult {
-    let (_core, edge) = joined_restart(false).await?;
-    assert_eq!(
-        edge.replica
-            .session(MEMBER)
-            .ok_or("restored session")?
-            .session_revision,
-        Revision::new(13)
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_batched_join_receipt_preserves_the_home_session_revision() -> TestResult {
-    let (_core, edge) = joined_restart(true).await?;
-    assert_eq!(
-        edge.replica
-            .session(MEMBER)
-            .ok_or("restored session")?
-            .session_revision,
-        Revision::new(13)
-    );
-    Ok(())
 }

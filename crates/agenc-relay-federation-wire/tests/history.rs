@@ -102,7 +102,7 @@ fn a_kept_message_has_a_text_of_one_line() {
 }
 
 #[test]
-fn the_messages_of_a_page_are_in_order_and_none_is_later_than_the_answer() {
+fn a_page_has_at_most_seven_messages_in_order_and_none_is_later_than_the_answer() {
     let page_with = |newest, sequences: &[u64]| {
         let messages = sequences
             .iter()
@@ -111,11 +111,13 @@ fn the_messages_of_a_page_are_in_order_and_none_is_later_than_the_answer() {
     };
     assert_eq!(page_with(7, &[]), Ok(()));
     assert_eq!(page_with(7, &[7]), Ok(()));
-    assert_eq!(page_with(7, &[1, 2, 7]), Ok(()));
+    assert_eq!(page_with(7, &[1, 2, 3, 4, 5, 6, 7]), Ok(()));
     for sequences in [&[8][..], &[2, 1], &[2, 2]] {
         let refused = page_with(7, sequences);
         assert_eq!(refused, Err(CodecError::CrossReference), "{sequences:?}");
     }
+    let eight = page_with(9, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(eight, Err(CodecError::LengthAboveMaximum));
 }
 
 #[test]

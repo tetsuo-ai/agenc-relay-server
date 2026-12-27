@@ -1,9 +1,12 @@
-//! Whom a user can see, and what the user sees of them.
+//! Whom a user can see, what the user sees of them, and who gets to know of a change.
 
-use agenc_relay_domain::{AccountCommand, CanonicalCommand, PresencePolicy, SessionProjection};
+use agenc_relay_domain::{
+    AccountCommand, CanonicalCommand, ChannelCommand, PresencePolicy, SessionProjection,
+};
 use agenc_relay_testkit::DomainTestIdentity;
-use agenc_relay_types::AccountLabel;
+use agenc_relay_types::{AccountLabel, DisplayName};
 
+use crate::commands::Command;
 use crate::world::World;
 
 /// What `viewer` sees of `person`.
@@ -119,4 +122,66 @@ fn only_somebody_in_a_common_channel_sees_why_a_person_is_away() {
         assert!(seen.public_cloak() == session.public_cloak());
     }
     assert!(view(&world, ann, ben).unwrap().account_label().is_none());
+}
+
+/// The names of the people who get to know of a command.
+fn told(world: &mut World, who: DomainTestIdentity, command: impl Command) -> String {
+    let plan = world.plan(who, command);
+    let users = plan.recipients().iter();
+    let mut names: Vec<_> = users
+        .map(|user| world.state.session(user).unwrap().nickname().presentation())
+        .collect();
+    names.sort_unstable();
+    names.join(" ")
+}
+
+#[test]
+fn those_in_a_common_channel_get_to_know_what_somebody_does() {
+    let mut world = World::new();
+    let ann = world.person("Ann");
+    let ben = world.guest("Ben");
+    let cem = world.guest("Cem");
+    let dan = world.guest("Dan");
+    world.run(ann, "JOIN #one,#two");
+    world.run(ben, "JOIN #one");
+    world.run(cem, "JOIN #two");
+    for (command, names) in [
+        ("JOIN #three", "Ann"),
+        ("PART #one", "Ann Ben"),
+        ("PART #one,#two", "Ann Ben Cem"),
+        ("KICK #one Ben", "Ann Ben"),
+        ("TOPIC #two :words", "Ann Cem"),
+        ("MODE #two +m", "Ann Cem"),
+        ("NICK Anna", "Ann Ben Cem"),
+        ("AWAY :lunch", "Ann Ben Cem"),
+        ("PRIVMSG #one :words", "Ann Ben"),
+        ("NOTICE #two,Dan :words", "Ann Cem Dan"),
+    ] {
+        assert_eq!(told(&mut world, ann, command), names, "{command}");
+    }
+    let one = world.channel_id("#one");
+    let register = || CanonicalCommand::channel(ChannelCommand::Register(one));
+    assert_eq!(told(&mut world, ann, register), "Ann Ben");
+    let real_name = || CanonicalCommand::setname(DisplayName::prepare("Somebody").unwrap());
+    assert_eq!(told(&mut world, ann, real_name), "Ann Ben Cem");
+
+    // Whoever is in no channel learns of the own changes, and joins to be seen by others.
+    assert_eq!(told(&mut world, dan, "NICK Don"), "Dan");
+    assert_eq!(told(&mut world, dan, real_name), "Dan");
+    assert_eq!(told(&mut world, dan, "JOIN #one,#two"), "Ann Ben Cem Dan");
+}
+
+#[test]
+fn only_those_who_can_invite_get_to_know_of_an_invitation() {
+    let mut world = World::new();
+    let owner = world.person("Owner");
+    let operator = world.guest("Operator");
+    let half = world.guest("Half");
+    world.guest("Guest");
+    for who in [owner, operator, half] {
+        world.run(who, "JOIN #room");
+    }
+    world.run(owner, "MODE #room +o Operator +h Half");
+    let names = told(&mut world, operator, "INVITE Guest #room");
+    assert_eq!(names, "Guest Operator Owner");
 }

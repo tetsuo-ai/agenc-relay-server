@@ -16,7 +16,7 @@ use crate::federation::record::{
     AccountRecord, DeliveryTarget, InviteRecord, MembershipRecord, ProjectedEvent, ProjectionKey,
     ProjectionRecord, SessionHideKind,
 };
-use crate::federation::replica::EdgeReplica;
+use crate::federation::replica::{ApplyOutcome, EdgeReplica};
 use crate::model::test_public_cloak;
 use crate::{
     AccountState, CanonicalCommand, ChannelKeyVerifier, ChannelTarget, CommandEnvelope,
@@ -88,6 +88,28 @@ impl Rows {
     }
 }
 
+/// Stores what an event has changed in the copy of an edge.
+fn store_changes(
+    rows: &mut BTreeMap<ProjectionKey, ProjectionRecord>,
+    replica: &EdgeReplica,
+    outcome: &ApplyOutcome,
+) {
+    let changed: BTreeSet<_> = outcome.upserted.iter().chain(&outcome.removed).collect();
+    let count = outcome.upserted.len() + outcome.removed.len();
+    assert_eq!(changed.len(), count, "an entry was reported twice");
+    for key in changed {
+        match replica.record(key) {
+            Some(record) => rows.insert(*key, record),
+            None => rows.remove(key),
+        };
+    }
+    assert!(
+        replica.entries().eq(rows.values().cloned()),
+        "a change was not reported"
+    );
+    assert_eq!(replica.entry_count(), rows.len());
+}
+
 struct Harness {
     state: DomainState,
     rows: Rows,
@@ -95,6 +117,8 @@ struct Harness {
     /// The entries that the coordinator has stored for each edge.
     entries: BTreeMap<ServerId, BTreeMap<ProjectionKey, ProjectionRecord>>,
     replicas: BTreeMap<ServerId, EdgeReplica>,
+    /// The rows that each edge has stored of its copy.
+    copies: BTreeMap<ServerId, BTreeMap<ProjectionKey, ProjectionRecord>>,
     next_id: u8,
 }
 
@@ -109,6 +133,7 @@ impl Harness {
             index: CoordinatorProjection::new(LOCAL),
             entries: BTreeMap::new(),
             replicas,
+            copies: BTreeMap::new(),
             next_id: 100,
         }
     }
@@ -170,10 +195,12 @@ impl Harness {
                 .ok_or(DomainError::NotFound)?;
             let before = replica.clone();
             let mut hidden = BTreeSet::new();
+            let rows = self.copies.entry(delta.target).or_default();
             for event in &delta.events {
-                replica
+                let outcome = replica
                     .apply(event, revision.get())
                     .map_err(|_| DomainError::InvariantViolation)?;
+                store_changes(rows, replica, &outcome);
                 // The edge stores each event by itself. If it stops here, it
                 // must be able to start again from what it has stored.
                 let mut recovered = EdgeReplica::new(delta.target);
@@ -192,9 +219,7 @@ impl Harness {
             let mut unchanged = replica.clone();
             unchanged.take_back();
             assert!(unchanged == before, "a change was not taken back");
-            check_lookups(&unchanged);
             replica.keep();
-            check_lookups(replica);
         }
         self.check_edges()?;
         Ok(projection)
@@ -204,9 +229,6 @@ impl Harness {
     /// it holds and what the index says that it holds is its snapshot cut.
     fn check_edges(&self) -> Result<(), DomainError> {
         for (edge, replica) in &self.replicas {
-            replica
-                .validate()
-                .map_err(|_| DomainError::InvariantViolation)?;
             let cut = CoordinatorProjection::standing_of(&self.state, *edge);
             let cut_keys: Vec<ProjectionKey> = cut.iter().map(ProjectionRecord::key).collect();
             let mut index_keys: Vec<ProjectionKey> = self
@@ -225,12 +247,12 @@ impl Harness {
                 stored.eq(&cut),
                 "snapshot cut records differ from the stored entries"
             );
-            let mut entries: Vec<ProjectionRecord> = replica.entries().collect();
-            entries.sort_by_key(ProjectionRecord::key);
-            assert!(
-                cut == entries,
-                "snapshot cut records differ from the replica"
-            );
+            let mut copy = EdgeReplica::new(*edge);
+            copy.install(replica.projection_generation(), cut)
+                .map_err(|_| DomainError::InvariantViolation)?;
+            // Only what events have changed is taken back, and never a snapshot.
+            copy.take_back();
+            assert!(copy == *replica, "a new copy differs from that of the edge");
         }
         Ok(())
     }
@@ -312,17 +334,17 @@ impl Harness {
                 let mut inputs = ExternalInputs::default();
                 for request in &requests {
                     match request {
-                        ExternalInputRequest::UtcNow { .. } => {
+                        ExternalInputRequest::UtcNow => {
                             inputs.utc_now = Some(UtcMillisecond::from_unix_milliseconds(20_250));
                         }
-                        ExternalInputRequest::MonotonicNow { .. } => {
+                        ExternalInputRequest::MonotonicNow => {
                             inputs.monotonic_now = Some(MonotonicTick::from_ticks(20));
                         }
-                        ExternalInputRequest::Entropy { purpose, .. } => match purpose {
-                            EntropyPurpose::ChannelInstance(_) => inputs
+                        ExternalInputRequest::Entropy(purpose) => match purpose {
+                            EntropyPurpose::ChannelInstance => inputs
                                 .channel_ids
                                 .push(ChannelInstanceId::from_bytes(self.fresh_id())),
-                            EntropyPurpose::Message(_) => {
+                            EntropyPurpose::Message => {
                                 inputs
                                     .message_ids
                                     .push(MessageId::from_bytes(self.fresh_id()));
@@ -332,15 +354,15 @@ impl Harness {
                                     .invite_ids
                                     .push(InviteId::from_bytes(self.fresh_id()));
                             }
-                            EntropyPurpose::MaskEntry(_) => {
+                            EntropyPurpose::MaskEntry => {
                                 inputs.entry_ids.push(EntryId::from_bytes(self.fresh_id()));
                             }
                         },
-                        ExternalInputRequest::ChannelKeyConstruction { .. } => {
+                        ExternalInputRequest::ChannelKeyConstruction(_) => {
                             let verifier = ChannelKeyVerifier::new(self.fresh_id(), [1; 32]);
                             inputs.key_verifiers.push(verifier);
                         }
-                        ExternalInputRequest::ChannelKeyVerification { .. } => {
+                        ExternalInputRequest::ChannelKeyVerification(_) => {
                             return Err(DomainError::InvariantViolation);
                         }
                     }
@@ -364,22 +386,6 @@ impl Harness {
         };
         Ok(plan)
     }
-}
-
-/// Compares what a replica finds by a second key with all its entries.
-fn check_lookups(replica: &EdgeReplica) {
-    let mut joined = BTreeSet::new();
-    for entry in replica.entries() {
-        assert!(replica.record(&entry.key()) == Some(entry.clone()));
-        if let ProjectionRecord::Membership(record) = entry {
-            joined.insert((record.user_id, record.channel_id));
-        }
-    }
-    let found = replica.sessions().flat_map(|session| {
-        let channels = replica.channels_of(session.user_id);
-        channels.map(|channel_id| (session.user_id, channel_id))
-    });
-    assert!(found.collect::<BTreeSet<_>>() == joined);
 }
 
 fn events_for(projection: &MutationProjection, edge: ServerId) -> Vec<&ProjectedEvent> {
@@ -442,10 +448,7 @@ fn sessions_channels_messages_and_departures_project_least_information() -> Resu
             .is_some_and(|standing| standing.holds_channel(channel_id))
     );
     let replica_a = harness.replicas.get(&EDGE_A).ok_or(DomainError::NotFound)?;
-    assert_eq!(
-        replica_a.local_members(channel_id).collect::<Vec<_>>(),
-        vec![alice]
-    );
+    assert!(replica_a.membership(channel_id, alice).is_some());
     assert_eq!(
         replica_a
             .channel(channel_id)

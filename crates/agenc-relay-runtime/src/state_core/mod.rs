@@ -87,11 +87,11 @@ use crate::sync::Arc;
 
 /// What the configuration says to the state owner.
 pub struct StateCoreConfig {
-    /// The server prefix used on every rendered frame.
+    /// The name of the relay, with which its own lines begin.
     pub server_prefix: String,
-    /// The configured rate rows.
+    /// How often somebody may do something.
     pub rate_limits: RateTable,
-    /// The configured storage ceilings.
+    /// How large the database and a backup may become.
     pub ceilings: AccountingCeilings,
     /// How long the answers to clients may be.
     pub(crate) resource_limits: RuntimeResourceLimits,
@@ -99,9 +99,9 @@ pub struct StateCoreConfig {
     pub(crate) whowas_records: usize,
     /// How much is kept of encrypted conversations.
     pub(crate) conversation_limits: KeepLimits,
-    /// Content-loaded public message of the day.
+    /// What `MOTD` shows.
     pub motd: Option<Arc<str>>,
-    /// Content-loaded public ADMIN/INFO text.
+    /// What `ADMIN` and `INFO` show.
     pub public_info: Option<Arc<str>>,
     /// How long a client waits at least before it reads that there is no such channel
     /// (`privacy.secret_lookup_floor_milliseconds`). Zero switches this off.
@@ -110,9 +110,9 @@ pub struct StateCoreConfig {
 
 /// The clocks of the state owner.
 pub struct StateCoreClocks {
-    /// Monotonic ticks for every duration and deadline.
+    /// Measures how long something takes.
     pub monotonic: Box<dyn MonotonicClock + Send>,
-    /// Wall time only for displayed and durable timestamps.
+    /// Knows the date, for what is shown and stored.
     pub wall: Box<dyn WallClock + Send>,
 }
 
@@ -124,23 +124,23 @@ pub struct StateCoreInputs {
     pub reconstruction: Reconstruction,
     /// The keys of the rows.
     pub keys: KeyDeriver,
-    /// The storage bridge; its completion receiver is passed to `run`.
+    /// The way to storage. Its answers come to `run`.
     pub bridge: StorageBridge,
-    /// The crypto bridge; its completion receiver is passed to `run`.
+    /// The way to the crypto threads. Their answers come to `run`.
     pub crypto: CryptoBridge,
-    /// The process-wide memory budget.
+    /// The memory of the relay.
     pub budget: Arc<MemoryBudget>,
-    /// Process-wide progress counters shared with authenticated health.
+    /// Where the state owner says that it still moves.
     pub liveness: Arc<Liveness>,
-    /// The explicit clocks.
+    /// The clocks.
     pub clocks: StateCoreClocks,
-    /// The entropy source for identities and keys.
+    /// Where random bytes come from.
     pub entropy: Box<dyn EntropySource + Send>,
-    /// The command router.
+    /// Knows what the lines of clients mean.
     pub router: Box<dyn CommandRouter>,
     /// What the state owner does with the storage besides its requests.
     pub storage_control: StorageControl,
-    /// The message history, if this node keeps one.
+    /// The message history, if this relay keeps one.
     pub(crate) history: Option<history::HistoryState>,
     /// What tells the edges of a coordinator about every change.
     pub(crate) projector: Option<FederationProjector>,
@@ -225,7 +225,7 @@ impl StateCoreContext {
         }
     }
 
-    /// Borrows the committed domain state.
+    /// Users, channels and accounts, as they are stored.
     #[must_use]
     pub const fn domain(&self) -> &DomainState {
         &self.domain
@@ -250,7 +250,7 @@ impl StateCoreContext {
         &self.whowas
     }
 
-    /// Borrows the session table.
+    /// The clients of this relay.
     #[must_use]
     pub const fn sessions(&self) -> &SessionTable {
         &self.sessions
@@ -266,28 +266,27 @@ impl StateCoreContext {
         self.domain.suspend_federation_peer(peer);
     }
 
-    /// Mutably borrows the session table for registration composition.
+    /// The clients of this relay.
     pub const fn sessions_mut(&mut self) -> &mut SessionTable {
         &mut self.sessions
     }
 
-    /// Mutably borrows the rate buckets.
+    /// How often somebody may still do something.
     pub const fn buckets_mut(&mut self) -> &mut BucketTable {
         &mut self.buckets
     }
 
-    /// Mutably borrows the timer heap.
+    /// What has to happen at a certain time.
     pub const fn timers_mut(&mut self) -> &mut TimerHeap {
         &mut self.timers
     }
 
-    /// Mutably borrows the bounded crypto submission bridge.
+    /// The way to the crypto threads.
     pub const fn crypto_mut(&mut self) -> &mut CryptoBridge {
         &mut self.crypto
     }
 
-    /// Submits one bounded live read through the storage owner without
-    /// blocking the state actor.
+    /// Asks storage for rows. The router gets the answer later.
     pub fn submit_storage_read(&mut self, plan: ReadPlan) -> Result<StorageReadId, StorageError> {
         self.bridge.submit_read(plan)
     }
@@ -302,8 +301,7 @@ impl StateCoreContext {
         self.bridge.continue_reads();
     }
 
-    /// Authenticates one asynchronously read row under the active database
-    /// binding before an owning record codec sees its plaintext.
+    /// Checks and opens a row that storage has read.
     pub(crate) fn open_storage_plaintext(
         &self,
         table: TableId,
@@ -314,13 +312,13 @@ impl StateCoreContext {
         self.keys.open(table, key, &sealed)
     }
 
-    /// Borrows the drift monitor.
+    /// Whether the clock can be trusted.
     #[must_use]
     pub const fn drift(&self) -> &DriftMonitor {
         &self.drift
     }
 
-    /// Mutably borrows the entropy source.
+    /// Where random bytes come from.
     pub fn entropy_mut(&mut self) -> &mut dyn EntropySource {
         self.entropy.as_mut()
     }
@@ -341,13 +339,13 @@ impl StateCoreContext {
         self.buckets.charge_all_or_nothing(now, &[demand]).is_ok()
     }
 
-    /// Returns the current monotonic tick.
+    /// The time since the start of the relay.
     #[must_use]
     pub fn now(&self) -> MonotonicTick {
         self.monotonic.now()
     }
 
-    /// Reads the wall clock.
+    /// The date and the time.
     pub fn utc_now(&self) -> Result<UtcSecond, ClockError> {
         self.wall.utc_now()
     }
@@ -357,19 +355,19 @@ impl StateCoreContext {
         self.wall.utc_milliseconds()
     }
 
-    /// Returns the server prefix for rendering.
+    /// The name of the relay, with which its own lines begin.
     #[must_use]
     pub fn server_prefix(&self) -> &str {
         &self.server_prefix
     }
 
-    /// Borrows the published public MOTD content.
+    /// What `MOTD` shows.
     #[must_use]
     pub fn motd(&self) -> Option<&str> {
         self.motd.as_deref()
     }
 
-    /// Borrows the published public ADMIN/INFO content.
+    /// What `ADMIN` and `INFO` show.
     #[must_use]
     pub fn public_info(&self) -> Option<&str> {
         self.public_info.as_deref()
@@ -387,42 +385,41 @@ impl StateCoreContext {
         self.others_wait
     }
 
-    /// Returns whether a termination signal was received.
+    /// Whether the relay stops. It takes nothing new then.
     #[must_use]
     pub const fn is_quiescing(&self) -> bool {
         self.quiescing
     }
 
-    /// Borrows the durable index.
+    /// The versions of the tracked rows.
     #[must_use]
     pub const fn index(&self) -> &DurableIndex {
         &self.index
     }
 
-    /// Gives a node that was built without edges what tells them about every change.
+    /// Makes this relay the coordinator of a federation.
     #[cfg(test)]
     pub(crate) fn install_federation_projector(&mut self, projector: FederationProjector) {
         self.federation = Some(projector);
     }
 
-    /// Borrows the federation projector when this node coordinates.
+    /// What a coordinator tells its edges.
     #[must_use]
     pub fn federation(&self) -> Option<&FederationProjector> {
         self.federation.as_ref()
     }
 
-    /// Mutably borrows the federation projector.
+    /// What a coordinator tells its edges.
     pub fn federation_mut(&mut self) -> Option<&mut FederationProjector> {
         self.federation.as_mut()
     }
 
-    /// Takes every event reserved by batches that committed since the last
-    /// call, in commit and delivery order.
+    /// Takes the events for edges that were stored since the last call, in their order.
     pub fn take_outbound_events(&mut self) -> Vec<OutboundEvent> {
         std::mem::take(&mut self.outbound_events)
     }
 
-    /// The next monotonic tick the loop must wake at.
+    /// When the state owner has something to do of its own accord.
     #[must_use]
     pub fn next_wake(&mut self) -> Option<MonotonicTick> {
         let timer = self.timers.next_deadline();
@@ -445,7 +442,7 @@ impl StateCoreContext {
     }
 }
 
-/// The actor: the context plus the router that interprets commands.
+/// The state owner.
 pub struct StateCore {
     context: StateCoreContext,
     router: Box<dyn CommandRouter>,
@@ -467,7 +464,7 @@ pub struct StateCore {
 }
 
 impl StateCore {
-    /// Builds the state owner from reconstructed state.
+    /// Builds the state owner. It does nothing before [`Self::run`].
     #[must_use]
     pub fn new(inputs: StateCoreInputs) -> Self {
         let now = inputs.clocks.monotonic.now();
@@ -552,7 +549,7 @@ impl StateCore {
         self.maintenance = Some(inbox);
     }
 
-    /// Prepares connection input capacity before listener admission starts.
+    /// Makes room for the lines and the requests of clients, before the first one can come.
     pub(crate) fn install_client_inputs(&mut self) -> Result<(), RuntimeError> {
         if self.client_inputs.is_some() {
             return Err(RuntimeError::InvalidValue);
@@ -567,19 +564,19 @@ impl StateCore {
         Ok(())
     }
 
-    /// Borrows the context.
+    /// What the loop and the router share.
     #[must_use]
     pub const fn context(&self) -> &StateCoreContext {
         &self.context
     }
 
-    /// Mutably borrows the context.
+    /// What the loop and the router share.
     #[cfg(test)]
     pub(crate) const fn context_mut(&mut self) -> &mut StateCoreContext {
         &mut self.context
     }
 
-    /// Returns both blocking bridges for the supervisor to join.
+    /// Leaves the ways to storage and to the crypto threads, whose threads still have to end.
     #[must_use]
     pub fn into_bridges(self) -> (StorageBridge, CryptoBridge) {
         (self.context.bridge, self.context.crypto)

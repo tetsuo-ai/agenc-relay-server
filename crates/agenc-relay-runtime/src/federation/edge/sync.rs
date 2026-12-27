@@ -1,5 +1,5 @@
-//! Link synchronization on the edge: FRESUME, snapshot installation, and the
-//! declaration of its connections.
+//! What happens on a new link before the edge can work with it: the edge says how far its copy
+//! goes, gets a snapshot if that does not lead on, and declares its connections.
 
 use crate::state_core::durable::RecordWrite;
 use agenc_relay_domain::federation::{MAX_EDGE_ENTRIES, ProjectionRecord};
@@ -18,29 +18,33 @@ use crate::federation::codec::projection::projection_record_of;
 use crate::state_core::StateCoreContext;
 use crate::state_core::fanout::FanoutRequest;
 
-/// The fixed standing-projection ceilings.
 const MAX_SNAPSHOT_ENTRIES: u64 = MAX_EDGE_ENTRIES as u64;
 const MAX_SNAPSHOT_BYTES: u64 = MAX_COPY_BYTES as u64;
 
-/// Cut rows written per checkpoint batch while installing.
+/// How many entries of a snapshot one batch stores.
 const INSTALL_BATCH_ROWS: usize = 256;
 
-/// A snapshot being received or installed.
+/// A snapshot that is being received or stored, or that waits for ACTIVE.
 pub(super) struct SnapshotInstall {
     identity: SnapshotIdentity,
     /// What it was taken from.
     pub(super) coordinator: CoordinatorDatabase,
+    /// How many entries it has.
     expected: u64,
     pub(super) entries: Vec<ProjectionRecord>,
+    /// The object IDs of the entries, for the digest.
     ids: Vec<FederationHash32>,
     bytes: u64,
+    /// Whether all entries are there and fit together.
     verified: bool,
+    /// How many entries are stored, and how many will be with the open batch.
     written: usize,
-    ready_sent: bool,
     staged_end: Option<usize>,
+    /// Whether all is stored, so that the coordinator hears READY.
+    ready_sent: bool,
 }
 
-/// Resumes the stream of events on a fresh link.
+/// Begins to work with a new link.
 pub(super) fn begin(edge: &mut EdgeFederation) {
     if let Some(snapshot) = edge
         .snapshot
@@ -48,7 +52,7 @@ pub(super) fn begin(edge: &mut EdgeFederation) {
         .filter(|snapshot| snapshot.ready_sent)
     {
         if is_linked_to(edge, snapshot.coordinator) {
-            edge.phase = Phase::Snapshot;
+            edge.enter(Phase::Snapshot);
             send_ready(edge);
             return;
         }
@@ -73,8 +77,7 @@ fn can_go_on(edge: &EdgeFederation) -> bool {
 }
 
 fn begin_origins(edge: &mut EdgeFederation) {
-    edge.phase = Phase::Origins;
-    edge.note_phase();
+    edge.enter(Phase::Origins);
     if edge.send_frame(&FederationFrame::OriginReset {
         coordinator_server_id: edge.config.coordinator.server_id(),
         server_incarnation: edge.config.incarnation,
@@ -88,8 +91,7 @@ pub(super) fn origin_ready(edge: &mut EdgeFederation) -> Result<(), Violation> {
     if edge.phase != Phase::Origins || !edge.outgoing.has_ended_declarations() {
         return Err(Violation::Phase);
     }
-    edge.phase = Phase::Active;
-    edge.note_phase();
+    edge.enter(Phase::Active);
     if let Some(live) = &edge.live {
         live.handle.mark_up();
     }
@@ -98,10 +100,9 @@ pub(super) fn origin_ready(edge: &mut EdgeFederation) -> Result<(), Violation> {
     Ok(())
 }
 
-/// Sends FRESUME from the durable cursor, or asks for a snapshot outright
-/// when the replica cannot go on. The coordinator counts on from the generation
-/// that it hears. If it gave a number a second time after a restore, rows of
-/// two snapshots would lie under it.
+/// Says which event was the last one, or asks for a snapshot if the copy cannot go on. The
+/// coordinator counts on from the generation that it hears. If it gave a number a second time after
+/// a restore, rows of two snapshots would lie under it.
 fn resume(edge: &mut EdgeFederation) {
     let cursor = match (can_go_on(edge), edge.cursor) {
         (true, Some((delivery_sequence, event_id))) => DeliveryCursor::At {
@@ -109,13 +110,13 @@ fn resume(edge: &mut EdgeFederation) {
             event_id,
         },
         (true, None) => DeliveryCursor::Empty,
+        // No event has this number, so the answer is a snapshot.
         (false, _) => DeliveryCursor::At {
             delivery_sequence: u64::MAX,
             event_id: agenc_relay_types::EventId::from_bytes([0; 16]),
         },
     };
-    edge.phase = Phase::Resuming;
-    edge.note_phase();
+    edge.enter(Phase::Resuming);
     edge.send_frame(&FederationFrame::Resume {
         coordinator_server_id: edge.config.coordinator.server_id(),
         projection_generation: edge.last_generation,
@@ -123,7 +124,7 @@ fn resume(edge: &mut EdgeFederation) {
     });
 }
 
-/// FRESUME OK: the replica continues.
+/// FRESUME OK: the copy goes on.
 pub(super) fn resume_ok(
     edge: &mut EdgeFederation,
     projection_generation: u64,
@@ -152,8 +153,7 @@ pub(super) fn resume_snapshot(edge: &mut EdgeFederation) -> Result<(), Violation
         return Err(Violation::Phase);
     }
     edge.snapshot = None;
-    edge.phase = Phase::Snapshot;
-    edge.note_phase();
+    edge.enter(Phase::Snapshot);
     Ok(())
 }
 
@@ -232,7 +232,7 @@ pub(super) fn snapshot_entry(
     }
     snapshot.bytes = snapshot
         .bytes
-        .saturating_add(u64::try_from(object.len()).unwrap_or(u64::MAX));
+        .saturating_add(u64::try_from(object.as_slice().len()).unwrap_or(u64::MAX));
     if snapshot.bytes > MAX_SNAPSHOT_BYTES {
         return Err(Violation::Ceiling);
     }
@@ -241,9 +241,8 @@ pub(super) fn snapshot_entry(
     Ok(())
 }
 
-/// FSNAPSHOT END: count, digest, and cross-references are verified; the
-/// rows go durable before READY. A snapshot replaces what the coordinator held
-/// for this edge, and with it the connections it had heard of.
+/// FSNAPSHOT END: the entries have to be complete and to fit together. The sessions of the clients
+/// may be gone, so their connections end. The edge says READY when the entries are stored.
 pub(super) fn snapshot_end(
     edge: &mut EdgeFederation,
     snapshot_token: FederationHash32,
@@ -276,7 +275,7 @@ pub(super) fn snapshot_end(
     Ok(origin::end_declared(edge))
 }
 
-/// Writes the next batch of installed rows; READY follows the last one.
+/// Stores the next entries.
 fn write_install_rows(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
@@ -294,11 +293,10 @@ fn write_install_rows(
     if let Some(snapshot) = edge.snapshot.as_mut() {
         snapshot.staged_end = Some(end);
     }
-    let cursor = edge.cursor;
     let result = super::events::stage_rows(
         edge,
         context,
-        cursor,
+        None,
         PendingCommit::SnapshotInstalled,
         FanoutRequest::empty(),
         |edge, _, revision| install_rows(edge, start, end, revision),
@@ -311,7 +309,7 @@ fn write_install_rows(
     result
 }
 
-/// The rows of one install batch under the installed generation.
+/// The rows of these entries. The last batch also has the marker, which says that all are there.
 fn install_rows(
     edge: &EdgeFederation,
     start: usize,
@@ -334,7 +332,7 @@ fn install_rows(
     Ok(writes)
 }
 
-/// One install batch is durable. READY follows the last one.
+/// The next entries are stored. READY follows the last ones.
 pub(super) fn installed(edge: &mut EdgeFederation) {
     let Some(snapshot) = edge.snapshot.as_mut() else {
         return;
@@ -346,7 +344,6 @@ pub(super) fn installed(edge: &mut EdgeFederation) {
         return;
     }
     snapshot.ready_sent = true;
-    edge.counters.snapshots_installed = edge.counters.snapshots_installed.saturating_add(1);
     send_ready(edge);
 }
 
@@ -415,10 +412,9 @@ fn marker_row(
     )
 }
 
-/// ACTIVE authorizes a durable swap before any new-generation traffic. The
-/// events of the new generation begin with number 0, so there is no cursor.
-/// A relay that shuts down stores nothing more. Its next start takes the
-/// snapshot up again with [`restore_pending`].
+/// FSNAPSHOT ACTIVE: the snapshot becomes the copy as soon as this is stored. Its events begin with
+/// number 0, so there is no last one yet. A relay that shuts down stores nothing more. Its next
+/// start takes the snapshot up again with [`restore_pending`].
 pub(super) fn snapshot_active(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
@@ -454,7 +450,7 @@ pub(super) fn snapshot_active(
     Ok(())
 }
 
-/// The replica continues from the snapshot.
+/// The snapshot is the copy now.
 pub(super) fn activated(edge: &mut EdgeFederation) {
     let Some(snapshot) = edge.snapshot.take() else {
         return;
@@ -530,9 +526,8 @@ pub(super) fn is_installing(edge: &EdgeFederation) -> bool {
             .is_some_and(|snapshot| snapshot.verified && !snapshot.ready_sent)
 }
 
-/// Stores the next rows of a snapshot when no batch is open. A relay that
-/// shuts down stores no more of them: a snapshot is up to a million rows, and
-/// the next start ignores an unmarked generation.
+/// Stores the next rows of a snapshot when no batch is open. A relay that shuts down stores no more
+/// of them, because there can be a million. The next start ignores rows without a marker.
 pub(super) fn continue_install(edge: &mut EdgeFederation, context: &mut StateCoreContext) {
     if !is_installing(edge) || edge.commit.is_some() || context.is_storing() {
         return;
@@ -558,9 +553,6 @@ fn verify_restored_cut(
     use agenc_relay_federation_wire::CanonicalEncode;
     let invalid = super::startup::invalid;
     let (marker, entries) = restored;
-    // A generation over a standing-projection ceiling is the same admission
-    // fact the live install reports as `Violation::Ceiling`; reporting it as
-    // stale durable state would send an operator to the storage layer.
     let ceiling = super::startup::EdgeRestoreCause::PendingProjectionCeiling;
     if marker.entry_count > MAX_SNAPSHOT_ENTRIES {
         *cause = ceiling;

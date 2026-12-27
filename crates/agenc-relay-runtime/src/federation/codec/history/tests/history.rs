@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Selection and source facts survive both federation codec directions.
+//! Pages of history.
 
 use super::*;
 use agenc_relay_domain::MessageKind;
@@ -10,7 +10,7 @@ use agenc_relay_types::{ChannelInstanceId, ChannelName, Nickname, PublicCloak, U
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
-fn a_page_preserves_the_original_sender_time_ids_and_body() -> TestResult {
+fn a_page_is_read_as_it_was_written() -> TestResult {
     let channel = ChannelName::parse("#room")?;
     let message = HistoryMessageRecord {
         channel_id: ChannelInstanceId::from_bytes([1; 16]),

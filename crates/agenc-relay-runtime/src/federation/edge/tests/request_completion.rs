@@ -44,7 +44,7 @@ impl Scene {
             .map_err(|violation| format!("{violation:?}"))?;
         assert!(!edge.pending.contains_key(&self.request_id));
         assert!(!edge.is_working(CONNECTION));
-        assert_eq!(edge.counters.results_applied, 1);
+        assert_eq!(edge.results_applied, 1);
         Ok(completions)
     }
 }

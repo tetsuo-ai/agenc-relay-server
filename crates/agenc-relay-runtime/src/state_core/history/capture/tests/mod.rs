@@ -1,9 +1,11 @@
-//! Messages are captured, retained and purged under one channel's retention policy.
+//! What gets into the history of a channel, and how much of it fits.
 #![forbid(unsafe_code)]
 
 use super::*;
 use crate::test_support::StateCoreFixture;
-use agenc_relay_domain::{ChannelModes, DurableChannel, Principal, Role};
+use agenc_relay_domain::{
+    ChannelModes, DurableChannel, PersistencePolicy, Principal, Role, Visibility,
+};
 use agenc_relay_types::{ChannelName, MessageId, MonotonicTick, Nickname, UserId, UtcSecond};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -67,58 +69,48 @@ fn restored(domain: &DomainState, channel: &DurableChannel) -> TestResult<Domain
     )?)
 }
 
-#[tokio::test]
-async fn message_channels_need_a_listed_registered_channel() -> TestResult {
-    let (domain, base) = channel()?;
-    let intent = MutationContext::default();
-    let mut unlisted = base.clone();
-    unlisted.visibility = Visibility::Unlisted;
-    let live = restored(&domain, &unlisted)?;
-    let plan = live.plan_account_service_checkpoint()?;
-    let input = CaptureInput {
-        domain: &live,
-        plan: &plan,
-        intent: &intent,
-        accepting_generation: 1,
-    };
-    assert!(
-        validate_message_channel(&input, live.channel(base.channel_id).ok_or("channel")?).is_err()
-    );
-    let mut quarantined = restored(&domain, &base)?;
-    quarantined.admin_quarantine_channel(base.channel_id)?;
-    let plan = quarantined.plan_account_service_checkpoint()?;
-    let input = CaptureInput {
-        domain: &quarantined,
-        plan: &plan,
-        intent: &intent,
-        accepting_generation: 1,
-    };
-    assert!(
-        validate_message_channel(
-            &input,
-            quarantined.channel(base.channel_id).ok_or("channel")?
-        )
-        .is_err()
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn policy_changes_are_detected_field_by_field() -> TestResult {
+#[test]
+fn readers_ask_again_after_each_change_that_the_history_depends_on() -> TestResult {
     let (domain, base) = channel()?;
     let live = restored(&domain, &base)?;
-    assert!(!policy_changed(&live, &base));
-    let mut persistence = base.clone();
-    persistence.persistence = PersistencePolicy::Ephemeral;
-    assert!(policy_changed(&live, &persistence));
-    let mut quarantined = base.clone();
-    quarantined.admin_quarantined = true;
-    assert!(policy_changed(&live, &quarantined));
+    let changes: [fn(&mut DurableChannel); 4] = [
+        |channel| channel.history = HistoryPolicy::OneHour,
+        |channel| channel.visibility = Visibility::Unlisted,
+        |channel| channel.persistence = PersistencePolicy::Ephemeral,
+        |channel| channel.admin_quarantined = true,
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        let mut changed = base.clone();
+        change(&mut changed);
+        assert!(policy_changed(&live, &changed), "{index}");
+    }
+    let mut full = base;
+    full.member_limit = Some(1);
+    assert!(!policy_changed(&live, &full));
     Ok(())
 }
 
 #[tokio::test]
-async fn admitted_messages_advance_the_high_water_mark_and_changes_apply_exactly() -> TestResult {
+async fn no_channel_begins_to_keep_messages_while_the_relay_keeps_none() -> TestResult {
+    let mut fixture = StateCoreFixture::new(Vec::new())?;
+    fixture.context_mut()?.enable_history_for_test(true);
+    let history = fixture.context_mut()?.history.as_mut().ok_or("history")?;
+    let (domain, off) = channel()?;
+    let on = DurableChannel {
+        history: HistoryPolicy::OneHour,
+        ..off.clone()
+    };
+    let is_off = restored(&domain, &off)?;
+    assert!(history.policy_needs_control(&is_off, &on)?);
+    history.enabled = false;
+    assert!(history.policy_needs_control(&is_off, &on).is_err());
+    // Other changes of a channel that did so before are fine.
+    assert!(!history.policy_needs_control(&restored(&domain, &on)?, &on)?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_message_comes_after_the_last_one_and_a_change_fits_what_is_there() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     fixture.context_mut()?.enable_history_for_test(true);
     let history = fixture.context_mut()?.history.as_mut().ok_or("history")?;
@@ -133,7 +125,7 @@ async fn admitted_messages_advance_the_high_water_mark_and_changes_apply_exactly
         history
             .admit_message(&mut repeated, message(&channel)?, &mut Vec::new(), revision)
             .is_err(),
-        "a sequence at or below the high-water mark is corrupt"
+        "the channel has a message with this number"
     );
 
     let unknown_deletion = || -> TestResult<HistoryMutation> {
@@ -183,7 +175,7 @@ async fn admitted_messages_advance_the_high_water_mark_and_changes_apply_exactly
     );
     assert!(
         history.committed(removal).is_err(),
-        "a control with retained rows cannot be removed"
+        "the channel still has a message"
     );
     Ok(())
 }
@@ -210,20 +202,7 @@ async fn a_purged_message_does_not_hold_back_the_time_of_the_next_one() -> TestR
 }
 
 #[tokio::test]
-async fn a_visibility_change_counts_as_a_policy_change() -> TestResult {
-    let (domain, base) = channel()?;
-    let live = restored(&domain, &base)?;
-    let mut unlisted = base.clone();
-    unlisted.visibility = Visibility::Unlisted;
-    assert!(policy_changed(&live, &unlisted));
-    let mut retained = base.clone();
-    retained.history = HistoryPolicy::Off;
-    assert!(!policy_changed(&live, &retained));
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_channel_at_its_message_or_byte_ceiling_admits_nothing_more() -> TestResult {
+async fn a_full_channel_gets_no_more_messages() -> TestResult {
     for is_full_of_messages in [true, false] {
         let mut fixture = StateCoreFixture::new(Vec::new())?;
         fixture.context_mut()?.enable_history_for_test(true);

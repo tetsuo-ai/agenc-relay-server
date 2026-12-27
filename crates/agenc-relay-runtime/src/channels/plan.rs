@@ -64,6 +64,7 @@ pub(crate) enum PlannedCommand {
 pub(crate) struct DeferredPlan {
     pub(super) authorized: AuthorizedCommand,
     pub(super) external: ExternalInputs,
+    /// The work on keys that is to be done.
     pub(super) requests: Vec<ExternalInputRequest>,
     pub(super) render_command: CanonicalCommand,
 }
@@ -123,13 +124,8 @@ fn turns_history_on(command: &CanonicalCommand) -> bool {
     policy != HistoryPolicy::Off
 }
 
-/// Returns whether the live overload class stops this command as an expensive
-/// query (the 80-percent class).
-///
-/// The class is only measured for a command that is already in the expensive
-/// query class, so ordinary authenticated traffic never consults
-/// it. The command has been charged before this point, so the refusal is not a
-/// cheaper error oracle than the work it replaces.
+/// Whether the relay has too much to do for this command, because it is one of the expensive
+/// queries.
 pub(super) fn expensive_query_is_stopped(
     context: &mut StateCoreContext,
     kind: DomainCommandKind,
@@ -140,27 +136,14 @@ pub(super) fn expensive_query_is_stopped(
             .stops_guests_and_expensive_queries()
 }
 
-/// Returns whether the live overload class stops this plan because it would
-/// create a channel (the 90-percent class).
-///
-/// The domain asks for one channel-instance entropy draw for each join target
-/// whose name does not exist yet, so the request vector is the exact,
-/// already-computed statement of how many channels this command would create.
-/// A join of channels that all exist asks for none and is unaffected.
+/// Whether the relay has too much to do for this command, because it would make a channel. The
+/// domain asks for an identifier for each channel that a JOIN would make.
 fn channel_creation_is_stopped(
     context: &mut StateCoreContext,
     requests: &[ExternalInputRequest],
 ) -> bool {
-    let creates = requests.iter().any(|request| {
-        matches!(
-            request,
-            ExternalInputRequest::Entropy {
-                purpose: EntropyPurpose::ChannelInstance(_),
-                ..
-            }
-        )
-    });
-    creates
+    let new_channel = ExternalInputRequest::Entropy(EntropyPurpose::ChannelInstance);
+    requests.contains(&new_channel)
         && context
             .refresh_overload()
             .stops_connections_and_channel_creation()
@@ -187,7 +170,7 @@ fn complete_external_plan(
 ) -> Result<PlannedCommand, SessionCommandError> {
     let authorized = authorize_command(context, bound, typed.convert(context)?)?;
     let external = satisfy_external(context, requests)?;
-    let mut requests = crypto_requests(requests)?;
+    let mut requests = crypto_requests(requests);
     if let (CanonicalCommandView::Join(targets), Metered::Yes { channel_keys }) =
         (authorized.command().view(), metered)
     {
@@ -216,10 +199,10 @@ fn keep_first_keys(
     let channels = message.parameters().first().map_or("", String::as_str);
     let first: Vec<&str> = channels.split(',').take(usize::from(count)).collect();
     requests.retain(|request| {
-        let ExternalInputRequest::ChannelKeyVerification { target_index, .. } = request else {
+        let ExternalInputRequest::ChannelKeyVerification(place) = request else {
             return true;
         };
-        let target = targets.get(usize::from(*target_index));
+        let target = targets.get(usize::from(*place));
         let name = target.map_or("", |target| target.name().canonical());
         first.iter().any(|typed| typed.eq_ignore_ascii_case(name))
     });
@@ -247,22 +230,16 @@ pub(super) fn plan_completed(
     decision.map_err(domain_plan_error)
 }
 
-pub(super) fn crypto_requests(
-    requests: &[ExternalInputRequest],
-) -> Result<Vec<ExternalInputRequest>, RuntimeError> {
-    let needs_worker = |request: &&ExternalInputRequest| {
+/// The requests that are for the workers.
+pub(super) fn crypto_requests(requests: &[ExternalInputRequest]) -> Vec<ExternalInputRequest> {
+    let is_about_key = |request: &&ExternalInputRequest| {
         matches!(
             request,
-            ExternalInputRequest::ChannelKeyVerification { .. }
-                | ExternalInputRequest::ChannelKeyConstruction { .. }
+            ExternalInputRequest::ChannelKeyVerification(_)
+                | ExternalInputRequest::ChannelKeyConstruction(_)
         )
     };
-    let mut selected = Vec::new();
-    selected
-        .try_reserve_exact(requests.iter().filter(needs_worker).count())
-        .map_err(|_| RuntimeError::MemoryExhausted)?;
-    selected.extend(requests.iter().filter(needs_worker).copied());
-    Ok(selected)
+    requests.iter().filter(is_about_key).copied().collect()
 }
 
 pub(super) fn domain_plan_error(error: DomainError) -> SessionCommandError {
@@ -274,70 +251,38 @@ pub(super) fn domain_plan_error(error: DomainError) -> SessionCommandError {
     }
 }
 
+/// Gets everything that a plan needs from outside, but for the work on keys.
 pub(super) fn satisfy_external(
     context: &mut StateCoreContext,
     requests: &[ExternalInputRequest],
 ) -> Result<ExternalInputs, RuntimeError> {
     let mut inputs = ExternalInputs::default();
     for request in requests {
-        satisfy_one(context, &mut inputs, *request)?;
+        match request {
+            ExternalInputRequest::UtcNow => {
+                let now = context.utc_milliseconds();
+                inputs.utc_now = Some(now.map_err(|_| RuntimeError::InvalidValue)?);
+            }
+            ExternalInputRequest::MonotonicNow => inputs.monotonic_now = Some(context.now()),
+            ExternalInputRequest::Entropy(purpose) => {
+                push_identifier(&mut inputs, *purpose, context.random()?);
+            }
+            ExternalInputRequest::ChannelKeyVerification(_)
+            | ExternalInputRequest::ChannelKeyConstruction(_) => {}
+        }
     }
     Ok(inputs)
 }
 
-pub(super) fn satisfy_one(
-    context: &mut StateCoreContext,
-    inputs: &mut ExternalInputs,
-    request: ExternalInputRequest,
-) -> Result<(), RuntimeError> {
-    match request {
-        ExternalInputRequest::UtcNow { .. } => {
-            let now = context.utc_milliseconds();
-            inputs.utc_now = Some(now.map_err(|_| RuntimeError::InvalidValue)?);
-        }
-        ExternalInputRequest::MonotonicNow { .. } => inputs.monotonic_now = Some(context.now()),
-        ExternalInputRequest::ChannelKeyVerification { .. }
-        | ExternalInputRequest::ChannelKeyConstruction { .. } => {}
-        ExternalInputRequest::Entropy { purpose, bytes, .. } => {
-            if bytes != 16 {
-                return Err(RuntimeError::InvalidValue);
-            }
-            push_entropy(inputs, purpose, context.random()?)?;
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn push_entropy(
-    inputs: &mut ExternalInputs,
-    purpose: EntropyPurpose,
-    random: [u8; 16],
-) -> Result<(), RuntimeError> {
+fn push_identifier(inputs: &mut ExternalInputs, purpose: EntropyPurpose, bytes: [u8; 16]) {
     match purpose {
-        EntropyPurpose::ChannelInstance(_) => {
-            reserve_one(&mut inputs.channel_ids)?;
+        EntropyPurpose::ChannelInstance => {
             inputs
                 .channel_ids
-                .push(ChannelInstanceId::from_bytes(random));
+                .push(ChannelInstanceId::from_bytes(bytes));
         }
-        EntropyPurpose::Message(_) => {
-            reserve_one(&mut inputs.message_ids)?;
-            inputs.message_ids.push(MessageId::from_bytes(random));
-        }
-        EntropyPurpose::Invite => {
-            reserve_one(&mut inputs.invite_ids)?;
-            inputs.invite_ids.push(InviteId::from_bytes(random));
-        }
-        EntropyPurpose::MaskEntry(_) => {
-            reserve_one(&mut inputs.entry_ids)?;
-            inputs.entry_ids.push(EntryId::from_bytes(random));
-        }
+        EntropyPurpose::Message => inputs.message_ids.push(MessageId::from_bytes(bytes)),
+        EntropyPurpose::Invite => inputs.invite_ids.push(InviteId::from_bytes(bytes)),
+        EntropyPurpose::MaskEntry => inputs.entry_ids.push(EntryId::from_bytes(bytes)),
     }
-    Ok(())
-}
-
-fn reserve_one<T>(values: &mut Vec<T>) -> Result<(), RuntimeError> {
-    values
-        .try_reserve(1)
-        .map_err(|_| RuntimeError::MemoryExhausted)
 }
