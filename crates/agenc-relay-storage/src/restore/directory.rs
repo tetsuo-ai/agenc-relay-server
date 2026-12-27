@@ -117,7 +117,7 @@ impl RestoreDirectory {
     }
 
     /// Renames a staging directory to the output name, unless something has that name, and
-    /// returns the durable path of the output directory.
+    /// returns the path of the output directory. The new name is on the disk then.
     pub(super) fn install(self) -> Result<PathBuf, StorageError> {
         if self.phase == RestorePhase::Staging {
             self.rename_staging()?;
@@ -290,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn lexical_paths_and_directory_queries_reject_ambiguous_objects() -> Result<(), StorageError> {
+    fn a_path_is_absolute_without_dots_and_a_file_is_no_directory() -> Result<(), StorageError> {
         assert_eq!(
             validate_lexical_absolute_path(Path::new("relative")),
             Err(StorageError::InvalidEncoding)
@@ -314,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn completed_membership_requires_exact_fixed_files() -> Result<(), StorageError> {
+    fn a_complete_database_has_three_files_and_no_other() -> Result<(), StorageError> {
         let directory = TestDirectory::create("membership")?;
         assert_eq!(
             validate_completed_membership(directory.path()),
@@ -372,7 +372,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_mode_validation_rejects_public_permissions() -> Result<(), StorageError> {
+    fn a_directory_that_others_can_open_is_refused() -> Result<(), StorageError> {
         let directory = TestDirectory::create("mode")?;
         let fd = openat(
             CWD,

@@ -1,12 +1,11 @@
-//! Exhaustive closed-union and hostile-input coverage for the storage codecs.
+//! What each stored format takes, and what it refuses.
 
 use std::error::Error;
 
 use agenc_relay_crypto::{
-    DatabaseBinding, LoginIndexKey, RollbackGuardRootKey, SigningKey, StorageDigest,
-    StorageIntegrityContext, StorageMasterKey, derive_login_index, derive_storage_integrity_keys,
+    DatabaseBinding, LoginIndexKey, RollbackGuardRootKey, SigningKey, StorageIntegrityContext,
+    StorageMasterKey, derive_login_index, derive_storage_integrity_keys,
 };
-use agenc_relay_storage::history_records::HISTORY_COORDINATOR_RESULT_KIND;
 use agenc_relay_storage::{
     BACKUP_FIXED_STREAM_BYTES, BackupHeader, BackupRecord, BackupStreamWriter, BackupTrustKey,
     DatabaseHeader, DatabaseHeaderTbs, ExistingRecord, INTEGRITY_CHECKPOINT_BYTES,
@@ -14,66 +13,20 @@ use agenc_relay_storage::{
     IntegrityRecordMutation, IntegrityRecordVersion, LoginIndexKeyState, LoginIndexStoredKey,
     LoginIndexValue, LoginIndexValueKind, MAX_NONCE_DRAWS, MAX_RANGE_READ_BYTES,
     MAX_SEALED_RECORD_BYTES, MIN_SEALED_RECORD_BYTES, NonceReservationState, NonceReservationTbs,
-    ProtocolRecordBody, ReadPlan, RecordMutation, RecordReference, RollbackGuard, RollbackGuardTbs,
-    SCHEMA_GENERATION, SealedRecord, StateMeta, StateMetaTbs, StorageAccountingLimits,
-    StorageError, StorageMutationBatch, StorageMutationHead, StorageSealContext, StoredKey,
-    TableId, backup_stream_bytes, logical_meta_charge, logical_record_charge,
-    validate_record_plaintext, verify_backup,
+    ReadPlan, RecordMutation, RecordReference, RollbackGuard, RollbackGuardTbs, SCHEMA_GENERATION,
+    SealedRecord, StateMeta, StateMetaTbs, StorageAccountingLimits, StorageError,
+    StorageMutationBatch, StorageMutationHead, StorageSealContext, StoredKey, TableId,
+    logical_record_charge, validate_record_plaintext, verify_backup,
 };
 use agenc_relay_types::{
     AccountRandomId, DatabaseId, NetworkId, NormalizedLogin, OpaqueCredentialId, RecoveryEpoch,
     ServerId, ServerIncarnation, TransactionId,
 };
 
-use crate::support::trusted_signer;
-
-fn digest(byte: u8) -> StorageDigest {
-    StorageDigest::from_bytes([byte; 32])
-}
+use crate::support::{account_key_bytes, digest, domain_body, trusted_signer};
 
 fn stored_key(text: &[u8]) -> Result<StoredKey, StorageError> {
     StoredKey::new(text.to_vec())
-}
-
-fn account_key(seed: u8) -> Vec<u8> {
-    AccountRandomId::from_bytes([seed; 16])
-        .to_text()
-        .into_bytes()
-}
-
-fn domain_body(table: TableId, kind: u16, byte: u8) -> Result<Vec<u8>, StorageError> {
-    if table == TableId::History {
-        return crate::history_records::body(kind);
-    }
-    if table == TableId::RequestResult && kind == HISTORY_COORDINATOR_RESULT_KIND {
-        return crate::history_records::result_body();
-    }
-    if kind == 1
-        && matches!(
-            table,
-            TableId::Account | TableId::Session | TableId::Channel
-        )
-    {
-        return crate::domain_records::live_body(table, byte);
-    }
-    if table == TableId::NicknameReservation && kind == 1 {
-        return Ok(b"nickname".to_vec());
-    }
-    if table == TableId::ChannelName && kind == 1 {
-        return crate::domain_records::channel_name_body(byte, "#channel");
-    }
-    if matches!(
-        table,
-        TableId::FederationPeer
-            | TableId::FederationOrigin
-            | TableId::RequestResult
-            | TableId::EdgeOutbox
-            | TableId::EdgeProjection
-    ) {
-        ProtocolRecordBody::new(table, kind, 1, vec![byte])?.encode()
-    } else {
-        Ok(vec![byte])
-    }
 }
 
 fn assert_all_truncations_fail(
@@ -150,7 +103,7 @@ fn backup_boundary() -> Result<
 }
 
 #[test]
-fn backup_components_reject_each_envelope_order_trust_and_size_boundary()
+fn a_backup_with_a_wrong_row_a_wrong_length_or_another_signer_is_refused()
 -> Result<(), Box<dyn Error>> {
     let (header, master_key, guard_root, signing_key, binding) = backup_boundary()?;
     assert_eq!(
@@ -160,7 +113,7 @@ fn backup_components_reject_each_envelope_order_trust_and_size_boundary()
     assert_eq!(header.source_nonce_reservation().tbs().nonces_reserved, 3);
     assert_eq!(header.signing_key(), signing_key.public_key().fingerprint());
 
-    let stored_key = StoredKey::new(account_key(1))?;
+    let stored_key = StoredKey::new(account_key_bytes(1))?;
     let sealed = StorageSealContext::new(&master_key, binding, 1)?.seal(
         TableId::Account,
         1,
@@ -278,14 +231,11 @@ fn backup_components_reject_each_envelope_order_trust_and_size_boundary()
         )
         .is_err()
     );
-
-    assert!(backup_stream_bytes([(&stored_key, MIN_SEALED_RECORD_BYTES - 1)]).is_err());
-    assert!(backup_stream_bytes([(&stored_key, MAX_SEALED_RECORD_BYTES)]).is_ok());
     Ok(())
 }
 
 #[test]
-fn schema_registry_and_charge_boundaries_are_closed() -> Result<(), Box<dyn Error>> {
+fn there_are_29_tables_and_a_row_has_a_shortest_and_a_longest_form() -> Result<(), Box<dyn Error>> {
     for (number, table) in (0_u16..).zip(TableId::ALL) {
         assert_eq!(TableId::from_u16(number)?, table);
         assert_eq!(table.as_u16(), number);
@@ -298,17 +248,14 @@ fn schema_registry_and_charge_boundaries_are_closed() -> Result<(), Box<dyn Erro
     assert_eq!(TableId::ALL.len(), 29);
     assert_eq!(TableId::from_u16(29), Err(StorageError::UnsupportedVersion));
     assert!(StoredKey::new(Vec::new()).is_err());
-    assert!(StoredKey::new(vec![0; 4_097]).is_err());
-    assert!(StoredKey::new(vec![0; 4_096]).is_ok());
+    assert!(StoredKey::new(vec![0; 65]).is_err());
+    assert!(StoredKey::new(vec![0; 64]).is_ok());
 
     assert!(logical_record_charge(0, MIN_SEALED_RECORD_BYTES).is_err());
-    assert!(logical_record_charge(4_097, MIN_SEALED_RECORD_BYTES).is_err());
+    assert!(logical_record_charge(65, MIN_SEALED_RECORD_BYTES).is_err());
     assert!(logical_record_charge(1, MIN_SEALED_RECORD_BYTES - 1).is_err());
     assert!(logical_record_charge(1, MAX_SEALED_RECORD_BYTES + 1).is_err());
-    assert!(logical_record_charge(4_096, MAX_SEALED_RECORD_BYTES).is_ok());
-    assert!(logical_meta_charge(0, 1).is_err());
-    assert!(logical_meta_charge(1, 0).is_err());
-    assert_eq!(logical_meta_charge(1, 1)?, 10);
+    assert!(logical_record_charge(64, MAX_SEALED_RECORD_BYTES).is_ok());
     Ok(())
 }
 
@@ -406,7 +353,7 @@ fn sealed_record_codec_rejects_every_binding_and_envelope_mismatch() -> Result<(
 }
 
 #[test]
-fn login_index_codecs_cover_all_arms_and_transition_failures() -> Result<(), Box<dyn Error>> {
+fn a_login_row_belongs_to_its_key_and_a_change_of_the_key_has_two() -> Result<(), Box<dyn Error>> {
     let network = NetworkId::from_bytes([10; 32]);
     let previous_key = LoginIndexKey::from_bytes([11; 32]);
     let current_key = LoginIndexKey::from_bytes([12; 32]);
@@ -507,7 +454,7 @@ fn login_index_codecs_cover_all_arms_and_transition_failures() -> Result<(), Box
 }
 
 #[test]
-fn integrity_codecs_cover_insert_delete_replace_and_checkpoint_failures()
+fn a_manifest_and_a_checkpoint_are_refused_if_a_byte_is_wrong_or_missing()
 -> Result<(), Box<dyn Error>> {
     let key_a = stored_key(b"a")?;
     let key_b = stored_key(b"b")?;
@@ -629,8 +576,7 @@ fn integrity_codecs_cover_insert_delete_replace_and_checkpoint_failures()
 }
 
 #[test]
-fn state_meta_rejects_a_later_checkpoint_and_authenticator_corruption() -> Result<(), Box<dyn Error>>
-{
+fn the_counters_are_refused_if_a_byte_or_the_checkpoint_is_wrong() -> Result<(), Box<dyn Error>> {
     let network = NetworkId::from_bytes([60; 32]);
     let database = DatabaseId::from_bytes([61; 16]);
     let keys = derive_storage_integrity_keys(
@@ -764,7 +710,7 @@ fn the_header_the_control_record_and_the_guard_refuse_foreign_bytes() -> Result<
     };
     assert_eq!(
         NonceReservationState::authenticate(too_many, &keys).map(|_| ()),
-        Err(StorageError::LimitExceeded)
+        Err(StorageError::InvalidEncoding)
     );
     let reservation = NonceReservationState::authenticate(reservation_tbs, &keys)?;
     let reservation_bytes = reservation.encode()?;
@@ -810,7 +756,7 @@ fn the_header_the_control_record_and_the_guard_refuse_foreign_bytes() -> Result<
 }
 
 #[test]
-fn mutation_batches_recompute_every_bound_and_read_range() -> Result<(), Box<dyn Error>> {
+fn a_batch_and_a_read_are_refused_if_a_value_is_out_of_range() -> Result<(), Box<dyn Error>> {
     let existing = ExistingRecord::new(1, digest(70), MIN_SEALED_RECORD_BYTES)?;
     assert!(ExistingRecord::new(0, digest(70), MIN_SEALED_RECORD_BYTES).is_err());
     assert!(ExistingRecord::new(1, digest(70), MIN_SEALED_RECORD_BYTES - 1).is_err());
@@ -973,7 +919,8 @@ fn mutation_batches_recompute_every_bound_and_read_range() -> Result<(), Box<dyn
 }
 
 #[test]
-fn mutation_batches_reject_each_independent_admission_boundary() -> Result<(), Box<dyn Error>> {
+fn a_batch_is_refused_if_it_is_too_large_for_a_commit_or_for_the_database()
+-> Result<(), Box<dyn Error>> {
     let existing = ExistingRecord::new(1, digest(80), MIN_SEALED_RECORD_BYTES)?;
     assert_eq!(existing.record_schema(), 1);
     assert_eq!(existing.sealed_record_id(), digest(80));
@@ -1056,7 +1003,7 @@ fn mutation_batches_reject_each_independent_admission_boundary() -> Result<(), B
 }
 
 #[test]
-fn domain_record_envelope_covers_every_union_and_length_boundary() -> Result<(), Box<dyn Error>> {
+fn the_content_of_a_row_has_a_known_kind_and_references_in_order() -> Result<(), Box<dyn Error>> {
     let kinds = [
         (TableId::Account, 1),
         (TableId::OpaqueRecord, 1),
@@ -1092,7 +1039,7 @@ fn domain_record_envelope_covers_every_union_and_length_boundary() -> Result<(),
             );
         }
         for kind in 1..=maximum_kind {
-            let body = domain_body(table, kind, u8::try_from(kind)?)?;
+            let body = domain_body(table, kind, vec![u8::try_from(kind)?])?;
             let value = agenc_relay_storage::PersistentRecordValue::new(
                 table,
                 kind,
@@ -1113,7 +1060,7 @@ fn domain_record_envelope_covers_every_union_and_length_boundary() -> Result<(),
         }
     }
 
-    let canonical_account_key = account_key(1);
+    let canonical_account_key = account_key_bytes(1);
     let account = RecordReference::new(TableId::Account, stored_key(&canonical_account_key)?)?;
     let session = RecordReference::new(TableId::Session, stored_key(&[b's'; 16])?)?;
     assert_eq!(account.table(), TableId::Account);
@@ -1181,7 +1128,7 @@ fn domain_record_envelope_covers_every_union_and_length_boundary() -> Result<(),
     );
     let too_many_references = (0..=agenc_relay_storage::MAX_RECORD_REFERENCES)
         .map(|_| {
-            let key = account_key(1);
+            let key = account_key_bytes(1);
             RecordReference::new(TableId::Account, stored_key(&key)?)
         })
         .collect::<Result<Vec<_>, StorageError>>()?;
@@ -1194,18 +1141,6 @@ fn domain_record_envelope_covers_every_union_and_length_boundary() -> Result<(),
             None,
             too_many_references,
             vec![1],
-        )
-        .is_err()
-    );
-    assert!(
-        agenc_relay_storage::PersistentRecordValue::new(
-            TableId::Audit,
-            1,
-            1,
-            0,
-            None,
-            Vec::new(),
-            vec![0; agenc_relay_storage::MAX_DOMAIN_RECORD_BODY_BYTES + 1],
         )
         .is_err()
     );

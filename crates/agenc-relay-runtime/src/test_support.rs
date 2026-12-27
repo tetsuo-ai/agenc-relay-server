@@ -1,9 +1,7 @@
-//! Shared live `StateCore` fixture for unit tests inside the runtime crate.
-//!
-//! The fixture initializes a private storage directory, opens the storage
-//! owner, reconstructs an empty durable index, and composes one `StateCore`
-//! with deterministic clocks and scripted entropy. Tests reach the live
-//! `StateCoreContext` through `context_mut`.
+//! What the tests of this crate share. The most important piece is `StateCoreFixture`: a state owner
+//! with a real database in a directory of its own, and with random bytes that the test chooses. It
+//! has the router of a real relay, or one that refuses every line, and then its clocks stand still.
+//! A test steps it by hand, or takes it out and lets it run.
 
 mod account_client;
 mod admin;
@@ -45,9 +43,8 @@ use agenc_relay_storage::{
     DatabaseHeaderTbs, InitialStorageRecord, LIVE_RECORD_KIND, LOGIN_INDEX_KEY_STATE_KEY,
     LoginIndexKeyState, LoginIndexStoredKey, LoginIndexValue, LoginIndexValueKind,
     PersistentRecordValue, ReadPlan, RecordReference, SCHEMA_GENERATION, StateDirectory,
-    StorageEngineLimits, StorageFaultInjector, StorageInitializationConfig,
-    StorageInitializationOutcome, StorageOpenConfig, StorageOwner, StoragePort, StoredKey, TableId,
-    initialize_storage,
+    StorageEngineLimits, StorageFaultInjector, StorageInitializationConfig, StorageOpenConfig,
+    StorageOwner, StoragePort, StoredKey, TableId, initialize_storage,
 };
 use agenc_relay_testkit::{
     DeterministicMonotonicClock, DeterministicWallClock, DomainTestIdentity, ScriptedEntropy,
@@ -96,13 +93,13 @@ use crate::sync::Arc;
 
 pub(crate) use self::account_client::{AccountClient, Asked};
 pub(crate) use self::bulk_rows::BULK_TABLES;
-pub(crate) use self::crowd::{seed_channels, seed_member};
+pub(crate) use self::crowd::seed_channels;
 pub(crate) use self::devices::{AccountOwner, LoginDevice, TestDevice};
 pub(crate) use self::observer::{Observed, observer};
 pub(crate) use self::stepped_clock::SteppedClock;
 pub(crate) use self::working_time::WorkingTime;
 
-/// Boxed error alias for fixture construction and test bodies.
+/// What a test returns, and what helps it can fail with.
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn core::error::Error>>;
 
 /// Lets a future begin, which has to wait, and returns it to wait for its end.
@@ -122,15 +119,16 @@ pub(crate) const STOP: [LifecyclePhase; 4] = [
     LifecyclePhase::Stop,
 ];
 
+/// Longer than anything takes, however much the computer has to do.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(120);
+
 /// Asks the state owner for these phases, each when the one before is over.
 pub(crate) async fn go_through(
     lifecycle: &LifecycleControl,
     phases: &[LifecyclePhase],
 ) -> TestResult {
-    // Longer than a phase takes, however much the computer has to do.
-    let patience = Duration::from_secs(120);
     for phase in phases {
-        let ended = tokio::time::timeout(patience, lifecycle.request(*phase)).await;
+        let ended = tokio::time::timeout(PATIENCE, lifecycle.request(*phase)).await;
         let ended = ended.map_err(|_| format!("{phase:?} does not end"))?;
         ended.map_err(|gone| format!("{phase:?}: {gone:?}"))?;
     }
@@ -140,8 +138,7 @@ pub(crate) async fn go_through(
 static FIXTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static NEXT_CHANNEL_SEED: AtomicU64 = AtomicU64::new(100);
 
-/// Storage limits small enough for unit tests and large enough for every
-/// mutation batch a test stages.
+/// Small limits, which are still large enough for every batch of a test.
 pub(crate) const TEST_STORAGE_LIMITS: StorageEngineLimits = StorageEngineLimits {
     redb_cache_bytes: 8 * 1_024 * 1_024,
     fixed_reserve_bytes: 64 * 1_024 * 1_024,
@@ -159,7 +156,7 @@ pub(crate) const TEST_CONVERSATION_LIMITS: KeepLimits = KeepLimits {
     memory: 128 * 1_024 * 1_024,
 };
 
-/// One private, mode 0700 directory removed when the fixture drops.
+/// A directory that only this user can enter. It goes when the value is dropped.
 pub(crate) struct TestDirectory(pub(crate) PathBuf);
 
 impl TestDirectory {
@@ -181,7 +178,7 @@ impl Drop for TestDirectory {
     }
 }
 
-/// Fixed identities shared by every fixture instance.
+/// Who the relay of a fixture is.
 pub(crate) struct FixtureIdentity {
     pub(crate) network_id: NetworkId,
     pub(crate) server_id: ServerId,
@@ -189,7 +186,7 @@ pub(crate) struct FixtureIdentity {
     pub(crate) recovery_epoch: RecoveryEpoch,
 }
 
-/// A live `StateCore` over freshly initialized storage.
+/// A state owner with a new database.
 pub(crate) struct StateCoreFixture {
     pub(crate) identity: FixtureIdentity,
     /// What the storage holds for the account service, unless the fixture's own router has it.
@@ -203,9 +200,9 @@ pub(crate) struct StateCoreFixture {
     _directory: TestDirectory,
 }
 
-/// The owned parts a test needs to drive `StateCore::run` to completion.
+/// What a test needs to let the state owner run.
 pub(crate) struct RunParts {
-    pub(crate) state: StateCore,
+    pub(crate) state: Box<StateCore>,
     pub(crate) storage: tokio::sync::mpsc::Receiver<crate::bridge::StorageCompletionMessage>,
     pub(crate) storage_reads:
         tokio::sync::mpsc::Receiver<crate::bridge::StorageReadCompletionMessage>,
@@ -214,10 +211,7 @@ pub(crate) struct RunParts {
     pub(crate) crypto: CryptoReceiver,
 }
 
-/// How long a worker may take on a busy machine.
-const WORKER_PATIENCE: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// Work that a state core gave away and that is done now.
+/// Work that the state owner gave away and that is done now.
 pub(crate) enum FinishedWork {
     Crypto(crate::bridge::CryptoCompletionMessage<crate::bridge::crypto::CryptoJobOutput>),
     Read(crate::bridge::StorageReadCompletionMessage),
@@ -255,8 +249,8 @@ pub(crate) fn invitation_key() -> InvitationKey {
     InvitationKey::from_bytes(INVITATION)
 }
 
-/// Initializes the storage under `directory` with the login index key state
-/// that every core needs.
+/// Makes a database with these rows, and with the row about the login index key that every start
+/// needs.
 fn initialize_test_storage(
     identity: &FixtureIdentity,
     directory: &TestDirectory,
@@ -270,7 +264,7 @@ fn initialize_test_storage(
         key_state.encode()?,
     )?;
     let state_directory = StateDirectory::open(&directory.0)?;
-    let initialized = initialize_storage(StorageInitializationConfig {
+    initialize_storage(StorageInitializationConfig {
         state_directory,
         header_tbs: DatabaseHeaderTbs::new(
             identity.network_id,
@@ -287,13 +281,10 @@ fn initialize_test_storage(
         state_generation: 0,
         limits: TEST_STORAGE_LIMITS,
     })?;
-    if !matches!(initialized, StorageInitializationOutcome::Complete { .. }) {
-        return Err("storage initialization was indeterminate".into());
-    }
     Ok(())
 }
 
-/// Opens the storage owner over initialized storage.
+/// Opens the database.
 fn open_test_storage(
     identity: &FixtureIdentity,
     directory: &TestDirectory,
@@ -319,7 +310,7 @@ fn open_storage_with_faults(
     })?)
 }
 
-/// A core over opened storage, with the ends that its completions arrive on.
+/// A state owner, and where the answers of the storage and of the crypto threads arrive.
 struct Composed {
     state: StateCore,
     storage_receivers: StorageReceivers,
@@ -328,8 +319,8 @@ struct Composed {
     accounts: AccountServiceReconstruction,
 }
 
-/// Reconstructs the durable index and composes the core of the node `name`
-/// over the owner. `router` gets what the storage holds for the account service.
+/// Reads what is stored, as every start does, and makes the state owner of the relay `name` from it.
+/// `router` gets what the storage holds for the account service.
 fn compose_test_state(
     owner: &mut StorageOwner,
     name: &str,
@@ -360,8 +351,7 @@ fn compose_test_state(
     // Two edges may set the key of a channel at the same time.
     let (crypto_bridge, crypto_completions) =
         CryptoBridge::start(CryptoWorkerConfig::new(2, 1, 1)?)?;
-    // Scripted sessions send many commands within one second, so the actor
-    // fixture lifts every bucket far above the production defaults.
+    // The clients of a test send many commands within one second.
     let mut rates = RateTable::defaults();
     if real_clocks {
         for row in RATE_ROWS {
@@ -389,9 +379,8 @@ fn compose_test_state(
         crypto: crypto_bridge,
         budget,
         liveness: Arc::new(Liveness::new()),
-        // The timers of the actor loop need a clock that moves; the synchronous
-        // fixture keeps deterministic clocks for exact timer and expiry
-        // assertions.
+        // Where clients can register, time goes on. Without a router the clocks stand still, so
+        // that a test knows what is due.
         clocks: if real_clocks {
             StateCoreClocks {
                 monotonic: Box::new(crate::clock::SystemMonotonicClock::start()),
@@ -470,7 +459,7 @@ pub(crate) const fn open_policy() -> AccountRuntimePolicy {
     }
 }
 
-/// A channel-key verifier whose hash is the first salt byte repeated.
+/// Stands for Argon2id, which would be slow: a hash that depends on the key and on the salt.
 pub(crate) struct TestChannelKeyVerifier;
 
 impl ChannelKeyVerifier for TestChannelKeyVerifier {
@@ -487,7 +476,7 @@ impl ChannelKeyVerifier for TestChannelKeyVerifier {
     }
 }
 
-/// Which federation role the fixture's router plays.
+/// What the relay of a fixture is in its network.
 pub(crate) enum FederationRole {
     Coordinator(Vec<crate::federation::PeerIdentity>, OutboxLimits),
     Edge(crate::federation::PeerIdentity),
@@ -513,7 +502,7 @@ impl OutboxLimits {
     };
 }
 
-/// The coordinator role over the fixture identity.
+/// What makes a relay the coordinator of these edges.
 pub(crate) fn federation_coordinator(
     identity: &FixtureIdentity,
     peers: Vec<crate::federation::PeerIdentity>,
@@ -570,7 +559,7 @@ pub(crate) fn registration_config(identity: &FixtureIdentity, prefix: &str) -> R
     }
 }
 
-/// The edge role over `router`.
+/// Makes the relay of `router` an edge of this coordinator.
 pub(crate) fn edge_router(
     router: RegistrationRouter,
     identity: &FixtureIdentity,
@@ -633,7 +622,7 @@ impl StateCoreFixture {
         Ok(())
     }
 
-    /// Ends the state core. Its bridges wait for somebody who takes their results as long as the
+    /// Ends the state owner. Its bridges wait for somebody who takes their results as long as the
     /// other ends of the channels are there, so these go first.
     fn end_state(&mut self) {
         drop(self.storage_receivers.take());
@@ -646,7 +635,7 @@ impl StateCoreFixture {
         account_service_config(&self.identity, &self.opaque, &mut self.accounts)
     }
 
-    /// Exercises the daemon's authenticated edge reload against this fixture's storage.
+    /// Reads the copy that an edge stored, as the daemon does before it starts.
     pub(crate) fn restore_edge_state(
         &self,
         edge: &mut crate::federation::edge::EdgeFederation,
@@ -700,7 +689,7 @@ impl StateCoreFixture {
         )?)
     }
 
-    /// The edge reload's own refusal, so a test can pin the step it names.
+    /// Like [`Self::restore_edge_state`], but a test can see what was refused.
     pub(crate) fn restore_edge_refusal(
         &self,
         edge: &mut crate::federation::edge::EdgeFederation,
@@ -709,8 +698,8 @@ impl StateCoreFixture {
         Ok(edge.restore(&owner.port(), &self.storage_keys()?))
     }
 
-    /// Seals one plaintext under the fixture's live storage keys, so a test can
-    /// hand the core a row that real storage would never have written.
+    /// Encrypts a row with the keys of this storage. So a test can start with a row that the relay
+    /// would never write.
     pub(crate) fn seal_row_for_test(
         &self,
         table: TableId,
@@ -746,7 +735,7 @@ impl StateCoreFixture {
         Ok(self.owner.as_ref().ok_or("storage owner")?.port())
     }
 
-    /// Reads one plan through the fixture's live storage port.
+    /// Reads rows from the storage.
     pub(crate) fn read_rows(
         &self,
         plan: agenc_relay_storage::ReadPlan,
@@ -771,13 +760,12 @@ impl StateCoreFixture {
         Ok(generations)
     }
 
-    /// Builds the fixture with the pre-composition router that rejects every
-    /// line; `entropy` scripts every entropy draw the test makes.
+    /// A state owner whose router refuses every line. `entropy` are the random bytes that it gets.
     pub(crate) fn new(entropy: Vec<u8>) -> TestResult<Self> {
         Self::build(entropy, false)
     }
 
-    /// The fixture without a router, over storage that already holds `records`.
+    /// The same with rows that are in the database already.
     pub(crate) fn with_records(
         entropy: Vec<u8>,
         records: Vec<InitialStorageRecord>,
@@ -785,14 +773,12 @@ impl StateCoreFixture {
         Self::build_with(entropy, false, None, records)
     }
 
-    /// Builds the fixture with the production registration router so lines
-    /// register sessions and reach the registered command executor.
+    /// A state owner with the router of a real relay, so that clients can register and give commands.
     pub(crate) fn with_registration_router(entropy: Vec<u8>) -> TestResult<Self> {
         Self::build(entropy, true)
     }
 
-    /// Like `with_registration_router`, over storage that already holds
-    /// `records`, as a restarted process finds them.
+    /// The same with rows that are in the database already, as after a restart.
     pub(crate) fn with_registration_router_and_records(
         entropy: Vec<u8>,
         records: Vec<InitialStorageRecord>,
@@ -800,7 +786,7 @@ impl StateCoreFixture {
         Self::build_with(entropy, true, None, records)
     }
 
-    /// The next piece of work that is done, for a test that steps the core by hand.
+    /// The next piece of work that is done, for a test that steps the state owner by hand.
     pub(crate) async fn next_finished_work(&mut self) -> TestResult<FinishedWork> {
         let crypto = self.crypto_completions.as_mut();
         let crypto = crypto.ok_or("crypto completions were taken")?;
@@ -812,7 +798,7 @@ impl StateCoreFixture {
                 message = reads.recv() => message.map(FinishedWork::Read),
             }
         };
-        let work = tokio::time::timeout(WORKER_PATIENCE, work).await;
+        let work = tokio::time::timeout(PATIENCE, work).await;
         let work = work.map_err(|_| "nobody works on anything")?;
         let work = work.ok_or("a worker is gone")?;
         let context = self.context_mut()?;
@@ -823,15 +809,14 @@ impl StateCoreFixture {
         Ok(work)
     }
 
-    /// The next crypto completion, for a test that steps the core by hand
-    /// while the real worker pool runs the job.
+    /// The next result of the cryptography, for a test that steps the state owner by hand.
     pub(crate) async fn next_crypto_completion(
         &mut self,
     ) -> TestResult<crate::bridge::CryptoCompletionMessage<crate::bridge::crypto::CryptoJobOutput>>
     {
         let completions = self.crypto_completions.as_mut();
         let completions = completions.ok_or("crypto completions were taken")?;
-        let message = tokio::time::timeout(WORKER_PATIENCE, completions.recv()).await;
+        let message = tokio::time::timeout(PATIENCE, completions.recv()).await;
         let message = message.map_err(|_| "no crypto job has ended")?;
         let message = message.ok_or("crypto completion channel closed")?;
         let context = self.context_mut()?;
@@ -839,8 +824,7 @@ impl StateCoreFixture {
         Ok(message)
     }
 
-    /// The next storage read completion, for a test that drives a router's
-    /// reload by hand instead of running the actor loop.
+    /// The next rows that storage has read, for a test that steps the state owner by hand.
     pub(crate) async fn next_storage_read(
         &mut self,
     ) -> TestResult<crate::bridge::StorageReadCompletionMessage> {
@@ -848,7 +832,7 @@ impl StateCoreFixture {
             .storage_receivers
             .as_mut()
             .ok_or("storage receivers were taken")?;
-        let read = tokio::time::timeout(WORKER_PATIENCE, receivers.1.recv()).await;
+        let read = tokio::time::timeout(PATIENCE, receivers.1.recv()).await;
         let read = read.map_err(|_| "storage reads nothing")?;
         let read = read.ok_or("storage read channel closed")?;
         self.context_mut()?.storage_result_taken(&read);
@@ -865,8 +849,7 @@ impl StateCoreFixture {
         Ok(())
     }
 
-    /// Builds the fixture with the registration router acting as the
-    /// federation coordinator for `peers`, with the projector installed.
+    /// A coordinator with these edges.
     pub(crate) fn with_federation_coordinator(
         entropy: Vec<u8>,
         peers: Vec<crate::federation::PeerIdentity>,
@@ -888,8 +871,7 @@ impl StateCoreFixture {
         Self::build_with(entropy, registration, None, Vec::new())
     }
 
-    /// Builds the fixture with the registration router acting as an edge of
-    /// `coordinator`.
+    /// An edge of this coordinator.
     pub(crate) fn with_edge(
         entropy: Vec<u8>,
         coordinator: crate::federation::PeerIdentity,
@@ -908,8 +890,7 @@ impl StateCoreFixture {
         role: Option<FederationRole>,
         records: Vec<InitialStorageRecord>,
     ) -> TestResult<Self> {
-        // An edge fixture carries its own server identity so it never shares
-        // the coordinator fixture's Server ID inside one test.
+        // A test can have a coordinator and an edge, so an edge has an identity of its own.
         let edge_role = matches!(role, Some(FederationRole::Edge(_)));
         let identity = FixtureIdentity {
             network_id: FIXTURE_NETWORK,
@@ -984,8 +965,7 @@ impl StateCoreFixture {
         Ok(())
     }
 
-    /// Moves the core and its completion receivers out so a test can run the
-    /// actor loop; the storage owner stays with the fixture until drop.
+    /// Takes the state owner out so that a test can let it run. The storage stays here.
     pub(crate) fn take_run_parts(&mut self) -> Result<RunParts, RuntimeError> {
         let state = self.state.take().ok_or(RuntimeError::InvalidValue)?;
         let (storage, storage_reads, checkpoints) = self
@@ -997,7 +977,7 @@ impl StateCoreFixture {
             .take()
             .ok_or(RuntimeError::InvalidValue)?;
         Ok(RunParts {
-            state,
+            state: Box::new(state),
             storage,
             storage_reads,
             checkpoints,
@@ -1005,12 +985,12 @@ impl StateCoreFixture {
         })
     }
 
-    /// The live core.
+    /// The state owner, unless it was taken out.
     pub(crate) fn state_mut(&mut self) -> Result<&mut StateCore, RuntimeError> {
         self.state.as_mut().ok_or(RuntimeError::InvalidValue)
     }
 
-    /// The live context owned by the core.
+    /// The context of the state owner.
     pub(crate) fn context_mut(&mut self) -> Result<&mut StateCoreContext, RuntimeError> {
         Ok(self.state_mut()?.context_mut())
     }
@@ -1039,7 +1019,7 @@ impl StateCoreFixture {
         let state = self.state.as_mut().ok_or("state")?;
         let (_, _, checkpoints) = self.storage_receivers.as_mut().ok_or("storage receivers")?;
         let installed = state.install_fixture_checkpoint(checkpoints);
-        tokio::time::timeout(WORKER_PATIENCE, installed).await?
+        tokio::time::timeout(PATIENCE, installed).await?
     }
 
     /// Stores and applies one plan.
@@ -1058,7 +1038,8 @@ impl Drop for StateCoreFixture {
     fn drop(&mut self) {
         self.end_state();
         if let Some(owner) = self.owner.take() {
-            let _shutdown = owner.shutdown();
+            let ended = owner.shutdown();
+            assert!(ended.is_ok() || std::thread::panicking(), "{ended:?}");
         }
     }
 }
@@ -1130,7 +1111,7 @@ pub(crate) fn login_deletion(seed: u8) -> TestResult<RecordWrite> {
     Ok(RecordWrite::delete(TableId::LoginIndex, key)?)
 }
 
-/// Creates one account in the live domain.
+/// Creates an account, as if it was stored already.
 pub(crate) fn seed_account(
     context: &mut StateCoreContext,
     seed: u8,
@@ -1150,7 +1131,7 @@ pub(crate) fn seed_account(
     Ok((account, account_generation))
 }
 
-/// Applies one account command of `identity` to the live domain.
+/// Carries out an account command of `identity`, as if the change was stored already.
 pub(crate) fn change_account(
     context: &mut StateCoreContext,
     identity: DomainTestIdentity,
@@ -1190,8 +1171,7 @@ pub(crate) fn fill_account(
     Ok(())
 }
 
-/// Opens one session in the live domain the way the testkit does, without
-/// binding it to a connection.
+/// Opens a session without a connection.
 pub(crate) fn seed_session(
     context: &mut StateCoreContext,
     seed: u8,
@@ -1238,7 +1218,7 @@ pub(crate) fn presence_event(
     Ok(agenc_relay_domain::federation::ProjectedEvent::PresenceChanged(change))
 }
 
-/// A session seed homed on a remote edge, for coordinator tests.
+/// A new session of a client that is connected to an edge.
 pub(crate) fn remote_session_seed(
     context: &mut StateCoreContext,
     home: ServerId,
@@ -1260,7 +1240,7 @@ pub(crate) fn remote_session_seed(
     })
 }
 
-/// The bound-session view of a seeded identity.
+/// A session as a connection knows it.
 pub(crate) const fn bound(identity: DomainTestIdentity) -> BoundSession {
     BoundSession {
         session_id: identity.session_id,
@@ -1268,8 +1248,7 @@ pub(crate) const fn bound(identity: DomainTestIdentity) -> BoundSession {
     }
 }
 
-/// Negotiates `names` from the real capability profile of an onion
-/// client listener with account creation open.
+/// These capabilities, asked for as a client asks for them.
 pub(crate) fn negotiated_capabilities(names: &[&str]) -> TestResult<CapabilityState> {
     let profile = crate::registration::core_capabilities(
         RegistrationPolicy::Open,
@@ -1287,7 +1266,7 @@ pub(crate) fn negotiated_capabilities(names: &[&str]) -> TestResult<CapabilitySt
     Ok(capabilities)
 }
 
-/// Fills one purpose-bound fixture request using the available channel IDs in this domain.
+/// Answers one question of a plan for a new identifier.
 fn answer_entropy(
     purpose: &agenc_relay_domain::EntropyPurpose,
     inputs: &mut agenc_relay_domain::ExternalInputs,
@@ -1296,35 +1275,35 @@ fn answer_entropy(
     use agenc_relay_domain::EntropyPurpose;
     use agenc_relay_testkit::bytes;
     match purpose {
-        EntropyPurpose::ChannelInstance(_) => {
+        EntropyPurpose::ChannelInstance => {
             inputs.channel_ids.push(
                 free_channels
                     .next()
                     .ok_or("all 256 fixture channel IDs are in use")?,
             );
         }
-        EntropyPurpose::Message(_) => inputs
+        EntropyPurpose::Message => inputs
             .message_ids
             .push(agenc_relay_types::MessageId::from_bytes(bytes(2))),
         EntropyPurpose::Invite => inputs
             .invite_ids
             .push(agenc_relay_types::InviteId::from_bytes(bytes(3))),
-        EntropyPurpose::MaskEntry(_) => inputs
+        EntropyPurpose::MaskEntry => inputs
             .entry_ids
             .push(agenc_relay_types::EntryId::from_bytes(bytes(4))),
     }
     Ok(())
 }
 
-/// Answers one external request vector using the IDs available in this fixture's domain.
+/// Answers what a plan has to ask before it is ready. A new channel gets an identifier that no other
+/// one has here.
 pub(crate) fn answer_external(
     context: &StateCoreContext,
     requests: &[agenc_relay_domain::ExternalInputRequest],
 ) -> TestResult<agenc_relay_domain::ExternalInputs> {
     use agenc_relay_domain::{ExternalInputRequest, ExternalInputs};
     let mut inputs = ExternalInputs::default();
-    // Keep the usual rotating choice for separate plans and channel re-creations,
-    // skipping any IDs other plans have already installed in this fixture.
+    // Two plans that are made one after the other get different ones, also if none is applied.
     let start = NEXT_CHANNEL_SEED
         .fetch_add(8, Ordering::Relaxed)
         .to_le_bytes()[0];
@@ -1333,28 +1312,27 @@ pub(crate) fn answer_external(
         .filter(|id| context.domain().channel(*id).is_none());
     for request in requests {
         match request {
-            ExternalInputRequest::UtcNow { .. } => {
+            ExternalInputRequest::UtcNow => {
                 inputs.utc_now = Some(UtcMillisecond::from_unix_milliseconds(1_720_000_100_250));
             }
-            ExternalInputRequest::MonotonicNow { .. } => {
+            ExternalInputRequest::MonotonicNow => {
                 inputs.monotonic_now = Some(MonotonicTick::from_ticks(11));
             }
-            ExternalInputRequest::Entropy { purpose, .. } => {
+            ExternalInputRequest::Entropy(purpose) => {
                 answer_entropy(purpose, &mut inputs, &mut free_channels)?;
             }
-            ExternalInputRequest::ChannelKeyVerification { target_index, .. } => {
-                inputs.key_verdicts.insert(*target_index, true);
+            ExternalInputRequest::ChannelKeyVerification(place) => {
+                inputs.key_verdicts.insert(*place, true);
             }
             // Key construction needs a crypto verifier; tests that set a key answer it
             // themselves.
-            ExternalInputRequest::ChannelKeyConstruction { .. } => {}
+            ExternalInputRequest::ChannelKeyConstruction(_) => {}
         }
     }
     Ok(inputs)
 }
 
-/// Plans one registered command against the live domain, answering any
-/// external request vector exactly once.
+/// Plans a command of a user. What the plan has to ask is answered.
 pub(crate) fn plan_live(
     context: &StateCoreContext,
     identity: DomainTestIdentity,
@@ -1380,7 +1358,7 @@ impl QueueReservationLedger for NoopLedger {
     fn rollback(&self, _demand: ClientQueueDemand) {}
 }
 
-/// A client sink that records every delivered line and never blocks.
+/// A client that keeps every line it gets. Its queue has always room, or never.
 pub(crate) struct FrameSink {
     generation: ConnectionGeneration,
     admit: bool,
@@ -1633,8 +1611,7 @@ pub(crate) fn has_tag(line: &str, key: &str, value: &str) -> bool {
         .is_some_and(|tags| tags.split(';').any(|tag| tag == format!("{key}={value}")))
 }
 
-/// Opens one onion client connection whose sink admits or refuses every
-/// reservation, and binds a seeded session to it.
+/// Gives a session a connection. Its queue has always room, or never if not `admit`.
 pub(crate) fn bind_live_session(
     context: &mut StateCoreContext,
     generation: u64,
@@ -1683,7 +1660,7 @@ pub(crate) fn report_closed(
     Ok(())
 }
 
-/// The golden public configuration parsed at document depth.
+/// The example configuration of a public relay. The files that it names are not read.
 pub(crate) fn golden_config() -> TestResult<agenc_relay_config::Config> {
     const PUBLIC: &str = include_str!("../../agenc-relay-config/tests/golden/public.toml");
     Ok(agenc_relay_config::Config::parse_text(
@@ -1693,7 +1670,7 @@ pub(crate) fn golden_config() -> TestResult<agenc_relay_config::Config> {
     )?)
 }
 
-/// One observe-only operator so the registry is non-empty.
+/// One operator who may only look.
 fn golden_operators() -> TestResult<agenc_relay_admin::OperatorRegistry> {
     use agenc_relay_types::{AdminPermission, AdminPermissionSet, OperatorId};
     let mut permissions = AdminPermissionSet::EMPTY;
@@ -1711,8 +1688,8 @@ fn golden_operators() -> TestResult<agenc_relay_admin::OperatorRegistry> {
     ])?)
 }
 
-/// Runtime parts for the golden configuration; `display_name` and `motd`
-/// are the live values a reload test varies.
+/// What a relay reads from the files that this configuration names. A test of a reload changes the
+/// name and the message of the day.
 pub(crate) fn golden_parts(
     display_name: &str,
     motd: Option<&str>,
@@ -1745,7 +1722,7 @@ pub(crate) fn golden_parts(
     })
 }
 
-/// The initial runtime configuration snapshot over the golden configuration.
+/// This configuration together with its parts.
 pub(crate) fn golden_snapshot(
     display_name: &str,
     motd: Option<&str>,
@@ -1759,7 +1736,7 @@ pub(crate) fn golden_snapshot(
 }
 
 impl StateCoreFixture {
-    /// Installs the private admin channel and returns its port.
+    /// Lets operators ask the state owner.
     pub(crate) fn install_admin_port(
         &mut self,
     ) -> TestResult<crate::state_core::admin::AdminCorePort> {
@@ -1768,8 +1745,8 @@ impl StateCoreFixture {
         Ok(port)
     }
 
-    /// Installs the private reload channel over `handle` and returns its port
-    /// together with the transport admission the reload updates.
+    /// Lets the configuration be reloaded. A reload also changes the limits of the listeners, which
+    /// come back with the port.
     pub(crate) fn install_reload_port(
         &mut self,
         handle: crate::runtime_config::RuntimeConfigHandle,

@@ -97,7 +97,7 @@ async fn the_entries_of_a_snapshot_wait_until_the_link_has_room() -> TestResult 
         let line = FederationFrame::ResumeSnapshot {
             edge_server_id: PEER,
         };
-        cutting.handle.try_send(line.render(COORDINATOR_NAME)?)?;
+        assert_eq!(cutting.handle.send(COORDINATOR_NAME, &line), Ok(()));
     }
     assert_eq!(cutting.open()?, Ok(()));
     cutting.store().await?;

@@ -7,7 +7,6 @@ use hkdf::Hkdf;
 use hmac::{Hmac, Mac as _};
 use sha2::{Digest as _, Sha256};
 use std::borrow::Cow;
-use subtle::ConstantTimeEq as _;
 use zeroize::Zeroizing;
 
 use crate::CryptoError;
@@ -145,12 +144,6 @@ impl StorageMasterKey {
     #[must_use]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(SecretBytes::new(bytes))
-    }
-
-    /// Whether both are the same key. The time that this takes does not tell where they differ.
-    #[must_use]
-    pub fn matches(&self, other: &Self) -> bool {
-        bool::from(self.0.as_bytes().ct_eq(other.0.as_bytes()))
     }
 }
 

@@ -37,9 +37,14 @@ fn lines_and_fragments_can_be_read() {
 
 fn is_line(text: &str) -> bool {
     let mut words = text.split(' ');
-    let prefix = words.next().unwrap().strip_prefix(':');
+    let sender = words.next().unwrap().strip_prefix(':').unwrap();
     let command = words.next().unwrap();
     let parameters: Vec<&str> = words.collect();
-    let line = FederationLine::new(prefix, &[], command, &parameters);
+    let line = FederationLine {
+        sender,
+        fragment: None,
+        command,
+        parameters: &parameters,
+    };
     FederationFrame::parse(line, "core.example").is_ok()
 }

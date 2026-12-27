@@ -1,8 +1,7 @@
 //! What an edge still has to send over its link.
 //!
-//! A new link carries the declaration of every connection and then every
-//! request without a result. That can be any amount, so it is sent while the
-//! link has room.
+//! A new link carries the declaration of every connection and then every request without a result.
+//! That can be any amount, so it is sent while the link has room.
 
 use std::collections::{BTreeSet, VecDeque};
 
@@ -59,8 +58,8 @@ pub(super) fn declare_all(edge: &mut EdgeFederation) {
     continue_sending(edge);
 }
 
-/// Tells the coordinator which events are stored. A link that has not resumed
-/// says that itself.
+/// Tells the coordinator which events are stored. A link that is not so far yet begins with that
+/// itself.
 pub(super) fn acknowledge(edge: &mut EdgeFederation) {
     if matches!(edge.phase, Phase::Origins | Phase::Active) {
         edge.outgoing.acknowledgement = edge.cursor;
@@ -68,8 +67,8 @@ pub(super) fn acknowledge(edge: &mut EdgeFederation) {
     }
 }
 
-/// Sends requests over an active link. Before that they wait for the next
-/// resume, which sends the same bytes.
+/// Sends requests over a link that works. Until there is one they wait, and all go out when it is
+/// there.
 pub(super) fn send_requests(
     edge: &mut EdgeFederation,
     requests: impl IntoIterator<Item = RequestId>,

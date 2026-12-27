@@ -172,12 +172,7 @@ impl SessionTable {
             .last_line_sequence
             .checked_add(1)
             .ok_or(RuntimeError::InvalidValue)?;
-        if sequence != expected
-            || entry
-                .pending_physical_close
-                .as_ref()
-                .is_some_and(|notice| sequence > notice.final_line_sequence)
-        {
+        if sequence != expected {
             return Err(RuntimeError::InvalidValue);
         }
         entry.last_line_sequence = sequence;
@@ -564,6 +559,20 @@ mod tests {
         Ok(table)
     }
 
+    /// Says that a connection has ended after so many lines.
+    fn end_after(
+        lines: u64,
+        generation: ConnectionGeneration,
+        budget: &MemoryBudget,
+    ) -> Result<PhysicalCloseNotice, RuntimeError> {
+        Ok(PhysicalCloseNotice {
+            generation,
+            reason: CloseReason::TransportLoss,
+            final_line_sequence: lines,
+            state_permit: budget.try_acquire(1)?,
+        })
+    }
+
     fn bound(seed: u8) -> BoundSession {
         BoundSession {
             session_id: SessionId::from_bytes([seed; 16]),
@@ -737,17 +746,8 @@ mod tests {
     {
         let mut table = two_connections()?;
         let budget = MemoryBudget::new(1);
-        let notice = PhysicalCloseNotice {
-            generation: FIRST,
-            reason: CloseReason::TransportLoss,
-            final_line_sequence: 2,
-            state_permit: budget.try_acquire(1)?,
-        };
-        assert!(
-            table
-                .begin_physical_close(notice)
-                .is_ok_and(|ready| ready.is_none())
-        );
+        let end = table.begin_physical_close(end_after(2, FIRST, &budget)?);
+        assert!(end.is_ok_and(|ready| ready.is_none()));
         let first = table.accept_line(FIRST, 1)?;
         let first = first.ok_or(RuntimeError::InvalidValue)?;
         assert!(first.route);
@@ -761,6 +761,19 @@ mod tests {
         drop(second.completed_close.ok_or(RuntimeError::InvalidValue)?);
         assert_eq!(budget.available(), 1);
         assert!(table.accept_line(SECOND, 2).is_err(), "the first is lost");
+        Ok(())
+    }
+
+    #[test]
+    fn a_connection_ends_once_and_not_before_a_line_that_has_come() -> Result<(), RuntimeError> {
+        let mut table = two_connections()?;
+        let budget = MemoryBudget::new(2);
+        assert!(table.accept_line(FIRST, 1)?.is_some());
+        for (lines, fits) in [(0, false), (3, true), (3, false)] {
+            let end = table.begin_physical_close(end_after(lines, FIRST, &budget)?);
+            assert_eq!(end.is_ok(), fits, "an end after {lines} lines");
+            assert_eq!(table.has_left(FIRST), lines == 3);
+        }
         Ok(())
     }
 }

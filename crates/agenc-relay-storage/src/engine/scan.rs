@@ -6,53 +6,78 @@ use std::ops::Bound::{Excluded, Unbounded};
 use subtle::ConstantTimeEq as _;
 
 use super::StorageEngine;
-use super::commit::meta_records_charge;
 use super::figures::RecoveredStorageState;
 use super::limits::MAX_STORAGE_BYTES;
 use super::steps::scratch_unadmitted;
 use crate::construction::StorageOperation;
+use crate::mutation::StoredBytes;
 use crate::records::hashed_row_key;
-use crate::redb_store::ReferenceScratch;
+use crate::redb_store::{META_ROWS_CHARGE, ReferenceScratch};
 use crate::{
-    BACKUP_FIXED_STREAM_BYTES, LoginIndexKeyState, LoginIndexStoredKey, LoginIndexValueKind,
-    RecordReference, SealedRecord, StorageError, StorageSealContext, StoredKey, TableId,
-    logical_record_charge,
+    BACKUP_FIXED_STREAM_BYTES, LoginIndexKeyState, LoginIndexStoredKey, LoginIndexValue,
+    LoginIndexValueKind, PersistentRecordValue, RecordCodecKind, RecordReference, SealedRecord,
+    StorageError, StorageSealContext, StoredKey, TableId,
 };
 
-pub(super) fn record_references(
+/// Returns what a row names. Refuses a row that names something that its table has no use for, and
+/// one that is stored under another key than the hash of its content, where keys are such hashes.
+pub(super) fn row_references(
     table: TableId,
     stored_key: &StoredKey,
     plaintext: &[u8],
+    context: &StorageSealContext<'_>,
 ) -> Result<Vec<RecordReference>, StorageError> {
-    if table == TableId::LoginIndex {
-        let login_key = LoginIndexStoredKey::decode(stored_key.as_bytes())?;
-        let value = crate::LoginIndexValue::decode(plaintext, &login_key)?;
-        return match value.kind() {
-            LoginIndexValueKind::Live { account_id, .. } => Ok(vec![
-                RecordReference::new(
-                    TableId::Account,
-                    StoredKey::new(account_id.to_text().as_bytes().to_vec())?,
-                )?,
-                RecordReference::new(
-                    TableId::OpaqueRecord,
-                    StoredKey::new(account_id.to_text().as_bytes().to_vec())?,
-                )?,
-            ]),
-            LoginIndexValueKind::Deleted { .. } => Ok(Vec::new()),
-        };
+    match crate::table_schema(table).codec() {
+        RecordCodecKind::LoginIndex => login_references(stored_key, plaintext),
+        RecordCodecKind::Domain => {
+            let value = PersistentRecordValue::decode(table, plaintext)?;
+            validate_references(&value)?;
+            verify_hashed_key(stored_key, &value, context)?;
+            Ok(value.references().to_vec())
+        }
+        RecordCodecKind::Control | RecordCodecKind::Opaque => Ok(Vec::new()),
     }
-    if crate::table_schema(table).codec() == crate::RecordCodecKind::Domain {
-        return Ok(crate::PersistentRecordValue::decode(table, plaintext)?
-            .references()
-            .to_vec());
+}
+
+/// A login names its account and the password record of the account, until it is deleted.
+fn login_references(
+    stored_key: &StoredKey,
+    plaintext: &[u8],
+) -> Result<Vec<RecordReference>, StorageError> {
+    let login_key = LoginIndexStoredKey::decode(stored_key.as_bytes())?;
+    let value = LoginIndexValue::decode(plaintext, &login_key)?;
+    let LoginIndexValueKind::Live { account_id, .. } = value.kind() else {
+        return Ok(Vec::new());
+    };
+    let account = StoredKey::new(account_id.to_text().into_bytes())?;
+    Ok(vec![
+        RecordReference::new(TableId::Account, account.clone())?,
+        RecordReference::new(TableId::OpaqueRecord, account)?,
+    ])
+}
+
+fn validate_references(value: &PersistentRecordValue) -> Result<(), StorageError> {
+    let mut targets = value.references().iter().map(RecordReference::table);
+    let is_right = match value.table() {
+        TableId::NicknameReservation => targets.eq([TableId::Account]),
+        TableId::ChannelName => targets.eq([TableId::Channel]),
+        TableId::OpaqueRecord => targets.all(|target| target == TableId::Account),
+        TableId::Session => {
+            targets.all(|target| matches!(target, TableId::Account | TableId::Channel))
+        }
+        _ => targets.next().is_none(),
+    };
+    if is_right {
+        Ok(())
+    } else {
+        Err(StorageError::StaleState)
     }
-    Ok(Vec::new())
 }
 
 /// Verifies that a row whose key is a keyed hash of its content is stored under that hash.
-pub(super) fn verify_hashed_key(
+fn verify_hashed_key(
     stored_key: &StoredKey,
-    value: &crate::PersistentRecordValue,
+    value: &PersistentRecordValue,
     context: &StorageSealContext<'_>,
 ) -> Result<(), StorageError> {
     match hashed_row_key(value, context)? {
@@ -60,81 +85,6 @@ pub(super) fn verify_hashed_key(
             Err(StorageError::AuthenticationFailed)
         }
         _ => Ok(()),
-    }
-}
-
-pub(super) fn validate_recovered_domain_record(
-    table: TableId,
-    value: &crate::PersistentRecordValue,
-) -> Result<(), StorageError> {
-    let names_a_wrong_table = value
-        .references()
-        .iter()
-        .any(|reference| !reference_is_legal(table, reference.table()));
-    if value.table() != table || names_a_wrong_table {
-        return Err(StorageError::StaleState);
-    }
-    let required_reference = match (table, value.record_kind()) {
-        (TableId::NicknameReservation, 1) => Some(TableId::Account),
-        (TableId::ChannelName, 1) => Some(TableId::Channel),
-        _ => None,
-    };
-    if let Some(required) = required_reference {
-        let matching_count = value
-            .references()
-            .iter()
-            .filter(|reference| reference.table() == required)
-            .count();
-        if matching_count != 1 {
-            return Err(StorageError::StaleState);
-        }
-    }
-    Ok(())
-}
-
-pub(super) const fn reference_is_legal(source: TableId, target: TableId) -> bool {
-    match source {
-        TableId::Account => matches!(target, TableId::OpaqueRecord),
-        TableId::OpaqueRecord | TableId::NicknameReservation => {
-            matches!(target, TableId::Account)
-        }
-        TableId::Session => matches!(target, TableId::Account | TableId::Channel),
-        TableId::Channel => matches!(target, TableId::Account | TableId::Session),
-        TableId::ChannelName => matches!(target, TableId::Channel),
-        TableId::FederationOrigin => matches!(target, TableId::FederationPeer),
-        TableId::RequestResult => matches!(
-            target,
-            TableId::FederationPeer | TableId::FederationOrigin | TableId::EdgeOutbox
-        ),
-        TableId::EdgeOutbox => {
-            matches!(target, TableId::FederationPeer | TableId::RequestResult)
-        }
-        TableId::EdgeProjection => matches!(
-            target,
-            TableId::FederationPeer | TableId::Account | TableId::Session | TableId::Channel
-        ),
-        TableId::Audit => matches!(
-            target,
-            TableId::Account | TableId::Session | TableId::Channel | TableId::FederationPeer
-        ),
-        TableId::AuditCheckpoint => matches!(target, TableId::Audit),
-        TableId::KeyCheck
-        | TableId::LoginIndex
-        | TableId::SpentInvite
-        | TableId::History
-        | TableId::StateMeta
-        | TableId::IntegrityManifest
-        | TableId::IntegrityCheckpoint
-        | TableId::LoginIndexKeyState
-        | TableId::StorageConstruction
-        | TableId::StorageOperation
-        | TableId::FederationPeer
-        | TableId::Roster
-        | TableId::Conversation
-        | TableId::KeyPackage
-        | TableId::ConversationState
-        | TableId::ConversationData
-        | TableId::OneTimeKeyPackage => false,
     }
 }
 
@@ -161,8 +111,10 @@ impl StorageEngine {
         }
         // It is there as long as there was room for everything.
         let mut reference_writer = reference_scratch.as_mut().map(ReferenceScratch::begin);
-        let mut logical_bytes = meta_records_charge()?;
-        let mut backup_bytes = BACKUP_FIXED_STREAM_BYTES;
+        let mut stored = StoredBytes {
+            database: META_ROWS_CHARGE,
+            backup: BACKUP_FIXED_STREAM_BYTES,
+        };
         let login_key_state = self.read_login_index_key_state()?;
         login_key_state.validate_configured_keys(
             self.header.tbs().network_id,
@@ -195,14 +147,7 @@ impl StorageEngine {
                 .visit_rows(table, start, MAX_STORAGE_BYTES, |key, encoded| {
                     let stored_key = StoredKey::new(key.to_vec())?;
                     let sealed = SealedRecord::decode(encoded)?;
-                    let plaintext = sealed.open(
-                        &self.master_key,
-                        self.binding,
-                        table,
-                        sealed.record_schema(),
-                        self.header.tbs().storage_key_generation,
-                        &stored_key,
-                    )?;
+                    let plaintext = self.open_record(table, &stored_key, &sealed)?;
                     crate::validate_record_plaintext(
                         table,
                         &stored_key,
@@ -219,37 +164,21 @@ impl StorageEngine {
                         .get_mut(usize::from(table.as_u16()))
                         .ok_or(StorageError::InvalidEncoding)?;
                     *count = count.checked_add(1).ok_or(StorageError::Overflow)?;
-                    if crate::table_schema(table).codec() == crate::RecordCodecKind::Domain {
-                        let value = crate::PersistentRecordValue::decode(
-                            table,
-                            plaintext.expose_for_storage_codec(),
-                        )?;
-                        validate_recovered_domain_record(table, &value)?;
-                        verify_hashed_key(&stored_key, &value, &seal_context)?;
-                    }
+                    let references = row_references(
+                        table,
+                        &stored_key,
+                        plaintext.expose_for_storage_codec(),
+                        &seal_context,
+                    )?;
                     if let Some(writer) = &mut reference_writer
                         && table.is_integrity_tracked()
                     {
-                        let references = record_references(
-                            table,
-                            &stored_key,
-                            plaintext.expose_for_storage_codec(),
-                        )?;
                         let inserted = writer.insert(table, &stored_key, &references);
                         if self.unless_deferred(inserted)?.is_none() {
                             reference_writer = None;
                         }
                     }
-                    logical_bytes = logical_bytes
-                        .checked_add(logical_record_charge(key.len(), encoded.len())?)
-                        .ok_or(StorageError::Overflow)?;
-                    backup_bytes = backup_bytes
-                        .checked_add(
-                            logical_record_charge(key.len(), encoded.len())?
-                                .checked_add(8)
-                                .ok_or(StorageError::Overflow)?,
-                        )
-                        .ok_or(StorageError::Overflow)?;
+                    stored = stored.plus(StoredBytes::of_row(key.len(), encoded.len())?)?;
                     match table {
                         TableId::LoginIndex => {
                             let login_key = LoginIndexStoredKey::decode(key)?;
@@ -292,22 +221,19 @@ impl StorageEngine {
             table_record_counts,
             state_generation: self.state_meta.tbs().state_generation,
             storage_commit_sequence: self.state_meta.tbs().storage_commit_sequence,
-            manifest_sequence: self.state_meta.tbs().manifest_sequence,
             logical_database_bytes: self.state_meta.tbs().logical_database_bytes,
             bulk_database_bytes: self.state_meta.tbs().bulk_database_bytes,
             backup_stream_bytes: self.state_meta.tbs().backup_stream_bytes,
-            database_binding: self.binding,
+            database_binding: self.header.tbs().binding(),
             storage_key_generation: self.header.tbs().storage_key_generation,
             recovery_epoch: self.header.tbs().recovery_epoch,
             restored_backup_time,
-            database_repaired: self.store.opened_after_repair(),
         };
         let has_single_rows = recovered.table_record_count(TableId::KeyCheck) == 1
             && recovered.table_record_count(TableId::StateMeta) == 1
             && recovered.table_record_count(TableId::LoginIndexKeyState) == 1
             && recovered.table_record_count(TableId::StorageConstruction) == 0;
-        let has_right_sums = logical_bytes == recovered.logical_database_bytes
-            && backup_bytes == recovered.backup_stream_bytes
+        let has_right_sums = stored == self.accounting().records()
             && previous_login_entries == previous_login_generation.map_or(0, |(_, count)| count);
         if has_single_rows && has_right_sums {
             Ok(recovered)
@@ -333,19 +259,7 @@ impl StorageEngine {
 
     fn read_login_index_key_state(&self) -> Result<LoginIndexKeyState, StorageError> {
         let key = StoredKey::new(crate::LOGIN_INDEX_KEY_STATE_KEY.to_vec())?;
-        let encoded = self
-            .store
-            .read_record(TableId::LoginIndexKeyState, key.as_bytes())?
-            .ok_or(StorageError::InvalidEncoding)?;
-        let sealed = SealedRecord::decode(&encoded)?;
-        let plaintext = sealed.open(
-            &self.master_key,
-            self.binding,
-            TableId::LoginIndexKeyState,
-            1,
-            self.header.tbs().storage_key_generation,
-            &key,
-        )?;
+        let plaintext = self.open_needed_row(TableId::LoginIndexKeyState, &key)?;
         LoginIndexKeyState::decode(plaintext.expose_for_storage_codec())
     }
 
@@ -355,6 +269,7 @@ impl StorageEngine {
         let mut scratch =
             ReferenceScratch::create(self.state_directory.scratch_location()?, &require_room)?;
         let mut writer = scratch.begin();
+        let seal_context = self.seal_context()?;
         for table in TableId::ALL {
             if !table.is_integrity_tracked() {
                 continue;
@@ -363,18 +278,12 @@ impl StorageEngine {
                 .visit_table(table, MAX_STORAGE_BYTES, |key, encoded| {
                     let stored_key = StoredKey::new(key.to_vec())?;
                     let sealed = SealedRecord::decode(encoded)?;
-                    let plaintext = sealed.open(
-                        &self.master_key,
-                        self.binding,
-                        table,
-                        sealed.record_schema(),
-                        self.header.tbs().storage_key_generation,
-                        &stored_key,
-                    )?;
-                    let references = record_references(
+                    let plaintext = self.open_record(table, &stored_key, &sealed)?;
+                    let references = row_references(
                         table,
                         &stored_key,
                         plaintext.expose_for_storage_codec(),
+                        &seal_context,
                     )?;
                     writer.insert(table, &stored_key, &references)
                 })?;

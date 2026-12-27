@@ -1,4 +1,4 @@
-//! Startup reconstruction keeps immutable row metadata and releases message bodies.
+//! Reads the history at the start. The text of the messages stays in the database.
 
 use std::collections::BTreeMap;
 
@@ -114,8 +114,7 @@ impl HistoryState {
         message: HistoryMessageRecord,
         logical_bytes: u64,
     ) -> Result<(), RuntimeError> {
-        // Stored codecs permit the Unix epoch, while selection reserves timestamp zero.
-        // Reject it before publishing metadata into the exact-size iterator.
+        // A row can have the time zero, but a message in an answer cannot.
         HistoryPosition::new(
             message.channel_sequence,
             message.message_id,

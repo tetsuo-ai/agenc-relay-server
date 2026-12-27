@@ -1,4 +1,4 @@
-//! Privacy-filtered rendering for read-only registered commands.
+//! The answers to questions. A client reads only what it may know.
 
 use agenc_relay_client_wire::{
     MAX_SEMANTIC_REPLIES, ParsedMessage, StandardReplies, VisibleCloak, WireMessage, numeric_reply,
@@ -27,11 +27,10 @@ use people::{Viewer, render_presence_query, render_user_query, render_whowas};
 
 const NAMES_CHUNK_BYTES: usize = 8_000;
 const WEAK_MASK_NOTICE: &str = "Nickname and cloak masks are weak, reconnectable rules";
-/// What everyone sees in place of a channel's join key.
+/// What everybody sees in place of the key of a channel.
 pub(crate) const HIDDEN_KEY: &str = "*";
 
-/// Returns whether one mask can be bypassed by reconnecting under a new
-/// nickname or cloak.
+/// Whether somebody gets around a mask with a new connection.
 pub(crate) const fn is_reconnectable_mask(mask: &TypedMask) -> bool {
     matches!(
         mask.subject(),
@@ -39,7 +38,7 @@ pub(crate) const fn is_reconnectable_mask(mask: &TypedMask) -> bool {
     )
 }
 
-/// Builds the one fixed warning shown before a reconnectable mask is exposed.
+/// The warning before a mask is shown or changed that somebody gets around with a new connection.
 pub(crate) fn weak_mask_notice(prefix: &str, target: &str) -> Result<WireMessage, RuntimeError> {
     WireMessage::new(prefix, "NOTICE", &[target], Some(WEAK_MASK_NOTICE))
         .map_err(|_| RuntimeError::InvalidValue)
@@ -244,7 +243,7 @@ fn render_mask_list(
         frames.push(weak_mask_notice(prefix, nickname)?);
     }
     for entry in entries {
-        let mask = typed_mask_text(entry.mask());
+        let mask = entry.mask().to_text();
         let created = entry.created_at().get().to_string();
         let middle = if list == MaskList::Ban {
             vec![
@@ -278,7 +277,7 @@ fn render_topic(
 ) -> Result<Vec<WireMessage>, RuntimeError> {
     let channel = visible_channel(domain, requester, name)?;
     let name = channel.name().presentation();
-    crate::mutation_render::topic_lines(domain, prefix, nickname, name, channel.topic())
+    crate::mutation_render::topic_lines(domain, prefix, nickname, name, Some(channel))
 }
 
 pub(crate) fn render_names(
@@ -316,8 +315,8 @@ pub(crate) fn render_names(
         )?;
         endings.push(frames.pop().ok_or(RuntimeError::InvalidValue)?);
     }
-    // One logical NAMES snapshot ends only after every selected channel's
-    // membership rows, including when that snapshot spans several pages.
+    // No list ends before the members of all channels are named, also if the answer has several
+    // pages.
     frames
         .try_reserve(endings.len())
         .map_err(|_| RuntimeError::MemoryExhausted)?;
@@ -475,20 +474,6 @@ fn visible_channel<'a>(
         .ok_or(RuntimeError::InvalidValue)
 }
 
-fn typed_mask_text(mask: &TypedMask) -> String {
-    let subject = match mask.subject() {
-        MaskSubject::Account(account) => format!("$a:{}", account.to_text()),
-        MaskSubject::User(user_id) => format!("$u:{}", user_id.to_base64url()),
-        MaskSubject::Nickname(glob) => format!("$n:{}", glob.pattern()),
-        MaskSubject::Cloak(glob) => format!("$c:{}", glob.pattern()),
-    };
-    if mask.is_quiet() {
-        format!("$q:{subject}")
-    } else {
-        subject
-    }
-}
-
 const fn role_prefix(role: Role) -> Option<char> {
     match role {
         Role::Member => None,
@@ -500,8 +485,7 @@ const fn role_prefix(role: Role) -> Option<char> {
     }
 }
 
-/// The visible user and host fields of one public cloak, from the shared
-/// formatter that every user renderer uses.
+/// The two parts of a mask that come from the cloak: the user and the host.
 fn visible_cloak(cloak: &PublicCloak) -> Result<VisibleCloak, RuntimeError> {
     VisibleCloak::new(cloak).map_err(|_| RuntimeError::InvalidValue)
 }

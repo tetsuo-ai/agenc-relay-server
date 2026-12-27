@@ -6,7 +6,7 @@ mod queue;
 
 pub(crate) use objects::{link_memory, objects_for};
 pub(crate) use queue::room_on_any;
-pub use queue::{LinkHandle, LinkQueue, OUTBOUND_QUEUE_ITEMS, SendRefusal, link_queue};
+pub use queue::{LinkHandle, LinkQueue, OUTBOUND_QUEUE_ITEMS, SendFailure, link_queue};
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
@@ -16,8 +16,8 @@ use agenc_relay_client_wire::StreamFramer;
 use agenc_relay_conversations::framing::Line;
 use agenc_relay_conversations::limits::MAX_LINK_OBJECT_BYTES;
 use agenc_relay_federation_wire::{
-    AssemblyError, AssemblyProgress, FederationCommandTag, FederationFrame, FederationFrameKind,
-    FederationLine, FederationLineText, FragmentAssembler, FragmentDescriptorKey, FrameError,
+    AssemblyError, AssemblyProgress, FederationFrame, FederationFrameKind, FederationLine,
+    FederationLineText, FragmentAssembler, FragmentDescriptorKey, FrameError,
 };
 use agenc_relay_types::{
     BASE_FRAGMENT_IDLE_SECONDS, EntropySource, FEDERATION_KEEPALIVE_IDLE_SECONDS,
@@ -155,21 +155,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FrameReader<S> {
 /// Parses one complete line, which must carry the authenticated peer prefix.
 pub fn parse_frame(line: &str, expected_prefix: &str) -> Result<FederationFrame, ReadFailure> {
     let parts = split_line(line).map_err(|_| ReadFailure::Framing)?;
-    let tags: Vec<FederationCommandTag<'_>> = parts
-        .tag_value
-        .into_iter()
-        .map(|value| {
-            FederationCommandTag::new(
-                agenc_relay_federation_wire::FEDERATION_FRAGMENT_TAG_NAME,
-                Some(value),
-            )
-        })
-        .collect();
-    FederationFrame::parse(
-        FederationLine::new(Some(parts.prefix), &tags, parts.command, &parts.parameters),
-        expected_prefix,
-    )
-    .map_err(ReadFailure::Frame)
+    let line = FederationLine {
+        sender: parts.prefix,
+        fragment: parts.tag_value,
+        command: parts.command,
+        parameters: &parts.parameters,
+    };
+    FederationFrame::parse(line, expected_prefix).map_err(ReadFailure::Frame)
 }
 
 /// The text of a line of the encrypted chats after the command word, or `None` for any other line.
@@ -499,9 +491,10 @@ impl<R: AsyncRead + Unpin> LinkReader<R> {
         }
         let now = millis_since(self.parts_since, now);
         match self.assembler.admit(key, fragment, now) {
-            Ok(AssemblyProgress::Incomplete { .. }) => Ok(()),
+            Ok(AssemblyProgress::Incomplete) => Ok(()),
             Ok(AssemblyProgress::Complete(object)) => {
-                let bytes = u32::try_from(object.len()).map_err(|_| LinkCloseReason::Transport)?;
+                let bytes = u32::try_from(object.as_slice().len())
+                    .map_err(|_| LinkCloseReason::Transport)?;
                 let permit = self
                     .reservations
                     .remove(&object_id)

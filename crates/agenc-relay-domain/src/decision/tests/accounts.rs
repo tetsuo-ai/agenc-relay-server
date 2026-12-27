@@ -10,7 +10,7 @@ use agenc_relay_types::{
 use super::*;
 use crate::decision::accounts::account_change;
 use crate::model::MAX_RESERVED_NICKNAMES;
-use crate::{DirectMessagePolicy, GuestDirectMessagePolicy};
+use crate::{DirectMessagePolicy, DomainCommandKind, GuestDirectMessagePolicy};
 
 const BEFORE: UtcSecond = UtcSecond::from_unix_seconds(99);
 const NOW: UtcSecond = UtcSecond::from_unix_seconds(100);
@@ -222,6 +222,7 @@ fn many_sessions_end_in_one_plan() -> Result<(), DomainError> {
     let told: BTreeSet<UserId> = plan.recipients().iter().collect();
     assert_eq!(told, BTreeSet::from([owner, member, guest]));
     apply(&mut f.state, plan)?;
+    f.state.validate()?;
 
     let left: Vec<UserId> = f.state.session_user_ids().collect();
     assert_eq!(left, [owner, stranger]);
@@ -240,18 +241,16 @@ fn many_sessions_end_in_one_plan() -> Result<(), DomainError> {
 
 /// The owner of the channel invites a guest.
 fn invite_guest(f: &mut Fixture, n: u8, target: UserId) -> Result<(), DomainError> {
-    let channel = f.state.channels.get_mut(&f.channel_id);
-    let channel = channel.ok_or(DomainError::NotFound)?;
-    let invite_id = InviteId::from_bytes([n; 16]);
+    let revision = f.state.revision;
     let invite = Invite {
-        invite_id,
+        invite_id: InviteId::from_bytes([n; 16]),
         target: Principal::Guest(target),
         inviter: f.owner.user_id,
-        creation_revision: channel.revision,
+        creation_revision: revision,
         expires_at: agenc_relay_types::MonotonicTick::from_ticks(1_000),
         expires_at_utc: UtcSecond::from_unix_seconds(1_000),
     };
-    channel.invites.insert(invite_id, invite);
+    f.state.insert_invite(f.channel_id, invite, revision);
     f.state.validate()
 }
 
@@ -866,7 +865,7 @@ fn an_account_without_sessions_can_be_deleted() -> Result<(), DomainError> {
         plan.events(),
         [DomainEvent::AccountDeleted(f.member_account)].as_slice()
     );
-    assert!(plan.recipients().is_empty());
+    assert_eq!(plan.recipients().iter().count(), 0);
     apply(&mut f.state, plan)
 }
 
@@ -1148,7 +1147,7 @@ fn settings_are_read_back_by_the_own_session_and_refused_to_guests() -> Result<(
     let PlanDecision::Query(query) = f.state.plan_authorized(read(&f.owner)?, None)? else {
         return Err(DomainError::InvariantViolation);
     };
-    assert_eq!(query.kind(), DomainCommandKind::AcctSettings);
+    assert_eq!(query.command().kind(), DomainCommandKind::AcctSettings);
     assert_eq!(query.requester(), f.owner.user_id);
     let settings = f
         .state

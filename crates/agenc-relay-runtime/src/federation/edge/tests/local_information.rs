@@ -1,14 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! The information queries an edge answers itself (Sections 14, 20.5.2 and
-//! 20.10): `MOTD`, `LUSERS`, `VERSION`, `TIME`, `ADMIN`, `INFO` and `LINKS`,
-//! plain and labeled, while the coordinator link is active and while it is
-//! down, each after the requests the connection sent before it.
+//! What an edge answers itself, with a link and without one: `MOTD`, `LUSERS`, `VERSION`, `TIME`,
+//! `ADMIN`, `INFO` and `LINKS`. The answer comes behind those to what the client has sent before.
 
 use super::*;
 
-/// Each query with the numeric that ends its reply on an edge whose
-/// configuration holds no MOTD or public information.
+/// Each question, and the number of the last line of its answer. This edge has no message of the day
+/// and no information for the public.
 const QUERIES: [(&str, &str); 7] = [
     ("MOTD", " 422 "),
     ("LUSERS", " 255 "),
@@ -19,8 +17,7 @@ const QUERIES: [(&str, &str); 7] = [
     ("LINKS", " 374 "),
 ];
 
-/// The fixed `LUSERS` reply an edge sends to `nickname`: no count, the same
-/// on every edge in every state (decision D-35).
+/// The answer to `LUSERS`. It is the same on every edge and has no figures.
 fn static_lusers(nickname: &str) -> [String; 2] {
     [
         format!(":{EDGE_NAME} 251 {nickname} :User counts are not published by this server"),
@@ -28,8 +25,7 @@ fn static_lusers(nickname: &str) -> [String; 2] {
     ]
 }
 
-/// Registers `nickname` on a fresh connection through the scripted
-/// coordinator and acknowledges the origin update that carries the session.
+/// Registers a client. The coordinator has heard of its session.
 async fn registered_client(
     hub: &mut Hub,
     inbox: mpsc::Sender<StateCoreMessage>,
@@ -48,8 +44,7 @@ async fn registered_client(
     Ok(client)
 }
 
-/// Sends each query plain and returns its reply lines, requiring the reply
-/// to end with the query's final numeric to the requester.
+/// The answers to all questions, each up to its last line.
 async fn plain_replies(client: &mut Client, nickname: &str) -> TestResult<Vec<Vec<String>>> {
     let mut replies = Vec::new();
     for (query, ending) in QUERIES {
@@ -70,8 +65,7 @@ async fn plain_replies(client: &mut Client, nickname: &str) -> TestResult<Vec<Ve
     Ok(replies)
 }
 
-/// Sends each query with a label and requires its reply to carry that
-/// label: one labeled line, or one labeled batch around every line.
+/// Asks each question with a label. The answer is one line or one batch with this label.
 async fn labeled_replies(client: &mut Client, nickname: &str) -> TestResult {
     let before = client.sink.lines().len();
     client
@@ -100,15 +94,13 @@ async fn labeled_replies(client: &mut Client, nickname: &str) -> TestResult {
 }
 
 #[tokio::test]
-async fn an_active_edge_answers_its_information_queries_itself() -> TestResult {
+async fn an_edge_answers_questions_about_itself_without_the_coordinator() -> TestResult {
     run_edge(|federation, inbox| async move {
         let mut hub = Hub::new(federation);
         hub.establish().await?;
         hub.synchronize().await?;
         let mut client = registered_client(&mut hub, inbox, "lena").await?;
         let replies = plain_replies(&mut client, "lena").await?;
-        // LUSERS has its fixed form, though the projection holds lena's
-        // session.
         assert_eq!(
             replies.get(1).map(Vec::as_slice),
             Some(&static_lusers("lena")[..])
@@ -123,7 +115,7 @@ async fn an_active_edge_answers_its_information_queries_itself() -> TestResult {
             )
         );
         labeled_replies(&mut client, "lena").await?;
-        // This is the first request since the registration.
+        // The coordinator has not been asked anything since the registration.
         client.line("LIST").await?;
         let (_, operation, _) = hub.next_request().await?;
         assert_eq!(asked(&operation)?.0, "LIST");
@@ -133,7 +125,7 @@ async fn an_active_edge_answers_its_information_queries_itself() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_partitioned_edge_still_answers_its_information_queries() -> TestResult {
+async fn an_edge_without_a_link_answers_questions_about_itself() -> TestResult {
     run_edge(|federation, inbox| async move {
         let mut hub = Hub::new(federation);
         hub.establish().await?;
@@ -152,9 +144,8 @@ async fn a_partitioned_edge_still_answers_its_information_queries() -> TestResul
     .await
 }
 
-/// Sends `WHO nora` and then `line`, and requires the reply that contains `answer` to arrive only
-/// after that of the WHO. The answer to `other`, a client that sent its line later, shows that the
-/// edge has read both.
+/// Sends `WHO nora` and then `line`. `answer` has to come behind the answer to the WHO. `other` sends
+/// its line later, so its answer shows that the edge has read both.
 async fn answer_waits_behind_who(
     hub: &mut Hub,
     (client, other): (&mut Client, &mut Client),
@@ -192,7 +183,7 @@ async fn answer_waits_behind_who(
 }
 
 #[tokio::test]
-async fn a_local_answer_waits_behind_the_connections_pending_request() -> TestResult {
+async fn an_answer_of_the_edge_comes_behind_the_answers_to_earlier_commands() -> TestResult {
     run_edge(|federation, inbox| async move {
         let mut hub = Hub::new(federation);
         hub.establish().await?;
@@ -218,7 +209,7 @@ async fn a_local_answer_waits_behind_the_connections_pending_request() -> TestRe
 }
 
 #[tokio::test]
-async fn a_local_query_needs_the_session_in_the_projection() -> TestResult {
+async fn an_edge_answers_only_clients_whose_session_is_in_its_copy() -> TestResult {
     use super::request_refusals::{command, registered_edge};
     let mut fixture = StateCoreFixture::new(varied_entropy())?;
     let context = fixture.context_mut()?;

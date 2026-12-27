@@ -5,8 +5,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, ChannelName, DeviceId, Nickname, PublicCloak, Revision, ServerId,
-    SessionId, UserId,
+    AccountId, ChannelInstanceId, ChannelName, DeviceId, InviteId, MonotonicTick, Nickname,
+    PublicCloak, Revision, ServerId, SessionId, UserId,
 };
 
 use crate::DomainError;
@@ -34,8 +34,6 @@ pub use limits::{
     MAX_RESERVED_NICKNAMES, MAX_ROLE_GRANTS_PER_CHANNEL, MAX_SESSIONS_PER_ACCOUNT,
     OperationalLimitValues, OperationalLimits,
 };
-#[cfg(test)]
-pub(crate) use limits::{MAX_INVITES_NETWORK_WIDE, MAX_INVITES_PER_PRINCIPAL};
 pub use session::{AwayText, SessionSeed, SessionState};
 
 /// Everything that the relay knows of its network.
@@ -56,6 +54,8 @@ pub struct DomainState {
     pub(crate) channel_names: BTreeMap<ChannelName, ChannelInstanceId>,
     /// The channels that are not hidden. This follows from `channels`.
     pub(crate) listed_channels: BTreeSet<ChannelInstanceId>,
+    /// When each invitation ends, by the person whom it is for. This follows from `channels`.
+    pub(crate) invitations: BTreeMap<(Principal, ChannelInstanceId, InviteId), MonotonicTick>,
     pub(crate) operational_limits: OperationalLimits,
 }
 
@@ -88,17 +88,18 @@ impl DomainState {
             channels: BTreeMap::new(),
             channel_names: BTreeMap::new(),
             listed_channels: BTreeSet::new(),
+            invitations: BTreeMap::new(),
             operational_limits: OperationalLimits::HARD_MAX,
         }
     }
 
-    /// Returns the current authoritative revision.
+    /// The revision of the state. Every change makes a new one.
     #[must_use]
     pub const fn revision(&self) -> Revision {
         self.revision
     }
 
-    /// Looks up one live session by its User ID.
+    /// The session of somebody.
     #[must_use]
     pub fn session(&self, user_id: UserId) -> Option<&SessionState> {
         self.sessions.get(&user_id)
@@ -132,19 +133,19 @@ impl DomainState {
         })
     }
 
-    /// Looks up one account by immutable Account ID.
+    /// An account.
     #[must_use]
     pub fn account(&self, account_id: AccountId) -> Option<&AccountState> {
         self.accounts.get(&account_id)
     }
 
-    /// Looks up one channel creation by immutable instance ID.
+    /// A channel.
     #[must_use]
     pub fn channel(&self, channel_id: ChannelInstanceId) -> Option<&ChannelState> {
         self.channels.get(&channel_id)
     }
 
-    /// Returns every live user currently bound to one account.
+    /// The people who are there with an account, one for each session.
     #[must_use]
     pub fn users_for_account(&self, account_id: AccountId) -> Vec<UserId> {
         let sessions = self.sessions_of(account_id);
@@ -209,31 +210,31 @@ impl DomainState {
         Some(session)
     }
 
-    /// Returns the number of live sessions.
+    /// How many sessions there are.
     #[must_use]
     pub fn session_count(&self) -> usize {
         self.sessions.len()
     }
 
-    /// Returns the number of current channel instances.
+    /// How many channels there are.
     #[must_use]
     pub fn channel_count(&self) -> usize {
         self.channels.len()
     }
 
-    /// Returns the number of channels that are not hidden.
+    /// How many of the channels are not hidden.
     #[must_use]
     pub fn listed_channel_count(&self) -> usize {
         self.listed_channels.len()
     }
 
-    /// Resolves one canonical nickname to the current live user.
+    /// Who has a nickname now.
     #[must_use]
     pub fn resolve_nickname(&self, nickname: &Nickname) -> Option<UserId> {
         self.nicknames.get(nickname).copied()
     }
 
-    /// Resolves one canonical channel name to its current channel creation.
+    /// The channel that has a name now.
     #[must_use]
     pub fn resolve_channel(&self, name: &ChannelName) -> Option<ChannelInstanceId> {
         self.channel_names.get(name).copied()
@@ -248,10 +249,30 @@ impl DomainState {
         self.accounts.insert(account.account_id, account)
     }
 
-    /// Adds a channel and its entry in the index of the listed ones.
-    pub(crate) fn insert_channel(&mut self, channel: ChannelState) -> Option<ChannelState> {
-        self.index_visibility(channel.channel_id, channel.visibility);
-        self.channels.insert(channel.channel_id, channel)
+    /// Adds a channel and its index entries. Returns whether its name and its ID were free.
+    pub(crate) fn insert_channel(&mut self, channel: ChannelState) -> bool {
+        let channel_id = channel.channel_id;
+        self.index_visibility(channel_id, channel.visibility);
+        for invite in channel.invites.values() {
+            let key = (invite.target, channel_id, invite.invite_id);
+            self.invitations.insert(key, invite.expires_at);
+        }
+        let same_name = self.channel_names.insert(channel.name.clone(), channel_id);
+        let same_id = self.channels.insert(channel_id, channel);
+        same_name.is_none() && same_id.is_none()
+    }
+
+    /// Takes a channel out, with its index entries.
+    pub(crate) fn remove_channel(&mut self, channel_id: ChannelInstanceId) {
+        let Some(channel) = self.channels.remove(&channel_id) else {
+            return;
+        };
+        self.channel_names.remove(&channel.name);
+        self.listed_channels.remove(&channel_id);
+        for invite in channel.invites.values() {
+            let key = (invite.target, channel_id, invite.invite_id);
+            self.invitations.remove(&key);
+        }
     }
 
     /// Keeps the index of the listed channels right for a channel with this visibility.
@@ -263,25 +284,74 @@ impl DomainState {
         }
     }
 
-    /// Iterates live user identities in canonical order.
+    /// Adds an invitation into a channel.
+    pub(crate) fn insert_invite(
+        &mut self,
+        channel_id: ChannelInstanceId,
+        invite: Invite,
+        revision: Revision,
+    ) {
+        if let Some(channel) = self.channels.get_mut(&channel_id) {
+            let key = (invite.target, channel_id, invite.invite_id);
+            self.invitations.insert(key, invite.expires_at);
+            channel.invites.insert(invite.invite_id, invite);
+            channel.revision = revision;
+        }
+    }
+
+    /// Ends invitations into a channel.
+    pub(crate) fn remove_invites(
+        &mut self,
+        channel_id: ChannelInstanceId,
+        invites: &[InviteId],
+        revision: Revision,
+    ) {
+        let Some(channel) = self.channels.get_mut(&channel_id) else {
+            return;
+        };
+        for invite_id in invites {
+            if let Some(invite) = channel.invites.remove(invite_id) {
+                let key = (invite.target, channel_id, *invite_id);
+                self.invitations.remove(&key);
+            }
+        }
+        channel.revision = revision;
+    }
+
+    /// The invitations of somebody: each with its channel and its end.
+    pub(crate) fn invitations_of(
+        &self,
+        person: Principal,
+    ) -> impl Iterator<Item = (ChannelInstanceId, InviteId, MonotonicTick)> + '_ {
+        let first = (
+            person,
+            ChannelInstanceId::from_bytes([0; 16]),
+            InviteId::from_bytes([0; 16]),
+        );
+        self.invitations
+            .range(first..)
+            .take_while(move |((target, _, _), _)| *target == person)
+            .map(|((_, channel_id, invite_id), end)| (*channel_id, *invite_id, *end))
+    }
+
+    /// Everybody who is there, in the order of the user IDs.
     pub fn session_user_ids(&self) -> impl Iterator<Item = UserId> + '_ {
         self.sessions.keys().copied()
     }
 
-    /// Resolves an accepted session identity to its live user.
+    /// Whose session it is.
     #[must_use]
     pub fn user_for_session(&self, session_id: SessionId) -> Option<UserId> {
         self.session_ids.get(&session_id).copied()
     }
 
-    /// Resolves a public cloak to its live user. Callers must still apply requester-specific
-    /// visibility before disclosure.
+    /// Who has a cloak now. Whether somebody else may learn it is another question.
     #[must_use]
     pub fn user_for_public_cloak(&self, cloak: PublicCloak) -> Option<UserId> {
         self.public_cloaks.get(&cloak).copied()
     }
 
-    /// Finds the account holding a durable reservation for one canonical nickname.
+    /// The account that reserves a nickname.
     #[must_use]
     pub fn nickname_reserved_by(&self, nickname: &Nickname) -> Option<AccountId> {
         self.reserved_nicknames.get(nickname).copied()

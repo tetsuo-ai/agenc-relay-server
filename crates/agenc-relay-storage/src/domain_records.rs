@@ -1,10 +1,7 @@
-//! Canonical body codecs for the persisted domain entities.
+//! The bodies of the rows about accounts, sessions and channels. What stands around a body is in
+//! [`crate::PersistentRecordValue`].
 //!
-//! Each body is a versioned, full-consumption, network-order encoding of one
-//! domain projection. The envelope around it (`PersistentRecordValue`) carries
-//! the table, record kind, revision, generation, expiry, and references; these
-//! codecs own only the table-specific bytes and reject any body a live record
-//! could not have produced.
+//! A body that the relay cannot have written is refused, even if each value in it is possible.
 
 use agenc_relay_domain::{
     AwayText, ChannelKeyVerifier, ChannelModes, DirectMessagePolicy, DurableAccount,
@@ -17,16 +14,16 @@ use agenc_relay_domain::{
 use agenc_relay_types::{
     AccountDevice, AccountId, AccountLabel, AccountRandomId, ChannelInstanceId, ChannelName,
     ControlPolicy, DeviceId, DeviceList, DisplayName, EntryId, Generation, InviteId,
-    MAX_DEVICES_PER_ACCOUNT, MAX_TYPED_MASK_BYTES, MaskSubject, MessageId, Nickname, PublicCloak,
-    Revision, ServerId, SessionId, TypedMask, UserId, UtcSecond,
+    MAX_DEVICES_PER_ACCOUNT, MAX_TYPED_MASK_BYTES, MessageId, Nickname, PublicCloak, Revision,
+    ServerId, SessionId, TypedMask, UserId, UtcSecond,
 };
 
 use crate::StorageError;
 use crate::codec::{Decoder, Encoder};
 
-/// Version prefix shared by every domain body codec.
+/// The version of all of these bodies.
 const DOMAIN_BODY_VERSION: u16 = 1;
-/// Record kind of the rows in a table that has only one kind.
+/// The kind of the rows in a table that has only one kind.
 pub const LIVE_RECORD_KIND: u16 = 1;
 
 const IDENTIFIER_BYTES: usize = 16;
@@ -43,7 +40,7 @@ const LIST_ENTRY_BYTES: usize =
 const MEMBERSHIP_BYTES: usize = IDENTIFIER_BYTES + 1 + IDENTIFIER_BYTES + 2 + 8 + 8;
 const INVITE_BYTES: usize = IDENTIFIER_BYTES + PRINCIPAL_BYTES + IDENTIFIER_BYTES + 8 + 8;
 
-/// Exact ceiling of one encoded account body at every domain limit.
+/// The longest body of an account.
 pub const MAX_ACCOUNT_RECORD_BODY_BYTES: usize = 2
     + IDENTIFIER_BYTES
     + FINGERPRINT_BYTES
@@ -62,7 +59,7 @@ pub const MAX_ACCOUNT_RECORD_BODY_BYTES: usize = 2
     + 8
     + 1
     + 8;
-/// Exact ceiling of one encoded logical-session body at every domain limit.
+/// The longest body of a session.
 pub const MAX_SESSION_RECORD_BODY_BYTES: usize = 2
     + 3 * IDENTIFIER_BYTES
     + 2 * (1 + IDENTIFIER_BYTES)
@@ -79,10 +76,10 @@ pub const MAX_SESSION_RECORD_BODY_BYTES: usize = 2
     + VECTOR_PREFIX_BYTES
     + MAX_CHANNELS_PER_SESSION * IDENTIFIER_BYTES
     + 2 * 8;
-/// Exact ceiling of one typed channel-name index body.
+/// The longest body of the name of a channel.
 pub const MAX_CHANNEL_NAME_RECORD_BODY_BYTES: usize =
     2 + IDENTIFIER_BYTES + VECTOR_PREFIX_BYTES + MAX_CHANNEL_NAME_BYTES;
-/// Exact ceiling of one encoded channel body at every domain limit.
+/// The longest body of a channel.
 pub const MAX_CHANNEL_RECORD_BODY_BYTES: usize = 2
     + IDENTIFIER_BYTES
     + VECTOR_PREFIX_BYTES
@@ -111,11 +108,11 @@ pub const MAX_CHANNEL_RECORD_BODY_BYTES: usize = 2
     + MAX_INVITES_PER_CHANNEL * INVITE_BYTES
     + 2;
 
-/// Codec for live `account` rows.
+/// The body of a row of `account`.
 pub struct AccountRecordBody;
 
 impl AccountRecordBody {
-    /// Encodes one account projection.
+    /// Writes the body.
     pub fn encode(account: &DurableAccount) -> Result<Vec<u8>, StorageError> {
         if !account_is_valid(account) {
             return Err(StorageError::LimitExceeded);
@@ -149,7 +146,7 @@ impl AccountRecordBody {
         Ok(encoder.finish())
     }
 
-    /// Parses one full-consumption account body.
+    /// Reads the body.
     pub fn decode(encoded: &[u8]) -> Result<DurableAccount, StorageError> {
         if encoded.len() > MAX_ACCOUNT_RECORD_BODY_BYTES {
             return Err(StorageError::LimitExceeded);
@@ -210,8 +207,8 @@ impl AccountRecordBody {
     }
 }
 
-/// Whether a live account can have these values. The device list has checked
-/// itself; it is empty as long as the account never installed one.
+/// Whether an account can have these values. The device list has checked itself; it is empty as long
+/// as the account never installed one.
 fn account_is_valid(account: &DurableAccount) -> bool {
     account.contacts.len() <= MAX_CONTACTS_PER_ACCOUNT
         && account.reserved_nicknames.len() <= MAX_RESERVED_NICKNAMES
@@ -244,11 +241,11 @@ fn devices(decoder: &mut Decoder<'_>) -> Result<DeviceList, StorageError> {
     DeviceList::new(devices).map_err(|_| StorageError::InvalidEncoding)
 }
 
-/// Codec for live `session` rows.
+/// The body of a row of `session`.
 pub struct SessionRecordBody;
 
 impl SessionRecordBody {
-    /// Encodes one authoritative logical-session projection.
+    /// Writes the body.
     pub fn encode(session: &DurableSession) -> Result<Vec<u8>, StorageError> {
         validate_session(session).map_err(|_| StorageError::LimitExceeded)?;
         let mut encoder = Encoder::with_capacity(0, MAX_SESSION_RECORD_BODY_BYTES)?;
@@ -276,7 +273,7 @@ impl SessionRecordBody {
         Ok(encoder.finish())
     }
 
-    /// Parses one full-consumption authoritative logical-session body.
+    /// Reads the body.
     pub fn decode(encoded: &[u8]) -> Result<DurableSession, StorageError> {
         if encoded.len() > MAX_SESSION_RECORD_BODY_BYTES {
             return Err(StorageError::LimitExceeded);
@@ -388,20 +385,20 @@ fn optional_account_id(decoder: &mut Decoder<'_>) -> Result<Option<AccountId>, S
     Ok(optional_id(decoder)?.map(|id| AccountRandomId::from_bytes(id).to_account_id()))
 }
 
-/// Decoded channel-name index binding.
+/// What a row of `channel_name` says.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DecodedChannelNameRecord {
-    /// Exact channel identity carried by the index row.
+    /// The channel.
     pub channel_id: ChannelInstanceId,
-    /// Validated stable spelling used to rederive the private index key.
+    /// Its name. The key of the row is a hash of it.
     pub name: ChannelName,
 }
 
-/// Codec for live `channel_name` index rows.
+/// The body of a row of `channel_name`.
 pub struct ChannelNameRecordBody;
 
 impl ChannelNameRecordBody {
-    /// Encodes a typed channel identity and stable name binding.
+    /// Writes the body.
     pub fn encode(
         channel_id: ChannelInstanceId,
         name: &ChannelName,
@@ -413,7 +410,7 @@ impl ChannelNameRecordBody {
         Ok(encoder.finish())
     }
 
-    /// Decodes one complete channel identity and name binding.
+    /// Reads the body.
     pub fn decode(encoded: &[u8]) -> Result<DecodedChannelNameRecord, StorageError> {
         if encoded.len() > MAX_CHANNEL_NAME_RECORD_BODY_BYTES {
             return Err(StorageError::LimitExceeded);
@@ -428,11 +425,11 @@ impl ChannelNameRecordBody {
     }
 }
 
-/// Codec for live `channel` rows.
+/// The body of a row of `channel`.
 pub struct ChannelRecordBody;
 
 impl ChannelRecordBody {
-    /// Encodes one complete channel projection.
+    /// Writes the body.
     pub fn encode(channel: &DurableChannel) -> Result<Vec<u8>, StorageError> {
         validate_channel(channel).map_err(|_| StorageError::LimitExceeded)?;
         let mut encoder = Encoder::with_capacity(0, MAX_CHANNEL_RECORD_BODY_BYTES)?;
@@ -465,7 +462,7 @@ impl ChannelRecordBody {
         Ok(encoder.finish())
     }
 
-    /// Parses one full-consumption channel body.
+    /// Reads the body.
     pub fn decode(encoded: &[u8]) -> Result<DurableChannel, StorageError> {
         if encoded.len() > MAX_CHANNEL_RECORD_BODY_BYTES {
             return Err(StorageError::LimitExceeded);
@@ -525,81 +522,55 @@ fn decode_channel(decoder: &mut Decoder<'_>) -> Result<DurableChannel, StorageEr
 
 fn validate_channel(channel: &DurableChannel) -> Result<(), StorageError> {
     validate_channel_text(channel)?;
-    let ordered_memberships = ascending(
-        &channel
-            .memberships
+    let (members, grants) = (&channel.memberships, &channel.role_grants);
+    let is_known = |revision: Revision| revision.get() != 0 && revision <= channel.revision;
+    // A temporary channel ends with its last member. In a permanent one the role of an account is a
+    // grant, which stays when the session ends.
+    let fits_persistence = match channel.persistence {
+        PersistencePolicy::Ephemeral => !members.is_empty() && grants.is_empty(),
+        PersistencePolicy::Registered => members
             .iter()
-            .map(|membership| membership.user_id)
-            .collect::<Vec<_>>(),
-    );
-    let ordered_grants = ascending(
-        &channel
-            .role_grants
-            .iter()
-            .map(|(account_id, _)| *account_id)
-            .collect::<Vec<_>>(),
-    );
-    let ordered_invites = ascending(
-        &channel
+            .all(|member| member.account_id.is_none() || member.session_role == Role::Member),
+    };
+    let is_valid = fits_persistence
+        && members.len() <= MAX_MEMBERS_PER_CHANNEL
+        && grants.len() <= MAX_ROLE_GRANTS_PER_CHANNEL
+        && channel.invites.len() <= MAX_INVITES_PER_CHANNEL
+        && members.is_sorted_by(|a, b| a.user_id < b.user_id)
+        && grants.is_sorted_by(|a, b| a.0 < b.0)
+        && channel
+            .invites
+            .is_sorted_by(|a, b| a.invite_id < b.invite_id)
+        && channel.modes.join_key == channel.key_verifier.is_some()
+        && channel.member_limit != Some(0)
+        && grants.iter().all(|(_, role)| *role != Role::Member)
+        && members.iter().all(|member| {
+            is_known(member.membership_revision)
+                && member.effective_role == member.session_role.max(granted_role(channel, member))
+        })
+        && channel
             .invites
             .iter()
-            .map(|invite| invite.invite_id)
-            .collect::<Vec<_>>(),
-    );
-    if (channel.persistence == PersistencePolicy::Ephemeral
-        && (channel.memberships.is_empty() || !channel.role_grants.is_empty()))
-        || channel.modes.join_key != channel.key_verifier.is_some()
-        || channel.memberships.len() > MAX_MEMBERS_PER_CHANNEL
-        || channel.role_grants.len() > MAX_ROLE_GRANTS_PER_CHANNEL
-        || channel.invites.len() > MAX_INVITES_PER_CHANNEL
-        || !ordered_memberships
-        || !ordered_grants
-        || channel
-            .role_grants
-            .iter()
-            .any(|(_, role)| *role == Role::Member)
-        || !ordered_invites
-        || [
-            &channel.bans,
-            &channel.exceptions,
-            &channel.invite_exceptions,
-        ]
-        .iter()
-        .any(|entries| entries.len() > MAX_MASK_ENTRIES_PER_LIST)
-    {
-        return Err(StorageError::InvalidEncoding);
+            .all(|invite| is_known(invite.creation_revision));
+    if is_valid {
+        Ok(())
+    } else {
+        Err(StorageError::InvalidEncoding)
     }
-    if channel.memberships.iter().any(|membership| {
-        membership.membership_revision.get() == 0
-            || membership.membership_revision > channel.revision
-            || membership.effective_role < membership.session_role
-            || (channel.persistence == PersistencePolicy::Registered
-                && membership.account_id.is_some()
-                && membership.session_role != Role::Member)
-    }) {
-        return Err(StorageError::InvalidEncoding);
-    }
-    if channel.invites.iter().any(|invite| {
-        invite.creation_revision.get() == 0 || invite.creation_revision > channel.revision
-    }) {
-        return Err(StorageError::InvalidEncoding);
-    }
-    for membership in &channel.memberships {
-        let grant = membership
-            .account_id
-            .and_then(|account_id| {
-                channel
-                    .role_grants
-                    .binary_search_by_key(&account_id, |(current, _)| *current)
-                    .ok()
-                    .and_then(|index| channel.role_grants.get(index).map(|(_, role)| *role))
-            })
-            .unwrap_or(Role::Member);
-        if membership.effective_role != std::cmp::max(membership.session_role, grant) {
-            return Err(StorageError::InvalidEncoding);
-        }
-    }
-    Ok(())
+}
+
+/// The role that the channel has given to the account of a member.
+fn granted_role(channel: &DurableChannel, member: &DurableMembership) -> Role {
+    let grants = &channel.role_grants;
+    member
+        .account_id
+        .and_then(|id| {
+            grants
+                .binary_search_by_key(&id, |(account, _)| *account)
+                .ok()
+        })
+        .and_then(|index| grants.get(index))
+        .map_or(Role::Member, |(_, role)| *role)
 }
 
 fn validate_channel_text(channel: &DurableChannel) -> Result<(), StorageError> {
@@ -628,14 +599,7 @@ fn validate_channel_text(channel: &DurableChannel) -> Result<(), StorageError> {
 
 fn validate_canonical_mask(text: &str) -> Result<(), StorageError> {
     let mask = TypedMask::parse(text).map_err(|_| StorageError::InvalidEncoding)?;
-    let subject = text.strip_prefix("$q:").unwrap_or(text);
-    let value = subject.get(3..).ok_or(StorageError::InvalidEncoding)?;
-    let canonical = match mask.subject() {
-        MaskSubject::Account(id) => value == id.to_text(),
-        MaskSubject::User(id) => value == id.to_base64url(),
-        MaskSubject::Nickname(glob) | MaskSubject::Cloak(glob) => value == glob.pattern(),
-    };
-    if !canonical {
+    if mask.to_text() != text {
         return Err(StorageError::InvalidEncoding);
     }
     Ok(())
@@ -929,10 +893,7 @@ fn invites(decoder: &mut Decoder<'_>) -> Result<Vec<DurableInvite>, StorageError
 }
 
 fn ascending<T: Ord>(values: &[T]) -> bool {
-    values.windows(2).all(|pair| match pair {
-        [first, second] => first < second,
-        _ => true,
-    })
+    values.is_sorted_by(|a, b| a < b)
 }
 
 const fn presence_byte(policy: PresencePolicy) -> u8 {
@@ -1077,7 +1038,7 @@ fn history_from(byte: u8) -> Result<HistoryPolicy, StorageError> {
 
 #[cfg(test)]
 pub(crate) mod fixtures {
-    //! Smallest valid live bodies for tests that need a real domain row.
+    //! The smallest accounts, sessions and channels, for tests that need rows of them.
 
     use agenc_relay_domain::{
         ChannelModes, DirectMessagePolicy, DurableAccount, DurableChannel, DurableSession,
@@ -1092,8 +1053,8 @@ pub(crate) mod fixtures {
     use super::{AccountRecordBody, ChannelRecordBody, SessionRecordBody};
     use crate::{StorageError, TableId};
 
-    /// Returns the smallest valid live body for a domain table, or an empty body for
-    /// tables whose live bodies remain opaque to storage.
+    /// Returns the smallest body for a row of the table. It is empty if this crate does not know the
+    /// bodies of the table.
     pub(crate) fn live_body(table: TableId, seed: u8) -> Result<Vec<u8>, StorageError> {
         match table {
             TableId::Account => AccountRecordBody::encode(&account(seed)),

@@ -29,14 +29,14 @@ fn deadline(
 }
 
 #[tokio::test]
-async fn a_timer_owned_elsewhere_is_not_claimed() -> TestResult {
+async fn a_timer_of_another_part_is_left_alone() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
     let context = fixture.context_mut()?;
     let mut executor = executor();
     let connection = TimedId::Connection(ConnectionGeneration::new(5));
-    let other_owner = deadline(context, TimerKind::CommandDeadline, connection)?;
+    let of_connection = deadline(context, TimerKind::CommandDeadline, connection)?;
     assert!(matches!(
-        executor.timer_fired(context, other_owner),
+        executor.timer_fired(context, of_connection),
         Ok(false)
     ));
     let other_kind = deadline(context, TimerKind::Ping, TimedId::Sequence(5))?;
@@ -48,7 +48,7 @@ async fn a_timer_owned_elsewhere_is_not_claimed() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_command_deadline_without_a_continuation_is_consumed() -> TestResult {
+async fn the_time_of_a_command_that_no_longer_waits_does_nothing() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
     let context = fixture.context_mut()?;
     let mut executor = executor();
@@ -56,14 +56,17 @@ async fn a_command_deadline_without_a_continuation_is_consumed() -> TestResult {
     assert!(matches!(executor.timer_fired(context, unknown), Ok(true)));
 
     executor.by_sequence.insert(78, CryptoJobId::new(9));
-    let orphaned = deadline(context, TimerKind::CommandDeadline, TimedId::Sequence(78))?;
-    assert!(matches!(executor.timer_fired(context, orphaned), Ok(true)));
+    let without_command = deadline(context, TimerKind::CommandDeadline, TimedId::Sequence(78))?;
+    assert!(matches!(
+        executor.timer_fired(context, without_command),
+        Ok(true)
+    ));
     assert!(executor.pending.is_empty());
     Ok(())
 }
 
 #[tokio::test]
-async fn a_completion_for_an_unowned_job_is_ignored() -> TestResult {
+async fn work_on_a_key_that_nobody_waits_for_does_nothing() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
     let context = fixture.context_mut()?;
     let mut executor = executor();
@@ -79,7 +82,7 @@ async fn a_completion_for_an_unowned_job_is_ignored() -> TestResult {
 }
 
 #[tokio::test]
-async fn closing_a_connection_without_a_continuation_cancels_nothing() -> TestResult {
+async fn a_client_can_leave_while_it_waits_for_nothing() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![41; 4096])?;
     let context = fixture.context_mut()?;
     let mut executor = executor();

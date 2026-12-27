@@ -1,9 +1,9 @@
-//! The entries of one kind that a replica holds.
+//! The entries of one kind in a copy.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeBounds;
 
-use agenc_relay_types::{AccountId, ChannelName, UserId};
+use agenc_relay_types::{AccountId, UserId};
 
 use crate::federation::record::{
     AccountRecord, ChannelDetailRecord, InviteRecord, MembershipRecord, SessionRecord,
@@ -26,19 +26,19 @@ impl Entry for SessionRecord {
     }
 }
 
-impl Entry for ChannelDetailRecord {
-    type Second = ChannelName;
-
-    fn second(&self) -> Option<ChannelName> {
-        Some(self.name.clone())
-    }
-}
-
 impl Entry for MembershipRecord {
     type Second = UserId;
 
     fn second(&self) -> Option<UserId> {
         Some(self.user_id)
+    }
+}
+
+impl Entry for ChannelDetailRecord {
+    type Second = ();
+
+    fn second(&self) -> Option<()> {
+        None
     }
 }
 
@@ -58,8 +58,7 @@ impl Entry for AccountRecord {
     }
 }
 
-/// Entries by their key. The changes since the last [`Self::keep`] can be
-/// taken back.
+/// Entries by their key. The changes since the last [`Self::keep`] can be taken back.
 #[derive(Clone)]
 pub(super) struct Table<K, V: Entry> {
     entries: BTreeMap<K, V>,
@@ -80,7 +79,7 @@ impl<K, V: Entry> Default for Table<K, V> {
 
 impl<K: PartialEq, V: Entry + PartialEq> PartialEq for Table<K, V> {
     fn eq(&self, other: &Self) -> bool {
-        self.entries == other.entries
+        self.entries == other.entries && self.by_second == other.by_second
     }
 }
 

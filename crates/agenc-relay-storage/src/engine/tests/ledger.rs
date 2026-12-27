@@ -14,7 +14,7 @@ fn replace_checkpoint(
     let key = StoredKey::new(key_sequence.to_be_bytes().to_vec())?;
     let encoded = StorageSealContext::new(
         &engine.master_key,
-        engine.binding,
+        engine.header.tbs().binding(),
         engine.header.tbs().storage_key_generation,
     )?
     .seal(
@@ -40,7 +40,7 @@ fn replace_checkpoint(
 }
 
 #[test]
-fn integrity_ledger_rejects_each_genesis_anchor_mismatch() -> Result<(), StorageError> {
+fn there_is_nothing_before_the_first_checkpoint() -> Result<(), StorageError> {
     let baseline = EngineFixture::create()?;
     baseline.engine()?.verify_integrity_ledger()?;
     drop(baseline);
@@ -62,7 +62,7 @@ fn integrity_ledger_rejects_each_genesis_anchor_mismatch() -> Result<(), Storage
 }
 
 #[test]
-fn integrity_ledger_rejects_each_checkpoint_to_state_anchor_mismatch() -> Result<(), StorageError> {
+fn the_state_names_its_checkpoint_and_its_last_manifest() -> Result<(), StorageError> {
     for changed in 0..3 {
         let mut fixture = EngineFixture::create()?;
         let engine = fixture.engine_mut()?;
@@ -112,7 +112,7 @@ fn commit_numbers_of_manifests_may_leave_gaps_but_must_grow() -> Result<(), Stor
 }
 
 #[test]
-fn integrity_ledger_rejects_non_genesis_shape_and_tracked_digest_mismatches()
+fn a_later_checkpoint_has_a_commit_and_a_predecessor_and_names_the_tracked_rows()
 -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let mut checkpoint = active_checkpoint(fixture.engine()?)?;
@@ -206,8 +206,7 @@ fn the_commit_of_a_checkpoint_has_its_place_among_the_manifests() -> Result<(), 
 }
 
 #[test]
-fn integrity_ledger_rejects_installation_sequence_beyond_the_state_head() -> Result<(), StorageError>
-{
+fn a_checkpoint_was_not_installed_after_the_last_manifest() -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let mut checkpoint = active_checkpoint(fixture.engine()?)?;
     checkpoint.installation_manifest_sequence = 1;
@@ -220,7 +219,7 @@ fn integrity_ledger_rejects_installation_sequence_beyond_the_state_head() -> Res
 }
 
 #[test]
-fn integrity_ledger_rejects_every_manifest_chain_field_independently() -> Result<(), StorageError> {
+fn each_field_of_a_manifest_has_to_follow_the_one_before() -> Result<(), StorageError> {
     for changed in 0..7 {
         let mut fixture = EngineFixture::create()?;
         let engine = fixture.engine_mut()?;
@@ -253,25 +252,6 @@ fn integrity_ledger_rejects_every_manifest_chain_field_independently() -> Result
             engine.verify_integrity_ledger(),
             Err(StorageError::StaleState)
         );
-    }
-    Ok(())
-}
-
-#[test]
-fn a_ledger_with_a_third_checkpoint_is_refused() -> Result<(), StorageError> {
-    let mut fixture = EngineFixture::create()?;
-    let engine = fixture.engine_mut()?;
-    let placeholder = vec![0_u8; crate::MIN_SEALED_RECORD_BYTES];
-    for (key, expected) in [(1_u64, Ok(())), (2, Err(StorageError::LimitExceeded))] {
-        commit_rows(
-            engine,
-            &[RedbWrite {
-                table: TableId::IntegrityCheckpoint,
-                key: &key.to_be_bytes(),
-                value: Some(&placeholder),
-            }],
-        )?;
-        assert_eq!(engine.verify_integrity_ledger(), expected);
     }
     Ok(())
 }

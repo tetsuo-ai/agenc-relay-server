@@ -1,4 +1,4 @@
-//! Lossless conversion of an immutable page of history.
+//! The object of a page of history.
 
 #[cfg(test)]
 #[path = "history/tests/history.rs"]
@@ -114,9 +114,6 @@ pub(crate) fn messages_of(
 ) -> Result<Vec<HistoryMessageRecord>, CodecError> {
     let channel_id = page.channel_id()?;
     let objects = page.messages()?;
-    if objects.len() > crate::state_core::history::HISTORY_PAGE_MESSAGES {
-        return Err(CodecError::CrossReference);
-    }
     let mut messages = Vec::new();
     messages
         .try_reserve_exact(objects.len())

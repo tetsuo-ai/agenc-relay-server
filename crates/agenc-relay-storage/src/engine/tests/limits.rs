@@ -4,116 +4,67 @@
 use super::*;
 
 #[test]
-fn storage_engine_limits_reject_every_independent_profile_boundary() {
-    assert_eq!(engine_limits().validate(), Ok(engine_limits()));
-    let cases = [
-        StorageEngineLimits {
-            redb_cache_bytes: 0,
-            ..engine_limits()
-        },
-        StorageEngineLimits {
-            database_max_bytes: MIN_STORAGE_BYTES - 1,
-            ..engine_limits()
-        },
-        StorageEngineLimits {
-            database_max_bytes: MAX_STORAGE_BYTES + 1,
-            backup_max_bytes: MAX_STORAGE_BYTES + 1,
-            ..engine_limits()
-        },
-        StorageEngineLimits {
-            backup_max_bytes: MIN_STORAGE_BYTES - 1,
-            ..engine_limits()
-        },
-        StorageEngineLimits {
-            database_max_bytes: MIN_STORAGE_BYTES + 1,
-            backup_max_bytes: MIN_STORAGE_BYTES,
-            ..engine_limits()
-        },
-        StorageEngineLimits {
-            fixed_reserve_bytes: MIN_FIXED_RESERVE_BYTES - 1,
-            ..engine_limits()
-        },
-        StorageEngineLimits {
-            fixed_reserve_bytes: MAX_STORAGE_BYTES + 1,
-            ..engine_limits()
-        },
-        StorageEngineLimits {
-            reserve_percent: 0,
-            ..engine_limits()
-        },
-        StorageEngineLimits {
-            reserve_percent: 26,
-            ..engine_limits()
-        },
-        StorageEngineLimits {
-            integrity_checkpoint_manifests: MIN_CHECKPOINT_MANIFESTS - 1,
-            ..engine_limits()
-        },
-        StorageEngineLimits {
-            integrity_checkpoint_manifests: MAX_RETAINED_MANIFESTS + 1,
-            ..engine_limits()
-        },
-    ];
-    for limits in cases {
+fn the_cache_is_not_empty_and_the_reserve_stays_in_its_range() {
+    let fixed = |bytes| StorageEngineLimits {
+        fixed_reserve_bytes: bytes,
+        ..engine_limits()
+    };
+    let percent = |percent| StorageEngineLimits {
+        reserve_percent: percent,
+        ..engine_limits()
+    };
+    let no_cache = StorageEngineLimits {
+        redb_cache_bytes: 0,
+        ..engine_limits()
+    };
+    let larger_than_a_backup = StorageEngineLimits {
+        database_max_bytes: engine_limits().backup_max_bytes + 1,
+        ..engine_limits()
+    };
+    for limits in [
+        engine_limits(),
+        fixed(MIN_FIXED_RESERVE_BYTES),
+        fixed(MAX_STORAGE_BYTES),
+        percent(1),
+        percent(25),
+    ] {
+        assert_eq!(limits.validate(), Ok(limits));
+    }
+    for limits in [
+        no_cache,
+        larger_than_a_backup,
+        fixed(MIN_FIXED_RESERVE_BYTES - 1),
+        fixed(MAX_STORAGE_BYTES + 1),
+        percent(0),
+        percent(26),
+    ] {
         assert_eq!(limits.validate(), Err(StorageError::LimitExceeded));
     }
 }
 
 #[test]
-fn storage_engine_limits_reject_backup_maximum_above_protocol_ceiling() {
-    assert_eq!(
-        StorageEngineLimits {
-            backup_max_bytes: MAX_STORAGE_BYTES + 1,
-            ..engine_limits()
-        }
-        .validate(),
-        Err(StorageError::LimitExceeded)
-    );
-}
-
-#[test]
-fn runtime_limits_reject_each_bound_violation() {
-    let too_large = MAX_STORAGE_BYTES.saturating_add(1);
-    assert!(
-        StorageRuntimeLimits::new(
-            MIN_STORAGE_BYTES,
-            MIN_STORAGE_BYTES,
-            MIN_CHECKPOINT_MANIFESTS
-        )
-        .is_ok()
-    );
+fn a_database_fits_into_a_backup_and_both_stay_in_their_range() {
+    let (small, large) = (MIN_STORAGE_BYTES, MAX_STORAGE_BYTES);
+    let (few, many) = (MIN_CHECKPOINT_MANIFESTS, MAX_RETAINED_MANIFESTS);
     for (database, backup, manifests) in [
-        (
-            MIN_STORAGE_BYTES - 1,
-            MIN_STORAGE_BYTES,
-            MIN_CHECKPOINT_MANIFESTS,
-        ),
-        (too_large, too_large, MIN_CHECKPOINT_MANIFESTS),
-        (
-            MIN_STORAGE_BYTES,
-            MIN_STORAGE_BYTES - 1,
-            MIN_CHECKPOINT_MANIFESTS,
-        ),
-        (MIN_STORAGE_BYTES, too_large, MIN_CHECKPOINT_MANIFESTS),
-        (
-            MIN_STORAGE_BYTES + 1,
-            MIN_STORAGE_BYTES,
-            MIN_CHECKPOINT_MANIFESTS,
-        ),
-        (
-            MIN_STORAGE_BYTES,
-            MIN_STORAGE_BYTES,
-            MIN_CHECKPOINT_MANIFESTS - 1,
-        ),
-        (
-            MIN_STORAGE_BYTES,
-            MIN_STORAGE_BYTES,
-            MAX_RETAINED_MANIFESTS + 1,
-        ),
+        (small, small, few),
+        (large, large, many),
+        (small, large, few),
+    ] {
+        assert!(StorageRuntimeLimits::new(database, backup, manifests).is_ok());
+    }
+    for (database, backup, manifests) in [
+        (small - 1, small, few),
+        (small - 1, small - 1, few),
+        (large, large + 1, few),
+        (large + 1, large + 1, few),
+        (small + 1, small, few),
+        (small, small, few - 1),
+        (small, small, many + 1),
     ] {
         assert_eq!(
-            StorageRuntimeLimits::new(database, backup, manifests).err(),
-            Some(StorageError::LimitExceeded)
+            StorageRuntimeLimits::new(database, backup, manifests),
+            Err(StorageError::LimitExceeded)
         );
     }
 }
@@ -171,7 +122,7 @@ fn a_backup_keeps_the_limits_that_it_started_with() -> Result<(), StorageError> 
 }
 
 #[test]
-fn a_commit_is_refused_at_each_manifest_ceiling() -> Result<(), StorageError> {
+fn a_batch_is_refused_if_the_manifests_are_too_many_or_too_long() -> Result<(), StorageError> {
     for use_bytes in [false, true] {
         let mut fixture = EngineFixture::create()?;
         let engine = fixture.engine_mut()?;

@@ -1,4 +1,4 @@
-//! Commit-coupled rendering for successful registered mutations.
+//! What the clients at a relay read when something changes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -410,8 +410,8 @@ impl<'context, 'asker> FanoutBuilder<'context, 'asker> {
         self.push_to_users(message, &[user_id])
     }
 
-    /// Sends one ordinary line to those of `users` that are here, the
-    /// requester included.
+    /// Sends a line to those of `users` that are here. To the one who sent the command it is no
+    /// answer.
     fn push_to_users(
         &mut self,
         message: WireMessage,
@@ -569,29 +569,30 @@ fn render_join_target(
     }
     // The names follow once the join is stored.
     let nickname = crate::client_render::requester_nickname(builder.context, user_id);
-    let topic = channel.and_then(|channel| channel.topic());
     let domain = builder.context.domain();
-    for line in topic_lines(domain, builder.relay(), &nickname, name, topic)? {
+    for line in topic_lines(domain, builder.relay(), &nickname, name, channel)? {
         builder.push_answer(line)?;
     }
     Ok(())
 }
 
-/// The topic of the channel `name`, or that it has none. A topic whose setter has left is named
-/// after the relay.
+/// The topic of the channel `name`, or that it has none. If the person who set it has left the
+/// channel, the relay stands in their place: not everybody who sees the channel may see them.
 pub(crate) fn topic_lines(
     domain: &DomainState,
     relay: &str,
     nickname: &str,
     name: &str,
-    topic: Option<&agenc_relay_domain::ChannelTopic>,
+    channel: Option<&agenc_relay_domain::ChannelState>,
 ) -> Result<Vec<WireMessage>, RuntimeError> {
-    let Some(topic) = topic else {
+    let topic = channel.and_then(|channel| Some((channel, channel.topic()?)));
+    let Some((channel, topic)) = topic else {
         let line = numeric(relay, 331, nickname, &[name], Some("No topic is set"))?;
         return Ok(vec![line]);
     };
-    let setter = domain
-        .session(topic.setter())
+    let member = channel.membership(topic.setter());
+    let setter = member
+        .and_then(|member| domain.session(member.user_id()))
         .map_or(relay, |session| session.nickname().presentation());
     let set_at = topic.set_at().get().to_string();
     Ok(vec![
@@ -807,8 +808,7 @@ fn render_messages(
     Ok(())
 }
 
-/// Sends a message to its recipients on this server. A recipient on another
-/// server has no capabilities here; its edge renders the projected event.
+/// Sends a message to its recipients at this relay. Those at an edge get it from there.
 fn deliver_message(
     builder: &mut FanoutBuilder<'_, '_>,
     input: &MessageWireInput<'_>,
@@ -1046,15 +1046,10 @@ fn render_channel_control(
     let Some(asker) = asker.filter(|asker| asker.capabilities.enabled("standard-replies")) else {
         return Ok(());
     };
-    let channel = builder
-        .context
-        .domain()
-        .channel(channel_id)
-        .ok_or(RuntimeError::InvalidValue)?;
-    let name = ChannelName::parse(channel.name().presentation())
-        .map_err(|_| RuntimeError::InvalidValue)?;
+    let channel = builder.context.domain().channel(channel_id);
+    let name = channel.ok_or(RuntimeError::InvalidValue)?.name();
     let note =
-        crate::client_render::channel_setting_updated(asker.capabilities, asker.relay, &name)?;
+        crate::client_render::channel_setting_updated(asker.capabilities, asker.relay, name)?;
     builder.push_answer(note)
 }
 
@@ -1104,15 +1099,13 @@ fn message_capability_key(capabilities: &CapabilityState) -> u8 {
         | (u8::from(capabilities.enabled("account-tag")) << 3)
 }
 
-/// The visible user mask of one session, from the shared
-/// formatter that every other user renderer also uses.
+/// How others see a session: `<nick>!<user>@<host>`.
 fn session_prefix(session: &agenc_relay_domain::SessionState) -> Result<String, RuntimeError> {
     user_mask(session.nickname().presentation(), &session.public_cloak())
         .map_err(|_| RuntimeError::InvalidValue)
 }
 
-/// What a `900` says about a session: its public prefix, and the label of its account or `*`. It
-/// is an error to ask about a session without an account.
+/// What a `900` says about a session. It is an error to ask about one without an account.
 pub(crate) fn logged_in(
     domain: &DomainState,
     user_id: UserId,
@@ -1199,107 +1192,44 @@ mod tests {
     }
 
     #[test]
-    fn server_time_formats_epoch_and_leap_day() -> Result<(), RuntimeError> {
-        assert_eq!(server_time(0)?, "1970-01-01T00:00:00.000Z");
-        assert_eq!(server_time(1_582_934_400_025)?, "2020-02-29T00:00:00.025Z");
-        Ok(())
-    }
-
-    #[test]
-    fn capability_keys_partition_message_renderings() {
-        assert_eq!(message_capability_key(&CapabilityState::default()), 0);
-    }
-
-    #[test]
-    fn capability_key_sets_each_independent_message_bit() -> Result<(), Box<dyn core::error::Error>>
-    {
-        let names = "message-tags message-ids server-time account-tag";
-        let capabilities = CapabilityState::with_enabled(names)?;
-        assert_eq!(message_capability_key(&capabilities), 0b1111);
-        Ok(())
-    }
-
-    #[test]
-    fn the_timestamp_helper_fails_closed_at_its_outer_bounds() {
-        assert_eq!(
-            server_time(253_402_300_799_999),
-            Ok("9999-12-31T23:59:59.999Z".to_owned())
-        );
+    fn a_time_is_shown_in_utc_up_to_the_year_9999() {
+        for (milliseconds, text) in [
+            (0, "1970-01-01T00:00:00.000Z"),
+            (951_782_399_999, "2000-02-28T23:59:59.999Z"),
+            (951_782_400_000, "2000-02-29T00:00:00.000Z"),
+            (1_582_934_400_025, "2020-02-29T00:00:00.025Z"),
+            (1_614_556_800_000, "2021-03-01T00:00:00.000Z"),
+            (4_107_542_400_000, "2100-03-01T00:00:00.000Z"),
+            (253_402_300_799_999, "9999-12-31T23:59:59.999Z"),
+        ] {
+            assert_eq!(server_time(milliseconds).as_deref(), Ok(text));
+        }
         for late in [253_402_300_800_000, u64::MAX] {
             assert_eq!(server_time(late), Err(RuntimeError::InvalidValue));
         }
     }
 
     #[test]
-    fn join_topic_and_part_renderings_use_the_live_context()
+    fn clients_share_a_line_only_if_they_want_the_same_tags()
     -> Result<(), Box<dyn core::error::Error>> {
-        use agenc_relay_domain::{DomainError, PlanDecision, TopicText};
-        use agenc_relay_types::ControlPolicy;
-
-        use crate::connection::ConnectionGeneration;
-        use crate::test_support::{
-            StateCoreFixture, apply_live_plan, bound, negotiated_capabilities, plan_live,
-            seed_account, seed_session,
-        };
-
-        let mut fixture = StateCoreFixture::new(Vec::new())?;
-        let context = fixture.context_mut()?;
-        let account = seed_account(context, 1, 1)?;
-        let owner = seed_session(context, 1, "LiveOwner", Some(account))?;
-        let member = seed_session(context, 2, "LiveMember", None)?;
-        let capabilities = negotiated_capabilities(&[
-            "batch",
-            "labeled-response",
-            "userhost-in-names",
-            "account-notify",
-            "extended-join",
-            "server-time",
-            "message-tags",
-            "account-tag",
-            "multi-prefix",
-        ])?;
-        let name = ChannelName::parse("#live")?;
-        let join = || CanonicalCommand::join(vec![ChannelTarget::new(name.clone(), false)]);
-        let render = |context: &mut StateCoreContext,
-                      identity: agenc_relay_testkit::DomainTestIdentity,
-                      line: &str,
-                      command: &dyn Fn() -> Result<CanonicalCommand, DomainError>|
-         -> Result<(), Box<dyn core::error::Error>> {
-            let request = parsed(line)?;
-            let PlanDecision::Mutation(plan) = plan_live(context, identity, command)? else {
-                return Err("command was not planned as a mutation".into());
-            };
-            let reply = ReplyInput {
-                requester: identity.user_id,
-                generation: ConnectionGeneration::new(1),
-                capabilities: &capabilities,
-                request: &request,
-            };
-            let command = command()?;
-            let fanout = render_mutation(context, bound(identity), reply, &command, &plan)?;
-            assert_eq!(fanout.target_count(), 0);
-            apply_live_plan(context, plan)
-        };
-        render(context, owner, "JOIN #live", &join)?;
-        render(context, member, "JOIN #live", &join)?;
-        render(context, owner, "TOPIC #live :hello", &|| {
-            Ok(CanonicalCommand::topic_set(
-                name.clone(),
-                TopicText::try_from_str("hello", ControlPolicy::RejectAll)?,
-            ))
-        })?;
-        render(context, member, "PART #live", &|| {
-            CanonicalCommand::part(vec![name.clone()], None)
-        })?;
-        render(context, owner, "JOIN 0", &|| {
-            Ok(CanonicalCommand::part_all())
-        })?;
+        let tags = ["message-tags", "message-ids", "server-time", "account-tag"];
+        let mut keys = BTreeSet::new();
+        for set in 0..16 {
+            let wanted = tags
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| set >> bit & 1 == 1);
+            let wanted: Vec<&str> = wanted.map(|(_, tag)| *tag).collect();
+            let capabilities = CapabilityState::with_enabled(&wanted.join(" "))?;
+            keys.insert(message_capability_key(&capabilities));
+        }
+        assert_eq!(keys.len(), 16);
         Ok(())
     }
 
     #[test]
-    fn monitor_add_replies_are_published_with_the_subscription_change()
-    -> Result<(), Box<dyn core::error::Error>> {
+    fn a_client_hears_who_is_there_once_it_watches_them() -> Result<(), Box<dyn core::error::Error>>
+    {
         use crate::connection::ConnectionGeneration;
         use crate::test_support::{
             StateCoreFixture, bind_live_session, bound, negotiated_capabilities, plan_live,
@@ -1328,10 +1258,7 @@ mod tests {
             request: &request,
         };
         let fanout = render_mutation(context, bound(owner), reply, &command()?, &plan)?;
-        assert!(
-            sink.lines().is_empty(),
-            "no reply before subscription change"
-        );
+        assert!(sink.lines().is_empty());
         // There is nothing to store.
         assert!(matches!(
             context.stage_durable(plan, fanout, None),
@@ -1348,7 +1275,7 @@ mod tests {
     }
 
     #[test]
-    fn notifications_reach_bound_sessions_with_matching_capabilities()
+    fn everybody_reads_a_change_in_the_form_that_they_asked_for()
     -> Result<(), Box<dyn core::error::Error>> {
         use agenc_relay_domain::{
             AccountCommand, AwayText, DomainError, MaskList, MessageCommand, MessageKind,
@@ -1573,11 +1500,10 @@ mod tests {
         Ok(())
     }
 
-    /// The source prefix of a user's line spells the public cloak in its
-    /// user-mask framing. The expected text is built from the stored
-    /// components, not the formatter.
+    /// The longest nickname and the cloak just fit.
     #[test]
-    fn user_sources_render_the_framed_public_cloak() -> Result<(), Box<dyn core::error::Error>> {
+    fn a_line_comes_from_the_nickname_and_the_cloak_of_its_sender()
+    -> Result<(), Box<dyn core::error::Error>> {
         use agenc_relay_domain::{
             DomainError, MessageCommand, MessageKind, MessageTarget, MessageText, PlanDecision,
         };

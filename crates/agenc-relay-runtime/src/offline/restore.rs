@@ -208,9 +208,7 @@ fn describe_unusable(error: StorageError) -> String {
             "it is damaged or incomplete".to_owned()
         }
         StorageError::LimitExceeded => {
-            "it is damaged, or storage.backup_max_bytes or storage.database_max_bytes is too small \
-             for it"
-                .to_owned()
+            "storage.backup_max_bytes or storage.database_max_bytes is too small for it".to_owned()
         }
         other => describe_storage_error(other),
     }

@@ -625,8 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn statistics_request_samples_current_state_and_the_exact_construction_sibling()
-    -> Result<(), StorageError> {
+    fn the_figures_show_the_present_state_and_an_unfinished_restore() -> Result<(), StorageError> {
         let mut fixture = EngineFixture::create()?;
         let state_path = fixture.path().to_path_buf();
         let output_name = state_path

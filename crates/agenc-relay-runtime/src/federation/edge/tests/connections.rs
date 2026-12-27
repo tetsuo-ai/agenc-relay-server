@@ -272,7 +272,7 @@ async fn a_client_that_leaves_takes_everything_about_it_along() -> TestResult {
         }
         scene.settle().await?;
         assert_eq!(scene.kept()?, start, "after round {round}");
-        assert_eq!(scene.edge.counters.violations, 0);
+        assert!(scene.edge.live.is_some());
     }
     Ok(())
 }

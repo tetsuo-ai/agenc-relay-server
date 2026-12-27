@@ -78,7 +78,7 @@ pub(super) fn complete(
 /// Takes the request that has its answer.
 fn take_request(edge: &mut EdgeFederation, id: RequestId) -> Option<PendingRequest> {
     let request = edge.pending.remove(&id)?;
-    edge.counters.results_applied = edge.counters.results_applied.saturating_add(1);
+    edge.results_applied = edge.results_applied.saturating_add(1);
     Some(request)
 }
 

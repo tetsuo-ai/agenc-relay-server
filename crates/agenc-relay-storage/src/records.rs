@@ -1,7 +1,8 @@
-//! Closed table schemas and the canonical domain-record envelope.
+//! What a row of each table looks like: its key, and its content before it is sealed.
 
 use std::cmp::Ordering;
 
+use agenc_relay_crypto::MAX_STORAGE_PLAINTEXT_BYTES;
 use agenc_relay_types::{AccountId, Nickname};
 use zeroize::Zeroizing;
 
@@ -17,199 +18,106 @@ use crate::{
     LoginIndexValue, SealedRecord, StorageError, StorageSealContext, StoredKey, TableId,
 };
 
-/// Greatest number of authenticated cross-record references in one value.
+/// How many other rows one row may name.
 pub const MAX_RECORD_REFERENCES: usize = 4_096;
-/// Greatest domain-record body accepted by the envelope.
-pub const MAX_DOMAIN_RECORD_BODY_BYTES: usize = 16_760_000;
-/// Fixed key of the key-check record.
+/// The key of the only row of `key_check`.
 pub const KEY_CHECK_STORED_KEY: &[u8] = b"agenc-chat/key-check/v1";
-/// Fixed key of the StateMeta record.
+/// The key of the only row of `state_meta`.
 pub const STATE_META_STORED_KEY: &[u8] = b"agenc-chat/state-meta/v1";
 
 const DOMAIN_RECORD_VERSION: u16 = 1;
-/// Encoded bytes of a domain record ahead of its references and body: version,
-/// kind, revision, generation, the expiry tag and value, the reference count, and the body length.
+/// The bytes of a [`PersistentRecordValue`] without references and body: version, kind, revision,
+/// generation, time of the end, number of references, length of the body.
 const DOMAIN_RECORD_FIXED_BYTES: usize = 38;
-/// Encoded bytes of one reference ahead of its key: the table and the key length.
+/// The bytes of a reference without its key: the table and the length of the key.
 const RECORD_REFERENCE_FIXED_BYTES: usize = 6;
-const PROTOCOL_BODY_VERSION: u16 = 1;
-const PROTOCOL_BODY_PREFIX_BYTES: usize = 12;
+const FEDERATION_BODY_VERSION: u16 = 1;
+/// The version of the protocol between relays that the objects belong to.
+const FEDERATION_PROFILE: u16 = 1;
+/// The bytes in front of the object in a [`federation_body`].
+const FEDERATION_BODY_PREFIX_BYTES: usize = 12;
 
-/// Greatest canonical federation object carried in one persistent body.
-pub(crate) const MAX_PROTOCOL_BODY_BYTES: usize =
-    MAX_DOMAIN_RECORD_BODY_BYTES - PROTOCOL_BODY_PREFIX_BYTES;
-
-/// Exact persistence wrapper for one already validated federation object.
-///
-/// The wrapper binds the canonical object bytes to their table, closed record
-/// arm, and protocol profile. It prevents a value accepted for one type from
-/// being replayed as another while leaving protocol semantic validation with
-/// the owning federation crate.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProtocolRecordBody {
-    table: TableId,
-    record_kind: u16,
-    profile_version: u16,
-    canonical_object: Vec<u8>,
+/// Makes the body of a row from an object of the federation. The body begins with the table and
+/// the kind of the row, so that nobody can take it for the body of another one.
+pub fn federation_body(table: TableId, kind: u16, object: &[u8]) -> Result<Vec<u8>, StorageError> {
+    if !holds_federation_object(table) || object.is_empty() {
+        return Err(StorageError::InvalidEncoding);
+    }
+    let bytes = FEDERATION_BODY_PREFIX_BYTES.saturating_add(object.len());
+    let mut encoder = Encoder::with_capacity(bytes, MAX_STORAGE_PLAINTEXT_BYTES)?;
+    encoder.put_u16(FEDERATION_BODY_VERSION)?;
+    encoder.put_u16(table.as_u16())?;
+    encoder.put_u16(kind)?;
+    encoder.put_u16(FEDERATION_PROFILE)?;
+    encoder.put_vector_u32(object)?;
+    Ok(encoder.finish())
 }
 
-impl ProtocolRecordBody {
-    /// Creates one complete protocol body.
-    pub fn new(
-        table: TableId,
-        record_kind: u16,
-        profile_version: u16,
-        canonical_object: Vec<u8>,
-    ) -> Result<Self, StorageError> {
-        if !uses_protocol_body(table)
-            || profile_version != 1
-            || canonical_object.is_empty()
-            || canonical_object.len() > MAX_PROTOCOL_BODY_BYTES
-        {
-            return Err(StorageError::InvalidEncoding);
-        }
-        Ok(Self {
-            table,
-            record_kind,
-            profile_version,
-            canonical_object,
-        })
+/// Returns the object in a body that [`federation_body`] has made for this table and kind.
+pub fn federation_object(table: TableId, kind: u16, body: &[u8]) -> Result<&[u8], StorageError> {
+    let mut decoder = Decoder::new(body);
+    if decoder.u16()? != FEDERATION_BODY_VERSION {
+        return Err(StorageError::UnsupportedVersion);
     }
-
-    /// Parses one full-consumption protocol body for an expected table and arm.
-    pub fn decode(
-        expected_table: TableId,
-        expected_kind: u16,
-        encoded: &[u8],
-    ) -> Result<Self, StorageError> {
-        let mut decoder = Decoder::new(encoded);
-        if decoder.u16()? != PROTOCOL_BODY_VERSION {
-            return Err(StorageError::UnsupportedVersion);
-        }
-        let table = TableId::from_u16(decoder.u16()?)?;
-        let kind = decoder.u16()?;
-        let profile = decoder.u16()?;
-        let object = decoder.vector_u32(MAX_PROTOCOL_BODY_BYTES)?;
-        decoder.finish()?;
-        if table != expected_table || kind != expected_kind || profile != 1 {
-            return Err(StorageError::InvalidEncoding);
-        }
-        Self::new(table, kind, profile, object.to_vec())
+    let prefix = (decoder.u16()?, decoder.u16()?, decoder.u16()?);
+    let object = decoder.vector_u32(MAX_STORAGE_PLAINTEXT_BYTES)?;
+    decoder.finish()?;
+    if prefix != (table.as_u16(), kind, FEDERATION_PROFILE) || object.is_empty() {
+        return Err(StorageError::InvalidEncoding);
     }
-
-    /// Encodes the exact table- and arm-bound wrapper.
-    pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        let capacity = PROTOCOL_BODY_PREFIX_BYTES
-            .checked_add(self.canonical_object.len())
-            .ok_or(StorageError::Overflow)?;
-        let mut encoder = Encoder::with_capacity(capacity, MAX_DOMAIN_RECORD_BODY_BYTES)?;
-        encoder.put_u16(PROTOCOL_BODY_VERSION)?;
-        encoder.put_u16(self.table.as_u16())?;
-        encoder.put_u16(self.record_kind)?;
-        encoder.put_u16(self.profile_version)?;
-        encoder.put_vector_u32(&self.canonical_object)?;
-        Ok(encoder.finish())
-    }
-
-    /// Returns the owning persistent table.
-    #[must_use]
-    pub const fn table(&self) -> TableId {
-        self.table
-    }
-
-    /// Returns the closed record arm within the table.
-    #[must_use]
-    pub const fn record_kind(&self) -> u16 {
-        self.record_kind
-    }
-
-    /// Returns the protocol profile version of the canonical object.
-    #[must_use]
-    pub const fn profile_version(&self) -> u16 {
-        self.profile_version
-    }
-
-    /// Borrows the complete canonical protocol object.
-    #[must_use]
-    pub fn canonical_object(&self) -> &[u8] {
-        &self.canonical_object
-    }
+    Ok(object)
 }
 
-/// Canonical redb-key grammar for one table.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StoredKeyShape {
-    /// One exact protocol byte string.
+/// The keys that a table takes.
+#[derive(Clone, Copy)]
+enum KeyShape {
+    /// The table has one row, under this key.
     Fixed(&'static [u8]),
-    /// One exact byte length.
+    /// Every key has this length.
     Exact(usize),
-    /// An inclusive bounded byte-length range.
-    Range {
-        /// Smallest accepted key length.
-        minimum: usize,
-        /// Greatest accepted key length.
-        maximum: usize,
-    },
+    /// The length of a key is in this range, both ends included.
+    Range(usize, usize),
 }
 
-impl StoredKeyShape {
+impl KeyShape {
     fn accepts(self, key: &[u8]) -> bool {
         match self {
             Self::Fixed(expected) => key == expected,
             Self::Exact(length) => key.len() == length,
-            Self::Range { minimum, maximum } => (minimum..=maximum).contains(&key.len()),
+            Self::Range(shortest, longest) => (shortest..=longest).contains(&key.len()),
         }
     }
 }
 
-/// Codec selected for a table's plaintext.
+/// How the content of the rows of a table is written.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecordCodecKind {
-    /// A table-specific control codec implemented in this crate.
+    /// In a way of its own, for what the storage needs for itself.
     Control,
-    /// The private login-index union.
+    /// As a [`LoginIndexValue`].
     LoginIndex,
-    /// The canonical domain envelope below.
+    /// As a [`PersistentRecordValue`].
     Domain,
-    /// Bytes that the runtime defines and checks; this crate knows only their number.
+    /// Only the runtime knows. This crate counts the bytes.
     Opaque,
 }
 
-/// One entry in the complete database schema inventory.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// What the rows of one table look like.
+#[derive(Clone, Copy)]
 pub struct TableSchema {
     table: TableId,
-    key_shape: StoredKeyShape,
+    key_shape: KeyShape,
     codec: RecordCodecKind,
-    integrity_tracked: bool,
 }
 
 impl TableSchema {
-    /// Returns the table governed by this entry.
-    #[must_use]
-    pub const fn table(self) -> TableId {
-        self.table
-    }
-
-    /// Returns the table's exact stored-key grammar.
-    #[must_use]
-    pub const fn key_shape(self) -> StoredKeyShape {
-        self.key_shape
-    }
-
-    /// Returns the plaintext codec family.
+    /// Returns how the content of the rows is written.
     #[must_use]
     pub const fn codec(self) -> RecordCodecKind {
         self.codec
     }
 
-    /// Reports whether the table is included in record-set integrity.
-    #[must_use]
-    pub const fn is_integrity_tracked(self) -> bool {
-        self.integrity_tracked
-    }
-
-    /// Validates one complete stored key for this table.
+    /// Checks that the table can have a row with this key.
     pub fn validate_key(self, key: &[u8]) -> Result<(), StorageError> {
         if !self.key_shape.accepts(key) {
             return Err(StorageError::InvalidEncoding);
@@ -225,68 +133,52 @@ impl TableSchema {
     }
 }
 
-/// Returns the closed database schema for one table.
+/// Returns what the rows of a table look like.
 #[must_use]
 pub const fn table_schema(table: TableId) -> TableSchema {
     let (key_shape, codec) = match table {
         TableId::KeyCheck => (
-            StoredKeyShape::Fixed(KEY_CHECK_STORED_KEY),
+            KeyShape::Fixed(KEY_CHECK_STORED_KEY),
             RecordCodecKind::Control,
-        ),
-        TableId::Account => (StoredKeyShape::Exact(24), RecordCodecKind::Domain),
-        TableId::LoginIndex => (StoredKeyShape::Exact(36), RecordCodecKind::LoginIndex),
-        TableId::OpaqueRecord => (StoredKeyShape::Exact(24), RecordCodecKind::Domain),
-        TableId::NicknameReservation => (StoredKeyShape::Exact(32), RecordCodecKind::Domain),
-        TableId::SpentInvite => (StoredKeyShape::Exact(16), RecordCodecKind::Domain),
-        TableId::Session => (StoredKeyShape::Exact(16), RecordCodecKind::Domain),
-        TableId::Channel => (StoredKeyShape::Exact(16), RecordCodecKind::Domain),
-        TableId::ChannelName => (StoredKeyShape::Exact(32), RecordCodecKind::Domain),
-        TableId::FederationPeer => (StoredKeyShape::Exact(16), RecordCodecKind::Domain),
-        TableId::FederationOrigin => (StoredKeyShape::Exact(48), RecordCodecKind::Domain),
-        TableId::RequestResult => (
-            StoredKeyShape::Range {
-                minimum: 16,
-                maximum: 4_096,
-            },
-            RecordCodecKind::Domain,
         ),
         TableId::StateMeta => (
-            StoredKeyShape::Fixed(STATE_META_STORED_KEY),
+            KeyShape::Fixed(STATE_META_STORED_KEY),
             RecordCodecKind::Control,
         ),
-        TableId::IntegrityManifest | TableId::IntegrityCheckpoint => {
-            (StoredKeyShape::Exact(8), RecordCodecKind::Control)
-        }
-        TableId::EdgeOutbox | TableId::EdgeProjection => (
-            StoredKeyShape::Range {
-                minimum: 10,
-                maximum: 4_096,
-            },
-            RecordCodecKind::Domain,
-        ),
-        TableId::History => (StoredKeyShape::Exact(24), RecordCodecKind::Domain),
-        TableId::Audit | TableId::AuditCheckpoint => {
-            (StoredKeyShape::Exact(8), RecordCodecKind::Domain)
-        }
         TableId::LoginIndexKeyState => (
-            StoredKeyShape::Fixed(crate::LOGIN_INDEX_KEY_STATE_KEY),
+            KeyShape::Fixed(crate::LOGIN_INDEX_KEY_STATE_KEY),
             RecordCodecKind::Control,
         ),
         TableId::StorageConstruction => (
-            StoredKeyShape::Fixed(STORAGE_CONSTRUCTION_KEY),
+            KeyShape::Fixed(STORAGE_CONSTRUCTION_KEY),
             RecordCodecKind::Control,
         ),
-        TableId::StorageOperation => (StoredKeyShape::Exact(32), RecordCodecKind::Control),
+        TableId::IntegrityManifest | TableId::IntegrityCheckpoint => {
+            (KeyShape::Exact(8), RecordCodecKind::Control)
+        }
+        TableId::StorageOperation => (KeyShape::Exact(32), RecordCodecKind::Control),
+        TableId::LoginIndex => (KeyShape::Exact(36), RecordCodecKind::LoginIndex),
+        TableId::Audit | TableId::AuditCheckpoint => (KeyShape::Exact(8), RecordCodecKind::Domain),
+        TableId::SpentInvite | TableId::Session | TableId::Channel | TableId::FederationPeer => {
+            (KeyShape::Exact(16), RecordCodecKind::Domain)
+        }
+        TableId::Account | TableId::OpaqueRecord | TableId::History => {
+            (KeyShape::Exact(24), RecordCodecKind::Domain)
+        }
+        TableId::NicknameReservation | TableId::ChannelName | TableId::EdgeOutbox => {
+            (KeyShape::Exact(32), RecordCodecKind::Domain)
+        }
+        TableId::FederationOrigin => (KeyShape::Exact(48), RecordCodecKind::Domain),
+        TableId::RequestResult => (KeyShape::Exact(64), RecordCodecKind::Domain),
+        // Without an ID it is the row about the whole copy, otherwise the ID has 16 or 32 bytes.
+        TableId::EdgeProjection => (KeyShape::Range(26, 58), RecordCodecKind::Domain),
         TableId::Roster
         | TableId::Conversation
         | TableId::KeyPackage
         | TableId::ConversationState
         | TableId::ConversationData
         | TableId::OneTimeKeyPackage => (
-            StoredKeyShape::Range {
-                minimum: 1,
-                maximum: crate::MAX_OPAQUE_KEY_BYTES,
-            },
+            KeyShape::Range(1, crate::MAX_STORED_KEY_BYTES),
             RecordCodecKind::Opaque,
         ),
     };
@@ -294,17 +186,10 @@ pub const fn table_schema(table: TableId) -> TableSchema {
         table,
         key_shape,
         codec,
-        integrity_tracked: table.is_integrity_tracked(),
     }
 }
 
-/// Returns every database schema entry in numeric table order.
-#[must_use]
-pub fn table_schemas() -> [TableSchema; TableId::ALL.len()] {
-    TableId::ALL.map(table_schema)
-}
-
-/// An authenticated logical reference used for bounded reconstruction.
+/// The name of another row, in a row that makes no sense without it.
 #[derive(Clone, Eq, PartialEq)]
 pub struct RecordReference {
     table: TableId,
@@ -312,7 +197,7 @@ pub struct RecordReference {
 }
 
 impl RecordReference {
-    /// Validates one reference to an integrity-tracked row.
+    /// Names a row of a tracked table.
     pub fn new(table: TableId, key: StoredKey) -> Result<Self, StorageError> {
         if !table.is_integrity_tracked() {
             return Err(StorageError::InvalidEncoding);
@@ -321,13 +206,13 @@ impl RecordReference {
         Ok(Self { table, key })
     }
 
-    /// Returns the referenced table.
+    /// Returns the table of the named row.
     #[must_use]
     pub const fn table(&self) -> TableId {
         self.table
     }
 
-    /// Borrows the referenced stored key.
+    /// Returns the key of the named row.
     #[must_use]
     pub const fn key(&self) -> &StoredKey {
         &self.key
@@ -346,12 +231,10 @@ impl RecordReference {
     }
 }
 
-/// Canonical plaintext for non-control durable tables.
+/// What a row about accounts, chats, other relays or the audit log holds before it is sealed.
 ///
-/// Table-specific union arms are identified by `record_kind`; this envelope
-/// keeps revisions, generations, expirations, and cross-record references in
-/// a common prefix so startup can validate them without retaining secret body
-/// bytes. The body remains table-owned canonical bytes.
+/// All of these rows begin in the same way, so that a start can check what each one names without
+/// knowing its body.
 pub struct PersistentRecordValue {
     table: TableId,
     record_kind: u16,
@@ -363,7 +246,8 @@ pub struct PersistentRecordValue {
 }
 
 impl PersistentRecordValue {
-    /// Validates and owns one complete domain record.
+    /// Makes the content of a row, and checks that the table can have it. The references may come
+    /// in any order.
     pub fn new(
         table: TableId,
         record_kind: u16,
@@ -377,24 +261,16 @@ impl PersistentRecordValue {
             || !record_kind_is_valid(table, record_kind)
             || expires_at == Some(0)
             || references.len() > MAX_RECORD_REFERENCES
-            || body.len() > MAX_DOMAIN_RECORD_BODY_BYTES
         {
             return Err(StorageError::InvalidEncoding);
         }
         validate_domain_body(table, record_kind, &body)?;
         references.sort_by(compare_references);
-        if references
-            .windows(2)
-            .any(|pair| matches!(pair, [first, second] if first == second))
-        {
+        if !references.is_sorted_by(|a, b| compare_references(a, b).is_lt()) {
             return Err(StorageError::InvalidEncoding);
         }
         validate_record_counters(table, revision, generation)?;
-        // The reference and body ceilings are independent, so their sum can exceed the sealed
-        // plaintext ceiling; admit only what `encode` can seal.
-        if domain_record_encoded_bytes(&references, body.len())?
-            > agenc_relay_crypto::MAX_STORAGE_PLAINTEXT_BYTES
-        {
+        if domain_record_bytes(&references, body.len())? > MAX_STORAGE_PLAINTEXT_BYTES {
             return Err(StorageError::LimitExceeded);
         }
         Ok(Self {
@@ -408,7 +284,7 @@ impl PersistentRecordValue {
         })
     }
 
-    /// Parses one full-consumption domain record.
+    /// Reads the content of a row.
     pub fn decode(table: TableId, encoded: &[u8]) -> Result<Self, StorageError> {
         let mut decoder = Decoder::new(encoded);
         if decoder.u16()? != DOMAIN_RECORD_VERSION {
@@ -429,14 +305,14 @@ impl PersistentRecordValue {
             .map_err(|_| StorageError::AllocationFailed)?;
         for _ in 0..reference_count {
             let reference = RecordReference::decode(&mut decoder)?;
-            if references.last().is_some_and(|previous| {
-                compare_references(previous, &reference) != std::cmp::Ordering::Less
-            }) {
+            if let Some(previous) = references.last()
+                && compare_references(previous, &reference).is_ge()
+            {
                 return Err(StorageError::InvalidEncoding);
             }
             references.push(reference);
         }
-        let body = decoder.vector_u32(MAX_DOMAIN_RECORD_BODY_BYTES)?.to_vec();
+        let body = decoder.vector_u32(MAX_STORAGE_PLAINTEXT_BYTES)?.to_vec();
         decoder.finish()?;
         Self::new(
             table,
@@ -449,11 +325,10 @@ impl PersistentRecordValue {
         )
     }
 
-    /// Encodes one complete canonical domain record.
+    /// Writes the content of the row.
     pub fn encode(&self) -> Result<Vec<u8>, StorageError> {
-        let capacity = domain_record_encoded_bytes(&self.references, self.body.len())?;
-        let mut encoder =
-            Encoder::with_capacity(capacity, agenc_relay_crypto::MAX_STORAGE_PLAINTEXT_BYTES)?;
+        let bytes = domain_record_bytes(&self.references, self.body.len())?;
+        let mut encoder = Encoder::with_capacity(bytes, MAX_STORAGE_PLAINTEXT_BYTES)?;
         encoder.put_u16(DOMAIN_RECORD_VERSION)?;
         encoder.put_u16(self.record_kind)?;
         encoder.put_u64(self.revision)?;
@@ -478,43 +353,43 @@ impl PersistentRecordValue {
         Ok(encoder.finish())
     }
 
-    /// Returns the owning table.
+    /// Returns the table of the row.
     #[must_use]
     pub const fn table(&self) -> TableId {
         self.table
     }
 
-    /// Returns the table-specific closed union arm.
+    /// Returns the kind of the row. A table can have more than one, with different bodies.
     #[must_use]
     pub const fn record_kind(&self) -> u16 {
         self.record_kind
     }
 
-    /// Returns the authenticated logical revision.
+    /// Returns the revision of what the row stands for.
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// Returns the authenticated generation or zero when not applicable.
+    /// Returns the generation. It is zero in tables that have none.
     #[must_use]
     pub const fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// Returns the optional exclusive expiration second.
+    /// Returns the second in which the time of the row is over, if it ever is.
     #[must_use]
     pub const fn expires_at(&self) -> Option<u64> {
         self.expires_at
     }
 
-    /// Borrows references in canonical table/key order.
+    /// Returns the rows that this one names, in the order of table and key.
     #[must_use]
     pub fn references(&self) -> &[RecordReference] {
         &self.references
     }
 
-    /// Borrows the table-owned canonical body.
+    /// Returns the body.
     #[must_use]
     pub fn body(&self) -> &[u8] {
         &self.body
@@ -548,7 +423,8 @@ pub(crate) fn hashed_row_key(
     }
 }
 
-/// Validates one plaintext and its exact stored-key binding.
+/// Checks that a table can have a row with this key and this content, and that the two belong
+/// together.
 pub fn validate_record_plaintext(
     table: TableId,
     stored_key: &StoredKey,
@@ -560,7 +436,7 @@ pub fn validate_record_plaintext(
     }
     table_schema(table).validate_key(stored_key.as_bytes())?;
     match table {
-        TableId::KeyCheck => validate_key_check(plaintext),
+        TableId::KeyCheck => validate_fixed_length(plaintext, 32),
         TableId::LoginIndex => {
             let key = LoginIndexStoredKey::decode(stored_key.as_bytes())?;
             LoginIndexValue::decode(plaintext, &key).map(|_| ())
@@ -613,7 +489,7 @@ pub fn validate_record_plaintext(
     }
 }
 
-/// Validates an encoded sealed record against the closed table/key/schema inventory.
+/// Checks what can be checked of a row without opening it.
 pub(crate) fn validate_sealed_record<'a>(
     table: TableId,
     stored_key: &StoredKey,
@@ -627,8 +503,7 @@ pub(crate) fn validate_sealed_record<'a>(
     Ok(sealed)
 }
 
-/// Computes the exact encoded length of a domain record.
-fn domain_record_encoded_bytes(
+fn domain_record_bytes(
     references: &[RecordReference],
     body_bytes: usize,
 ) -> Result<usize, StorageError> {
@@ -642,10 +517,6 @@ fn domain_record_encoded_bytes(
         .checked_add(reference_bytes)
         .and_then(|value| value.checked_add(body_bytes))
         .ok_or(StorageError::Overflow)
-}
-
-fn validate_key_check(plaintext: &[u8]) -> Result<(), StorageError> {
-    validate_fixed_length(plaintext, 32)
 }
 
 fn validate_fixed_length(plaintext: &[u8], expected: usize) -> Result<(), StorageError> {
@@ -696,15 +567,15 @@ fn validate_domain_body(table: TableId, record_kind: u16, body: &[u8]) -> Result
         (TableId::Account, LIVE_RECORD_KIND) => AccountRecordBody::decode(body).map(|_| ()),
         (TableId::Session, LIVE_RECORD_KIND) => SessionRecordBody::decode(body).map(|_| ()),
         (TableId::Channel, LIVE_RECORD_KIND) => ChannelRecordBody::decode(body).map(|_| ()),
-        _ if uses_protocol_body(table) => {
-            ProtocolRecordBody::decode(table, record_kind, body).map(|_| ())
+        _ if holds_federation_object(table) => {
+            federation_object(table, record_kind, body).map(|_| ())
         }
         // The other bodies are made and read outside of this crate.
         _ => Ok(()),
     }
 }
 
-const fn uses_protocol_body(table: TableId) -> bool {
+const fn holds_federation_object(table: TableId) -> bool {
     matches!(
         table,
         TableId::FederationPeer
@@ -750,7 +621,7 @@ mod tests {
     };
 
     #[test]
-    fn domain_record_decoder_requires_strict_reference_order() -> Result<(), StorageError> {
+    fn the_references_of_a_row_are_stored_in_order() -> Result<(), StorageError> {
         let reference = |table, key| RecordReference::new(table, StoredKey::new(vec![key; 16])?);
         let first = reference(TableId::Channel, 1)?;
         let second = reference(TableId::Channel, 2)?;
@@ -795,68 +666,26 @@ mod tests {
     }
 
     #[test]
-    fn domain_record_admission_stops_at_the_exact_sealed_plaintext_ceiling()
-    -> Result<(), StorageError> {
-        let plaintext_ceiling = agenc_relay_crypto::MAX_STORAGE_PLAINTEXT_BYTES;
-        let body = vec![7_u8; MAX_DOMAIN_RECORD_BODY_BYTES];
-        let full_key_bytes = crate::MAX_STORED_KEY_BYTES;
-        let remaining = plaintext_ceiling
-            - DOMAIN_RECORD_FIXED_BYTES
-            - MAX_DOMAIN_RECORD_BODY_BYTES
-            - 4 * (RECORD_REFERENCE_FIXED_BYTES + full_key_bytes)
-            - RECORD_REFERENCE_FIXED_BYTES;
-        let references = |last_key_bytes: usize| -> Result<Vec<RecordReference>, StorageError> {
-            let mut references = Vec::new();
-            for index in 0_u8..4 {
-                let mut key = vec![index; full_key_bytes];
-                key.push(index);
-                key.truncate(full_key_bytes);
-                references.push(RecordReference::new(
-                    TableId::EdgeOutbox,
-                    StoredKey::new(key)?,
-                )?);
-            }
-            references.push(RecordReference::new(
-                TableId::EdgeOutbox,
-                StoredKey::new(vec![9; last_key_bytes])?,
-            )?);
-            Ok(references)
+    fn a_row_may_fill_its_seal_to_the_last_byte() -> Result<(), StorageError> {
+        let reference = RecordReference::new(TableId::Channel, StoredKey::new(vec![1; 16])?)?;
+        let row = |body_bytes| {
+            let (references, body) = (vec![reference.clone()], vec![7; body_bytes]);
+            PersistentRecordValue::new(TableId::SpentInvite, 1, 1, 0, None, references, body)
         };
-
-        let exact = PersistentRecordValue::new(
-            TableId::SpentInvite,
-            1,
-            1,
-            0,
-            None,
-            references(remaining)?,
-            body.clone(),
-        )?;
-        let encoded = exact.encode()?;
-        assert_eq!(encoded.len(), plaintext_ceiling);
+        let fixed = DOMAIN_RECORD_FIXED_BYTES + RECORD_REFERENCE_FIXED_BYTES + 16;
+        let longest = MAX_STORAGE_PLAINTEXT_BYTES - fixed;
+        let content = row(longest)?.encode()?;
+        assert_eq!(content.len(), MAX_STORAGE_PLAINTEXT_BYTES);
+        PersistentRecordValue::decode(TableId::SpentInvite, &content)?;
         assert_eq!(
-            domain_record_encoded_bytes(&references(remaining)?, body.len())?,
-            plaintext_ceiling
-        );
-        assert_eq!(
-            PersistentRecordValue::new(
-                TableId::SpentInvite,
-                1,
-                1,
-                0,
-                None,
-                references(remaining + 1)?,
-                body,
-            )
-            .map(|_| ()),
+            row(longest + 1).map(|_| ()),
             Err(StorageError::LimitExceeded)
         );
         Ok(())
     }
 
     #[test]
-    fn domain_envelope_and_sealed_inventory_reject_each_outer_binding() -> Result<(), StorageError>
-    {
+    fn a_row_belongs_to_one_table_and_one_version() -> Result<(), StorageError> {
         assert_eq!(
             PersistentRecordValue::new(TableId::KeyCheck, 1, 1, 0, None, Vec::new(), Vec::new())
                 .map(|_| ()),
@@ -911,8 +740,7 @@ mod tests {
     }
 
     #[test]
-    fn control_plaintext_validation_rejects_mismatched_integrity_keys() -> Result<(), StorageError>
-    {
+    fn a_manifest_and_a_checkpoint_are_stored_under_their_numbers() -> Result<(), StorageError> {
         let mutation = IntegrityRecordMutation::new(
             TableId::Account,
             StoredKey::new(AccountRandomId::from_bytes([11; 16]).to_text().into_bytes())?,

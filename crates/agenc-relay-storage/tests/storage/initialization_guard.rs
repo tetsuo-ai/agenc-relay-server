@@ -1,78 +1,32 @@
-//! Initialization must never replace a previous lineage's rollback anchor.
+//! A new database never takes the place of an old rollback guard.
 
 use std::error::Error;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::PathBuf;
 
-use agenc_relay_crypto::{LoginIndexKey, RollbackGuardRootKey, StorageMasterKey};
-use agenc_relay_storage::{
-    DatabaseHeaderTbs, InitialStorageRecord, LoginIndexKeyState, SCHEMA_GENERATION, StateDirectory,
-    StorageEngineLimits, StorageError, StorageInitializationConfig, StorageInitializationOutcome,
-    StoredKey, TableId, initialize_storage,
-};
-use agenc_relay_types::{DatabaseId, NetworkId, RecoveryEpoch, ServerId, ServerIncarnation};
+use agenc_relay_storage::{StateDirectory, StorageError, initialize_storage};
 
-use crate::support::TestDirectory;
+use crate::support::{TestDirectory, initialization, login_key_state};
 
-fn initialize(directory: &TestDirectory) -> Result<StorageInitializationOutcome, Box<dyn Error>> {
-    let network = NetworkId::from_bytes([13; 32]);
-    let login_key = LoginIndexKey::from_bytes([15; 32]);
-    let key_state = LoginIndexKeyState::stable(1, login_key.key_id(network))?;
-    Ok(initialize_storage(StorageInitializationConfig {
-        state_directory: StateDirectory::open(directory.path())?,
-        header_tbs: DatabaseHeaderTbs::new(
-            network,
-            ServerId::from_bytes([14; 16]),
-            ServerIncarnation::from_bytes([16; 16]),
-            DatabaseId::from_bytes([17; 16]),
-            1,
-            SCHEMA_GENERATION,
-            RecoveryEpoch::from_bytes([18; 16]),
-        )?,
-        storage_master_key: StorageMasterKey::from_bytes([19; 32]),
-        rollback_guard_root_key: RollbackGuardRootKey::from_bytes([20; 32]),
-        initial_records: vec![InitialStorageRecord::new(
-            TableId::LoginIndexKeyState,
-            StoredKey::new(agenc_relay_storage::LOGIN_INDEX_KEY_STATE_KEY.to_vec())?,
-            1,
-            key_state.encode()?,
-        )?],
-        state_generation: 0,
-        limits: StorageEngineLimits {
-            redb_cache_bytes: 8 * 1_024 * 1_024,
-            fixed_reserve_bytes: 64 * 1_024 * 1_024,
-            reserve_percent: 1,
-            database_max_bytes: 1_073_741_824,
-            backup_max_bytes: 2_147_483_648,
-            integrity_checkpoint_manifests: 100_000,
-        },
-    })?)
+fn initialize(directory: &TestDirectory) -> Result<(), StorageError> {
+    let state_directory = StateDirectory::open(directory.path())?;
+    initialize_storage(initialization(state_directory, vec![login_key_state()?])?)
 }
 
 fn require_refusal(directory: &TestDirectory) {
-    let outcome = initialize(directory);
+    let refusal = initialize(directory);
     assert!(
-        matches!(
-            outcome
-                .as_ref()
-                .err()
-                .and_then(|error| error.downcast_ref::<StorageError>()),
-            Some(StorageError::FilesystemRejected(_))
-        ),
-        "unexpected initialization outcome: {outcome:?}"
+        matches!(refusal, Err(StorageError::FilesystemRejected(_))),
+        "{refusal:?}"
     );
     assert!(!directory.path().join("database.redb").exists());
 }
 
 #[test]
-fn initialization_preserves_the_guard_when_the_database_was_removed() -> Result<(), Box<dyn Error>>
-{
+fn a_guard_without_its_database_stays_and_prevents_a_new_one() -> Result<(), Box<dyn Error>> {
     let directory = TestDirectory::create()?;
-    assert!(matches!(
-        initialize(&directory)?,
-        StorageInitializationOutcome::Complete { .. }
-    ));
+    initialize(&directory)?;
     let guard = fs::read(directory.path().join("rollback.guard"))?;
     fs::remove_file(directory.path().join("database.redb"))?;
     require_refusal(&directory);
@@ -81,7 +35,7 @@ fn initialization_preserves_the_guard_when_the_database_was_removed() -> Result<
 }
 
 #[test]
-fn initialization_preserves_malformed_and_empty_guards() -> Result<(), Box<dyn Error>> {
+fn a_damaged_guard_stays_and_prevents_a_new_database() -> Result<(), Box<dyn Error>> {
     for bytes in [b"old guard".as_slice(), b"".as_slice()] {
         let directory = TestDirectory::create()?;
         let guard = directory.path().join("rollback.guard");
@@ -94,7 +48,8 @@ fn initialization_preserves_malformed_and_empty_guards() -> Result<(), Box<dyn E
 }
 
 #[test]
-fn initialization_refuses_guard_symlinks_and_directories() -> Result<(), Box<dyn Error>> {
+fn a_link_or_a_directory_in_the_place_of_the_guard_stays_and_prevents_a_new_database()
+-> Result<(), Box<dyn Error>> {
     let directory = TestDirectory::create()?;
     let guard = directory.path().join("rollback.guard");
     symlink("absent-guard-target", &guard)?;

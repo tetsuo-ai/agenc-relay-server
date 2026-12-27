@@ -16,14 +16,8 @@ use crate::bridge::crypto::{
 };
 use crate::test_support::{StateCoreFixture, TestResult, bound, seed_account, seed_session};
 
-const CONSTRUCTION: ExternalInputRequest = ExternalInputRequest::ChannelKeyConstruction {
-    request_sequence: 0,
-    change_index: 0,
-};
-const VERIFICATION: ExternalInputRequest = ExternalInputRequest::ChannelKeyVerification {
-    request_sequence: 0,
-    target_index: 0,
-};
+const CONSTRUCTION: ExternalInputRequest = ExternalInputRequest::ChannelKeyConstruction(0);
+const VERIFICATION: ExternalInputRequest = ExternalInputRequest::ChannelKeyVerification(0);
 
 fn is_busy(result: Result<(), SessionCommandError>) -> bool {
     matches!(

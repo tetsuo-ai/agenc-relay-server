@@ -1,8 +1,5 @@
-//! Rebuilds the live state from the database at startup.
-//!
-//! Every stored row is opened under the active key generation, decoded through the storage body
-//! codecs and checked against the rows that belong to it before `DomainState::restore` sees it. The
-//! scan blocks on reads and belongs on a blocking thread, never on a Tokio worker.
+//! Builds the state of the relay from the database when it starts. Each row is decrypted and has to
+//! fit the rows that belong to it. This waits for the disk, so it needs a thread that may block.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
@@ -26,12 +23,11 @@ use crate::accounts::{LoginOwner, RowEnd};
 use crate::conversations::FoundRows;
 use crate::state_core::durable::{DOMAIN_RECORD_SCHEMA, DurableIndex, HeadCounters, KeyDeriver};
 
-/// Rows fetched per consistent range read (the storage crate's range limit).
+/// How many rows are read at a time. Storage gives no more at once.
 pub const RECONSTRUCTION_PAGE_ROWS: u16 = 4_096;
-/// The tables reconstruction scans, in scan order. The domain and account
-/// tables are decoded here; the federation and audit tables are indexed for
-/// identity and sizing so later writes carry the right before-image, and their
-/// contents reload through bounded reads.
+/// The tables that are read, in this order. The rows about people and channels are understood here.
+/// Of the others only the size and the ID are kept, because the next change of a row has to name
+/// them. Whoever needs their contents reads them once more.
 pub const RECONSTRUCTED_TABLES: [TableId; 19] = [
     TableId::Account,
     TableId::Roster,
@@ -88,15 +84,15 @@ impl AccountServiceReconstruction {
     }
 }
 
-/// The live state, the before-image index, and the head counters.
+/// What the database had.
 pub struct Reconstruction {
-    /// The validated domain state at the recovered revision.
+    /// The people and the channels.
     pub domain: DomainState,
-    /// Every durable row's sealed identity plus secondary-row ownership.
+    /// Which rows there are.
     pub index: DurableIndex,
-    /// The counters the first batch is fenced against.
+    /// The counters from which the first change goes on.
     pub head: HeadCounters,
-    /// Authenticated account-service startup state.
+    /// The logins and what goes with them.
     pub account_service: AccountServiceReconstruction,
     /// The rows of conversations and key packages.
     pub(crate) conversations: FoundRows,
@@ -178,7 +174,7 @@ struct Scan {
     newest_revision: u64,
 }
 
-/// Reads every reconstructed table and restores the domain state.
+/// Reads the whole state.
 pub fn reconstruct(
     seed: &StateCoreSeed,
     port: &StoragePort,
@@ -244,7 +240,7 @@ impl RowSource for InspectedStorage {
     }
 }
 
-/// Visits every row of one table in key order through bounded pages.
+/// Visits every row of a table in the order of the keys.
 pub(crate) fn scan_table(
     port: &impl RowSource,
     table: TableId,
@@ -260,7 +256,7 @@ pub(crate) fn scan_table(
     )
 }
 
-/// Opens and decodes every row of one table in key order.
+/// The same with the rows decrypted and decoded.
 pub(crate) fn scan_values(
     port: &StoragePort,
     keys: &KeyDeriver,
@@ -275,7 +271,7 @@ pub(crate) fn scan_values(
     })
 }
 
-/// Visits the rows of one table in key order, from `start` on, until `visit` breaks off.
+/// Visits the rows of a table in the order of the keys, from `start` on, until `visit` breaks off.
 pub(crate) fn scan_table_from(
     port: &impl RowSource,
     table: TableId,
@@ -304,8 +300,7 @@ pub(crate) fn scan_table_from(
                 return Ok(());
             }
         }
-        // A page may stop short of the row limit at the storage byte budget,
-        // so the store's own truncation flag decides whether rows remain.
+        // Large rows fill a page before it has as many rows as it could have.
         let Some(last) = last else {
             return Ok(());
         };
@@ -316,7 +311,7 @@ pub(crate) fn scan_table_from(
     }
 }
 
-/// The smallest key strictly greater than `key`.
+/// The next key that there could be.
 fn successor(key: &StoredKey) -> Result<StoredKey, RuntimeError> {
     let mut bytes = key.as_bytes().to_vec();
     bytes
@@ -324,12 +319,6 @@ fn successor(key: &StoredKey) -> Result<StoredKey, RuntimeError> {
         .map_err(|_| RuntimeError::MemoryExhausted)?;
     bytes.push(0);
     Ok(StoredKey::new(bytes)?)
-}
-
-fn session_id_from_key(key: &StoredKey) -> Result<SessionId, RuntimeError> {
-    Ok(SessionId::from_bytes(
-        key.as_bytes().try_into().map_err(|_| invalid_encoding())?,
-    ))
 }
 
 /// Two stored rows contradict each other, or a row contradicts itself.
@@ -342,7 +331,7 @@ pub(crate) const fn invalid_encoding() -> RuntimeError {
 }
 
 impl Scan {
-    /// Records one row's identity and decodes its live body.
+    /// Takes a row.
     fn admit(
         &mut self,
         keys: &KeyDeriver,
@@ -388,9 +377,7 @@ impl Scan {
             }
             (TableId::OpaqueRecord, LIVE_RECORD_KIND) => self.admit_opaque_record(&key, &value),
             (TableId::SpentInvite, LIVE_RECORD_KIND) => self.admit_spent_invite(key, &value),
-            // Federation and audit rows are indexed for identity and
-            // sizing here. Their owners authenticate and reconstruct their
-            // contents through bounded reads before listener admission.
+            // The link to the other relays and the audit log read these themselves.
             (
                 TableId::RequestResult
                 | TableId::FederationPeer
@@ -557,10 +544,8 @@ impl Scan {
         key: StoredKey,
         value: &PersistentRecordValue,
     ) -> Result<(), RuntimeError> {
-        let keyed_session_id = session_id_from_key(&key)?;
         let session = SessionRecordBody::decode(value.body())?;
-        if session.session_id != keyed_session_id
-            || KeyDeriver::session_key(session.session_id)? != key
+        if KeyDeriver::session_key(session.session_id)? != key
             || value.generation() != 0
             || session.revision.get() != value.revision()
             || value.expires_at().is_some()
@@ -602,17 +587,14 @@ impl Scan {
         Ok(())
     }
 
-    /// Every reservation row must name an account that reserves that
-    /// nickname, and every reserved nickname must have exactly one row.
+    /// Each reserved nickname has one row, which names its account.
     fn bind_nicknames(&mut self, keys: &KeyDeriver) -> Result<(), RuntimeError> {
         let mut seen: BTreeMap<AccountId, BTreeSet<String>> = BTreeMap::new();
         for (row_key, value) in &self.nickname_rows {
             let spelling = std::str::from_utf8(value.body()).map_err(|_| invalid_encoding())?;
             let nickname = Nickname::parse(spelling).map_err(|_| invalid_encoding())?;
             let canonical = nickname.canonical().to_owned();
-            let nickname_value =
-                Nickname::parse(nickname.presentation()).map_err(|_| invalid_encoding())?;
-            if keys.nickname_key(&nickname_value)? != *row_key {
+            if keys.nickname_key(&nickname)? != *row_key {
                 return Err(stale_state());
             }
             let [reference] = value.references() else {
@@ -647,8 +629,7 @@ impl Scan {
         Ok(())
     }
 
-    /// Every name row must reference a live channel of that name, and every
-    /// live channel must own exactly one name row.
+    /// Each channel has one row with its name.
     fn bind_channel_names(&mut self, keys: &KeyDeriver) -> Result<(), RuntimeError> {
         let mut named = BTreeSet::new();
         for (row_key, value) in &self.channel_name_rows {

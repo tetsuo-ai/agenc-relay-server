@@ -42,7 +42,6 @@ pub use storage_integrity::{
     database_header_hash, database_key_check, derive_storage_integrity_keys,
     integrity_checkpoint_hash, integrity_manifest_hash, maintenance_audit_event_hash,
     nonce_reservation_hash, sealed_record_id, storage_operation_id, tracked_record_commitment,
-    tracked_state_digest,
 };
 pub use websocket::websocket_accept_digest;
 pub use worker::{

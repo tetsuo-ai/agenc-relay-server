@@ -1,10 +1,8 @@
 //! Invitations: whom they let in, when they end, and how many there can be.
 
-use agenc_relay_domain::{
-    DomainError, DomainEvent, OperationalLimitValues, OperationalLimits, Principal,
-};
+use agenc_relay_domain::{DomainError, DomainEvent, Principal};
 use agenc_relay_testkit::DomainTestIdentity;
-use agenc_relay_types::{InviteId, MonotonicTick};
+use agenc_relay_types::MonotonicTick;
 
 use crate::world::{TICK, World};
 
@@ -25,13 +23,8 @@ fn world_with<const N: usize>(
     (world, owner, others)
 }
 
-/// The identifiers of the invitations into a channel, with the people whom they are for.
-fn invited(world: &World, channel: &str) -> Vec<(InviteId, Principal)> {
-    world.channel(channel).pending_invites().collect()
-}
-
 fn people(world: &World, channel: &str) -> Vec<Principal> {
-    let invited = invited(world, channel).into_iter();
+    let invited = world.invited(channel).into_iter();
     invited.map(|(_, target)| target).collect()
 }
 
@@ -49,14 +42,6 @@ fn forget(world: &mut World) -> Vec<Vec<DomainEvent>> {
     }
 }
 
-fn limit(world: &mut World, change: impl FnOnce(&mut OperationalLimitValues)) {
-    let mut limits = OperationalLimits::HARD_MAX.values();
-    change(&mut limits);
-    world
-        .state
-        .set_operational_limits(OperationalLimits::new(limits).unwrap());
-}
-
 #[test]
 fn an_invitation_opens_an_invite_only_channel_once() {
     let (mut world, owner, [guest]) = world_with(&["#room"], ["Guest"]);
@@ -67,7 +52,7 @@ fn an_invitation_opens_an_invite_only_channel_once() {
     world.run(owner, "INVITE Guest #room");
     world.run(owner, "INVITE Guest #room");
     world.run(guest, "JOIN #room");
-    assert_eq!(world.channel("#room").pending_invites().count(), 0);
+    assert!(world.invited("#room").is_empty());
     world.run(guest, "PART #room");
     assert_eq!(world.refusal(guest, "JOIN #room"), DomainError::InviteOnly);
 }
@@ -77,7 +62,7 @@ fn another_invitation_starts_the_ten_minutes_again() {
     let (mut world, owner, [guest]) = world_with(&["#room"], ["Guest"]);
     world.run(owner, "MODE #room +i");
     world.run(owner, "INVITE Guest #room");
-    let [(first, _)] = invited(&world, "#room")[..] else {
+    let [(first, _)] = world.invited("#room")[..] else {
         panic!("one invitation");
     };
 
@@ -86,7 +71,7 @@ fn another_invitation_starts_the_ten_minutes_again() {
     let room = world.channel_id("#room");
     let events = plan.events().to_vec();
     world.apply(plan);
-    let [(second, _)] = invited(&world, "#room")[..] else {
+    let [(second, _)] = world.invited("#room")[..] else {
         panic!("one invitation");
     };
     assert_eq!(
@@ -127,7 +112,7 @@ fn invitations_that_have_run_out_are_forgotten_one_channel_at_a_time() {
     let [one, two] = ["#one", "#two"].map(|name| world.channel_id(name));
     let ended = |world: &World, name: &str, count: usize| -> Vec<DomainEvent> {
         let channel = world.channel_id(name);
-        let invites = invited(world, name).into_iter().take(count);
+        let invites = world.invited(name).into_iter().take(count);
         invites
             .map(|(invite, _)| DomainEvent::InviteExpired(channel, invite))
             .collect()
@@ -152,7 +137,7 @@ fn invitations_that_have_run_out_are_forgotten_one_channel_at_a_time() {
 #[test]
 fn a_channel_that_is_full_of_invitations_takes_new_ones_when_they_end() {
     let (mut world, owner, [ann, ben, _]) = world_with(&["#room"], ["Ann", "Ben", "Cem"]);
-    limit(&mut world, |limits| limits.invites_per_channel = 2);
+    world.limit(|limits| limits.invites_per_channel = 2);
     world.run(owner, "INVITE Ann #room");
     world.tick += 1;
     world.run(owner, "INVITE Ben #room");
@@ -162,7 +147,7 @@ fn a_channel_that_is_full_of_invitations_takes_new_ones_when_they_end() {
     world.run(owner, "INVITE Ben #room");
 
     world.tick = TICK + LIFETIME;
-    let [(oldest, _), _] = invited(&world, "#room")[..] else {
+    let [(oldest, _), _] = world.invited("#room")[..] else {
         panic!("two invitations");
     };
     let plan = world.plan(owner, "INVITE Cem #room");
@@ -182,7 +167,7 @@ fn a_channel_that_is_full_of_invitations_takes_new_ones_when_they_end() {
 fn a_person_has_a_limited_number_of_invitations() {
     let names = ["#one", "#two", "#three"];
     let (mut world, owner, _) = world_with(&names, ["Ann", "Ben"]);
-    limit(&mut world, |limits| limits.invites_per_principal = 2);
+    world.limit(|limits| limits.invites_per_principal = 2);
     world.run(owner, "INVITE Ann #one");
     world.tick += 1;
     world.run(owner, "INVITE Ann #two");
@@ -199,7 +184,7 @@ fn a_person_has_a_limited_number_of_invitations() {
 #[test]
 fn the_network_has_a_limited_number_of_invitations() {
     let (mut world, owner, _) = world_with(&["#one", "#two"], ["Ann", "Ben", "Cem"]);
-    limit(&mut world, |limits| limits.invites_global = 2);
+    world.limit(|limits| limits.invites_global = 2);
     world.run(owner, "INVITE Ann #one");
     world.run(owner, "INVITE Ben #two");
     let full = DomainError::LimitExceeded;

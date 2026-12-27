@@ -84,19 +84,14 @@ fn join(
     };
     let decision = state.plan_join(
         member.user_id,
-        member.principal(),
         vec![crate::ChannelTarget::new(name, false)],
         inputs,
     )?;
     commit_command(state, decision)
 }
 
-fn part(
-    state: &mut DomainState,
-    user: UserId,
-    channel: ChannelInstanceId,
-) -> Result<Vec<String>, DomainError> {
-    let decision = state.plan_part_ids(user, vec![channel], Vec::new())?;
+fn part(state: &mut DomainState, user: UserId, name: &str) -> Result<Vec<String>, DomainError> {
+    let decision = state.plan_part(user, vec![ChannelName::parse(name)?])?;
     commit_command(state, decision)
 }
 
@@ -194,7 +189,7 @@ fn nobody_learns_about_a_person_they_may_not_see() -> Result<(), DomainError> {
     assert!(open(state, session_seed(4, None, 0)?)?.is_empty());
     let guest = session_seed(4, None, 0)?.user_id;
     assert!(close(state, guest)?.is_empty());
-    assert!(part(state, f.member.user_id, f.channel_id)?.is_empty());
+    assert!(part(state, f.member.user_id, "#test")?.is_empty());
     assert!(close(state, f.owner.user_id)?.is_empty());
     assert!(close(state, f.member.user_id)?.is_empty());
     Ok(())
@@ -239,13 +234,9 @@ fn sharing_a_first_and_leaving_a_last_channel_is_reported_to_both_sides() -> Res
     // A second shared channel changes nothing, and neither does leaving one of the two.
     assert!(join(state, &f.outsider, "#second")?.is_empty());
     assert!(join(state, &f.owner, "#second")?.is_empty());
+    assert_eq!(part(state, f.outsider.user_id, "#test")?, ["test3: -test2"]);
     assert_eq!(
-        part(state, f.outsider.user_id, f.channel_id)?,
-        ["test3: -test2"]
-    );
-    let second = ChannelInstanceId::from_bytes(bytes(150));
-    assert_eq!(
-        part(state, f.owner.user_id, second)?,
+        part(state, f.owner.user_id, "#second")?,
         ["test1: -test3", "test3: -test1"]
     );
     Ok(())
@@ -309,7 +300,7 @@ fn a_presence_policy_shows_and_hides_every_session_of_the_account() -> Result<()
 fn contacts_see_each_other_once_both_accounts_agree() -> Result<(), DomainError> {
     let mut f = fixture()?;
     let state = &mut f.state;
-    part(state, f.member.user_id, f.channel_id)?;
+    part(state, f.member.user_id, "#test")?;
     monitor(state, f.owner.user_id, &["test2"])?;
     monitor(state, f.member.user_id, &["test1"])?;
     assert!(
@@ -344,7 +335,7 @@ fn contacts_see_each_other_once_both_accounts_agree() -> Result<(), DomainError>
 fn a_session_that_opens_or_closes_shows_what_its_account_allows() -> Result<(), DomainError> {
     let mut f = fixture()?;
     let state = &mut f.state;
-    part(state, f.member.user_id, f.channel_id)?;
+    part(state, f.member.user_id, "#test")?;
     set(
         state,
         &f.owner,

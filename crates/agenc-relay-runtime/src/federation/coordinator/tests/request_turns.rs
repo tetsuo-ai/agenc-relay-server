@@ -102,7 +102,7 @@ async fn a_request_waits_until_its_link_has_room_for_the_answer() -> TestResult 
         let line = FederationFrame::ResumeSnapshot {
             edge_server_id: edge.server_id,
         };
-        edge.handle.try_send(line.render(COORDINATOR_NAME)?)?;
+        assert_eq!(edge.handle.send(COORDINATOR_NAME, &line), Ok(()));
     }
     let batches = relay.batches;
     request(&mut edge, &mut guest, &session_open("guest")).await?;

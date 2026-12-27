@@ -1,6 +1,6 @@
 //! A secret or unlisted channel does not betray that it exists.
 
-use agenc_relay_domain::{CanonicalCommand, ChannelCommand, DomainError, OperationalLimits, Role};
+use agenc_relay_domain::{DomainError, Role, Visibility};
 use agenc_relay_testkit::{DomainTestIdentity, channel_id};
 
 use crate::world::World;
@@ -63,6 +63,28 @@ fn a_hidden_channel_is_not_counted() {
 }
 
 #[test]
+fn a_channel_is_hidden_in_one_way_at_a_time() {
+    for (modes, visibility) in [
+        ("+p", Visibility::Unlisted),
+        ("+p +s", Visibility::Secret),
+        ("+s +p", Visibility::Unlisted),
+        // Only the mode that is on can be taken away.
+        ("+s -p", Visibility::Secret),
+        ("+p -s", Visibility::Unlisted),
+        ("+s -s", Visibility::Listed),
+        ("+p -p", Visibility::Listed),
+    ] {
+        let mut world = World::new();
+        let owner = world.person("Owner");
+        world.run(owner, "JOIN #room");
+        for mode in modes.split(' ') {
+            world.run(owner, format!("MODE #room {mode}").as_str());
+        }
+        assert_eq!(world.channel("#room").visibility(), visibility, "{modes}");
+    }
+}
+
+#[test]
 fn a_hidden_channel_admits_only_whom_it_expects() {
     let mut hidden = Hidden::new();
     for name in HIDDEN {
@@ -86,7 +108,7 @@ fn a_hidden_channel_admits_only_whom_it_expects() {
 #[test]
 fn a_full_hidden_channel_is_full_only_for_those_who_know_it() {
     let mut hidden = Hidden::new();
-    set_member_limit(&mut hidden.world, 1);
+    hidden.world.limit(|limits| limits.members_per_channel = 1);
     for name in HIDDEN {
         hidden.check_unavailable(name);
     }
@@ -105,15 +127,8 @@ fn a_full_hidden_channel_is_full_only_for_those_who_know_it() {
         world.refusal(*visitor, "JOIN #secret"),
         DomainError::ChannelFull
     );
-    set_member_limit(world, 2);
+    world.limit(|limits| limits.members_per_channel = 2);
     world.run(*visitor, "JOIN #secret");
-}
-
-fn set_member_limit(world: &mut World, members: usize) {
-    let mut limits = OperationalLimits::HARD_MAX.values();
-    limits.members_per_channel = members;
-    let limits = OperationalLimits::new(limits).unwrap();
-    world.state.set_operational_limits(limits);
 }
 
 #[test]
@@ -195,10 +210,8 @@ fn a_hidden_channel_that_an_operator_has_closed_stays_hidden() {
         guest,
         ..
     } = Hidden::new();
+    world.register(owner, "#secret");
     let secret = world.channel_id("#secret");
-    world.run(owner, || {
-        CanonicalCommand::channel(ChannelCommand::Register(secret))
-    });
     world.state.admin_quarantine_channel(secret).unwrap();
     let message = "PRIVMSG #secret :text";
     assert_eq!(world.refusal(owner, message), DomainError::Forbidden);

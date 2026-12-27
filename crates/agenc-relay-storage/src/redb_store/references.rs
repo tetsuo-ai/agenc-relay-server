@@ -3,8 +3,9 @@
 use redb::TableDefinition;
 
 use super::reversal::scratch_key;
-use super::slice_is_full;
-use crate::scratch::{RoomCheck, ScratchDatabase, ScratchLocation, ScratchTable, scratch_error};
+use crate::scratch::{
+    RoomCheck, SCRATCH_SLICE_ROWS, ScratchDatabase, ScratchLocation, ScratchTable, scratch_error,
+};
 use crate::{RecordReference, StorageError, StoredKey, TableId};
 
 /// The rows, each under its table and key. The values are empty.
@@ -38,7 +39,6 @@ impl<'a> ReferenceScratch<'a> {
             scratch: self,
             rows: Vec::new(),
             targets: Vec::new(),
-            pending_bytes: 0,
         }
     }
 
@@ -79,7 +79,6 @@ pub(crate) struct ReferenceScratchWriter<'s, 'a> {
     scratch: &'s mut ReferenceScratch<'a>,
     rows: Vec<Vec<u8>>,
     targets: Vec<Vec<u8>>,
-    pending_bytes: usize,
 }
 
 impl ReferenceScratchWriter<'_, '_> {
@@ -90,24 +89,21 @@ impl ReferenceScratchWriter<'_, '_> {
         stored_key: &StoredKey,
         references: &[RecordReference],
     ) -> Result<(), StorageError> {
-        let row = scratch_key(table, stored_key)?;
-        self.make_room(row.len())?;
-        self.rows.push(row);
+        self.make_room()?;
+        self.rows.push(scratch_key(table, stored_key));
         for reference in references {
-            let target = scratch_key(reference.table(), reference.key())?;
-            self.make_room(target.len())?;
+            self.make_room()?;
+            let target = scratch_key(reference.table(), reference.key());
             self.targets.push(target);
         }
         Ok(())
     }
 
-    /// Stores the slice if it is full, and counts `bytes` for the next one.
-    fn make_room(&mut self, bytes: usize) -> Result<(), StorageError> {
-        let entries = self.rows.len().saturating_add(self.targets.len());
-        if slice_is_full(entries, self.pending_bytes) {
+    /// Stores the slice if it is full.
+    fn make_room(&mut self) -> Result<(), StorageError> {
+        if self.rows.len() + self.targets.len() >= SCRATCH_SLICE_ROWS {
             self.flush()?;
         }
-        self.pending_bytes = self.pending_bytes.saturating_add(bytes);
         Ok(())
     }
 
@@ -133,7 +129,6 @@ impl ReferenceScratchWriter<'_, '_> {
                 number = number.checked_add(1).ok_or(StorageError::Overflow)?;
             }
         }
-        self.pending_bytes = 0;
         self.scratch.inner.publish(transaction)?;
         self.scratch.references = number;
         Ok(())

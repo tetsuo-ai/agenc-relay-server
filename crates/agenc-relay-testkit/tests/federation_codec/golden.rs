@@ -12,6 +12,7 @@ fn every_schema_decodes_and_encodes_its_vector() {
         let decoded = SchemaObject::decode_exact(vector.schema, &vector.bytes, &mut budget)
             .unwrap_or_else(|error| panic!("{}: {error}", vector.schema));
         assert_eq!(decoded.schema().name, vector.schema);
+        assert_eq!(decoded.encoded_len(), Ok(vector.bytes.len()));
         assert_eq!(decoded.encode_canonical().unwrap().as_slice(), vector.bytes);
     }
     let mut in_file: Vec<_> = vectors.iter().map(|vector| vector.schema).collect();

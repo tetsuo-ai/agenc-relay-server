@@ -226,7 +226,7 @@ fn after_a_close_that_fails_the_next_opening_looks_at_every_page() -> Result<(),
     drop(fixture.engine.take());
 
     let mut engine = reopen(&path)?;
-    assert!(!engine.startup_scan()?.database_repaired());
+    assert!(!engine.was_repaired());
     commit_advancing(&mut engine, 2)?;
     engine.limits.fixed_reserve_bytes = u64::MAX - crate::MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH;
     engine.close_bounded(true);
@@ -238,16 +238,16 @@ fn after_a_close_that_fails_the_next_opening_looks_at_every_page() -> Result<(),
     };
     let faults = StorageFaultInjector::new(case, u64::MAX)?;
     let mut engine = open_fixture_engine(&path, faults.clone())?;
-    assert!(engine.startup_scan()?.database_repaired());
+    assert!(engine.was_repaired());
     commit_advancing(&mut engine, 3)?;
     faults.arm_after_current(1)?;
     engine.close_bounded(true);
     faults.verify_fired()?;
     drop(engine);
 
-    let recovered = reopen(&path)?.startup_scan()?;
-    assert!(recovered.database_repaired());
-    assert_eq!(recovered.storage_commit_sequence(), 3);
+    let engine = reopen(&path)?;
+    assert!(engine.was_repaired());
+    assert_eq!(engine.startup_scan()?.storage_commit_sequence(), 3);
     Ok(())
 }
 
@@ -272,12 +272,12 @@ fn a_file_grows_beyond_what_one_operation_may_take() -> Result<(), StorageError>
     engine.close_bounded(true);
     drop(fixture.engine.take());
 
-    let recovered = reopen(&path)?.startup_scan()?;
-    assert!(!recovered.database_repaired());
-    assert_eq!(
-        recovered.table_record_count(TableId::SpentInvite),
-        u64::from(rows)
-    );
+    let engine = reopen(&path)?;
+    assert!(!engine.was_repaired());
+    let found = engine
+        .startup_scan()?
+        .table_record_count(TableId::SpentInvite);
+    assert_eq!(found, u64::from(rows));
     Ok(())
 }
 
@@ -292,7 +292,7 @@ fn opening_and_closing_again_and_again_does_not_make_the_file_grow() -> Result<(
     let mut lengths = Vec::new();
     for _ in 0..6 {
         let mut engine = reopen(&path)?;
-        assert!(!engine.startup_scan()?.database_repaired());
+        assert!(!engine.was_repaired());
         engine.close_bounded(true);
         drop(engine);
         lengths.push(

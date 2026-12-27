@@ -3,13 +3,12 @@
 
 use agenc_relay_storage::{CommitOutcome, FilesystemCause, StorageError};
 
-use super::support::{account_plan, observe, run_parts, submit_audit};
+use super::support::{account_plan, observe, submit_audit};
 use super::*;
 use crate::bridge::{StorageCompletionMessage, StorageReadCompletionMessage, StorageReadId};
-use crate::state_core::StateCore;
 use crate::state_core::admin::AdminCoreFailure;
 use crate::state_core::fanout::FanoutRequest;
-use crate::test_support::{Observed, varied_entropy};
+use crate::test_support::Observed;
 
 const DISK_FULL: StorageError =
     StorageError::FilesystemRejected(FilesystemCause::InsufficientCapacity);
@@ -254,15 +253,13 @@ async fn a_running_relay_reports_a_failed_read() -> TestResult {
     let mut parts = fixture.take_run_parts()?;
     let (storage, results) = mpsc::channel(1);
     parts.storage_reads = results;
-    let (_exit, _inbox, state) = run_parts(parts, |controls| async move {
+    serve(parts, async |_controls| {
         storage.send(failed_read()).await?;
         // The loop has taken the first one when there is room for another one.
         let _room = storage.reserve().await?;
-        controls.token.cancel();
-        Ok(controls.inbox)
+        Ok(())
     })
     .await?;
-    drop(state);
     assert_eq!(
         storage_lines(observed).await,
         ["event=storage_read_failed error=storage_damaged count=le_1"]

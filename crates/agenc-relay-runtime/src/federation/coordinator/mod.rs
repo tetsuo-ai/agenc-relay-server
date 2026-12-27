@@ -33,8 +33,7 @@ use agenc_relay_domain::federation::{
     MutationContext, OperationKey, OriginKey, OriginTable, RetainedRequest,
 };
 use agenc_relay_federation_wire::{
-    FederationFrame, FederationHash32, FederationLineText, OperationDescriptor, RequestHeader,
-    federation_object_id, split_fragments,
+    FederationFrame, FederationHash32, OperationDescriptor, RequestHeader,
 };
 use agenc_relay_storage::federation_records::{
     DeliveryCursorRecord, FederationPeerRecord, PEER_RECORD_KIND, PeerPhase, peer_key,
@@ -46,7 +45,7 @@ use crate::RuntimeError;
 use crate::bridge::StorageReadId;
 use crate::bridge::crypto::{ChannelKeyVerifier, ChannelKeyVerifierRecord};
 use crate::channels::ChannelKeys;
-use crate::federation::link::{LinkHandle, SendRefusal};
+use crate::federation::link::{LinkHandle, SendFailure};
 use crate::federation::{
     FederationInbound, IngressCharge, LinkCloseReason, LinkEvent, LinkId, LinkSession,
     ObjectCarrier, PeerIdentity, Violation,
@@ -1186,11 +1185,7 @@ impl FederationCoordinator {
         if live.link != link {
             return false;
         }
-        let sent = frame
-            .render(&self.config.server_name)
-            .map_err(|_| SendFailure::Violation(Violation::Codec))
-            .and_then(|line| live.handle.try_send(line).map_err(SendFailure::from));
-        if let Err(failure) = sent {
+        if let Err(failure) = live.handle.send(&self.config.server_name, frame) {
             self.send_failed(context, link, peer, failure);
         }
         self.link_is_live(link, peer)
@@ -1209,49 +1204,4 @@ impl FederationCoordinator {
             SendFailure::Closed => self.link_closed(context, link, peer),
         }
     }
-}
-
-/// Why something could not be sent over a link.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SendFailure {
-    /// The link has to end for this.
-    Violation(Violation),
-    /// The link has ended already.
-    Closed,
-}
-
-impl From<SendRefusal> for SendFailure {
-    fn from(refusal: SendRefusal) -> Self {
-        match refusal {
-            SendRefusal::QueueFull => Self::Violation(Violation::SlowConsumer),
-            SendRefusal::Closed => Self::Closed,
-        }
-    }
-}
-
-/// Splits one encoded object into fragments and queues every rendered line.
-fn send_object(
-    handle: &LinkHandle,
-    server_name: &str,
-    encoded: &[u8],
-    frame: impl Fn(agenc_relay_federation_wire::FederationFragment) -> FederationFrame,
-) -> Result<(), SendFailure> {
-    let object_id = federation_object_id(encoded);
-    let fragments = split_fragments(object_id, encoded)
-        .map_err(|_| SendFailure::Violation(Violation::Codec))?;
-    let mut lines: Vec<FederationLineText> = Vec::new();
-    lines
-        .try_reserve_exact(fragments.len())
-        .map_err(|_| SendFailure::Violation(Violation::Ceiling))?;
-    for fragment in fragments {
-        lines.push(
-            frame(fragment)
-                .render(server_name)
-                .map_err(|_| SendFailure::Violation(Violation::Codec))?,
-        );
-    }
-    for line in lines {
-        handle.try_send(line)?;
-    }
-    Ok(())
 }

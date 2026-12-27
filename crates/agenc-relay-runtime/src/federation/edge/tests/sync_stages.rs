@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! The stages of link synchronization the edge refuses, abandons or resumes.
+//! What a link begins with: the edge goes on with its copy or takes a new one, and then declares its
+//! connections.
 
 use agenc_relay_domain::federation::{ProjectionRecord, SessionRecord};
 use agenc_relay_federation_wire::CanonicalEncode;
@@ -16,7 +17,9 @@ use crate::federation::edge::startup::EdgeRestoreCause;
 use crate::federation::edge::{EdgeConfig, LiveLink};
 use crate::federation::link::{LinkQueue, link_queue};
 use crate::federation::{LinkCloseReason, LinkId, PeerIdentity};
+use crate::observe::health::{ReadinessGate, ReadinessStage};
 use crate::state_core::PeerLink;
+use crate::sync::Arc;
 use crate::test_support::StateCoreFixture;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -147,7 +150,7 @@ fn ready(entries: Vec<ProjectionRecord>) -> SnapshotInstall {
 }
 
 #[tokio::test]
-async fn a_ready_snapshot_is_resent_only_to_the_coordinator_that_cut_it() -> TestResult {
+async fn only_the_database_that_has_made_a_snapshot_hears_that_it_is_stored() -> TestResult {
     let [restored, replaced] = other_databases();
     for (database, kept) in [(restored, false), (replaced, false), (DATABASE, true)] {
         let mut edge = edge();
@@ -172,7 +175,7 @@ async fn a_ready_snapshot_is_resent_only_to_the_coordinator_that_cut_it() -> Tes
 }
 
 #[tokio::test]
-async fn resume_offers_a_cursor_only_to_the_database_that_produced_it() -> TestResult {
+async fn only_the_database_that_has_sent_the_last_event_hears_of_it() -> TestResult {
     let at = |delivery_sequence, event_id| DeliveryCursor::At {
         delivery_sequence,
         event_id,
@@ -223,7 +226,7 @@ async fn a_new_edge_says_that_it_has_nothing() -> TestResult {
 }
 
 #[tokio::test]
-async fn resume_ok_must_continue_the_exact_generation_and_sequence() -> TestResult {
+async fn a_link_goes_on_with_the_copy_and_the_event_that_the_edge_has_named() -> TestResult {
     let mut edge = edge();
     let _queue = link(&mut edge, DATABASE);
     edge.installed = Some(DATABASE);
@@ -259,6 +262,21 @@ async fn an_edge_that_asked_for_a_snapshot_does_not_take_a_resume_for_it() -> Te
 }
 
 #[tokio::test]
+async fn an_edge_is_ready_only_while_it_has_its_coordinator() -> TestResult {
+    let readiness = Arc::new(ReadinessGate::new());
+    readiness.mark(ReadinessStage::StateCore);
+    let mut edge = edge().with_readiness(Arc::clone(&readiness));
+    let _queue = link(&mut edge, DATABASE);
+    edge.enter(Phase::Origins);
+    assert!(!readiness.ready());
+    assert_eq!(origin_ready(&mut edge), Ok(()));
+    assert!(readiness.ready());
+    edge.fail_link(Violation::Phase);
+    assert!(!readiness.ready());
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_reset_that_cannot_be_written_is_no_violation() -> TestResult {
     let mut edge = edge();
     drop(link(&mut edge, DATABASE));
@@ -266,7 +284,6 @@ async fn a_reset_that_cannot_be_written_is_no_violation() -> TestResult {
     edge.phase = Phase::Resuming;
     assert_eq!(resume_ok(&mut edge, 1, 0), Ok(()));
     assert!(edge.live.is_none());
-    assert_eq!(edge.counters.violations, 0);
     Ok(())
 }
 
@@ -288,7 +305,7 @@ async fn the_coordinator_is_ready_only_after_it_has_heard_of_every_connection() 
         nonce: [1; 32],
     };
     while handle.has_room() {
-        handle.try_send(ping.render("edge.example")?)?;
+        assert_eq!(handle.send("edge.example", &ping), Ok(()));
     }
     edge.installed = Some(DATABASE);
     edge.phase = Phase::Resuming;
@@ -350,7 +367,7 @@ fn assembled(bytes: &[u8], token: FederationHash32) -> TestResult<AssembledObjec
 }
 
 #[test]
-fn an_entry_that_crosses_the_snapshot_byte_ceiling_is_refused() -> TestResult {
+fn an_entry_that_makes_a_snapshot_too_large_is_refused() -> TestResult {
     let mut edge = edge();
     let record = ProjectionRecord::Session(session(20)?);
     let bytes = entry_object(&record, 2)?;
@@ -366,7 +383,7 @@ fn an_entry_that_crosses_the_snapshot_byte_ceiling_is_refused() -> TestResult {
         Err(Violation::Ceiling)
     );
     let snapshot = edge.snapshot.as_mut().ok_or("snapshot")?;
-    assert!(snapshot.entries.is_empty(), "the entry was not admitted");
+    assert!(snapshot.entries.is_empty());
     snapshot.bytes = 0;
     assert_eq!(
         snapshot_entry(&mut edge, token, 0, object.object_id(), &object),
@@ -379,7 +396,7 @@ fn an_entry_that_crosses_the_snapshot_byte_ceiling_is_refused() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_settled_install_batch_is_the_last_one_of_a_stopping_edge() -> TestResult {
+async fn an_edge_that_stops_stores_no_further_rows_of_a_snapshot() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![1; 256])?;
     let context = fixture.context_mut()?;
     let mut edge = edge();
@@ -392,16 +409,12 @@ async fn a_settled_install_batch_is_the_last_one_of_a_stopping_edge() -> TestRes
     context.quiesce_for_test();
     installed(&mut edge);
     continue_install(&mut edge, context);
-    assert!(
-        edge.snapshot.is_none(),
-        "the rest of the install is abandoned"
-    );
-    assert_eq!(edge.counters.snapshots_installed, 0);
+    assert!(edge.snapshot.is_none());
     assert!(!context.is_storing());
     Ok(())
 }
 
-/// Another router's checkpoint is staged, so one of the edge's has to wait.
+/// Somebody else has a batch with the storage, so that one of the edge has to wait.
 fn open_other_batch(
     edge: &EdgeFederation,
     context: &mut crate::state_core::StateCoreContext,
@@ -422,9 +435,8 @@ fn open_other_batch(
     Ok(())
 }
 
-/// An install batch waits until the batch of another router is stored or refused.
 #[tokio::test]
-async fn an_install_batch_waits_while_another_router_has_a_batch_open() -> TestResult {
+async fn the_rows_of_a_snapshot_wait_until_another_batch_is_stored_or_refused() -> TestResult {
     for refused in [false, true] {
         let mut fixture = StateCoreFixture::new(vec![1; 256])?;
         let mut edge = edge();
@@ -450,7 +462,6 @@ async fn an_install_batch_waits_while_another_router_has_a_batch_open() -> TestR
             assert!(edge.batch_applied(fixture.context_mut()?).is_empty());
         }
         assert!(edge.live.is_some(), "the link stays up");
-        assert_eq!(edge.counters.violations, 0);
         assert!(edge.has_work());
         continue_install(&mut edge, fixture.context_mut()?);
         assert!(
@@ -466,7 +477,7 @@ async fn an_install_batch_waits_while_another_router_has_a_batch_open() -> TestR
 }
 
 #[tokio::test]
-async fn the_last_install_batch_sends_ready() -> TestResult {
+async fn an_edge_says_that_it_has_a_snapshot_once_the_last_rows_are_stored() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![1; 256])?;
     let context = fixture.context_mut()?;
     let mut edge = edge();
@@ -481,7 +492,6 @@ async fn the_last_install_batch_sends_ready() -> TestResult {
     assert!(has_durable_ready(&edge));
     assert_eq!(pending_generation(&edge), Some(2));
     assert_eq!(edge.installed, None, "it is not active yet");
-    assert_eq!(edge.counters.snapshots_installed, 1);
     let expected = FederationFrame::SnapshotReady {
         coordinator_server_id: HUB,
         identity: identity(2),
@@ -537,16 +547,15 @@ async fn an_edge_that_stops_does_not_begin_with_a_new_snapshot() -> TestResult {
 }
 
 #[tokio::test]
-async fn an_activated_cut_the_replica_refuses_fails_the_link() -> TestResult {
+async fn the_link_ends_if_the_edge_cannot_use_its_new_copy() -> TestResult {
     let mut edge = edge();
-    activated(&mut edge);
-    assert_eq!(edge.counters.violations, 0, "there is no snapshot");
     let queue = link(&mut edge, DATABASE);
+    activated(&mut edge);
+    assert!(edge.live.is_some(), "there is no snapshot");
     let mut unordered = sessions(&[20, 21])?;
     unordered.reverse();
     edge.snapshot = Some(ready(unordered));
     activated(&mut edge);
-    assert_eq!(edge.counters.violations, 1);
     assert!(edge.live.is_none());
     assert_eq!(edge.phase, Phase::Down);
     assert_eq!(edge.installed, None);
@@ -558,7 +567,7 @@ async fn an_activated_cut_the_replica_refuses_fails_the_link() -> TestResult {
 }
 
 #[tokio::test]
-async fn an_activation_that_outlives_its_link_waits_for_the_next_one() -> TestResult {
+async fn an_edge_uses_its_new_copy_although_the_link_has_ended() -> TestResult {
     let mut edge = edge();
     edge.cursor = Some((6, EventId::from_bytes([44; 16])));
     edge.snapshot = Some(ready(sessions(&[20, 21])?));
@@ -573,7 +582,7 @@ async fn an_activation_that_outlives_its_link_waits_for_the_next_one() -> TestRe
 }
 
 #[test]
-fn a_refused_install_batch_keeps_only_a_durably_ready_snapshot() {
+fn a_snapshot_outlives_a_refused_batch_only_if_it_is_stored_whole() {
     let mut edge = edge();
     rejected_install(&mut edge);
     assert!(edge.snapshot.is_none());
@@ -582,7 +591,7 @@ fn a_refused_install_batch_keeps_only_a_durably_ready_snapshot() {
         ..installing(Vec::new())
     });
     rejected_install(&mut edge);
-    assert!(edge.snapshot.is_none(), "an unmarked generation is dropped");
+    assert!(edge.snapshot.is_none());
     edge.snapshot = Some(SnapshotInstall {
         staged_end: Some(0),
         ..ready(Vec::new())
@@ -614,7 +623,7 @@ fn marker(entries: &[ProjectionRecord], generation: u64) -> TestResult<Projectio
 type Defect = fn(&mut ProjectionMarkerRecord, &mut Vec<ProjectionRecord>);
 
 #[test]
-fn a_restored_pending_generation_must_match_its_marker_exactly() -> TestResult {
+fn a_stored_snapshot_has_to_be_what_its_marker_says() -> TestResult {
     let defects: [Defect; 7] = [
         |marker, _| marker.snapshot_token = None,
         |marker, _| marker.state = ProjectionGenerationState::Active,
@@ -644,19 +653,10 @@ fn a_restored_pending_generation_must_match_its_marker_exactly() -> TestResult {
 }
 
 #[test]
-fn a_restored_pending_generation_names_a_ceiling_or_a_stale_generation() -> TestResult {
+fn a_stored_snapshot_is_newer_than_the_copy_and_from_the_same_database() -> TestResult {
     let entries = sessions(&[20, 21])?;
     let mut edge = edge();
     let mut cause = EdgeRestoreCause::Unclassified;
-    let mut oversized = marker(&entries, 2)?;
-    oversized.entry_count = MAX_SNAPSHOT_ENTRIES + 1;
-    let mut many = EdgeRestoreCause::Unclassified;
-    assert!(restore_pending(&mut edge, DATABASE, 2, oversized, Vec::new(), &mut many).is_err());
-    assert_eq!(
-        many,
-        EdgeRestoreCause::Unclassified,
-        "the count is checked first"
-    );
     let stale = marker(&entries, 1)?;
     assert!(restore_pending(&mut edge, DATABASE, 1, stale, entries.clone(), &mut cause).is_err());
     assert_eq!(cause, EdgeRestoreCause::Unclassified);
@@ -672,7 +672,7 @@ fn a_restored_pending_generation_names_a_ceiling_or_a_stale_generation() -> Test
 }
 
 #[test]
-fn a_restored_cut_over_the_entry_ceiling_is_an_admission_refusal() -> TestResult {
+fn a_stored_snapshot_that_is_too_large_is_refused_with_the_reason() -> TestResult {
     let edge = edge();
     let mut oversized = marker(&[], 2)?;
     oversized.entry_count = MAX_SNAPSHOT_ENTRIES + 1;

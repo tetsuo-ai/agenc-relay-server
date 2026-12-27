@@ -459,6 +459,10 @@ but the three with "restart".
   and sends it in parts. A row is a line; in the answer to `NAMES` every person counts as one. A
   query with more rows, or with more of them than there is room for now, is refused as busy. After a
   `JOIN` the client then does not get the members.
+- When a session ends, all of its channels are stored anew in one commit, which has room for 40 MB
+  of them. A member takes about 50 bytes, so 15 channels with 50,000 members each still fit. If you
+  raise `members_per_channel` so far, lower `channels_per_session`. Otherwise there could be a
+  session that cannot end.
 - An event is a change that the coordinator tells an edge. If an edge leaves more of them
   unconfirmed than the `base_outbox_` limits allow, the link ends, and the edge gets the whole state
   anew.

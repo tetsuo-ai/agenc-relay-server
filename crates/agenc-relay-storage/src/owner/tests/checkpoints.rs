@@ -385,9 +385,8 @@ fn a_stop_waits_for_no_scan_and_makes_no_checkpoint() -> Result<(), StorageError
         owner.fixture.reopen()?;
         let engine = owner.engine()?;
         assert!(engine.checkpoint_cut_would_advance());
-        let recovered = engine.startup_scan()?;
-        assert!(!recovered.database_repaired());
-        assert_eq!(recovered.storage_commit_sequence(), 4);
+        assert!(!engine.was_repaired());
+        assert_eq!(engine.startup_scan()?.storage_commit_sequence(), 4);
         engine.verify_completely()?;
     }
     Ok(())

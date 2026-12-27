@@ -281,7 +281,7 @@ pub(super) fn delete(edge: &mut EdgeFederation, connection: ConnectionGeneration
     outgoing::continue_sending(edge);
 }
 
-/// Ends every connection that the coordinator has ever heard of: it has ended them on its side.
+/// Ends every connection of which the coordinator has ever heard. Their sessions may be gone.
 pub(super) fn end_declared(edge: &mut EdgeFederation) -> Vec<EdgeCompletion> {
     let declared: Vec<ConnectionGeneration> = edge
         .origins

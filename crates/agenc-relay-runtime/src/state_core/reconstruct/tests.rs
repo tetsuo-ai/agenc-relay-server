@@ -1,4 +1,4 @@
-//! What the scan accepts and refuses, row by row.
+//! Which rows the relay accepts when it starts.
 
 use agenc_relay_crypto::{DatabaseBinding, LoginIndexKeyId, StorageMasterKey};
 use agenc_relay_domain::{
@@ -19,6 +19,7 @@ use crate::test_support::{
 };
 
 const MASTER_BYTES: [u8; 32] = [7; 32];
+
 fn stale<T>(result: Result<T, RuntimeError>) -> bool {
     matches!(result, Err(RuntimeError::Storage(StorageError::StaleState)))
 }
@@ -36,64 +37,45 @@ fn keys() -> Result<KeyDeriver, RuntimeError> {
     KeyDeriver::new(StorageMasterKey::from_bytes(MASTER_BYTES), binding(), 1)
 }
 
+/// A row as it is in the database.
 fn seal(
     table: TableId,
     key: &StoredKey,
     value: &PersistentRecordValue,
-    nonce: u8,
 ) -> Result<Vec<u8>, RuntimeError> {
-    let master = StorageMasterKey::from_bytes(MASTER_BYTES);
-    let context = StorageSealContext::new(&master, binding(), 1)?;
-    Ok(context
-        .seal(
-            table,
-            DOMAIN_RECORD_SCHEMA,
-            [nonce; 24],
-            key,
-            &value.encode()?,
-        )?
-        .encode()?)
+    seal_raw(table, key, &value.encode()?)
 }
 
-fn seal_raw(
-    table: TableId,
-    key: &StoredKey,
-    value: &[u8],
-    nonce: u8,
-) -> Result<Vec<u8>, RuntimeError> {
-    seal_with_schema(table, key, value, nonce, DOMAIN_RECORD_SCHEMA)
+/// The same for the tables whose rows have a format of their own.
+fn seal_raw(table: TableId, key: &StoredKey, value: &[u8]) -> Result<Vec<u8>, RuntimeError> {
+    seal_with_schema(table, key, value, DOMAIN_RECORD_SCHEMA)
 }
 
 fn seal_with_schema(
     table: TableId,
     key: &StoredKey,
     value: &[u8],
-    nonce: u8,
     record_schema: u32,
 ) -> Result<Vec<u8>, RuntimeError> {
     let master = StorageMasterKey::from_bytes(MASTER_BYTES);
     let context = StorageSealContext::new(&master, binding(), 1)?;
     Ok(context
-        .seal(table, record_schema, [nonce; 24], key, value)?
+        .seal(table, record_schema, [9; 24], key, value)?
         .encode()?)
 }
 
+/// Lets the start read a row.
 fn admit_sealed(
     scan: &mut Scan,
     keys: &KeyDeriver,
     table: TableId,
     key: &StoredKey,
     value: &PersistentRecordValue,
-    nonce: u8,
 ) -> Result<(), RuntimeError> {
-    scan.admit(keys, table, key.clone(), &seal(table, key, value, nonce)?)
+    scan.admit(keys, table, key.clone(), &seal(table, key, value)?)
 }
 
-fn scan_with_account(
-    keys: &KeyDeriver,
-    account: &DurableAccount,
-    nonce: u8,
-) -> Result<Scan, RuntimeError> {
+fn scan_with_account(keys: &KeyDeriver, account: &DurableAccount) -> Result<Scan, RuntimeError> {
     let mut scan = Scan::default();
     let key = KeyDeriver::account_key(account.account_id)?;
     admit_sealed(
@@ -102,7 +84,6 @@ fn scan_with_account(
         TableId::Account,
         &key,
         &account_value(account)?,
-        nonce,
     )?;
     Ok(scan)
 }
@@ -149,21 +130,6 @@ fn channel_value(
         None,
         Vec::new(),
         ChannelRecordBody::encode(channel)?,
-    )?)
-}
-
-fn channel_name_row(
-    channel_key: &StoredKey,
-    body: Vec<u8>,
-) -> Result<PersistentRecordValue, RuntimeError> {
-    Ok(PersistentRecordValue::new(
-        TableId::ChannelName,
-        LIVE_RECORD_KIND,
-        1,
-        0,
-        None,
-        vec![RecordReference::new(TableId::Channel, channel_key.clone())?],
-        body,
     )?)
 }
 
@@ -230,148 +196,14 @@ fn session_value(
     )?)
 }
 
-fn reservation_value(
-    account_key: &StoredKey,
-    nickname: &Nickname,
-) -> Result<PersistentRecordValue, RuntimeError> {
-    Ok(PersistentRecordValue::new(
-        TableId::NicknameReservation,
-        LIVE_RECORD_KIND,
-        1,
-        0,
-        None,
-        vec![RecordReference::new(TableId::Account, account_key.clone())?],
-        nickname.presentation().as_bytes().to_vec(),
-    )?)
-}
-
 #[test]
-fn live_account_and_reservation_bind_to_their_keyed_rows() -> Result<(), RuntimeError> {
-    let keys = keys()?;
-    let nickname = Nickname::parse("Alice").map_err(|_| RuntimeError::InvalidValue)?;
-    let account = account(Some(nickname.clone()));
-    let account_key = KeyDeriver::account_key(account.account_id)?;
-    let nickname_key = keys.nickname_key(&nickname)?;
-    let mut scan = Scan::default();
-    scan.admit(
-        &keys,
-        TableId::Account,
-        account_key.clone(),
-        &seal(TableId::Account, &account_key, &account_value(&account)?, 1)?,
-    )?;
-    scan.admit(
-        &keys,
-        TableId::NicknameReservation,
-        nickname_key.clone(),
-        &seal(
-            TableId::NicknameReservation,
-            &nickname_key,
-            &reservation_value(&account_key, &nickname)?,
-            2,
-        )?,
-    )?;
-    scan.bind_nicknames(&keys)?;
-    assert!(scan.index.nickname_rows(account.account_id).get("alice") == Some(&nickname_key));
-    Ok(())
-}
-
-#[test]
-fn semantic_secondary_key_and_dangling_reference_are_rejected() -> Result<(), RuntimeError> {
-    let keys = keys()?;
-    let nickname = Nickname::parse("Alice").map_err(|_| RuntimeError::InvalidValue)?;
-    let account = account(Some(nickname.clone()));
-    let account_key = KeyDeriver::account_key(account.account_id)?;
-    let wrong_key = StoredKey::new(vec![9; 32])?;
-    let mut nickname_scan = Scan::default();
-    nickname_scan.admit(
-        &keys,
-        TableId::Account,
-        account_key.clone(),
-        &seal(TableId::Account, &account_key, &account_value(&account)?, 3)?,
-    )?;
-    nickname_scan.admit(
-        &keys,
-        TableId::NicknameReservation,
-        wrong_key.clone(),
-        &seal(
-            TableId::NicknameReservation,
-            &wrong_key,
-            &reservation_value(&account_key, &nickname)?,
-            4,
-        )?,
-    )?;
-    assert!(matches!(
-        nickname_scan.bind_nicknames(&keys),
-        Err(RuntimeError::Storage(StorageError::StaleState))
-    ));
-
-    let channel_id = ChannelInstanceId::from_bytes([5; 16]);
-    let channel_key = KeyDeriver::channel_key(channel_id)?;
-    let name = ChannelName::parse("#missing").map_err(|_| RuntimeError::InvalidValue)?;
-    let name_key = keys.channel_name_key(&name)?;
-    let name_value = PersistentRecordValue::new(
-        TableId::ChannelName,
-        LIVE_RECORD_KIND,
-        1,
-        0,
-        None,
-        vec![RecordReference::new(TableId::Channel, channel_key)?],
-        ChannelNameRecordBody::encode(channel_id, &name)?,
-    )?;
-    let mut channel_scan = Scan::default();
-    channel_scan.admit(
-        &keys,
-        TableId::ChannelName,
-        name_key.clone(),
-        &seal(TableId::ChannelName, &name_key, &name_value, 5)?,
-    )?;
-    assert!(matches!(
-        channel_scan.bind_channel_names(&keys),
-        Err(RuntimeError::Storage(StorageError::StaleState))
-    ));
-    Ok(())
-}
-
-#[test]
-fn the_revision_of_the_envelope_must_match_the_body() -> Result<(), RuntimeError> {
-    let keys = keys()?;
-    let account = account(None);
-    let account_key = KeyDeriver::account_key(account.account_id)?;
-    let mismatched = PersistentRecordValue::new(
-        TableId::Account,
-        LIVE_RECORD_KIND,
-        2,
-        account.session_generation.get(),
-        None,
-        Vec::new(),
-        AccountRecordBody::encode(&account)?,
-    )?;
-    let mut scan = Scan::default();
-    assert!(matches!(
-        scan.admit(
-            &keys,
-            TableId::Account,
-            account_key.clone(),
-            &seal(TableId::Account, &account_key, &mismatched, 6)?,
-        ),
-        Err(RuntimeError::Storage(StorageError::StaleState))
-    ));
-    Ok(())
-}
-
-#[test]
-fn live_sessions_restore_and_plan_one_durable_restart_cleanup() -> Result<(), RuntimeError> {
+fn a_session_from_before_the_start_can_be_ended() -> Result<(), RuntimeError> {
     let keys = keys()?;
     let session = session(Vec::new())?;
     let key = KeyDeriver::session_key(session.session_id)?;
     let value = session_value(&session, Vec::new())?;
     let mut scan = Scan::default();
-    scan.admit(
-        &keys,
-        TableId::Session,
-        key.clone(),
-        &seal(TableId::Session, &key, &value, 40)?,
-    )?;
+    admit_sealed(&mut scan, &keys, TableId::Session, &key, &value)?;
     let mut domain = DomainState::restore(
         Revision::new(2),
         Vec::new(),
@@ -393,48 +225,11 @@ fn live_sessions_restore_and_plan_one_durable_restart_cleanup() -> Result<(), Ru
     Ok(())
 }
 
-#[test]
-fn session_rows_require_exact_live_channel_references() -> Result<(), RuntimeError> {
-    let keys = keys()?;
-    let channel_id = ChannelInstanceId::from_bytes([47; 16]);
-    let channel_key = KeyDeriver::channel_key(channel_id)?;
-    let session = session(vec![channel_id])?;
-    let session_key = KeyDeriver::session_key(session.session_id)?;
-
-    let mut missing = Scan::default();
-    let missing_value = session_value(&session, Vec::new())?;
-    assert!(matches!(
-        missing.admit(
-            &keys,
-            TableId::Session,
-            session_key.clone(),
-            &seal(TableId::Session, &session_key, &missing_value, 41)?,
-        ),
-        Err(RuntimeError::Storage(StorageError::StaleState))
-    ));
-
-    let mut exact = Scan::default();
-    exact.channel_keys.insert(channel_key.clone(), channel_id);
-    let exact_value = session_value(
-        &session,
-        vec![RecordReference::new(TableId::Channel, channel_key)?],
-    )?;
-    exact.admit(
-        &keys,
-        TableId::Session,
-        session_key.clone(),
-        &seal(TableId::Session, &session_key, &exact_value, 42)?,
-    )?;
-    assert_eq!(exact.sessions.len(), 1);
-    Ok(())
-}
-
+/// The rows of the account service, with the state of the key and nothing else.
 fn account_service_scan() -> Result<AccountServiceScan, RuntimeError> {
+    let state = LoginIndexKeyState::stable(3, LoginIndexKeyId::from_bytes([12; 32]))?;
     Ok(AccountServiceScan {
-        login_index_key_state: Some(LoginIndexKeyState::stable(
-            3,
-            LoginIndexKeyId::from_bytes([12; 32]),
-        )?),
+        login_index_key_state: Some(state),
         ..AccountServiceScan::default()
     })
 }
@@ -454,7 +249,7 @@ fn the_login_of_a_deleted_account_has_an_end_and_no_owner() -> Result<(), Runtim
         &keys()?,
         TableId::LoginIndex,
         key.clone(),
-        &seal_raw(TableId::LoginIndex, &key, &row, 15)?,
+        &seal_raw(TableId::LoginIndex, &key, &row)?,
     )?;
     let reconstruction = scan.account_service.finish()?;
     let end = RowEnd {
@@ -469,20 +264,16 @@ fn the_login_of_a_deleted_account_has_an_end_and_no_owner() -> Result<(), Runtim
 }
 
 #[test]
-fn live_login_and_opaque_rows_restore_one_cross_bound_account_key() -> Result<(), RuntimeError> {
+fn a_login_leads_to_its_account_and_its_password() -> Result<(), RuntimeError> {
     let keys = keys()?;
     let account = account(None);
     let account_key = KeyDeriver::account_key(account.account_id)?;
-    let login_key = login_key(1, 31)?;
-    let stored_login_key = login_key.encode()?;
-    let login_value = LoginIndexValue::new(
-        &login_key,
-        LoginIndexValueKind::Live {
-            account_id: account.account_id,
-            opaque_credential_id: OpaqueCredentialId::from_bytes([32; 32]),
-        },
-    )?;
-    let opaque_value = PersistentRecordValue::new(
+    let live = LoginIndexValueKind::Live {
+        account_id: account.account_id,
+        opaque_credential_id: OpaqueCredentialId::from_bytes([32; 32]),
+    };
+    let (login, row) = login_row(&login_key(3, 31)?, live)?;
+    let password = PersistentRecordValue::new(
         TableId::OpaqueRecord,
         LIVE_RECORD_KIND,
         account.revision.get(),
@@ -492,132 +283,22 @@ fn live_login_and_opaque_rows_restore_one_cross_bound_account_key() -> Result<()
         opaque_record(),
     )?;
 
-    let mut valid = Scan::default();
-    valid.admit(
-        &keys,
-        TableId::Account,
-        account_key.clone(),
-        &seal(
-            TableId::Account,
-            &account_key,
-            &account_value(&account)?,
-            32,
-        )?,
-    )?;
-    valid.admit(
-        &keys,
-        TableId::LoginIndex,
-        stored_login_key.clone(),
-        &seal_raw(
-            TableId::LoginIndex,
-            &stored_login_key,
-            &login_value.encode()?,
-            33,
-        )?,
-    )?;
-    valid.admit(
+    let mut scan = scan_with_account(&keys, &account)?;
+    let sealed = seal_raw(TableId::LoginIndex, &login, &row)?;
+    scan.admit(&keys, TableId::LoginIndex, login.clone(), &sealed)?;
+    admit_sealed(
+        &mut scan,
         &keys,
         TableId::OpaqueRecord,
-        account_key.clone(),
-        &seal(TableId::OpaqueRecord, &account_key, &opaque_value, 34)?,
+        &account_key,
+        &password,
     )?;
-    valid.account_service.login_index_key_state = Some(LoginIndexKeyState::stable(
-        1,
-        LoginIndexKeyId::from_bytes([35; 32]),
-    )?);
-    let reconstructed = valid.account_service.finish()?;
-    let owner = reconstructed.logins.get(&stored_login_key);
-    let owner = owner.ok_or(RuntimeError::InvalidValue)?;
+    scan.account_service.login_index_key_state = account_service_scan()?.login_index_key_state;
+    let found = scan.account_service.finish()?;
+    let owner = found.logins.get(&login).ok_or(RuntimeError::InvalidValue)?;
     assert_eq!(owner.account_id, account.account_id);
     assert_eq!(owner.credential_id.expose_for_account_service(), &[32; 32]);
-    assert_eq!(reconstructed.current_login_entries, 1);
-
-    let mut orphan_account = Scan::default();
-    orphan_account.admit(
-        &keys,
-        TableId::Account,
-        account_key.clone(),
-        &seal(
-            TableId::Account,
-            &account_key,
-            &account_value(&account)?,
-            35,
-        )?,
-    )?;
-    orphan_account.account_service.login_index_key_state = Some(LoginIndexKeyState::stable(
-        1,
-        LoginIndexKeyId::from_bytes([36; 32]),
-    )?);
-    assert!(stale(orphan_account.account_service.finish()));
-
-    let mut missing_account = Scan::default();
-    missing_account.admit(
-        &keys,
-        TableId::LoginIndex,
-        stored_login_key.clone(),
-        &seal_raw(
-            TableId::LoginIndex,
-            &stored_login_key,
-            &login_value.encode()?,
-            37,
-        )?,
-    )?;
-    missing_account.account_service.login_index_key_state = Some(LoginIndexKeyState::stable(
-        1,
-        LoginIndexKeyId::from_bytes([37; 32]),
-    )?);
-    assert!(stale(missing_account.account_service.finish()));
-
-    let mut missing_reference = Scan::default();
-    missing_reference.admit(
-        &keys,
-        TableId::Account,
-        account_key.clone(),
-        &seal(
-            TableId::Account,
-            &account_key,
-            &account_value(&account)?,
-            38,
-        )?,
-    )?;
-    let opaque_without_reference = PersistentRecordValue::new(
-        TableId::OpaqueRecord,
-        LIVE_RECORD_KIND,
-        account.revision.get(),
-        account.session_generation.get(),
-        None,
-        Vec::new(),
-        opaque_record(),
-    )?;
-    assert!(matches!(
-        missing_reference.admit(
-            &keys,
-            TableId::OpaqueRecord,
-            account_key.clone(),
-            &seal(
-                TableId::OpaqueRecord,
-                &account_key,
-                &opaque_without_reference,
-                39,
-            )?,
-        ),
-        Err(RuntimeError::Storage(StorageError::StaleState))
-    ));
-    let stable = LoginIndexKeyState::stable(1, LoginIndexKeyId::from_bytes([40; 32]))?;
-    assert!(matches!(
-        validate_login_index_generations(stable, &BTreeMap::from([(2, 1)])),
-        Err(RuntimeError::Storage(StorageError::StaleState))
-    ));
-    let transition = LoginIndexKeyState::transition(
-        1,
-        LoginIndexKeyId::from_bytes([41; 32]),
-        LoginIndexKeyId::from_bytes([42; 32]),
-        2,
-    )?;
-    assert!(matches!(
-        validate_login_index_generations(transition, &BTreeMap::from([(1, 1)])),
-        Err(RuntimeError::Storage(StorageError::StaleState))
-    ));
+    assert_eq!(found.current_login_entries, 1);
     Ok(())
 }
 
@@ -681,17 +362,17 @@ fn a_device_list_belongs_to_an_account_that_published_one() -> Result<(), Runtim
     account.devices = DeviceList::new(vec![device]).map_err(|_| RuntimeError::InvalidValue)?;
     let key = KeyDeriver::account_key(account.account_id)?;
     let admit = |scan: &mut Scan, key: &StoredKey, signed: &[u8]| {
-        let sealed = seal_raw(TableId::Roster, key, signed, 62)?;
+        let sealed = seal_raw(TableId::Roster, key, signed)?;
         scan.admit(&keys, TableId::Roster, key.clone(), &sealed)
     };
 
-    let mut scan = scan_with_account(&keys, &account, 63)?;
+    let mut scan = scan_with_account(&keys, &account)?;
     assert_eq!(scan.account_service.accounts_with_devices.len(), 1);
     admit(&mut scan, &key, b"what the account signed")?;
     assert!(scan.index.holds(TableId::Roster, &key));
     assert_eq!(scan.account_service.accounts_with_roster.len(), 1);
 
-    let mut empty = scan_with_account(&keys, &account, 64)?;
+    let mut empty = scan_with_account(&keys, &account)?;
     assert!(stale(admit(&mut empty, &key, b"")));
 
     let mut of_nobody = Scan::default();
@@ -699,16 +380,20 @@ fn a_device_list_belongs_to_an_account_that_published_one() -> Result<(), Runtim
 
     account.roster_number = 0;
     account.devices = DeviceList::default();
-    let mut unpublished = scan_with_account(&keys, &account, 65)?;
+    let mut unpublished = scan_with_account(&keys, &account)?;
     assert!(stale(admit(&mut unpublished, &key, b"signed")));
     Ok(())
 }
 
 #[test]
-fn login_index_generation_counts_must_match_the_key_state() -> Result<(), RuntimeError> {
+fn the_logins_have_the_generation_of_the_key() -> Result<(), RuntimeError> {
     let stable = LoginIndexKeyState::stable(1, LoginIndexKeyId::from_bytes([51; 32]))?;
     validate_login_index_generations(stable, &BTreeMap::from([(1, 3)]))?;
     validate_login_index_generations(stable, &BTreeMap::new())?;
+    assert!(stale(validate_login_index_generations(
+        stable,
+        &BTreeMap::from([(2, 1)])
+    )));
 
     let transition = LoginIndexKeyState::transition(
         1,
@@ -723,13 +408,17 @@ fn login_index_generation_counts_must_match_the_key_state() -> Result<(), Runtim
     )));
     assert!(stale(validate_login_index_generations(
         transition,
+        &BTreeMap::from([(1, 1)])
+    )));
+    assert!(stale(validate_login_index_generations(
+        transition,
         &BTreeMap::new(),
     )));
     Ok(())
 }
 
 #[test]
-fn foreign_record_schema_is_rejected_before_decoding() -> Result<(), RuntimeError> {
+fn a_row_of_another_format_is_refused() -> Result<(), RuntimeError> {
     let keys = keys()?;
     let account = account(None);
     let key = KeyDeriver::account_key(account.account_id)?;
@@ -737,7 +426,6 @@ fn foreign_record_schema_is_rejected_before_decoding() -> Result<(), RuntimeErro
         TableId::Account,
         &key,
         &account_value(&account)?.encode()?,
-        71,
         2,
     )?;
     let mut scan = Scan::default();
@@ -749,16 +437,12 @@ fn foreign_record_schema_is_rejected_before_decoding() -> Result<(), RuntimeErro
     Ok(())
 }
 
-fn sealed_key_state(
-    key: &StoredKey,
-    state: LoginIndexKeyState,
-    nonce: u8,
-) -> Result<Vec<u8>, RuntimeError> {
-    seal_raw(TableId::LoginIndexKeyState, key, &state.encode()?, nonce)
+fn sealed_key_state(key: &StoredKey, state: LoginIndexKeyState) -> Result<Vec<u8>, RuntimeError> {
+    seal_raw(TableId::LoginIndexKeyState, key, &state.encode()?)
 }
 
 #[test]
-fn login_index_key_state_row_must_use_its_fixed_key_exactly_once() -> Result<(), RuntimeError> {
+fn the_state_of_the_login_key_has_one_row_in_its_place() -> Result<(), RuntimeError> {
     let keys = keys()?;
     let state = LoginIndexKeyState::stable(1, LoginIndexKeyId::from_bytes([72; 32]))?;
     let wrong_key = StoredKey::new(vec![73; 8])?;
@@ -767,7 +451,7 @@ fn login_index_key_state_row_must_use_its_fixed_key_exactly_once() -> Result<(),
         &keys,
         TableId::LoginIndexKeyState,
         wrong_key.clone(),
-        &sealed_key_state(&wrong_key, state, 73)?,
+        &sealed_key_state(&wrong_key, state)?,
     )));
     assert!(wrong.account_service.login_index_key_state.is_none());
 
@@ -777,13 +461,13 @@ fn login_index_key_state_row_must_use_its_fixed_key_exactly_once() -> Result<(),
         &keys,
         TableId::LoginIndexKeyState,
         fixed_key.clone(),
-        &sealed_key_state(&fixed_key, state, 74)?,
+        &sealed_key_state(&fixed_key, state)?,
     )?;
     assert!(stale(duplicate.admit(
         &keys,
         TableId::LoginIndexKeyState,
         fixed_key.clone(),
-        &sealed_key_state(&fixed_key, state, 75)?,
+        &sealed_key_state(&fixed_key, state)?,
     )));
     assert_eq!(duplicate.account_service.login_index_key_state, Some(state));
     Ok(())
@@ -797,16 +481,16 @@ fn login_row(
 }
 
 #[test]
-fn login_index_rows_reject_duplicate_bindings() -> Result<(), RuntimeError> {
+fn an_account_has_only_one_login() -> Result<(), RuntimeError> {
     let keys = keys()?;
     let account = account(None);
-    let mut scan = scan_with_account(&keys, &account, 85)?;
-    let admit_login = |scan: &mut Scan, row: &(StoredKey, Vec<u8>), nonce: u8| {
+    let mut scan = scan_with_account(&keys, &account)?;
+    let admit_login = |scan: &mut Scan, row: &(StoredKey, Vec<u8>)| {
         scan.admit(
             &keys,
             TableId::LoginIndex,
             row.0.clone(),
-            &seal_raw(TableId::LoginIndex, &row.0, &row.1, nonce)?,
+            &seal_raw(TableId::LoginIndex, &row.0, &row.1)?,
         )
     };
     let live = |digest: u8| {
@@ -818,9 +502,8 @@ fn login_index_rows_reject_duplicate_bindings() -> Result<(), RuntimeError> {
             },
         )
     };
-    admit_login(&mut scan, &live(86)?, 86)?;
-    admit_login(&mut scan, &live(87)?, 87)?;
-
+    admit_login(&mut scan, &live(86)?)?;
+    admit_login(&mut scan, &live(87)?)?;
     assert_eq!(scan.account_service.login_entry_counts.get(&1), Some(&2));
 
     let mut two_logins = account_service_scan()?;
@@ -852,7 +535,7 @@ fn spent_invitations_are_bare_rows_with_an_end() -> Result<(), RuntimeError> {
     };
     let mut scan = Scan::default();
     let spent = row(0, Some(918), Vec::new(), Vec::new())?;
-    admit_sealed(&mut scan, &keys, TableId::SpentInvite, &key, &spent, 117)?;
+    admit_sealed(&mut scan, &keys, TableId::SpentInvite, &key, &spent)?;
     assert!(scan.index.holds(TableId::SpentInvite, &key));
     let end = RowEnd {
         second: 918,
@@ -872,8 +555,7 @@ fn spent_invitations_are_bare_rows_with_an_end() -> Result<(), RuntimeError> {
             &keys,
             TableId::SpentInvite,
             &key,
-            &value,
-            118,
+            &value
         )));
         assert!(scan.account_service.row_ends.is_empty());
     }
@@ -881,22 +563,22 @@ fn spent_invitations_are_bare_rows_with_an_end() -> Result<(), RuntimeError> {
 }
 
 #[test]
-fn live_opaque_records_bind_generation_reference_and_one_row() -> Result<(), RuntimeError> {
+fn a_password_is_one_row_that_names_its_account_and_is_not_newer() -> Result<(), RuntimeError> {
     let keys = keys()?;
     let account = account(None);
     let account_key = KeyDeriver::account_key(account.account_id)?;
-    let opaque = |generation: u64, expires_at: Option<u64>, reference: RecordReference| {
+    let row = |generation: u64, expires_at: Option<u64>, references: Vec<_>, body: Vec<u8>| {
         PersistentRecordValue::new(
             TableId::OpaqueRecord,
             LIVE_RECORD_KIND,
             1,
             generation,
             expires_at,
-            vec![reference],
-            opaque_record(),
+            references,
+            body,
         )
     };
-    let self_reference = RecordReference::new(TableId::Account, account_key.clone())?;
+    let own = vec![RecordReference::new(TableId::Account, account_key.clone())?];
     let other_reference =
         RecordReference::new(TableId::Account, KeyDeriver::account_key(account_id(2))?)?;
     let channel_reference = RecordReference::new(
@@ -905,69 +587,41 @@ fn live_opaque_records_bind_generation_reference_and_one_row() -> Result<(), Run
     )?;
     let generation = account.session_generation.get();
     for value in [
-        opaque(0, None, self_reference.clone())?,
-        opaque(2, None, self_reference.clone())?,
-        opaque(generation, Some(920), self_reference.clone())?,
-        opaque(generation, None, channel_reference)?,
-        opaque(generation, None, other_reference)?,
+        row(0, None, own.clone(), opaque_record())?,
+        row(2, None, own.clone(), opaque_record())?,
+        row(generation, Some(920), own.clone(), opaque_record())?,
+        row(generation, None, Vec::new(), opaque_record())?,
+        row(generation, None, vec![channel_reference], opaque_record())?,
+        row(generation, None, vec![other_reference], opaque_record())?,
     ] {
-        let mut scan = scan_with_account(&keys, &account, 124)?;
+        let mut scan = scan_with_account(&keys, &account)?;
         assert!(stale(admit_sealed(
             &mut scan,
             &keys,
             TableId::OpaqueRecord,
             &account_key,
-            &value,
-            125,
+            &value
         )));
         assert!(scan.account_service.opaque_accounts.is_empty());
     }
 
-    let mut unreadable = scan_with_account(&keys, &account, 129)?;
-    let no_record = PersistentRecordValue::new(
-        TableId::OpaqueRecord,
-        LIVE_RECORD_KIND,
-        1,
-        generation,
-        None,
-        vec![self_reference.clone()],
-        vec![0; OpaqueRecord::BYTES],
-    )?;
+    let admit = |scan: &mut Scan, value: &PersistentRecordValue| {
+        admit_sealed(scan, &keys, TableId::OpaqueRecord, &account_key, value)
+    };
+    let mut scan = scan_with_account(&keys, &account)?;
+    let no_password = row(generation, None, own.clone(), vec![0; OpaqueRecord::BYTES])?;
     assert!(matches!(
-        admit_sealed(
-            &mut unreadable,
-            &keys,
-            TableId::OpaqueRecord,
-            &account_key,
-            &no_record,
-            130,
-        ),
+        admit(&mut scan, &no_password),
         Err(RuntimeError::Storage(StorageError::InvalidEncoding))
     ));
-
-    let mut duplicate = scan_with_account(&keys, &account, 126)?;
-    admit_sealed(
-        &mut duplicate,
-        &keys,
-        TableId::OpaqueRecord,
-        &account_key,
-        &opaque(generation, None, self_reference.clone())?,
-        127,
-    )?;
+    let password = row(generation, None, own, opaque_record())?;
+    admit(&mut scan, &password)?;
     assert!(
-        duplicate
-            .account_service
+        scan.account_service
             .opaque_accounts
             .contains(&account.account_id)
     );
-    assert!(stale(admit_sealed(
-        &mut duplicate,
-        &keys,
-        TableId::OpaqueRecord,
-        &account_key,
-        &opaque(generation, None, self_reference)?,
-        128,
-    )));
+    assert!(stale(admit(&mut scan, &password)));
     Ok(())
 }
 
@@ -1012,15 +666,8 @@ fn a_restored_account_keeps_its_password() -> Result<(), RuntimeError> {
         (password(3, 1)?, false),
     ] {
         let mut scan = Scan::default();
-        admit_sealed(&mut scan, &keys, TableId::Account, &key, &account, 161)?;
-        let admitted = admit_sealed(
-            &mut scan,
-            &keys,
-            TableId::OpaqueRecord,
-            &key,
-            &password,
-            162,
-        );
+        admit_sealed(&mut scan, &keys, TableId::Account, &key, &account)?;
+        let admitted = admit_sealed(&mut scan, &keys, TableId::OpaqueRecord, &key, &password);
         assert_eq!(admitted.is_ok(), is_accepted);
     }
     Ok(())
@@ -1117,7 +764,7 @@ fn a_restored_channel_comes_back_without_members_and_invitations() -> Result<(),
 }
 
 #[test]
-fn live_accounts_bind_key_generation_and_one_row() -> Result<(), RuntimeError> {
+fn an_account_is_one_row_with_its_own_key_and_counters() -> Result<(), RuntimeError> {
     let keys = keys()?;
     let account = account(None);
     let account_key = KeyDeriver::account_key(account.account_id)?;
@@ -1129,46 +776,40 @@ fn live_accounts_bind_key_generation_and_one_row() -> Result<(), RuntimeError> {
         &keys,
         TableId::Account,
         &foreign_key,
-        &account_value(&account)?,
-        129,
+        &account_value(&account)?
     )));
     assert!(foreign.accounts.is_empty());
 
-    let wrong_generation = PersistentRecordValue::new(
-        TableId::Account,
-        LIVE_RECORD_KIND,
-        account.revision.get(),
-        2,
-        None,
-        Vec::new(),
-        AccountRecordBody::encode(&account)?,
-    )?;
-    let mut generation = Scan::default();
-    assert!(stale(admit_sealed(
-        &mut generation,
-        &keys,
-        TableId::Account,
-        &account_key,
-        &wrong_generation,
-        130,
-    )));
-    assert!(generation.accounts.is_empty());
+    for (revision, generation) in [(1, 2), (2, 1)] {
+        let row = PersistentRecordValue::new(
+            TableId::Account,
+            LIVE_RECORD_KIND,
+            revision,
+            generation,
+            None,
+            Vec::new(),
+            AccountRecordBody::encode(&account)?,
+        )?;
+        let mut scan = Scan::default();
+        let admitted = admit_sealed(&mut scan, &keys, TableId::Account, &account_key, &row);
+        assert!(stale(admitted), "{revision}, {generation}");
+        assert!(scan.accounts.is_empty());
+    }
 
-    let mut duplicate = scan_with_account(&keys, &account, 131)?;
+    let mut duplicate = scan_with_account(&keys, &account)?;
     assert!(stale(admit_sealed(
         &mut duplicate,
         &keys,
         TableId::Account,
         &account_key,
-        &account_value(&account)?,
-        132,
+        &account_value(&account)?
     )));
     assert_eq!(duplicate.accounts.len(), 1);
     Ok(())
 }
 
 #[test]
-fn live_channels_bind_key_revision_and_one_row() -> Result<(), RuntimeError> {
+fn a_channel_is_one_row_with_its_own_key_and_revision() -> Result<(), RuntimeError> {
     let keys = keys()?;
     let channel = channel(133, "#fixture")?;
     let channel_key = KeyDeriver::channel_key(channel.channel_id)?;
@@ -1180,7 +821,6 @@ fn live_channels_bind_key_revision_and_one_row() -> Result<(), RuntimeError> {
         TableId::Channel,
         &channel_key,
         &channel_value(&channel, 1)?,
-        133,
     )?;
     assert!(valid.channel_keys.get(&channel_key) == Some(&channel.channel_id));
     assert!(stale(admit_sealed(
@@ -1188,8 +828,7 @@ fn live_channels_bind_key_revision_and_one_row() -> Result<(), RuntimeError> {
         &keys,
         TableId::Channel,
         &channel_key,
-        &channel_value(&channel, 1)?,
-        134,
+        &channel_value(&channel, 1)?
     )));
     assert_eq!(valid.channels.len(), 1);
 
@@ -1200,8 +839,7 @@ fn live_channels_bind_key_revision_and_one_row() -> Result<(), RuntimeError> {
         &keys,
         TableId::Channel,
         &foreign_key,
-        &channel_value(&channel, 1)?,
-        135,
+        &channel_value(&channel, 1)?
     )));
     assert!(foreign.channels.is_empty());
 
@@ -1211,15 +849,14 @@ fn live_channels_bind_key_revision_and_one_row() -> Result<(), RuntimeError> {
         &keys,
         TableId::Channel,
         &channel_key,
-        &channel_value(&channel, 2)?,
-        136,
+        &channel_value(&channel, 2)?
     )));
     assert!(revision.channels.is_empty());
     Ok(())
 }
 
 #[test]
-fn live_sessions_bind_identity_counters_and_one_row() -> Result<(), RuntimeError> {
+fn a_session_is_one_row_with_its_own_key_and_counters() -> Result<(), RuntimeError> {
     let keys = keys()?;
     let session = session(Vec::new())?;
     let session_key = KeyDeriver::session_key(session.session_id)?;
@@ -1243,8 +880,7 @@ fn live_sessions_bind_identity_counters_and_one_row() -> Result<(), RuntimeError
         &keys,
         TableId::Session,
         &foreign_key,
-        &value(0, 2, None)?,
-        137,
+        &value(0, 2, None)?
     )));
     assert!(foreign.sessions.is_empty());
 
@@ -1259,8 +895,7 @@ fn live_sessions_bind_identity_counters_and_one_row() -> Result<(), RuntimeError
             &keys,
             TableId::Session,
             &session_key,
-            &row,
-            138,
+            &row
         )));
         assert!(scan.sessions.is_empty());
     }
@@ -1272,290 +907,153 @@ fn live_sessions_bind_identity_counters_and_one_row() -> Result<(), RuntimeError
         TableId::Session,
         &session_key,
         &value(0, 2, None)?,
-        139,
     )?;
     assert!(stale(admit_sealed(
         &mut duplicate,
         &keys,
         TableId::Session,
         &session_key,
-        &value(0, 2, None)?,
-        140,
+        &value(0, 2, None)?
     )));
     assert_eq!(duplicate.sessions.len(), 1);
     Ok(())
 }
 
 #[test]
-fn session_account_references_must_name_the_live_account_exactly() -> Result<(), RuntimeError> {
+fn a_session_names_the_rows_of_its_account_and_its_channels() -> Result<(), RuntimeError> {
     let keys = keys()?;
     let account = account(None);
-    let account_key = KeyDeriver::account_key(account.account_id)?;
-    let mut linked = session(Vec::new())?;
-    linked.account_id = Some(account.account_id);
-    linked.account_session_generation = account.session_generation;
-    let session_key = KeyDeriver::session_key(linked.session_id)?;
-    let account_reference = RecordReference::new(TableId::Account, account_key)?;
-
-    let mut bound = scan_with_account(&keys, &account, 141)?;
-    admit_sealed(
-        &mut bound,
-        &keys,
-        TableId::Session,
-        &session_key,
-        &session_value(&linked, vec![account_reference.clone()])?,
-        142,
+    let channel = channel(143, "#fixture")?;
+    let channel_key = KeyDeriver::channel_key(channel.channel_id)?;
+    let other_channel = KeyDeriver::channel_key(ChannelInstanceId::from_bytes([147; 16]))?;
+    let own_account = RecordReference::new(
+        TableId::Account,
+        KeyDeriver::account_key(account.account_id)?,
     )?;
-    assert_eq!(bound.sessions.len(), 1);
-
-    let channel_id = ChannelInstanceId::from_bytes([143; 16]);
-    let channel_key = KeyDeriver::channel_key(channel_id)?;
-    let channel_reference = RecordReference::new(TableId::Channel, channel_key.clone())?;
-    let other_reference =
+    let other_account =
         RecordReference::new(TableId::Account, KeyDeriver::account_key(account_id(2))?)?;
-    for references in [
-        Vec::new(),
-        vec![channel_reference.clone()],
-        vec![other_reference],
-    ] {
-        let mut scan = scan_with_account(&keys, &account, 144)?;
-        assert!(stale(admit_sealed(
-            &mut scan,
-            &keys,
-            TableId::Session,
-            &session_key,
-            &session_value(&linked, references)?,
-            145,
-        )));
-        assert!(scan.sessions.is_empty());
-    }
+    let own_channel = RecordReference::new(TableId::Channel, channel_key.clone())?;
+    let other_channel = RecordReference::new(TableId::Channel, other_channel)?;
 
-    let joined = session(vec![channel_id])?;
-    let joined_key = KeyDeriver::session_key(joined.session_id)?;
-    let mut wrong_table = Scan::default();
-    wrong_table
-        .channel_keys
-        .insert(channel_key.clone(), channel_id);
-    assert!(stale(admit_sealed(
-        &mut wrong_table,
-        &keys,
-        TableId::Session,
-        &joined_key,
-        &session_value(&joined, vec![account_reference.clone()])?,
-        146,
-    )));
-
-    let unknown_reference = RecordReference::new(
-        TableId::Channel,
-        KeyDeriver::channel_key(ChannelInstanceId::from_bytes([147; 16]))?,
-    )?;
-    let mut unknown_channel = Scan::default();
-    unknown_channel.channel_keys.insert(channel_key, channel_id);
-    assert!(stale(admit_sealed(
-        &mut unknown_channel,
-        &keys,
-        TableId::Session,
-        &joined_key,
-        &session_value(&joined, vec![unknown_reference])?,
-        147,
-    )));
-
+    let mut member = session(vec![channel.channel_id])?;
+    member.account_id = Some(account.account_id);
+    member.account_session_generation = account.session_generation;
     let guest = session(Vec::new())?;
-    let mut stray = Scan::default();
-    assert!(stale(admit_sealed(
-        &mut stray,
-        &keys,
-        TableId::Session,
-        &session_key,
-        &session_value(&guest, vec![account_reference])?,
-        148,
-    )));
-    assert!(stray.sessions.is_empty());
+    let key = KeyDeriver::session_key(member.session_id)?;
+    let admit = |session: &DurableSession, references: Vec<RecordReference>| {
+        let mut scan = scan_with_account(&keys, &account)?;
+        let row = channel_value(&channel, 1)?;
+        admit_sealed(&mut scan, &keys, TableId::Channel, &channel_key, &row)?;
+        let row = session_value(session, references)?;
+        admit_sealed(&mut scan, &keys, TableId::Session, &key, &row)?;
+        Ok(scan.sessions.len())
+    };
+    assert_eq!(
+        admit(&member, vec![own_account.clone(), own_channel.clone()]),
+        Ok(1)
+    );
+    assert_eq!(admit(&guest, Vec::new()), Ok(1));
+    for references in [
+        vec![],
+        vec![own_account.clone()],
+        vec![own_channel.clone()],
+        vec![other_account, own_channel.clone()],
+        vec![own_account.clone(), other_channel.clone()],
+        vec![own_account.clone(), own_channel, other_channel],
+    ] {
+        assert!(stale(admit(&member, references)));
+    }
+    assert!(stale(admit(&guest, vec![own_account])));
     Ok(())
 }
 
 #[test]
-fn nickname_rows_must_match_account_reservations_exactly() -> Result<(), RuntimeError> {
+fn a_reserved_nickname_has_one_row_that_names_its_account() -> Result<(), RuntimeError> {
     let keys = keys()?;
     let nickname = Nickname::parse("Alice").map_err(|_| RuntimeError::InvalidValue)?;
-    let nickname_key = keys.nickname_key(&nickname)?;
-    let reserving = account(Some(nickname.clone()));
-    let account_key = KeyDeriver::account_key(reserving.account_id)?;
-
-    let mut missing_row = scan_with_account(&keys, &reserving, 153)?;
-    assert!(stale(missing_row.bind_nicknames(&keys)));
-
-    let unreferenced = PersistentRecordValue::new(
-        TableId::NicknameReservation,
-        LIVE_RECORD_KIND,
-        1,
-        0,
-        None,
-        Vec::new(),
-        nickname.presentation().as_bytes().to_vec(),
-    )?;
-    let mut no_reference = scan_with_account(&keys, &reserving, 154)?;
-    admit_sealed(
-        &mut no_reference,
-        &keys,
-        TableId::NicknameReservation,
-        &nickname_key,
-        &unreferenced,
-        155,
-    )?;
-    assert!(stale(no_reference.bind_nicknames(&keys)));
-
-    let unreserved = account(None);
-    let mut not_reserved = scan_with_account(&keys, &unreserved, 156)?;
-    admit_sealed(
-        &mut not_reserved,
-        &keys,
-        TableId::NicknameReservation,
-        &nickname_key,
-        &reservation_value(&account_key, &nickname)?,
-        157,
-    )?;
-    assert!(stale(not_reserved.bind_nicknames(&keys)));
-
-    let mut duplicate = scan_with_account(&keys, &reserving, 158)?;
-    admit_sealed(
-        &mut duplicate,
-        &keys,
-        TableId::NicknameReservation,
-        &nickname_key,
-        &reservation_value(&account_key, &nickname)?,
-        159,
-    )?;
-    admit_sealed(
-        &mut duplicate,
-        &keys,
-        TableId::NicknameReservation,
-        &nickname_key,
-        &reservation_value(&account_key, &nickname)?,
-        160,
-    )?;
-    assert!(stale(duplicate.bind_nicknames(&keys)));
+    let other_nickname = Nickname::parse("Bob").map_err(|_| RuntimeError::InvalidValue)?;
+    let owner = account(Some(nickname.clone()));
+    let account_key = KeyDeriver::account_key(owner.account_id)?;
+    let key = keys.nickname_key(&nickname)?;
+    let other_key = StoredKey::new(vec![9; 32])?;
+    let row = |references: Vec<RecordReference>| {
+        PersistentRecordValue::new(
+            TableId::NicknameReservation,
+            LIVE_RECORD_KIND,
+            1,
+            0,
+            None,
+            references,
+            nickname.presentation().as_bytes().to_vec(),
+        )
+    };
+    let reserved = row(vec![RecordReference::new(TableId::Account, account_key)?])?;
+    let of_nobody = row(Vec::new())?;
+    let bind = |account: &DurableAccount, rows: &[(&StoredKey, &PersistentRecordValue)]| {
+        let mut scan = scan_with_account(&keys, account)?;
+        for (key, row) in rows {
+            admit_sealed(&mut scan, &keys, TableId::NicknameReservation, key, row)?;
+        }
+        scan.bind_nicknames(&keys)?;
+        Ok(scan.index)
+    };
+    let index = bind(&owner, &[(&key, &reserved)])?;
+    assert!(index.nickname_rows(owner.account_id).get("alice") == Some(&key));
+    assert!(stale(bind(&owner, &[])));
+    assert!(stale(bind(&owner, &[(&other_key, &reserved)])));
+    assert!(stale(bind(&owner, &[(&key, &of_nobody)])));
+    assert!(stale(bind(&owner, &[(&key, &reserved), (&key, &reserved)])));
+    for reserves in [None, Some(other_nickname)] {
+        assert!(stale(bind(&account(reserves), &[(&key, &reserved)])));
+    }
     Ok(())
 }
 
 #[test]
-fn channel_name_rows_must_match_live_channels_exactly() -> Result<(), RuntimeError> {
+fn a_channel_has_one_row_with_its_name() -> Result<(), RuntimeError> {
     let keys = keys()?;
     let channel = channel(161, "#fixture")?;
     let channel_key = KeyDeriver::channel_key(channel.channel_id)?;
-    let name_key = keys.channel_name_key(&channel.name)?;
-    let typed_body = ChannelNameRecordBody::encode(channel.channel_id, &channel.name)?;
-    let scan_with_channel = |nonce: u8| {
-        let mut scan = Scan::default();
-        admit_sealed(
-            &mut scan,
-            &keys,
-            TableId::Channel,
-            &channel_key,
-            &channel_value(&channel, 1)?,
-            nonce,
-        )?;
-        Ok::<Scan, RuntimeError>(scan)
-    };
-
-    let mut typed = scan_with_channel(161)?;
-    admit_sealed(
-        &mut typed,
-        &keys,
-        TableId::ChannelName,
-        &name_key,
-        &channel_name_row(&channel_key, typed_body.clone())?,
-        162,
-    )?;
-    typed.bind_channel_names(&keys)?;
-    assert!(typed.index.channel_name_row(channel.channel_id) == Some(&name_key));
-
-    assert!(matches!(
-        channel_name_row(
-            &channel_key,
-            channel.name.presentation().as_bytes().to_vec()
-        ),
-        Err(RuntimeError::Storage(StorageError::UnsupportedVersion))
-    ));
-
-    let mut unnamed = scan_with_channel(165)?;
-    assert!(stale(unnamed.bind_channel_names(&keys)));
-
     let other_name = ChannelName::parse("#other").map_err(|_| RuntimeError::InvalidValue)?;
+    let other_id = ChannelInstanceId::from_bytes([170; 16]);
+    let key = keys.channel_name_key(&channel.name)?;
     let other_key = keys.channel_name_key(&other_name)?;
-    let mut wrong_key = scan_with_channel(166)?;
-    admit_sealed(
-        &mut wrong_key,
-        &keys,
-        TableId::ChannelName,
-        &other_key,
-        &channel_name_row(&channel_key, typed_body.clone())?,
-        167,
-    )?;
-    assert!(stale(wrong_key.bind_channel_names(&keys)));
-
-    let unreferenced = PersistentRecordValue::new(
-        TableId::ChannelName,
-        LIVE_RECORD_KIND,
-        1,
-        0,
-        None,
-        Vec::new(),
-        typed_body.clone(),
-    )?;
-    let mut no_reference = scan_with_channel(168)?;
-    admit_sealed(
-        &mut no_reference,
-        &keys,
-        TableId::ChannelName,
-        &name_key,
-        &unreferenced,
-        169,
-    )?;
-    assert!(stale(no_reference.bind_channel_names(&keys)));
-
-    let misbound_body =
-        ChannelNameRecordBody::encode(ChannelInstanceId::from_bytes([170; 16]), &channel.name)?;
-    let mut misbound = scan_with_channel(170)?;
-    admit_sealed(
-        &mut misbound,
-        &keys,
-        TableId::ChannelName,
-        &name_key,
-        &channel_name_row(&channel_key, misbound_body)?,
-        171,
-    )?;
-    assert!(stale(misbound.bind_channel_names(&keys)));
-
-    let renamed_body = ChannelNameRecordBody::encode(channel.channel_id, &other_name)?;
-    let mut renamed = scan_with_channel(172)?;
-    admit_sealed(
-        &mut renamed,
-        &keys,
-        TableId::ChannelName,
-        &other_key,
-        &channel_name_row(&channel_key, renamed_body)?,
-        173,
-    )?;
-    assert!(stale(renamed.bind_channel_names(&keys)));
-
-    let mut doubled = scan_with_channel(174)?;
-    admit_sealed(
-        &mut doubled,
-        &keys,
-        TableId::ChannelName,
-        &name_key,
-        &channel_name_row(&channel_key, typed_body.clone())?,
-        175,
-    )?;
-    admit_sealed(
-        &mut doubled,
-        &keys,
-        TableId::ChannelName,
-        &name_key,
-        &channel_name_row(&channel_key, typed_body)?,
-        176,
-    )?;
-    assert!(stale(doubled.bind_channel_names(&keys)));
+    let row = |id: ChannelInstanceId, name: &ChannelName, references: Vec<RecordReference>| {
+        Ok::<_, RuntimeError>(PersistentRecordValue::new(
+            TableId::ChannelName,
+            LIVE_RECORD_KIND,
+            1,
+            0,
+            None,
+            references,
+            ChannelNameRecordBody::encode(id, name)?,
+        )?)
+    };
+    let own = vec![RecordReference::new(TableId::Channel, channel_key.clone())?];
+    let named = row(channel.channel_id, &channel.name, own.clone())?;
+    let of_nobody = row(channel.channel_id, &channel.name, Vec::new())?;
+    let of_other = row(other_id, &channel.name, own.clone())?;
+    let renamed = row(channel.channel_id, &other_name, own)?;
+    let bind = |has_channel: bool, rows: &[(&StoredKey, &PersistentRecordValue)]| {
+        let mut scan = Scan::default();
+        if has_channel {
+            let row = channel_value(&channel, 1)?;
+            admit_sealed(&mut scan, &keys, TableId::Channel, &channel_key, &row)?;
+        }
+        for (key, row) in rows {
+            admit_sealed(&mut scan, &keys, TableId::ChannelName, key, row)?;
+        }
+        scan.bind_channel_names(&keys)?;
+        Ok(scan.index)
+    };
+    let index = bind(true, &[(&key, &named)])?;
+    assert!(index.channel_name_row(channel.channel_id) == Some(&key));
+    assert!(stale(bind(true, &[])));
+    assert!(stale(bind(false, &[(&key, &named)])));
+    assert!(stale(bind(true, &[(&other_key, &named)])));
+    assert!(stale(bind(true, &[(&key, &of_nobody)])));
+    assert!(stale(bind(true, &[(&key, &of_other)])));
+    assert!(stale(bind(true, &[(&other_key, &renamed)])));
+    assert!(stale(bind(true, &[(&key, &named), (&key, &named)])));
     Ok(())
 }

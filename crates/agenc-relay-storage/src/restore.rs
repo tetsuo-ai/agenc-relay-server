@@ -36,39 +36,37 @@ use crate::{
     StorageFaultInjector, StorageOpenConfig, TableId,
 };
 
-const MAX_RANDOM_ATTEMPTS: usize = 8;
-
 /// Paths, keys and limits of one restore.
 pub struct RestoreCommandRequest {
-    /// Validated permanent network identity.
+    /// The network of the relay.
     pub network_id: NetworkId,
-    /// Validated permanent server identity.
+    /// The relay.
     pub server_id: ServerId,
-    /// Configured current state directory. When it exists, its database must open and must be in
-    /// exactly the state that the backup holds, so that a restore cannot throw away newer state
-    /// by accident. When it is absent the receipt reports the current generation as unknown.
+    /// The state directory in the configuration. If it exists, its database has to open and to be
+    /// in the same state as the backup, so that a restore cannot throw away a newer one by
+    /// accident. If it does not exist, the receipt calls the present generation unknown.
     pub current_state_directory: PathBuf,
-    /// Configured current storage master-key file.
+    /// The storage key in the configuration.
     pub current_master_key_file: PathBuf,
-    /// Configured current rollback-guard root-key file.
+    /// The key of the rollback guard in the configuration.
     pub current_rollback_guard_key_file: PathBuf,
-    /// Signed backup input.
+    /// The backup.
     pub backup_path: PathBuf,
-    /// Source storage master-key file.
+    /// The storage key of the database that the backup is from.
     pub source_master_key_file: PathBuf,
-    /// Source rollback-guard root-key file.
+    /// The key of its rollback guard.
     pub source_rollback_guard_key_file: PathBuf,
-    /// Configured current login-index key file.
+    /// The key of the login index in the configuration.
     pub login_index_key_file: PathBuf,
-    /// Configured previous login-index key file during a transition.
+    /// The key before it, while the key is being changed.
     pub login_index_previous_key_file: Option<PathBuf>,
-    /// New output state directory.
+    /// The new state directory.
     pub output_state_directory: PathBuf,
-    /// Target rollback-guard root-key file.
+    /// The key of the rollback guard for the new database.
     pub target_rollback_guard_key_file: PathBuf,
-    /// Optional new target storage master-key file.
+    /// The storage key for the new database. Without one it is the key of the backup.
     pub target_master_key_file: Option<PathBuf>,
-    /// Continue the stopped restore into the same output directory, or verify a finished one.
+    /// Go on with a restore into this directory that was stopped, or check a finished one.
     pub resume: bool,
     /// Signing keys that the operator's trust manifest allows.
     pub trusted_backup_keys: Vec<BackupTrustKey>,
@@ -210,16 +208,10 @@ impl Restore<'_> {
             self.secrets.previous_login_index_key().as_ref(),
         )?;
         let header = DatabaseHeaderTbs {
-            server_incarnation: ServerIncarnation::from_bytes(fresh_distinct_16(
-                self.source_header.server_incarnation.as_bytes(),
-            )?),
-            database_instance_id: DatabaseId::from_bytes(fresh_distinct_16(
-                self.source_header.database_instance_id.as_bytes(),
-            )?),
+            server_incarnation: ServerIncarnation::from_bytes(random_id()?),
+            database_instance_id: DatabaseId::from_bytes(random_id()?),
             storage_key_generation: self.target_key_generation()?,
-            recovery_epoch: RecoveryEpoch::from_bytes(fresh_distinct_16(
-                self.source_header.recovery_epoch.as_bytes(),
-            )?),
+            recovery_epoch: RecoveryEpoch::from_bytes(random_id()?),
             ..self.source_header
         };
         let marker = StorageConstruction {
@@ -428,15 +420,10 @@ fn current_state_directory_exists(path: &Path) -> Result<bool, StorageError> {
     }
 }
 
-fn fresh_distinct_16(source: &[u8; 16]) -> Result<[u8; 16], StorageError> {
-    for _attempt in 0..MAX_RANDOM_ATTEMPTS {
-        let mut bytes = [0_u8; 16];
-        OsEntropy::fill(&mut bytes)?;
-        if &bytes != source {
-            return Ok(bytes);
-        }
-    }
-    Err(StorageError::Unavailable)
+fn random_id() -> Result<[u8; 16], StorageError> {
+    let mut bytes = [0_u8; 16];
+    OsEntropy::fill(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn read_secret_key(path: &Path) -> Result<Zeroizing<[u8; 32]>, StorageError> {

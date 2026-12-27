@@ -50,7 +50,7 @@ struct Client {
     home: ServerId,
 }
 
-/// One action of the closed alphabet.
+/// What a client can do.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Action {
     /// A client registers on its home edge.
@@ -67,7 +67,7 @@ pub(crate) enum Action {
     Kick(u8, u8, usize),
 }
 
-/// Why exploration stopped.
+/// Why the model stopped before its end.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ModelError {
     /// A domain operation failed where the model expected success.
@@ -100,28 +100,28 @@ impl From<DomainError> for ModelError {
     }
 }
 
-/// The exploration bounds.
+/// How far the model goes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct ModelBounds {
-    /// The longest action sequence explored.
+    /// The length of the longest sequence of actions.
     pub(crate) depth: usize,
 }
 
-/// What an exhaustive exploration found.
+/// What the model found.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ModelReport {
-    /// Distinct reachable network states, the empty network included.
+    /// Different states of the network, the empty one included.
     pub(crate) states: usize,
-    /// Executed actions across every path.
+    /// Actions that were carried out.
     pub(crate) transitions: usize,
-    /// Complete paths of exactly the bound depth or ending in a dead end.
+    /// Sequences that have the full length, or that no action can follow.
     pub(crate) paths: usize,
-    /// Actions that the domain refused, which are legal dead ends.
+    /// Actions that were refused, which is no fault.
     pub(crate) refusals: usize,
 }
 
-/// One network: the coordinator's domain, its projection index, and a
-/// replica per edge, rebuilt from scratch for every explored path.
+/// The domain of the coordinator, its index of what the edges hold, and the
+/// replica of each edge. Every sequence of actions starts with a new one.
 struct Network {
     state: DomainState,
     index: CoordinatorProjection,
@@ -184,8 +184,8 @@ impl Network {
         self.state.session(Self::user_of(client)).is_some()
     }
 
-    /// Commits one plan: derive, apply, and replay every event copy onto
-    /// the matching replica, then check the standing invariants.
+    /// Carries a plan out at the coordinator, gives each edge its events, and
+    /// checks what the edges hold then.
     fn commit(
         &mut self,
         plan: MutationPlan,
@@ -210,17 +210,16 @@ impl Network {
         self.check_standing(path)
     }
 
-    /// Every replica validates, its keys equal the coordinator's standing
-    /// index for that edge, and its records equal the snapshot cut a fresh
-    /// synchronization would install.
+    /// The records of a replica fit together. Their keys are those that the
+    /// coordinator has noted for the edge, and they are what the edge would
+    /// get if it started anew.
     fn check_standing(&self, path: &[Action]) -> Result<(), ModelError> {
         for (edge, replica) in &self.replicas {
-            if replica.validate().is_err() {
+            let entries: Vec<ProjectionRecord> = replica.entries().collect();
+            if EdgeReplica::new(*edge).install(1, entries.clone()).is_err() {
                 return Err(violation("replica references", path));
             }
-            let mut replica_keys: Vec<ProjectionKey> =
-                replica.entries().map(|entry| entry.key()).collect();
-            replica_keys.sort();
+            let replica_keys: Vec<_> = entries.iter().map(ProjectionRecord::key).collect();
             let mut index_keys: Vec<ProjectionKey> = self
                 .index
                 .edge(*edge)
@@ -231,8 +230,6 @@ impl Network {
                 return Err(violation("standing index", path));
             }
             let cut = CoordinatorProjection::standing_of(&self.state, *edge);
-            let mut entries: Vec<ProjectionRecord> = replica.entries().collect();
-            entries.sort_by_key(ProjectionRecord::key);
             if cut != entries {
                 return Err(violation("snapshot cut", path));
             }
@@ -255,8 +252,8 @@ impl Network {
         Ok(true)
     }
 
-    /// Plans one authorized command, supplying deterministic external
-    /// inputs; `None` means the domain refused it.
+    /// Plans a command with a fixed time and with identifiers from a counter.
+    /// `None` means that the domain refused it.
     fn plan(
         &mut self,
         user: UserId,
@@ -302,17 +299,17 @@ impl Network {
         let mut inputs = ExternalInputs::default();
         for request in requests {
             match request {
-                ExternalInputRequest::UtcNow { .. } => {
+                ExternalInputRequest::UtcNow => {
                     inputs.utc_now = Some(UtcMillisecond::from_unix_milliseconds(20_000));
                 }
-                ExternalInputRequest::MonotonicNow { .. } => {
+                ExternalInputRequest::MonotonicNow => {
                     inputs.monotonic_now = Some(MonotonicTick::from_ticks(20));
                 }
-                ExternalInputRequest::Entropy { purpose, .. } => {
+                ExternalInputRequest::Entropy(purpose) => {
                     self.entropy_input(purpose, &mut inputs);
                 }
-                ExternalInputRequest::ChannelKeyVerification { .. }
-                | ExternalInputRequest::ChannelKeyConstruction { .. } => {
+                ExternalInputRequest::ChannelKeyVerification(_)
+                | ExternalInputRequest::ChannelKeyConstruction(_) => {
                     return Err(DomainError::InvariantViolation);
                 }
             }
@@ -322,22 +319,22 @@ impl Network {
 
     fn entropy_input(&mut self, purpose: &EntropyPurpose, inputs: &mut ExternalInputs) {
         match purpose {
-            EntropyPurpose::ChannelInstance(_) => inputs
+            EntropyPurpose::ChannelInstance => inputs
                 .channel_ids
                 .push(ChannelInstanceId::from_bytes(self.fresh_id())),
-            EntropyPurpose::Message(_) => inputs
+            EntropyPurpose::Message => inputs
                 .message_ids
                 .push(MessageId::from_bytes(self.fresh_id())),
             EntropyPurpose::Invite => inputs
                 .invite_ids
                 .push(InviteId::from_bytes(self.fresh_id())),
-            EntropyPurpose::MaskEntry(_) => {
+            EntropyPurpose::MaskEntry => {
                 inputs.entry_ids.push(EntryId::from_bytes(self.fresh_id()))
             }
         }
     }
 
-    /// Executes one action; `false` is a legal refusal (a dead end).
+    /// Carries out one action. `false` means that it was refused.
     fn step(&mut self, action: Action, path: &[Action]) -> Result<bool, ModelError> {
         match action {
             Action::Open(index) => self.open(index, path),
@@ -436,15 +433,12 @@ impl Network {
         self.run(actor, &command, &context, path)
     }
 
-    /// The canonical fingerprint of the network: every replica's sorted
-    /// records plus the open sessions, which is exactly what the edges and
-    /// their clients can observe.
+    /// What the edges and their clients can see of the network: the records of
+    /// each replica and the open sessions.
     fn fingerprint(&self) -> Fingerprint {
         let mut replicas = Vec::new();
         for (edge, replica) in &self.replicas {
-            let mut entries: Vec<ProjectionRecord> = replica.entries().collect();
-            entries.sort_by_key(ProjectionRecord::key);
-            replicas.push((*edge, entries));
+            replicas.push((*edge, replica.entries().collect()));
         }
         let open: BTreeSet<UserId> = self.state.session_user_ids().collect();
         Fingerprint { replicas, open }
@@ -474,7 +468,7 @@ fn violation(invariant: &'static str, path: &[Action]) -> ModelError {
     }
 }
 
-/// The closed action alphabet in a fixed order.
+/// All actions, in a fixed order.
 #[must_use]
 pub(crate) fn alphabet() -> Vec<Action> {
     let mut actions = Vec::new();
@@ -499,8 +493,8 @@ fn channel_actions(client: Client, channel: usize, actions: &mut Vec<Action>) {
     }
 }
 
-/// Distinct states seen so far, bucketed by a cheap summary so equality
-/// checks stay local.
+/// The states that were reached. They are kept by their sizes, so that a new
+/// one is compared with a few only.
 #[derive(Default)]
 struct StateSet {
     buckets: BTreeMap<(usize, Vec<usize>), Vec<Fingerprint>>,
@@ -529,8 +523,8 @@ impl StateSet {
     }
 }
 
-/// Explores every action sequence up to `bounds.depth`, re-executing each
-/// path from the empty network, and reports the reachable state space.
+/// Goes through every sequence of actions up to `bounds.depth`, each from the
+/// empty network.
 pub(crate) fn explore(bounds: ModelBounds) -> Result<ModelReport, ModelError> {
     let actions = alphabet();
     let mut states = StateSet::default();
@@ -574,9 +568,8 @@ fn explore_from(
     Ok(())
 }
 
-/// Re-executes one path from the empty network; `None` when its last action
-/// was refused (an earlier refusal never reaches here because refused
-/// prefixes are not extended).
+/// Goes one path from the empty network. `None` means that its last action was
+/// refused. Those before it were not: nothing is added to a refused path.
 fn replay(path: &[Action]) -> Result<Option<Network>, ModelError> {
     let mut network = Network::new();
     for (index, action) in path.iter().enumerate() {

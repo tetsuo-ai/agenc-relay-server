@@ -1,4 +1,4 @@
-//! Metadata must be usable by the selector before it enters the startup index.
+//! What the relay reads of its history when it starts, and how much of it fits.
 #![forbid(unsafe_code)]
 
 use super::*;
@@ -51,7 +51,7 @@ fn message(
 }
 
 #[test]
-fn storage_valid_zero_timestamp_is_refused_before_index_insertion() -> TestResult {
+fn a_message_without_a_time_is_refused() -> TestResult {
     let budget = Arc::new(MemoryBudget::new(1_048_576));
     let mut history = empty(Arc::clone(&budget));
     let channel_id = ChannelInstanceId::from_bytes([1; 16]);
@@ -150,7 +150,7 @@ fn the_documents_name_the_limits_of_the_messages() {
 }
 
 #[test]
-fn startup_control_cannot_name_a_future_authority_or_message_cut() -> TestResult {
+fn a_channel_cannot_know_of_later_changes_than_the_relay() -> TestResult {
     let mut control = HistoryControlRecord::empty(ChannelInstanceId::from_bytes([1; 16]), 3)?;
     assert!(validate_control_cut(&control, 2).is_err());
     assert!(validate_control_cut(&control, 3).is_ok());
@@ -161,7 +161,7 @@ fn startup_control_cannot_name_a_future_authority_or_message_cut() -> TestResult
 }
 
 #[test]
-fn coordinator_requires_live_history_controls_while_edges_keep_only_projection() -> TestResult {
+fn only_a_coordinator_needs_a_row_for_each_channel_with_a_history() -> TestResult {
     use agenc_relay_domain::{
         ChannelModes, DurableChannel, PersistencePolicy, Principal, Role, Visibility,
     };

@@ -28,15 +28,20 @@ fn recipient(fixture: &PrefixFixture) -> TestResult<&SessionRecord> {
 }
 
 #[tokio::test]
-async fn an_ordinary_prefix_coalesces_repeated_projection_keys_at_one_revision() -> TestResult {
+async fn an_entry_that_changes_twice_in_a_batch_is_stored_as_it_is_at_the_end() -> TestResult {
     let mut fixture = PrefixFixture::new()?;
+    fixture.edge.installed = Some(COORDINATOR_DATABASE);
     receive_name(&mut fixture, 0)?;
     receive_name(&mut fixture, 1)?;
     fixture.store().await?;
     assert_next_ack(&mut fixture.queue, 1).await?;
-    let record = recipient(&fixture)?;
-    assert_eq!(record.session_revision, Revision::new(11));
-    assert_eq!(record.display_name.as_str(), "Name 1");
+    let mut restarted = resync_edge();
+    fixture.core.restore_edge_state(&mut restarted)?;
+    for edge in [&fixture.edge, &restarted] {
+        let record = edge.replica.session(fixture.recipient).ok_or("session")?;
+        assert_eq!(record.session_revision, Revision::new(11));
+        assert_eq!(record.display_name.as_str(), "Name 1");
+    }
     Ok(())
 }
 
@@ -60,7 +65,7 @@ async fn a_refused_batch_takes_nothing_back_that_is_stored() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_created_then_removed_projection_never_deletes_an_absent_durable_row() -> TestResult {
+async fn an_entry_that_comes_and_goes_in_one_batch_leaves_no_row() -> TestResult {
     let mut fixture = PrefixFixture::new()?;
     let channel_id = ChannelInstanceId::from_bytes([73; 16]);
     fixture.receive_event(
@@ -105,7 +110,7 @@ async fn a_created_then_removed_projection_never_deletes_an_absent_durable_row()
 }
 
 #[tokio::test]
-async fn a_malformed_later_ordinary_event_rolls_back_the_whole_tentative_prefix() -> TestResult {
+async fn nothing_of_a_batch_is_kept_if_one_of_its_events_does_not_fit() -> TestResult {
     let mut fixture = PrefixFixture::new()?;
     fixture.receive(0)?;
     fixture.store().await?;
@@ -136,8 +141,7 @@ async fn a_malformed_later_ordinary_event_rolls_back_the_whole_tentative_prefix(
 }
 
 #[tokio::test]
-async fn exhausted_aggregate_backing_falls_back_to_single_event_admission_and_refunds() -> TestResult
-{
+async fn events_are_stored_one_by_one_without_the_memory_for_all_of_them() -> TestResult {
     let mut fixture = PrefixFixture::new()?;
     let baseline = fixture_backing_available(fixture.core.context_mut()?);
     fixture.receive(0)?;

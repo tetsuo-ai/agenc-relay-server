@@ -1161,8 +1161,13 @@ that fails, and once an hour if the relay wants to delete these events because o
 | --- | --- |
 | `filesystem_insufficient_capacity` | less of the disk is free than the relay keeps free |
 | `limit_exceeded` | the change would exceed `database_max_bytes` or `backup_max_bytes` |
+| `change_too_large` | an account is in too many large channels to change it at once, see below |
 | `storage_damaged` | what is stored is not what the relay expects: restart it, and see below |
 | any other | the disk or the file system failed: look into the log of the kernel |
+
+A suspension, a new password and the deletion of an account end its sessions, and every channel that
+they are in is stored anew. If that is more than one commit can take, end some of the sessions with
+`KILL` first. `SHOW ACCOUNT` names them.
 
 If the relay cannot use the database at all, it does not start. The journal and `arcd check-config`
 then have one of these texts:

@@ -530,7 +530,10 @@ An error before the transaction is committed makes the batch *rejected*, a later
 the disk *indeterminate* (section 5.5). A batch has at most one plan, 65,535 tracked rows, 4,096
 bulk rows and 16 MiB. A batch that ends one session or changes an account may be larger
 (`is_indivisible` in `storage/src/mutation.rs`). It writes every channel that the sessions are in,
-and other people decide how large these are. If it were refused, the sessions could never end.
+and other people decide how large these are. If it were refused, the sessions could never end. But
+it has to fit into one commit (section 6.9), which has room for 40 MB of channels. With the default
+limits the channels of a session have less than half of that. The sessions of an account can have
+more together. Then an operator has to end some of them before the account can change.
 
 All data together may have `storage.database_max_bytes`, and a backup of it
 `storage.backup_max_bytes`. If a batch would exceed one of the two, the storage refuses it, but only
@@ -674,7 +677,7 @@ between the relay uses two keys.
 
 Two amounts of space stay free. The *reserve* belongs to the operator: the larger one of
 `storage.disk_reserve_bytes` and `storage.disk_reserve_percent` of the file system. The *growth* of
-256 MiB is the most that one commit can need. The storage starts a commit only if both are free.
+256 MiB is the most that one commit may take. The storage starts a commit only if both are free.
 Deleting needs a commit too, so a relay with a full disk cannot free itself. The database file
 hardly ever gets smaller, but free pages inside it are used again. A backup needs its own length
 as well, so that a relay whose backups are on the same file system can still store something
@@ -800,7 +803,7 @@ For the order and the cost of requests these rules hold:
   conversation: one is checked at a time. The ones behind it usually turn out to be out of date,
   because the group has changed.
 - Messages need no crypto thread, as the relay checks only their outer form. Up to 1,024 messages
-  of different devices, at most 8 MiB, are stored in one batch. All other changes have a batch of
+  of different devices, at most 6 MiB, are stored in one batch. All other changes have a batch of
   their own.
 - Every request takes units from the budget of its account, or of its session if there is no
   account, and some have limits of their own (`runtime/src/conversations/budgets.rs`). A message
@@ -1086,7 +1089,7 @@ the semicolon, a test that notices a mistake.
 
 - **Rights come from identifiers, never from names or addresses.**
   `domain/src/decision/authority.rs`;
-  `a_role_of_an_account_holds_for_every_session_in_a_registered_channel`
+  `a_role_in_a_registered_channel_belongs_to_the_account`
 - **The state owner never gets a complete address.** `runtime/src/listener/mod.rs`;
   `the_relay_learns_the_network_of_a_client_and_nothing_of_one_behind_tor`
 - **A login name is stored only as a keyed hash.** `storage/src/login_index.rs`;
@@ -1105,7 +1108,8 @@ the semicolon, a test that notices a mistake.
 ### 13.3 State and storage
 
 - **A plan is applied once, and only to the revision for which it was made.**
-  `domain/src/decision/mutation.rs`; `a_plan_made_before_another_change_is_refused`
+  `domain/src/decision/mutation.rs`;
+  `a_command_holds_only_for_its_own_session_and_the_present_state`
 - **One nickname belongs to one session.** `domain/src/decision/people.rs`;
   `a_client_whose_nickname_is_taken_in_the_last_moment_chooses_another`
 - **A registered channel has an owner.** `domain/src/decision/channel_modes.rs`;

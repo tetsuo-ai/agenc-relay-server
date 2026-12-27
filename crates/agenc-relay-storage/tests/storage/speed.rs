@@ -6,14 +6,15 @@ use std::os::unix::fs::FileExt as _;
 use std::time::Instant;
 
 use agenc_relay_storage::{
-    CommitOutcome, PersistentRecordValue, RecordMutation, StateDirectory, StorageAccountingLimits,
+    PersistentRecordValue, RecordMutation, StateDirectory, StorageAccountingLimits,
     StorageEngineLimits, StorageError, StorageMutationBatch, StorageMutationHead,
     StorageOpenConfig, StorageOwner, StoragePort, StoredKey, TableId,
 };
-use agenc_relay_types::TransactionId;
 
 use crate::domain_records::live_body;
-use crate::support::{TestDirectory, initialized_live_fixture, live_open_config, test_limits};
+use crate::support::{
+    TestDirectory, committed, live_open_config, new_database, present_state, test_limits,
+};
 
 /// Batches of one measurement, and flushes of the one that goes before it.
 const BATCHES: u32 = 2_000;
@@ -40,9 +41,7 @@ impl Sessions {
         });
         let mutations = mutations.collect::<Result<_, StorageError>>()?;
         let batch = StorageMutationBatch::new(self.head, self.accounting, mutations, Vec::new())?;
-        let CommitOutcome::Committed(receipt) = self.port.try_commit(batch)?.wait()? else {
-            return Err("the batch is not stored".into());
-        };
+        let receipt = committed(self.port.try_commit(batch)?.wait()?)?;
         self.head.expected_storage_commit_sequence = receipt.storage_commit_sequence;
         self.head.expected_state_generation = receipt.state_generation;
         self.accounting.current_logical_database_bytes = receipt.logical_database_bytes;
@@ -77,17 +76,18 @@ fn per_second(mut work: impl FnMut() -> Result<(), Box<dyn Error>>) -> Result<f6
 #[test]
 #[ignore = "a measurement: run it alone, with a release build"]
 fn batches_per_second_that_open_one_session_each() -> Result<(), Box<dyn Error>> {
-    let fixture = initialized_live_fixture()?;
+    let fixture = new_database()?;
     let owner = StorageOwner::start(StorageOpenConfig {
         limits: StorageEngineLimits {
             redb_cache_bytes: 64 * 1_024 * 1_024,
             ..test_limits()
         },
-        ..live_open_config(StateDirectory::open(fixture.directory.path())?)
+        ..live_open_config(StateDirectory::open(fixture.path())?)
     })?;
-    let state = owner.recovered_state();
+    let port = owner.port();
+    let (head, accounting) = present_state(&port)?;
     let mut sessions = Sessions {
-        port: owner.port(),
+        port,
         row: PersistentRecordValue::new(
             TableId::Session,
             1,
@@ -99,13 +99,8 @@ fn batches_per_second_that_open_one_session_each() -> Result<(), Box<dyn Error>>
         )?
         .encode()?,
         opened: 0,
-        head: StorageMutationHead {
-            transaction_id: TransactionId::from_bytes([1; 16]),
-            expected_storage_commit_sequence: state.storage_commit_sequence(),
-            expected_state_generation: state.state_generation(),
-            advances_state: true,
-        },
-        accounting: fixture.accounting(),
+        head,
+        accounting,
     };
     sessions.measure()?;
     while sessions.opened < 200_000 {

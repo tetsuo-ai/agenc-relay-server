@@ -7,7 +7,7 @@ use agenc_relay_domain::{
     AccountState, DirectMessagePolicy, DomainState, GuestDirectMessagePolicy, PresencePolicy,
     SessionState,
 };
-use agenc_relay_types::{AccountId, AccountLabel, Nickname, PublicErrorCode, UserId};
+use agenc_relay_types::{AccountId, Nickname, PublicErrorCode, UserId};
 
 use crate::RuntimeError;
 
@@ -61,15 +61,10 @@ struct Notes<'a> {
 
 impl Notes<'_> {
     fn settings(&self, account: &AccountState) -> Result<WireMessage, RuntimeError> {
-        let label = account
-            .label()
-            .map(|label| AccountLabel::parse(label.as_str()))
-            .transpose()
-            .map_err(|_| RuntimeError::InvalidValue)?;
         self.note(
             PublicErrorCode::SETTINGS,
             &[
-                SafeReplyContext::AccountLabel(label.as_ref()),
+                SafeReplyContext::AccountLabel(account.label()),
                 SafeReplyContext::Word(presence_word(account.presence_policy())),
                 SafeReplyContext::Word(guest_word(account.guest_direct_message_policy())),
                 SafeReplyContext::Word(sender_word(account.direct_message_policy())),
@@ -79,11 +74,9 @@ impl Notes<'_> {
     }
 
     fn nickname(&self, nickname: &Nickname) -> Result<WireMessage, RuntimeError> {
-        let nickname =
-            Nickname::parse(nickname.presentation()).map_err(|_| RuntimeError::InvalidValue)?;
         self.note(
             PublicErrorCode::NICKNAME,
-            &[SafeReplyContext::Nickname(&nickname)],
+            &[SafeReplyContext::Nickname(nickname)],
             "Reserved nickname",
         )
     }

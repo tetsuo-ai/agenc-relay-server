@@ -1,4 +1,4 @@
-//! The fields of the `event.presence_changed` arm.
+//! The fields of the event that says who came online or went offline.
 
 use agenc_relay_domain::PresenceChange;
 use agenc_relay_federation_wire::access::{opaque_field, vector};
@@ -35,7 +35,7 @@ fn user_ids(users: &[UserId]) -> Result<WireValue, CodecError> {
     Ok(WireValue::Opaque(bytes))
 }
 
-/// The schema's own check already refused a partial identifier.
+/// The length of the field has been checked, so nothing is left over.
 fn user_ids_of(object: &SchemaObject, name: &str) -> Result<Vec<UserId>, CodecError> {
     let (chunks, _) = opaque_field(object, name)?.as_chunks::<USER_ID_BYTES>();
     let mut users = with_capacity(chunks.len())?;

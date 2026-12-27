@@ -7,7 +7,7 @@
 use std::cell::Cell;
 
 use agenc_relay_crypto::{
-    DatabaseBinding, LoginIndexKey, OpenedStoragePlaintext, RollbackGuardRootKey, StorageDigest,
+    LoginIndexKey, OpenedStoragePlaintext, RollbackGuardRootKey, StorageDigest,
     StorageIntegrityKeys, StorageMasterKey,
 };
 
@@ -36,12 +36,6 @@ pub use limits::{StorageEngineLimits, StorageRuntimeLimits};
 pub use opening::{InspectedStorage, StorageInspectionConfig, StorageOpenConfig, inspect_storage};
 pub(crate) use steps::draw_nonces_with_faults;
 
-const KEY_CHECK_KEY: &[u8] = b"agenc-chat/key-check/v1";
-const STATE_META_KEY: &[u8] = b"agenc-chat/state-meta/v1";
-
-/// Length prefix the backup stream adds ahead of every logical record charge.
-const BACKUP_RECORD_LENGTH_PREFIX_BYTES: u64 = 8;
-
 /// Names the exact state of one database. The control record changes with every batch, so equal
 /// boundaries mean the same rows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,7 +55,6 @@ pub(crate) struct StorageEngine {
     previous_login_index_key: Option<LoginIndexKey>,
     integrity_keys: StorageIntegrityKeys,
     header: DatabaseHeader,
-    binding: DatabaseBinding,
     state_meta: StateMeta,
     state_meta_record_id: StorageDigest,
     reservation: NonceReservationState,
@@ -192,7 +185,7 @@ impl StorageEngine {
     pub(crate) fn seal_context(&self) -> Result<StorageSealContext<'_>, StorageError> {
         StorageSealContext::new(
             &self.master_key,
-            self.binding,
+            self.header.tbs().binding(),
             self.header.tbs().storage_key_generation,
         )
     }
@@ -207,17 +200,39 @@ impl StorageEngine {
             return Ok(None);
         };
         let sealed = SealedRecord::decode(&encoded)?;
-        let opened = sealed.open(
-            &self.master_key,
-            self.binding,
-            table,
-            sealed.record_schema(),
-            self.header.tbs().storage_key_generation,
-            key,
-        )?;
+        let opened = self.open_record(table, key, &sealed)?;
         let existing =
             ExistingRecord::new(sealed.record_schema(), sealed.record_id()?, encoded.len())?;
         Ok(Some((existing, opened)))
+    }
+
+    /// Reads and opens a row without which the database is damaged.
+    fn open_needed_row(
+        &self,
+        table: TableId,
+        key: &StoredKey,
+    ) -> Result<OpenedStoragePlaintext, StorageError> {
+        let encoded = self
+            .store
+            .read_record(table, key.as_bytes())?
+            .ok_or(StorageError::InvalidEncoding)?;
+        self.open_record(table, key, &SealedRecord::decode(&encoded)?)
+    }
+
+    fn open_record(
+        &self,
+        table: TableId,
+        key: &StoredKey,
+        record: &SealedRecord<'_>,
+    ) -> Result<OpenedStoragePlaintext, StorageError> {
+        record.open(
+            &self.master_key,
+            self.header.tbs().binding(),
+            table,
+            record.record_schema(),
+            self.header.tbs().storage_key_generation,
+            key,
+        )
     }
 }
 

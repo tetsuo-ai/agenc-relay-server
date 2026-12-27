@@ -21,7 +21,7 @@ fn a_disk_that_fails_is_no_damage_of_the_file() {
 }
 
 #[test]
-fn open_and_transaction_fault_paths_fail_closed() -> Result<(), StorageError> {
+fn a_store_needs_a_cache_and_refuses_a_transaction_that_cannot_begin() -> Result<(), StorageError> {
     let directory = TestDirectory::create("faults")?;
     let empty = directory.create_file("empty.redb")?;
     assert!(matches!(

@@ -4,7 +4,7 @@
 use super::*;
 
 #[test]
-fn read_only_inspection_matches_startup_without_persistent_changes() -> Result<(), StorageError> {
+fn an_inspection_finds_what_a_start_finds_and_changes_nothing() -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let expected = fixture.engine()?.startup_scan()?;
     drop(fixture.engine.take());
@@ -24,13 +24,16 @@ fn read_only_inspection_matches_startup_without_persistent_changes() -> Result<(
     let before = directory_fingerprint(&fixture.path)?;
 
     let inspected = inspect_storage(inspection_config(&fixture.path)?)?;
-    assert_recovered_durable_facts_match(*inspected.state(), expected);
-    let key_check = ReadPlan::exact(TableId::KeyCheck, StoredKey::new(KEY_CHECK_KEY.to_vec())?);
+    assert_eq!(*inspected.state(), expected);
+    let key_check = ReadPlan::exact(
+        TableId::KeyCheck,
+        StoredKey::new(KEY_CHECK_STORED_KEY.to_vec())?,
+    );
     assert_eq!(inspected.read(&key_check)?.records.len(), 1);
     let first = StorageEngine::open_inspection(inspection_config(&fixture.path)?)?;
     let second = StorageEngine::open_inspection(inspection_config(&fixture.path)?)?;
-    assert_recovered_durable_facts_match(first.startup_scan()?, expected);
-    assert_recovered_durable_facts_match(second.startup_scan()?, expected);
+    assert_eq!(first.startup_scan()?, expected);
+    assert_eq!(second.startup_scan()?, expected);
     drop(first);
     drop(second);
 
@@ -40,7 +43,7 @@ fn read_only_inspection_matches_startup_without_persistent_changes() -> Result<(
 }
 
 #[test]
-fn read_only_inspection_rejects_a_live_writer() -> Result<(), StorageError> {
+fn an_inspection_is_refused_while_the_relay_has_the_database() -> Result<(), StorageError> {
     let fixture = EngineFixture::create()?;
     assert_eq!(
         inspect_storage(inspection_config(&fixture.path)?).err(),
@@ -50,7 +53,7 @@ fn read_only_inspection_rejects_a_live_writer() -> Result<(), StorageError> {
 }
 
 #[test]
-fn read_only_inspection_accepts_a_database_that_is_further_than_its_guard_and_writes_nothing()
+fn an_inspection_accepts_a_database_that_is_further_than_its_guard_and_writes_nothing()
 -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     commit_advancing(fixture.engine_mut()?, 91)?;
@@ -65,8 +68,7 @@ fn read_only_inspection_accepts_a_database_that_is_further_than_its_guard_and_wr
 }
 
 #[test]
-fn startup_scan_rejects_authenticated_accounting_and_untracked_singleton_corruption()
--> Result<(), StorageError> {
+fn a_start_refuses_wrong_totals_and_a_missing_key_check() -> Result<(), StorageError> {
     for logical in [true, false] {
         let mut fixture = EngineFixture::create()?;
         let engine = fixture.engine_mut()?;
@@ -86,7 +88,7 @@ fn startup_scan_rejects_authenticated_accounting_and_untracked_singleton_corrupt
         engine,
         &[RedbWrite {
             table: TableId::KeyCheck,
-            key: KEY_CHECK_KEY,
+            key: KEY_CHECK_STORED_KEY,
             value: None,
         }],
     )?;
@@ -95,7 +97,7 @@ fn startup_scan_rejects_authenticated_accounting_and_untracked_singleton_corrupt
 }
 
 #[test]
-fn open_rejects_each_expected_server_identity_mismatch() -> Result<(), StorageError> {
+fn an_opening_refuses_another_network_or_server() -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     drop(fixture.engine.take());
     let correct_network = NetworkId::from_bytes([21; 32]);
@@ -128,8 +130,7 @@ fn open_rejects_each_expected_server_identity_mismatch() -> Result<(), StorageEr
 }
 
 #[test]
-fn open_rejects_manifest_inventory_and_key_check_identifier_corruption() -> Result<(), StorageError>
-{
+fn an_opening_refuses_a_manifest_too_many_and_another_key_check() -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let engine = fixture.engine_mut()?;
     let manifest_key = 1_u64.to_be_bytes();
@@ -155,10 +156,10 @@ fn open_rejects_manifest_inventory_and_key_check_identifier_corruption() -> Resu
 
     let mut fixture = EngineFixture::create()?;
     let engine = fixture.engine_mut()?;
-    let key = StoredKey::new(KEY_CHECK_KEY.to_vec())?;
+    let key = StoredKey::new(KEY_CHECK_STORED_KEY.to_vec())?;
     let replacement = StorageSealContext::new(
         &StorageMasterKey::from_bytes([27; 32]),
-        engine.binding,
+        engine.header.tbs().binding(),
         engine.header.tbs().storage_key_generation,
     )?
     .seal(TableId::KeyCheck, 1, [107; 24], &key, &[108; 32])?
@@ -167,7 +168,7 @@ fn open_rejects_manifest_inventory_and_key_check_identifier_corruption() -> Resu
         engine,
         &[RedbWrite {
             table: TableId::KeyCheck,
-            key: KEY_CHECK_KEY,
+            key: KEY_CHECK_STORED_KEY,
             value: Some(&replacement),
         }],
     )?;
@@ -184,32 +185,23 @@ fn open_rejects_manifest_inventory_and_key_check_identifier_corruption() -> Resu
 }
 
 #[test]
-fn rows_with_hashed_keys_are_refused_under_every_other_key() -> Result<(), StorageError> {
+fn a_row_whose_key_is_a_hash_is_refused_under_every_other_key() -> Result<(), StorageError> {
     let fixture = EngineFixture::create()?;
     let context = fixture.engine()?.seal_context()?;
-    for (table, body) in [
-        (TableId::NicknameReservation, b"Nickname".to_vec()),
-        (
-            TableId::ChannelName,
-            crate::domain_records::fixtures::channel_name_body(1, "#Channel")?,
-        ),
+    let account = RecordReference::new(TableId::Account, account_key_for_test(1)?)?;
+    let channel = RecordReference::new(TableId::Channel, StoredKey::new(vec![1; 16])?)?;
+    let name = crate::domain_records::fixtures::channel_name_body(1, "#Channel")?;
+    for (table, names, body) in [
+        (TableId::NicknameReservation, account, b"Nickname".to_vec()),
+        (TableId::ChannelName, channel, name),
     ] {
-        let value = PersistentRecordValue::new(table, 1, 1, 0, None, Vec::new(), body)?;
+        let value = PersistentRecordValue::new(table, 1, 1, 0, None, vec![names], body)?;
         let key = hashed_row_key(&value, &context)?.ok_or(StorageError::StaleState)?;
-        verify_hashed_key(&key, &value, &context)?;
-        assert_eq!(
-            verify_hashed_key(&StoredKey::new(vec![0; 32])?, &value, &context),
-            Err(StorageError::AuthenticationFailed)
-        );
+        let content = value.encode()?;
+        assert_eq!(row_references(table, &key, &content, &context)?.len(), 1);
+        let other_key = StoredKey::new(vec![0; 32])?;
+        let refused = row_references(table, &other_key, &content, &context);
+        assert_eq!(refused.map(|_| ()), Err(StorageError::AuthenticationFailed));
     }
-    let account = PersistentRecordValue::new(
-        TableId::Account,
-        1,
-        1,
-        1,
-        None,
-        Vec::new(),
-        crate::domain_records::fixtures::live_body(TableId::Account, 1)?,
-    )?;
-    verify_hashed_key(&account_key_for_test(1)?, &account, &context)
+    Ok(())
 }

@@ -2,7 +2,8 @@
 
 use agenc_relay_domain::{
     AccountCommand, CanonicalCommand, ChannelCommand, DirectMessagePolicy, DomainError,
-    HistoryPolicy, MessageKind, PlanDecision, RateBucket, ResolvedMessageTarget,
+    HistoryPolicy, HistoryQuery, HistorySelector, MessageKind, PlanDecision, RateBucket,
+    ResolvedMessageTarget,
 };
 use agenc_relay_types::UtcMillisecond;
 
@@ -16,12 +17,12 @@ fn a_message_goes_to_the_targets_that_take_it_and_names_the_others() {
     let sender = world.guest("Sender");
     world.run(owner, "JOIN #one,#two");
     world.run(sender, "JOIN #one");
-    let receipt = world.run(sender, "PRIVMSG #one,#two :hello");
+    let plan = world.plan(sender, "PRIVMSG #one,#two :hello");
     assert_eq!(
-        reasons(receipt.failures()),
+        reasons(plan.failures()),
         [("#two".to_owned(), DomainError::Forbidden)]
     );
-    let batch = receipt.message_batch().unwrap();
+    let batch = plan.message_batch().unwrap();
     assert_eq!(batch.kind(), MessageKind::Privmsg);
     assert_eq!(batch.sender(), sender.user_id);
     assert_eq!(batch.body(), Some("hello"));
@@ -45,8 +46,8 @@ fn a_message_is_never_older_than_the_last_one_of_its_channel() {
     let now = MILLISECOND.get();
     let [earlier, later] = [now - 1, now + 1].map(UtcMillisecond::from_unix_milliseconds);
     world.last_messages = [(past, earlier), (future, later)].into();
-    let receipt = world.run(sender, "PRIVMSG #past,#future,#empty,Friend :hello");
-    let routes = receipt.message_batch().unwrap().routes().iter();
+    let plan = world.plan(sender, "PRIVMSG #past,#future,#empty,Friend :hello");
+    let routes = plan.message_batch().unwrap().routes().iter();
     let times: Vec<_> = routes
         .map(|route| (route.target(), route.accepted_at()))
         .collect();
@@ -127,18 +128,22 @@ fn history_is_read_by_members_while_the_channel_keeps_it() {
     let outsider = world.guest("Outsider");
     world.run(owner, "JOIN #room");
     let room = world.channel_id("#room");
-    let read = || CanonicalCommand::chathistory(room, 100).unwrap();
+    let newest = HistoryQuery::new(HistorySelector::Latest(None), 100).unwrap();
+    let read = || CanonicalCommand::history_query(room, newest);
     assert_eq!(world.refusal(owner, read), DomainError::BadState);
-    for setting in [
-        ChannelCommand::Register(room),
-        ChannelCommand::History(room, HistoryPolicy::OneHour),
-    ] {
-        world.run(owner, || CanonicalCommand::channel(setting));
-    }
+    world.register(owner, "#room");
+    assert_eq!(world.refusal(owner, read), DomainError::BadState);
+    world.run(owner, || {
+        CanonicalCommand::channel(ChannelCommand::History(room, HistoryPolicy::OneHour))
+    });
     let Ok(PlanDecision::Query(query)) = world.decide(owner, read) else {
         panic!("a member may not read the history");
     };
     assert_eq!(query.requester(), owner.user_id);
     assert_eq!(query.expected_revision(), world.state.revision());
     assert_eq!(world.refusal(outsider, read), DomainError::Forbidden);
+
+    // An operator of the relay has closed the channel.
+    world.state.admin_quarantine_channel(room).unwrap();
+    assert_eq!(world.refusal(owner, read), DomainError::BadState);
 }

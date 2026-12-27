@@ -7,7 +7,6 @@
 //! The objects of the encrypted chats wait beside these lines and need no room
 //! among them. Each has memory of its own.
 
-use std::fmt;
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +18,9 @@ use agenc_relay_conversations::{
     framing::{FramingError, Incoming, Line},
     limits::MAX_LINK_OBJECT_BYTES,
 };
-use agenc_relay_federation_wire::FederationLineText;
+use agenc_relay_federation_wire::{
+    FederationFragment, FederationFrame, FederationLineText, federation_object_id, split_fragments,
+};
 use tokio::sync::{Notify, mpsc, watch};
 use zeroize::Zeroizing;
 
@@ -34,25 +35,14 @@ const FULL_LINES: usize = 512;
 /// A link that had no room has it again when no more than this are left.
 const DRAINED_LINES: usize = 256;
 
-/// Why one line was not queued.
+/// Why something could not be sent over a link.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SendRefusal {
-    /// Too many lines or bytes wait already.
-    QueueFull,
-    /// The link has ended. The state owner hears of that next.
+pub enum SendFailure {
+    /// The link has to end for this.
+    Violation(Violation),
+    /// The link has ended already. The state owner hears of that next.
     Closed,
 }
-
-impl fmt::Display for SendRefusal {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::QueueFull => "federation link queue is full",
-            Self::Closed => "federation link is closed",
-        })
-    }
-}
-
-impl std::error::Error for SendRefusal {}
 
 struct Load {
     bytes: AtomicU64,
@@ -71,7 +61,7 @@ impl Load {
 }
 
 fn bytes_of(line: &FederationLineText) -> u64 {
-    u64::try_from(line.len()).unwrap_or(u64::MAX)
+    u64::try_from(line.as_str().len()).unwrap_or(u64::MAX)
 }
 
 /// The state owner's handle to one link's writer queue.
@@ -85,8 +75,32 @@ pub struct LinkHandle {
 }
 
 impl LinkHandle {
-    /// Queues a line, unless too much waits already or the link has ended.
-    pub fn try_send(&self, line: FederationLineText) -> Result<(), SendRefusal> {
+    /// Queues a frame from the relay with this name, unless too much waits already or the link has
+    /// ended.
+    pub fn send(&self, server_name: &str, frame: &FederationFrame) -> Result<(), SendFailure> {
+        let line = frame.render(server_name);
+        self.try_send(line.map_err(|_| SendFailure::Violation(Violation::Codec))?)
+    }
+
+    /// Queues an object in as many lines as it needs. `frame` makes the frame around each part.
+    pub fn send_in_parts(
+        &self,
+        server_name: &str,
+        object: &[u8],
+        frame: impl Fn(FederationFragment) -> FederationFrame,
+    ) -> Result<(), SendFailure> {
+        let parts = split_fragments(federation_object_id(object), object);
+        for part in parts.map_err(|_| SendFailure::Violation(Violation::Codec))? {
+            self.send(server_name, &frame(part))?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::federation) fn try_send(
+        &self,
+        line: FederationLineText,
+    ) -> Result<(), SendFailure> {
+        const FULL: SendFailure = SendFailure::Violation(Violation::SlowConsumer);
         let bytes = bytes_of(&line);
         self.load
             .bytes
@@ -95,12 +109,12 @@ impl LinkHandle {
                     .checked_add(bytes)
                     .filter(|total| *total <= self.load.capacity_bytes)
             })
-            .map_err(|_| SendRefusal::QueueFull)?;
+            .map_err(|_| FULL)?;
         self.lines.try_send(line).map_err(|error| {
             self.load.bytes.fetch_sub(bytes, Ordering::AcqRel);
             match error {
-                mpsc::error::TrySendError::Full(_) => SendRefusal::QueueFull,
-                mpsc::error::TrySendError::Closed(_) => SendRefusal::Closed,
+                mpsc::error::TrySendError::Full(_) => FULL,
+                mpsc::error::TrySendError::Closed(_) => SendFailure::Closed,
             }
         })
     }
@@ -308,35 +322,31 @@ pub(crate) async fn room_on_any(links: &[LinkHandle]) {
 mod tests {
     use std::time::Duration;
 
-    use agenc_relay_federation_wire::FederationFrame;
     use agenc_relay_types::ServerId;
 
     use super::*;
     use crate::test_support::TestResult;
 
-    fn line() -> TestResult<FederationLineText> {
-        let pong = FederationFrame::Pong {
-            peer_server_id: ServerId::from_bytes([1; 16]),
-            nonce: [2; 32],
-        };
-        Ok(pong.render("edge.example")?)
-    }
+    const NAME: &str = "edge.example";
+    const LINE: FederationFrame = FederationFrame::Pong {
+        peer_server_id: ServerId::from_bytes([1; 16]),
+        nonce: [2; 32],
+    };
 
     fn notice(length: usize) -> Option<ServiceObject> {
         Some(ServiceObject::new(vec![0; length], None))
     }
 
-    fn fill(handle: &LinkHandle) -> TestResult {
+    fn fill(handle: &LinkHandle) {
         while handle.has_room() {
-            handle.try_send(line()?)?;
+            assert_eq!(handle.send(NAME, &LINE), Ok(()));
         }
-        Ok(())
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_link_without_room_has_it_again_when_most_lines_are_written() -> TestResult {
         let (handle, mut queue) = link_queue(1 << 20);
-        fill(&handle)?;
+        fill(&handle);
         let without_room = [handle.clone()];
         let mut room = std::pin::pin!(room_on_any(&without_room));
         let mut written = 0;
@@ -355,9 +365,9 @@ mod tests {
     #[tokio::test]
     async fn an_answer_is_queued_without_room() -> TestResult {
         let (handle, mut queue) = link_queue(1 << 20);
-        fill(&handle)?;
+        fill(&handle);
         for _ in 0..FULL_LINES {
-            handle.try_send(line()?)?;
+            assert_eq!(handle.send(NAME, &LINE), Ok(()));
         }
         for _ in 0..2 * FULL_LINES {
             let _line = queue.recv().await.ok_or("a line")?;
@@ -368,13 +378,14 @@ mod tests {
 
     #[test]
     fn a_line_beyond_the_bytes_of_the_queue_is_refused() -> TestResult {
-        let bytes = bytes_of(&line()?);
+        let bytes = bytes_of(&LINE.render(NAME)?);
         let (handle, _queue) = link_queue(4 * bytes);
         for _ in 0..4 {
-            handle.try_send(line()?)?;
+            assert_eq!(handle.send(NAME, &LINE), Ok(()));
         }
         assert!(!handle.has_room());
-        assert_eq!(handle.try_send(line()?), Err(SendRefusal::QueueFull));
+        let refused = SendFailure::Violation(Violation::SlowConsumer);
+        assert_eq!(handle.send(NAME, &LINE), Err(refused));
         assert_eq!(handle.queued_bytes(), 4 * bytes);
         Ok(())
     }

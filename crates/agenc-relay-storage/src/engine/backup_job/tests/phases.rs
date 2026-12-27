@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Engine-level phase tests: one cut, bounded slices, determinate refusals.
+//! The phases of a backup in the engine: one state of the database, small slices, and what is
+//! refused.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
@@ -198,8 +199,7 @@ fn quiescent_backup(
 }
 
 #[test]
-fn the_incremental_stream_equals_the_single_cut_stream_despite_interleaved_commits()
--> Result<(), StorageError> {
+fn a_backup_is_the_same_whatever_is_stored_between_its_slices() -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let directory = backup_directory(&fixture, "cut-backups")?;
     let engine = fixture.engine_mut()?;
@@ -351,8 +351,7 @@ fn each_copied_slice_reaches_the_disk_before_the_next_one() -> Result<(), Storag
 }
 
 #[test]
-fn limit_exhaustion_refuses_accounting_before_output_and_verification_before_publication()
--> Result<(), StorageError> {
+fn a_backup_that_is_too_large_for_a_new_limit_leaves_no_file() -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let directory = backup_directory(&fixture, "limit-backups")?;
     let engine = fixture.engine_mut()?;
@@ -389,18 +388,18 @@ fn a_dangling_reference_is_refused_during_resolution_before_any_output() -> Resu
     let directory = backup_directory(&fixture, "reference-backups")?;
     let state_directory = fixture.path().to_path_buf();
     let engine = fixture.engine_mut()?;
-    let missing = RecordReference::new(TableId::OpaqueRecord, account_key(77)?)?;
+    let missing = RecordReference::new(TableId::Account, account_key(77)?)?;
     commit(
         engine,
         vec![RecordMutation::put(
-            TableId::Account,
-            account_key(7)?,
+            TableId::Session,
+            StoredKey::new(vec![7; 16])?,
             1,
             None,
             domain_plaintext(
-                TableId::Account,
+                TableId::Session,
                 vec![missing],
-                crate::domain_records::fixtures::live_body(TableId::Account, 1)?,
+                crate::domain_records::fixtures::live_body(TableId::Session, 7)?,
             )?,
         )?],
     )?;
@@ -425,7 +424,9 @@ fn a_dangling_reference_is_refused_during_resolution_before_any_output() -> Resu
 }
 
 #[test]
-fn the_largest_legal_record_forms_its_own_slice_in_every_pass() -> Result<(), StorageError> {
+fn the_largest_record_is_a_slice_of_its_own() -> Result<(), StorageError> {
+    // A batch has 16 MiB for the key, the seal, the fields of the row and this body.
+    let largest_body = 16_777_216 - 16 - crate::MIN_SEALED_RECORD_BYTES - 38;
     let mut fixture = EngineFixture::create()?;
     let directory = backup_directory(&fixture, "large-backups")?;
     let engine = fixture.engine_mut()?;
@@ -436,11 +437,7 @@ fn the_largest_legal_record_forms_its_own_slice_in_every_pass() -> Result<(), St
             StoredKey::new(vec![9; 16])?,
             1,
             None,
-            domain_plaintext(
-                TableId::SpentInvite,
-                Vec::new(),
-                vec![0; crate::MAX_DOMAIN_RECORD_BODY_BYTES],
-            )?,
+            domain_plaintext(TableId::SpentInvite, Vec::new(), vec![0; largest_body])?,
         )?],
     )?;
     insert_accounts(engine, 1, 2)?;
@@ -461,13 +458,12 @@ fn the_largest_legal_record_forms_its_own_slice_in_every_pass() -> Result<(), St
         );
     }
     let bytes = verified_bytes(&directory.join("large.backup"), &receipt)?;
-    assert!(bytes.len() > crate::MAX_DOMAIN_RECORD_BODY_BYTES);
+    assert!(bytes.len() > largest_body);
     Ok(())
 }
 
 #[test]
-fn the_snapshot_slot_admits_one_job_and_a_restart_in_any_phase_leaves_nothing_behind()
--> Result<(), StorageError> {
+fn only_one_backup_or_scan_runs_and_a_restart_leaves_nothing_of_it() -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let directory = backup_directory(&fixture, "restart-backups")?;
     let state_directory = fixture.path().to_path_buf();

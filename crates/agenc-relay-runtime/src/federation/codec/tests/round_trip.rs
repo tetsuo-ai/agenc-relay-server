@@ -23,7 +23,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const SESSION: SessionId = SessionId::from_bytes([3; 16]);
 
 #[test]
-fn projected_key_changes_carry_only_the_two_byte_presence_value() -> TestResult {
+fn an_event_says_only_whether_a_channel_has_a_key() -> TestResult {
     for (direction, present, expected) in [
         (ModeDirection::Add, true, [0, 1]),
         (ModeDirection::Remove, false, [0, 0]),

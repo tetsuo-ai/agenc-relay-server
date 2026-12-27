@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Edge replica invariants: snapshot install, revision rules, locality, and
-//! unreferenced-account cleanup.
+//! What the copy of an edge accepts: a snapshot, an event, and its own rows after a restart.
 
 use std::error::Error;
 
@@ -96,7 +95,7 @@ fn source(record: &SessionRecord) -> SourceView {
 }
 
 #[test]
-fn snapshot_install_validates_order_references_and_locality() -> TestResult {
+fn a_snapshot_is_sorted_and_whole_and_has_only_sessions_of_this_edge() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
     let alice = session(1, LOCAL, None)?;
     let entries = vec![
@@ -119,6 +118,11 @@ fn snapshot_install_validates_order_references_and_locality() -> TestResult {
         replica.install(8, reordered),
         Err(ReplicaError::SnapshotOrder)
     );
+    let twice = vec![
+        ProjectionRecord::Session(alice.clone()),
+        ProjectionRecord::Session(alice.clone()),
+    ];
+    assert_eq!(replica.install(8, twice), Err(ReplicaError::SnapshotOrder));
     assert_eq!(replica.projection_generation(), 7);
 
     let dangling = vec![ProjectionRecord::Membership(membership(2, 1, 3))];
@@ -165,12 +169,12 @@ fn snapshot_install_validates_order_references_and_locality() -> TestResult {
         }),
     ];
     replica.install(9, consistent)?;
-    assert!(replica.account(account_id()).is_some());
+    assert!(replica.accounts.contains_key(&account_id()));
     Ok(())
 }
 
 #[test]
-fn event_application_enforces_revision_and_home_rules() -> TestResult {
+fn an_event_that_does_not_fit_the_copy_is_refused() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
     let alice = session(1, LOCAL, None)?;
     let bob = session(2, REMOTE, None)?;
@@ -305,12 +309,12 @@ fn event_application_enforces_revision_and_home_rules() -> TestResult {
     replica.apply(&hidden, 8)?;
     assert!(replica.channel(channel).is_none());
     assert_eq!(replica.apply(&hidden, 9), Err(ReplicaError::UnknownEntity));
-    replica.validate()?;
+    replica.validate(EntrySource::Snapshot)?;
     Ok(())
 }
 
 #[test]
-fn session_hidden_and_invites_erase_dependent_state() -> TestResult {
+fn nothing_is_left_when_the_last_session_has_gone() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
     let account = Some((account_id(), Generation::new(2)));
     let alice = session(1, LOCAL, account)?;
@@ -324,9 +328,12 @@ fn session_hidden_and_invites_erase_dependent_state() -> TestResult {
         Err(ReplicaError::DanglingReference)
     );
     replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
-    assert_eq!(replica.validate(), Err(ReplicaError::DanglingReference));
+    assert_eq!(
+        replica.validate(EntrySource::Snapshot),
+        Err(ReplicaError::DanglingReference)
+    );
     replica.apply(&ProjectedEvent::AccountStateChanged(record), 1)?;
-    replica.validate()?;
+    replica.validate(EntrySource::Snapshot)?;
     let mut wrong_generation = alice.clone();
     wrong_generation.account = Some((account_id(), Generation::new(3)));
     assert_eq!(
@@ -337,14 +344,6 @@ fn session_hidden_and_invites_erase_dependent_state() -> TestResult {
         Err(ReplicaError::InvalidRecord)
     );
     replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
-    let older = AccountRecord {
-        account_revision: revision(0),
-        ..record
-    };
-    assert_eq!(
-        replica.apply(&ProjectedEvent::AccountStateChanged(older), 2),
-        Err(ReplicaError::Revision)
-    );
 
     let channel = ChannelInstanceId::from_bytes([2; 16]);
     let invite_id = InviteId::from_bytes([3; 16]);
@@ -377,7 +376,7 @@ fn session_hidden_and_invites_erase_dependent_state() -> TestResult {
         named_target: source(&alice),
     };
     replica.apply(&transient, 2)?;
-    assert!(replica.invite(channel, invite_id).is_some());
+    assert!(replica.invites.contains_key(&(channel, invite_id)));
 
     let hidden = ProjectedEvent::SessionHidden {
         source: source(&alice),
@@ -397,7 +396,7 @@ fn session_hidden_and_invites_erase_dependent_state() -> TestResult {
             .removed
             .contains(&ProjectionKey::Account(account_id()))
     );
-    assert!(replica.account(account_id()).is_none());
+    assert!(!replica.accounts.contains_key(&account_id()));
     let removed = ProjectedEvent::InviteRemoved {
         channel_id: channel,
         invite_id,
@@ -446,7 +445,7 @@ fn invited(record: InviteRecord, inviter: &SessionRecord, rev: u64) -> Projected
 }
 
 #[test]
-fn validation_reports_invites_whose_hosting_account_left() -> TestResult {
+fn a_snapshot_has_no_invitation_for_somebody_without_a_session_here() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
     let account = Some((account_id(), Generation::new(2)));
     let alice = session(1, LOCAL, account)?;
@@ -455,7 +454,7 @@ fn validation_reports_invites_whose_hosting_account_left() -> TestResult {
     replica.apply(&ProjectedEvent::ChannelVisible(detail(2, 1)?), 1)?;
     let target = crate::Principal::Account(account_id());
     replica.apply(&invited(invite_record(2, 3, target, 2), &alice, 2), 2)?;
-    replica.validate()?;
+    replica.validate(EntrySource::Snapshot)?;
     let hidden = ProjectedEvent::SessionHidden {
         source: source(&alice),
         last_revision: revision(1),
@@ -464,13 +463,16 @@ fn validation_reports_invites_whose_hosting_account_left() -> TestResult {
         reason: String::new(),
     };
     replica.apply(&hidden, 3)?;
-    assert!(replica.account(account_id()).is_none());
-    assert_eq!(replica.validate(), Err(ReplicaError::DanglingReference));
+    assert!(!replica.accounts.contains_key(&account_id()));
+    assert_eq!(
+        replica.validate(EntrySource::Snapshot),
+        Err(ReplicaError::DanglingReference)
+    );
     Ok(())
 }
 
 #[test]
-fn channel_hidden_refuses_while_only_invites_remain() -> TestResult {
+fn a_channel_with_an_invitation_cannot_be_hidden() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
     let alice = session(1, LOCAL, None)?;
     replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
@@ -482,6 +484,36 @@ fn channel_hidden_refuses_while_only_invites_remain() -> TestResult {
         last_revision: revision(2),
     };
     assert_eq!(replica.apply(&hidden, 3), Err(ReplicaError::ChildrenRemain));
+    Ok(())
+}
+
+#[test]
+fn a_channel_keeps_its_revision_when_an_invitation_only_leaves_the_edge() -> TestResult {
+    let alice = session(1, LOCAL, None)?;
+    let invite = invite_record(2, 3, crate::Principal::Guest(alice.user_id), 2);
+    for (kind, expected) in [
+        (InviteRemovalKind::ProjectionHidden, 2),
+        (InviteRemovalKind::Consumed, 3),
+        (InviteRemovalKind::Expired, 3),
+    ] {
+        let mut replica = EdgeReplica::new(LOCAL);
+        replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
+        replica.apply(&ProjectedEvent::ChannelVisible(detail(2, 1)?), 1)?;
+        replica.apply(&invited(invite, &alice, 2), 2)?;
+        let removed = ProjectedEvent::InviteRemoved {
+            channel_id: invite.channel_id,
+            invite_id: invite.invite_id,
+            resulting_revision: revision(3),
+            kind,
+        };
+        replica.apply(&removed, 3)?;
+        let channel = replica.channel(invite.channel_id);
+        assert_eq!(
+            channel.map(|channel| channel.channel_revision),
+            Some(revision(expected)),
+            "{kind:?}"
+        );
+    }
     Ok(())
 }
 
@@ -517,8 +549,8 @@ fn member() -> TestResult<(EdgeReplica, SessionRecord, ChannelInstanceId)> {
     Ok((replica, alice, ChannelInstanceId::from_bytes([2; 16])))
 }
 
-/// The revision at which a member joined decides which messages of the past it
-/// may read, so a new role does not move it.
+/// The revision at which a member joined decides which messages of the past it may read, so a new
+/// role does not move it.
 #[test]
 fn a_new_role_that_moves_the_join_revision_or_time_is_refused() -> TestResult {
     let (mut replica, alice, channel) = member()?;
@@ -569,29 +601,20 @@ fn a_new_role_that_moves_the_join_revision_or_time_is_refused() -> TestResult {
 }
 
 #[test]
-fn invitations_check_the_inviter_locality_and_the_projection_identity() -> TestResult {
+fn an_invitation_is_for_a_channel_and_a_person_of_this_edge() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
     let alice = session(1, LOCAL, None)?;
     let bob = session(2, REMOTE, None)?;
     replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
     replica.apply(&ProjectedEvent::ChannelVisible(detail(2, 1)?), 1)?;
     let guest = crate::Principal::Guest(alice.user_id);
-    // A remote inviter is not a local recipient; the hosted target is.
     let outcome = replica.apply(&invited(invite_record(2, 3, guest, 2), &bob, 2), 2)?;
     assert!(!outcome.local_recipients.contains(&bob.user_id));
     assert!(outcome.local_recipients.contains(&alice.user_id));
-    let mut mismatched = invited(invite_record(2, 4, guest, 3), &alice, 3);
-    if let ProjectedEvent::Invited { invite_id, .. } = &mut mismatched {
-        *invite_id = InviteId::from_bytes([5; 16]);
-    }
-    assert_eq!(
-        replica.apply(&mismatched, 3),
-        Err(ReplicaError::InvalidRecord)
-    );
     let unknown_channel = invited(invite_record(7, 4, guest, 3), &alice, 3);
     assert_eq!(
         replica.apply(&unknown_channel, 3),
-        Err(ReplicaError::DanglingReference)
+        Err(ReplicaError::UnknownEntity)
     );
     let unhosted = crate::Principal::Account(account_id());
     let unhosted_target = invited(invite_record(2, 4, unhosted, 3), &alice, 3);
@@ -603,7 +626,8 @@ fn invitations_check_the_inviter_locality_and_the_projection_identity() -> TestR
 }
 
 #[test]
-fn message_delivery_checks_the_target_revision_and_local_parties() -> TestResult {
+fn a_message_names_the_revision_of_its_channel_and_reaches_only_people_of_this_edge() -> TestResult
+{
     use crate::federation::record::{DeliveredMessageRecord, DeliveryTarget};
     let mut replica = EdgeReplica::new(LOCAL);
     let alice = session(1, LOCAL, None)?;
@@ -637,17 +661,19 @@ fn message_delivery_checks_the_target_revision_and_local_parties() -> TestResult
 }
 
 #[test]
-fn policy_changes_reject_regressed_or_foreign_revisions() -> TestResult {
+fn a_changed_channel_has_the_revision_of_the_change() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
     replica.apply(&ProjectedEvent::ChannelVisible(detail(2, 3)?), 3)?;
-    assert_eq!(
-        replica.apply(&ProjectedEvent::ChannelPolicyChanged(detail(2, 2)?), 4),
-        Err(ReplicaError::Revision)
-    );
-    assert_eq!(
-        replica.apply(&ProjectedEvent::ChannelPolicyChanged(detail(2, 4)?), 5),
-        Err(ReplicaError::Revision)
-    );
+    // The second change is older than what the copy has.
+    for (carried, change) in [(2, 4), (2, 2), (4, 5)] {
+        assert_eq!(
+            replica.apply(
+                &ProjectedEvent::ChannelPolicyChanged(detail(2, carried)?),
+                change
+            ),
+            Err(ReplicaError::Revision)
+        );
+    }
     replica.apply(&ProjectedEvent::ChannelPolicyChanged(detail(2, 5)?), 5)?;
     assert_eq!(
         replica
@@ -659,7 +685,7 @@ fn policy_changes_reject_regressed_or_foreign_revisions() -> TestResult {
 }
 
 #[test]
-fn account_state_accepts_equal_or_newer_revisions() -> TestResult {
+fn an_account_never_goes_back_to_an_older_revision() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
     let account = Some((account_id(), Generation::new(2)));
     let alice = session(1, LOCAL, account)?;
@@ -668,8 +694,13 @@ fn account_state_accepts_equal_or_newer_revisions() -> TestResult {
     replica.apply(&ProjectedEvent::AccountStateChanged(account_record(1)), 2)?;
     replica.apply(&ProjectedEvent::AccountStateChanged(account_record(3)), 3)?;
     assert_eq!(
+        replica.apply(&ProjectedEvent::AccountStateChanged(account_record(2)), 4),
+        Err(ReplicaError::Revision)
+    );
+    assert_eq!(
         replica
-            .account(account_id())
+            .accounts
+            .get(&account_id())
             .map(|record| record.account_revision),
         Some(revision(3))
     );
@@ -679,16 +710,24 @@ fn account_state_accepts_equal_or_newer_revisions() -> TestResult {
 #[test]
 fn the_modes_of_a_channel_go_together_with_its_visibility() -> TestResult {
     use crate::Visibility::{Listed, Secret, Unlisted};
-    let install = |bits, visibility| -> TestResult<Result<(), ReplicaError>> {
+    // An entry comes in a snapshot, with the channel, and with a change of it.
+    let take_in = |bits, visibility| -> TestResult<[Result<(), ReplicaError>; 3]> {
         let mut channel = detail(2, 3)?;
         channel.simple_mode_bits = bits;
         channel.visibility = visibility;
         let entries = vec![
             ProjectionRecord::Session(session(1, LOCAL, None)?),
-            ProjectionRecord::ChannelDetail(channel),
+            ProjectionRecord::ChannelDetail(channel.clone()),
             ProjectionRecord::Membership(membership(2, 1, 3)),
         ];
-        Ok(EdgeReplica::new(LOCAL).install(1, entries))
+        let mut replica = EdgeReplica::new(LOCAL);
+        let installed = replica.clone().install(1, entries);
+        let visible = replica
+            .clone()
+            .apply(&ProjectedEvent::ChannelVisible(channel.clone()), 3);
+        replica.apply(&ProjectedEvent::ChannelVisible(detail(2, 1)?), 1)?;
+        let changed = replica.apply(&ProjectedEvent::ChannelPolicyChanged(channel), 3);
+        Ok([installed, visible.map(|_| ()), changed.map(|_| ())])
     };
     for (bits, visibility) in [
         (0b00_0100, Listed),
@@ -696,7 +735,7 @@ fn the_modes_of_a_channel_go_together_with_its_visibility() -> TestResult {
         (0b01_0100, Secret),
         (0b10_0111, Listed),
     ] {
-        assert_eq!(install(bits, visibility)?, Ok(()), "{bits:b}");
+        assert_eq!(take_in(bits, visibility)?, [Ok(()); 3], "{bits:b}");
     }
     for (bits, visibility) in [
         // Without `n`, with an unknown mode, and with `p` and `s` at once.
@@ -708,8 +747,8 @@ fn the_modes_of_a_channel_go_together_with_its_visibility() -> TestResult {
         (0b00_0100, Secret),
     ] {
         assert_eq!(
-            install(bits, visibility)?,
-            Err(ReplicaError::InvalidRecord),
+            take_in(bits, visibility)?,
+            [Err(ReplicaError::InvalidRecord); 3],
             "{bits:b}"
         );
     }
@@ -735,7 +774,7 @@ fn an_account_goes_with_its_last_session() -> TestResult {
     // Bob still has the account, so it stays when alice goes.
     let outcome = replica.apply(&hidden(&alice), 2)?;
     assert_eq!(outcome.removed, vec![ProjectionKey::Session(alice.user_id)]);
-    assert!(replica.account(account_id()).is_some());
+    assert!(replica.accounts.contains_key(&account_id()));
     let outcome = replica.apply(&hidden(&bob), 3)?;
     assert_eq!(
         outcome.removed,
@@ -745,6 +784,20 @@ fn an_account_goes_with_its_last_session() -> TestResult {
         ]
     );
     assert_eq!(replica.entry_count(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_new_session_has_the_generation_of_its_account() -> TestResult {
+    let mut replica = EdgeReplica::new(LOCAL);
+    let alice = session(1, LOCAL, Some((account_id(), Generation::new(2))))?;
+    replica.apply(&ProjectedEvent::SessionVisible(view(&alice, true)), 1)?;
+    replica.apply(&ProjectedEvent::AccountStateChanged(account_record(1)), 1)?;
+    for (generation, expected) in [(1, false), (3, false), (2, true)] {
+        let bob = session(2, LOCAL, Some((account_id(), Generation::new(generation))))?;
+        let visible = replica.apply(&ProjectedEvent::SessionVisible(view(&bob, true)), 2);
+        assert_eq!(visible.is_ok(), expected, "generation {generation}");
+    }
     Ok(())
 }
 
@@ -864,7 +917,7 @@ fn a_session_that_ends_names_all_of_its_channels() -> TestResult {
 }
 
 #[test]
-fn channel_revision_copies_and_bumps_follow_the_generation_rule() -> TestResult {
+fn the_revision_in_an_event_is_that_of_the_channel_or_of_the_change() -> TestResult {
     let mut replica = EdgeReplica::new(LOCAL);
     let alice = session(1, LOCAL, None)?;
     let mut ahead = alice.clone();
@@ -886,8 +939,6 @@ fn channel_revision_copies_and_bumps_follow_the_generation_rule() -> TestResult 
         home_session_revision: home.map(revision),
         display_name: display_name.clone(),
     };
-    // A membership carrying the installed channel revision is accepted even
-    // though the generation moved on.
     replica.apply(&joined(5, Some(7)), 7)?;
     assert_eq!(
         replica
@@ -895,7 +946,7 @@ fn channel_revision_copies_and_bumps_follow_the_generation_rule() -> TestResult 
             .map(|detail| detail.channel_revision),
         Some(revision(5))
     );
-    // A home revision below the session's or away from the generation is refused.
+    // The revision of a session is always that of the change.
     assert_eq!(
         replica.apply(&joined(8, Some(4)), 8),
         Err(ReplicaError::HomeSessionRevision)
@@ -904,6 +955,35 @@ fn channel_revision_copies_and_bumps_follow_the_generation_rule() -> TestResult 
         replica.apply(&joined(8, Some(9)), 8),
         Err(ReplicaError::HomeSessionRevision)
     );
+    Ok(())
+}
+
+#[test]
+fn an_older_change_moves_no_revision_back() -> TestResult {
+    let alice = SessionRecord {
+        session_revision: revision(5),
+        ..session(1, LOCAL, None)?
+    };
+    let left = ProjectedEvent::MemberParted {
+        channel_id: ChannelInstanceId::from_bytes([2; 16]),
+        source: source(&alice),
+        resulting_revision: revision(4),
+        home_session_revision: Some(revision(4)),
+        reason: None,
+    };
+    for (channel_revision, refused) in [
+        (5, ReplicaError::Revision),
+        (3, ReplicaError::HomeSessionRevision),
+    ] {
+        let mut replica = EdgeReplica::new(LOCAL);
+        let entries = vec![
+            ProjectionRecord::Session(alice.clone()),
+            ProjectionRecord::ChannelDetail(detail(2, channel_revision)?),
+            ProjectionRecord::Membership(membership(2, 1, 3)),
+        ];
+        replica.install(1, entries)?;
+        assert_eq!(replica.apply(&left, 4), Err(refused));
+    }
     Ok(())
 }
 
@@ -950,23 +1030,14 @@ fn a_role_change_names_the_channel_and_a_mask_changes_no_entry() -> TestResult {
     Ok(())
 }
 
-/// The two events that bracket a channel are separate,
-/// so a correctly running edge holds a channel with no local member between
-/// them, and the restore must be able to rebuild that.
-///
-/// `ChannelVisible` arrives before the `MemberJoined` that entitles the edge
-/// to the channel, and `SessionHidden` removes the last local membership
-/// while only the coordinator's later `ChannelHidden` removes the channel. An
-/// edge that is killed in either window has stored that state.
+/// An edge can stop between `ChannelVisible` and `MemberJoined`, or between the end of the last
+/// membership and `ChannelHidden`.
 #[test]
-fn a_channel_between_its_bracketing_events_is_admitted_only_by_the_recovered_install() -> TestResult
-{
+fn only_own_rows_can_have_a_channel_without_members_and_invitations() -> TestResult {
     let alice = session(1, LOCAL, None)?;
-    // Sorted by key: sessions, then channel details, then memberships.
     let mut entries = vec![ProjectionRecord::Session(alice.clone())];
     entries.push(ProjectionRecord::ChannelDetail(detail(2, 1)?));
-    // Channel 3 is visible with no local member and no invite, which is the
-    // state `apply` reaches between `ChannelVisible` and `MemberJoined`.
+    // Nobody is in this one.
     entries.push(ProjectionRecord::ChannelDetail(detail(3, 1)?));
     entries.push(ProjectionRecord::Membership(membership(2, 1, 1)));
     entries.sort_by_key(ProjectionRecord::key);
@@ -974,15 +1045,14 @@ fn a_channel_between_its_bracketing_events_is_admitted_only_by_the_recovered_ins
     let mut snapshot = EdgeReplica::new(LOCAL);
     assert_eq!(
         snapshot.install(7, entries.clone()),
-        Err(ReplicaError::DanglingReference),
-        "a coordinator snapshot must still be closed under entitlement",
+        Err(ReplicaError::DanglingReference)
     );
     let mut recovered = EdgeReplica::new(LOCAL);
     recovered.install_recovered(7, entries.clone())?;
     assert_eq!(recovered.projection_generation(), 7);
     assert_eq!(recovered.entry_count(), entries.len());
 
-    // A child whose parent is absent still refuses both installs.
+    // A membership needs its channel in both cases.
     let mut dangling = entries.clone();
     dangling.push(ProjectionRecord::Membership(membership(9, 1, 1)));
     dangling.sort_by_key(ProjectionRecord::key);
@@ -992,38 +1062,32 @@ fn a_channel_between_its_bracketing_events_is_admitted_only_by_the_recovered_ins
     );
     assert_eq!(
         EdgeReplica::new(LOCAL).install_recovered(7, dangling),
-        Err(ReplicaError::DanglingReference),
-        "a membership whose channel was never projected must still refuse",
+        Err(ReplicaError::DanglingReference)
     );
 
-    // A membership naming a session the set does not hold refuses as well.
+    // It needs its session, too.
     let mut orphan_member = entries.clone();
     orphan_member.push(ProjectionRecord::Membership(membership(2, 8, 1)));
     orphan_member.sort_by_key(ProjectionRecord::key);
     assert_eq!(
         EdgeReplica::new(LOCAL).install_recovered(7, orphan_member),
-        Err(ReplicaError::DanglingReference),
-        "a membership whose session is absent must still refuse",
+        Err(ReplicaError::DanglingReference)
     );
 
-    // An account no session references still refuses, because `apply` drops
-    // it with the last session that held it.
+    // An account goes in the same event as its last session.
     let mut orphan_account = entries;
     orphan_account.push(ProjectionRecord::Account(account_record(1)));
     orphan_account.sort_by_key(ProjectionRecord::key);
     assert_eq!(
         EdgeReplica::new(LOCAL).install_recovered(7, orphan_account),
-        Err(ReplicaError::DanglingReference),
-        "an unreferenced account must still refuse",
+        Err(ReplicaError::DanglingReference)
     );
     Ok(())
 }
 
-/// The events of a session and of what belongs to it are separate as well. An
-/// edge that is killed between them has stored a session without its account
-/// record, or an invitation whose target has no session.
 #[test]
-fn a_session_between_its_events_is_admitted_only_by_the_recovered_install() -> TestResult {
+fn only_own_rows_can_have_a_session_without_its_account_or_an_invitation_without_a_session()
+-> TestResult {
     let account = Some((account_id(), Generation::new(2)));
     let alice = session(1, LOCAL, account)?;
     let target = crate::Principal::Account(account_id());
@@ -1046,7 +1110,7 @@ fn a_session_between_its_events_is_admitted_only_by_the_recovered_install() -> T
         assert!(recovered.entries().collect::<Vec<_>>() == entries);
     }
 
-    // An account record of another generation is wrong, not late.
+    // An account with another session generation is wrong. It does not only come late.
     let mut newer = account_record(1);
     newer.account_session_generation = Generation::new(3);
     assert_eq!(

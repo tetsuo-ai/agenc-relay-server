@@ -5,22 +5,22 @@ use agenc_relay_types::{AccountId, ChannelInstanceId, UserId};
 use crate::command::{CanonicalCommandData, MessageTarget};
 use crate::{CanonicalCommand, DomainCommandKind, DomainState};
 
-/// One hierarchical admission bucket selected without peer-controlled text.
+/// What a command takes a token from.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum RateBucket {
-    /// Per-session registered command bucket.
+    /// All commands of a session.
     RegisteredCommand(UserId),
-    /// Stricter per-session guest message bucket.
+    /// The messages of a guest.
     GuestMessage(UserId),
-    /// Per-account message bucket.
+    /// The messages of an account, from all of its sessions.
     AccountMessage(AccountId),
-    /// Per-channel message bucket.
+    /// The messages into a channel, from everybody.
     ChannelMessage(ChannelInstanceId),
-    /// Per-session expensive query bucket.
+    /// The questions of a session that are costly to answer.
     ExpensiveQuery(UserId),
 }
 
-/// One exact token charge assessed before semantic planning.
+/// What a command takes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RateCharge {
     bucket: RateBucket,
@@ -28,13 +28,13 @@ pub struct RateCharge {
 }
 
 impl RateCharge {
-    /// Returns the selected hierarchical bucket.
+    /// From where.
     #[must_use]
     pub const fn bucket(self) -> RateBucket {
         self.bucket
     }
 
-    /// Returns the token count.
+    /// How much.
     #[must_use]
     pub const fn tokens(self) -> u64 {
         self.tokens
@@ -45,13 +45,8 @@ fn rate_charge(bucket: RateBucket) -> RateCharge {
     RateCharge { bucket, tokens: 1 }
 }
 
-/// Returns whether one command kind belongs to the expensive query class.
-///
-/// These are exactly the kinds that owe a token from the session-keyed
-/// expensive-query bucket, and therefore exactly the queries the
-/// 80-percent overload class stops accepting. The predicate is
-/// public so an overload owner refuses the same closed set the rate limiter
-/// charges, rather than restating it.
+/// Whether a command is a question that is costly to answer. These have a rate of their own, and a
+/// relay that is short of room refuses them first.
 #[must_use]
 pub const fn is_expensive_query(kind: DomainCommandKind) -> bool {
     matches!(

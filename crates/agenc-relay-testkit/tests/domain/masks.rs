@@ -1,13 +1,9 @@
 //! Bans, mutes and exceptions.
 
-use agenc_relay_domain::{
-    CanonicalCommand, DomainError, MAX_MASK_ENTRIES_PER_LIST, MaskList, ModeChange, ModeOperation,
-    VisibilityMode,
-};
+use agenc_relay_domain::{DomainError, MAX_MASK_ENTRIES_PER_LIST, MaskList};
 use agenc_relay_types::TypedMask;
 
-use crate::commands::channel;
-use crate::world::World;
+use crate::world::{NOW, World};
 
 #[test]
 fn a_ban_is_lifted_by_an_exception_that_names_somebody_as_exactly() {
@@ -130,29 +126,48 @@ fn an_entry_that_is_there_or_not_there_does_not_stop_the_other_changes() {
 }
 
 #[test]
-fn a_list_that_is_full_takes_the_entries_that_it_has() {
+fn an_entry_names_who_made_it_and_when() {
     let mut world = World::new();
     let owner = world.person("Owner");
+    let operator = world.person("Operator");
     world.run(owner, "JOIN #room");
-    for number in 0..MAX_MASK_ENTRIES_PER_LIST {
-        world.run(owner, format!("MODE #room +I $n:guest{number}").as_str());
-    }
-    world.run(owner, "MODE #room +I $n:guest7");
-    assert_eq!(
-        world.refusal(owner, "MODE #room +I $n:another"),
-        DomainError::LimitExceeded
-    );
-    world.run(owner, "MODE #room +I $n:another -I $n:guest7");
+    world.run(operator, "JOIN #room");
+    world.run(owner, "MODE #room +o Operator +b $n:first");
+    world.run(operator, "MODE #room +b $n:second +b $n:first");
+    let channel = world.state.durable_channel(world.channel_id("#room"));
+    let entries: Vec<_> = channel
+        .unwrap()
+        .bans
+        .into_iter()
+        .map(|entry| (entry.mask, entry.setter, entry.created_at))
+        .collect();
+    let [owner, operator] = [owner, operator].map(|who| world.session(who).principal());
+    let first = ("$n:first".to_owned(), owner, NOW);
+    let second = ("$n:second".to_owned(), operator, NOW);
+    assert!(entries == [first, second]);
 }
 
 #[test]
-fn one_command_names_a_visibility_only_once() {
-    let secret = || ModeChange::Visibility {
-        operation: ModeOperation::Add,
-        mode: VisibilityMode::Secret,
-    };
-    assert_eq!(
-        CanonicalCommand::mode(channel("#room"), vec![secret(), secret()]).err(),
-        Some(DomainError::InvalidArgument)
-    );
+fn a_list_that_is_full_takes_only_entries_for_which_there_is_room() {
+    let mut world = World::new();
+    let owner = world.person("Owner");
+    world.run(owner, "JOIN #room");
+    for list in ["b", "e", "I"] {
+        for number in 0..MAX_MASK_ENTRIES_PER_LIST {
+            world.run(
+                owner,
+                format!("MODE #room +{list} $n:guest{number}").as_str(),
+            );
+        }
+        let full = Some(DomainError::LimitExceeded);
+        for (changes, refused) in [
+            ("+LIST $n:guest7", None),
+            ("+LIST $n:another", full),
+            ("-LIST $n:missing +LIST $n:another", full),
+            ("+LIST $n:another -LIST $n:guest7", None),
+        ] {
+            let command = format!("MODE #room {}", changes.replace("LIST", list));
+            assert_eq!(world.refused(owner, command.as_str()), refused, "{command}");
+        }
+    }
 }

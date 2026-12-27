@@ -64,7 +64,7 @@ fn an_inspection_leaves_the_repair_of_a_database_that_was_not_closed_to_the_next
 
     fixture.reopen()?;
     let engine = fixture.engine_mut()?;
-    assert!(engine.startup_scan()?.database_repaired());
+    assert!(engine.was_repaired());
     let account = EngineFixture::account_key(ACCOUNT)?;
     assert!(engine.open_row(TableId::Account, &account)?.is_some());
     drop(fixture.engine.take());

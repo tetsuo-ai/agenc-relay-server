@@ -6,24 +6,23 @@ use std::error::Error;
 use std::path::Path;
 
 use agenc_relay_crypto::{LoginIndexKey, SigningKey, derive_login_index};
-use agenc_relay_domain::{DurableMembership, PersistencePolicy, Role};
+use agenc_relay_domain::{DurableInvite, DurableMembership, PersistencePolicy, Principal, Role};
 use agenc_relay_storage::federation_records::{FederationPeerRecord, PeerPhase};
 use agenc_relay_storage::{
-    AccountRecordBody, BackupDestination, BackupTrustKey, ChannelRecordBody, CommitOutcome,
-    ExistingRecord, LoginIndexKeyState, LoginIndexStoredKey, LoginIndexValue, LoginIndexValueKind,
-    PersistentRecordValue, ReadPlan, RecordMutation, RecordReference, RestoreCommandReceipt,
-    RestoreCommandRequest, SealedRecord, StateDirectory, StorageAccountingLimits, StorageError,
-    StorageMutationBatch, StorageMutationHead, StorageOpenConfig, StorageOwner, StoragePort,
-    StoredKey, TableId, execute_restore_command, restored_record,
+    AccountRecordBody, BackupDestination, BackupTrustKey, ChannelRecordBody, LoginIndexKeyState,
+    LoginIndexStoredKey, LoginIndexValue, LoginIndexValueKind, PersistentRecordValue, ReadPlan,
+    RecordMutation, RestoreCommandReceipt, RestoreCommandRequest, SealedRecord, StateDirectory,
+    StorageError, StorageOpenConfig, StorageOwner, StoredKey, TableId, execute_restore_command,
+    restored_record,
 };
 use agenc_relay_types::{
-    AccountRandomId, NetworkId, NormalizedLogin, OpaqueCredentialId, ServerId, TransactionId,
-    UserId, UtcSecond,
+    AccountRandomId, InviteId, NetworkId, NormalizedLogin, OpaqueCredentialId, ServerId, UserId,
+    UtcSecond,
 };
 
 use crate::support::{
-    TestDirectory, account_key_bytes, domain_body, initialized_live_fixture, key_for,
-    live_open_config, protected_key_file, test_limits,
+    TestDirectory, account_key, account_key_bytes, commit, domain_body, existing, key_for,
+    live_open_config, new_account, new_database, protected_key_file, start, test_limits,
 };
 
 /// What a restore does to a valid row of one table.
@@ -187,8 +186,7 @@ fn a_restored_account_gets_the_next_revision_and_session_generation() -> Result<
 }
 
 #[test]
-fn a_restored_channel_has_no_members_invitations_or_session_references()
--> Result<(), Box<dyn Error>> {
+fn a_restored_channel_has_no_members_and_no_invitations() -> Result<(), Box<dyn Error>> {
     let mut channel =
         ChannelRecordBody::decode(&crate::domain_records::live_body(TableId::Channel, 4)?)?;
     channel.revision = agenc_relay_types::Revision::new(4);
@@ -201,6 +199,13 @@ fn a_restored_channel_has_no_members_invitations_or_session_references()
         membership_revision: channel.revision,
         joined_at: UtcSecond::from_unix_seconds(1),
     }];
+    channel.invites = vec![DurableInvite {
+        invite_id: InviteId::from_bytes([6; 16]),
+        target: Principal::Guest(UserId::from_bytes([7; 16])),
+        inviter: UserId::from_bytes([5; 16]),
+        creation_revision: channel.revision,
+        expires_at_utc: UtcSecond::from_unix_seconds(2),
+    }];
     let key = StoredKey::new(channel.channel_id.as_bytes().to_vec())?;
     let row = |channel: &agenc_relay_domain::DurableChannel, revision: u64| {
         PersistentRecordValue::new(
@@ -209,10 +214,7 @@ fn a_restored_channel_has_no_members_invitations_or_session_references()
             revision,
             0,
             None,
-            vec![
-                RecordReference::new(TableId::Account, StoredKey::new(account_key_bytes(1))?)?,
-                RecordReference::new(TableId::Session, StoredKey::new(vec![b's'; 16])?)?,
-            ],
+            Vec::new(),
             ChannelRecordBody::encode(channel)?,
         )?
         .encode()
@@ -221,15 +223,9 @@ fn a_restored_channel_has_no_members_invitations_or_session_references()
         .ok_or("the channel was left out")?;
     let restored = PersistentRecordValue::decode(TableId::Channel, &restored)?;
     assert_eq!(restored.revision(), 5);
-    let tables = restored
-        .references()
-        .iter()
-        .map(RecordReference::table)
-        .collect::<Vec<_>>();
-    assert_eq!(tables, [TableId::Account]);
     let body = ChannelRecordBody::decode(restored.body())?;
     assert_eq!(body.revision.get(), 5);
-    assert!(body.memberships.is_empty());
+    assert!(body.memberships.is_empty() && body.invites.is_empty());
     // What an operator has closed stays closed.
     assert!(body.admin_quarantined);
 
@@ -294,11 +290,9 @@ fn a_restored_edge_is_locked_out_as_before_and_new_for_the_rest() -> Result<(), 
 }
 
 #[test]
-fn stopped_daemon_restore_installs_and_reverifies_a_signed_backup() -> Result<(), Box<dyn Error>> {
-    let source = initialized_live_fixture()?;
-    let owner = StorageOwner::start(live_open_config(StateDirectory::open(
-        source.directory.path(),
-    )?))?;
+fn a_restore_installs_a_signed_backup_and_checks_it_again() -> Result<(), Box<dyn Error>> {
+    let source = new_database()?;
+    let owner = start(&source)?;
     let backup_directory = TestDirectory::create()?;
     let signing_key = SigningKey::from_seed(&[151; 64]);
     let fingerprint = signing_key.public_key().fingerprint();
@@ -326,7 +320,7 @@ fn stopped_daemon_restore_installs_and_reverifies_a_signed_backup() -> Result<()
     let request = || RestoreCommandRequest {
         network_id: NetworkId::from_bytes([201; 32]),
         server_id: ServerId::from_bytes([202; 16]),
-        current_state_directory: source.directory.path().to_path_buf(),
+        current_state_directory: source.path().to_path_buf(),
         current_master_key_file: source_master.clone(),
         current_rollback_guard_key_file: source_guard.clone(),
         backup_path: backup_path.clone(),
@@ -341,9 +335,7 @@ fn stopped_daemon_restore_installs_and_reverifies_a_signed_backup() -> Result<()
         trusted_backup_keys: vec![trusted],
         limits: test_limits(),
     };
-    let locked_owner = StorageOwner::start(live_open_config(StateDirectory::open(
-        source.directory.path(),
-    )?))?;
+    let locked_owner = start(&source)?;
     let mut locked_current = request();
     locked_current.output_state_directory = command_directory.path().join("locked-current");
     assert_eq!(
@@ -352,9 +344,9 @@ fn stopped_daemon_restore_installs_and_reverifies_a_signed_backup() -> Result<()
     );
     locked_owner.shutdown()?;
 
-    let divergent = initialized_live_fixture()?;
+    let divergent = new_database()?;
     let mut mismatched_current = request();
-    mismatched_current.current_state_directory = divergent.directory.path().to_path_buf();
+    mismatched_current.current_state_directory = divergent.path().to_path_buf();
     mismatched_current.output_state_directory = command_directory.path().join("mismatched-current");
     assert_eq!(
         execute_restore_command(mismatched_current),
@@ -409,49 +401,26 @@ fn large_bodies() -> Vec<usize> {
 /// new, replaced and deleted rows.
 #[test]
 fn a_restore_copies_many_large_rows_from_a_running_server() -> Result<(), Box<dyn Error>> {
-    let source = initialized_live_fixture()?;
-    let owner = StorageOwner::start(live_open_config(StateDirectory::open(
-        source.directory.path(),
-    )?))?;
+    let source = new_database()?;
+    let owner = start(&source)?;
     let port = owner.port();
-    let mut accounting = source.accounting();
-    let accounts = [1, 2, 3].map(account_key_bytes);
-    let mut sequence = 0;
-    let mut commit = |mutations: Vec<RecordMutation>| -> Result<(), Box<dyn Error>> {
-        commit(&port, &mut accounting, sequence, mutations)?;
-        sequence += 1;
-        Ok(())
+    let accounts = [1, 2, 3].map(new_account).into_iter();
+    commit(&port, accounts.collect::<Result<_, _>>()?)?;
+    let account = |number| -> Result<_, Box<dyn Error>> {
+        let key = account_key(number)?;
+        let stored = existing(&port, TableId::Account, &key)?;
+        Ok((key, stored))
     };
+    let (replaced, before) = account(1)?;
+    let (deleted, last) = account(2)?;
     let account_row = domain_row(TableId::Account, 1, 1)?;
     commit(
-        accounts
-            .iter()
-            .map(|key| {
-                RecordMutation::put(
-                    TableId::Account,
-                    StoredKey::new(key.clone())?,
-                    1,
-                    None,
-                    account_row.clone(),
-                )
-            })
-            .collect::<Result<_, _>>()?,
+        &port,
+        vec![
+            RecordMutation::put(TableId::Account, replaced, 1, Some(before), account_row)?,
+            RecordMutation::delete(TableId::Account, deleted, last),
+        ],
     )?;
-    let [replaced, deleted, _] = &accounts;
-    commit(vec![
-        RecordMutation::put(
-            TableId::Account,
-            StoredKey::new(replaced.clone())?,
-            1,
-            Some(existing(&port, TableId::Account, replaced)?),
-            account_row.clone(),
-        )?,
-        RecordMutation::delete(
-            TableId::Account,
-            StoredKey::new(deleted.clone())?,
-            existing(&port, TableId::Account, deleted)?,
-        ),
-    ])?;
     let mut expected = BTreeMap::new();
     let mut rows = Vec::new();
     for (index, body_bytes) in large_bodies().into_iter().enumerate() {
@@ -475,7 +444,7 @@ fn a_restore_copies_many_large_rows_from_a_running_server() -> Result<(), Box<dy
         )?);
         expected.insert(key, row);
     }
-    commit(rows)?;
+    commit(&port, rows)?;
     let directory = TestDirectory::create()?;
     let signing_key = SigningKey::from_seed(&[151; 64]);
     let trusted = BackupTrustKey::new(signing_key.public_key().fingerprint(), 900, 1_100)?;
@@ -554,49 +523,4 @@ pub(crate) fn restore_and_start(
         ..live_open_config(StateDirectory::open(&output)?)
     })?;
     Ok((receipt, restored))
-}
-
-/// Commits one batch behind `sequence` earlier ones.
-fn commit(
-    port: &StoragePort,
-    accounting: &mut StorageAccountingLimits,
-    sequence: u64,
-    mutations: Vec<RecordMutation>,
-) -> Result<(), Box<dyn Error>> {
-    let batch = StorageMutationBatch::new(
-        StorageMutationHead {
-            transaction_id: TransactionId::from_bytes([u8::try_from(sequence)?; 16]),
-            expected_storage_commit_sequence: sequence,
-            expected_state_generation: sequence,
-            advances_state: true,
-        },
-        *accounting,
-        mutations,
-        Vec::new(),
-    )?;
-    accounting.current_logical_database_bytes = batch.resulting_logical_database_bytes();
-    accounting.current_backup_stream_bytes = batch.resulting_backup_stream_bytes();
-    match port.try_commit(batch)?.wait()? {
-        CommitOutcome::Committed(_) => Ok(()),
-        CommitOutcome::Rejected(error) => Err(error.into()),
-        CommitOutcome::Indeterminate => Err("the commit was indeterminate".into()),
-    }
-}
-
-/// Describes the row that a mutation replaces or deletes.
-fn existing(
-    port: &StoragePort,
-    table: TableId,
-    key: &[u8],
-) -> Result<ExistingRecord, Box<dyn Error>> {
-    let read = port
-        .try_read(ReadPlan::exact(table, StoredKey::new(key.to_vec())?))?
-        .wait()?;
-    let record = read.records.first().ok_or("the row is missing")?;
-    let sealed = SealedRecord::decode(&record.sealed_record)?;
-    Ok(ExistingRecord::new(
-        sealed.record_schema(),
-        sealed.record_id()?,
-        record.sealed_record.len(),
-    )?)
 }

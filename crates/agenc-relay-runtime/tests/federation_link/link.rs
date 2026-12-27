@@ -11,7 +11,7 @@ use agenc_relay_federation_wire::{
 use agenc_relay_runtime::cancel::CancellationToken;
 use agenc_relay_runtime::federation::link::{
     CONTROL_FRAME_CHARGE_BYTES, FrameReader, INGRESS_STALL_BUDGET, LinkContext, LinkHandle,
-    SendRefusal, ingress_budget, link_queue, run_link, write_line,
+    SendFailure, ingress_budget, link_queue, run_link, write_line,
 };
 use agenc_relay_runtime::federation::{
     FederationInbound, LinkCloseReason, LinkEvent, LinkId, ObjectCarrier, Violation,
@@ -110,6 +110,10 @@ async fn write(peer: &mut FrameReader<DuplexStream>, frame: &FederationFrame) ->
     Ok(())
 }
 
+fn send(end: &End, name: &str, frame: &FederationFrame) {
+    assert_eq!(end.handle.send(name, frame), Ok(()));
+}
+
 const fn acknowledgement(delivery_sequence: u64) -> FederationFrame {
     FederationFrame::Ack {
         coordinator_server_id: COORDINATOR,
@@ -149,10 +153,8 @@ async fn frames_and_whole_objects_arrive_and_count_until_they_are_taken() -> Tes
         .collect();
     let (descriptor, frames) = event(federation_object_id(&bytes), &bytes)?;
     assert!(frames.len() > 1);
-    for frame in frames {
-        coordinator
-            .handle
-            .try_send(frame.render(COORDINATOR_NAME)?)?;
+    for frame in &frames {
+        send(&coordinator, COORDINATOR_NAME, frame);
     }
     let received = edge.next().await?;
     let LinkEvent::Object { carrier, object } = &received.event else {
@@ -170,8 +172,7 @@ async fn frames_and_whole_objects_arrive_and_count_until_they_are_taken() -> Tes
 #[tokio::test(start_paused = true)]
 async fn a_frame_without_an_object_counts_as_a_kilobyte() -> TestResult {
     let (mut coordinator, edge) = link()?;
-    edge.handle
-        .try_send(acknowledgement(7).render(EDGE_NAME)?)?;
+    send(&edge, EDGE_NAME, &acknowledgement(7));
     let received = coordinator.next().await?;
     assert_eq!((received.link, received.peer), (LinkId::new(1), EDGE));
     assert!(matches!(
@@ -248,10 +249,8 @@ async fn an_object_that_is_wrong_or_never_whole_ends_the_link() -> TestResult {
         (part, AssemblyError::Timeout),
     ] {
         let (coordinator, edge) = link()?;
-        for frame in frames {
-            coordinator
-                .handle
-                .try_send(frame.render(COORDINATOR_NAME)?)?;
+        for frame in &frames {
+            send(&coordinator, COORDINATOR_NAME, frame);
         }
         assert_eq!(edge.ended().await?, LinkCloseReason::Assembly(reason));
         assert_eq!(coordinator.ended().await?, LinkCloseReason::PeerClosed);
@@ -359,15 +358,12 @@ async fn relays_that_send_at_the_same_time_do_not_wait_for_each_other() -> TestR
     let coordinator = run(at_coordinator, hub, spoke, 16)?;
     let edge = run(at_edge, spoke, hub, 16)?;
     let started = Instant::now();
-    coordinator.handle.try_send(
-        FederationFrame::OriginReady {
-            edge_server_id: EDGE,
-            server_incarnation: ServerIncarnation::from_bytes([3; 16]),
-        }
-        .render(COORDINATOR_NAME)?,
-    )?;
-    edge.handle
-        .try_send(acknowledgement(1).render(EDGE_NAME)?)?;
+    let ready = FederationFrame::OriginReady {
+        edge_server_id: EDGE,
+        server_incarnation: ServerIncarnation::from_bytes([3; 16]),
+    };
+    send(&coordinator, COORDINATOR_NAME, &ready);
+    send(&edge, EDGE_NAME, &acknowledgement(1));
     for mut end in [coordinator, edge] {
         assert!(matches!(end.next().await?.event, LinkEvent::Frame(_)));
     }
@@ -399,14 +395,14 @@ async fn a_link_ends_for_the_reason_that_its_owner_names() -> TestResult {
 #[tokio::test(start_paused = true)]
 async fn a_link_to_a_peer_that_does_not_read_ends_too() -> TestResult {
     let (coordinator, _peer) = link_to_test(16)?;
-    let line = || acknowledgement(1).render(COORDINATOR_NAME);
-    let full = loop {
-        if let Err(refusal) = coordinator.handle.try_send(line()?) {
-            break refusal;
+    let line = acknowledgement(1);
+    let failure = loop {
+        if let Err(failure) = coordinator.handle.send(COORDINATOR_NAME, &line) {
+            break failure;
         }
         tokio::task::yield_now().await;
     };
-    assert_eq!(full, SendRefusal::QueueFull);
+    assert_eq!(failure, SendFailure::Violation(Violation::SlowConsumer));
     let started = Instant::now();
     let reason = LinkCloseReason::Violation(Violation::SlowConsumer);
     coordinator.handle.close(reason);
@@ -418,12 +414,12 @@ async fn a_link_to_a_peer_that_does_not_read_ends_too() -> TestResult {
 
 #[tokio::test]
 async fn a_full_queue_and_an_ended_link_refuse_a_line_for_different_reasons() -> TestResult {
-    let line = || acknowledgement(1).render(EDGE_NAME);
     let (full, _queue) = link_queue(1);
     let (ended, queue) = link_queue(QUEUE_BYTES);
     drop(queue);
-    for (handle, reason) in [(full, SendRefusal::QueueFull), (ended, SendRefusal::Closed)] {
-        assert_eq!(handle.try_send(line()?), Err(reason));
+    let is_full = SendFailure::Violation(Violation::SlowConsumer);
+    for (handle, reason) in [(full, is_full), (ended, SendFailure::Closed)] {
+        assert_eq!(handle.send(EDGE_NAME, &acknowledgement(1)), Err(reason));
         assert_eq!(handle.queued_bytes(), 0);
     }
     Ok(())

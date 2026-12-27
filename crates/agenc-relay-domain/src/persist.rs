@@ -1,16 +1,13 @@
-//! Durable projections of authoritative domain entities.
+//! What the database keeps of accounts, sessions and channels, and what a plan writes.
 //!
-//! Monitor query state, sockets, and output queues remain process-local.
-//! Accounts, logical sessions, and channels have canonical durable
-//! after-images. This module owns those values and the logical write set a plan
-//! produces without naming a storage codec, key, or handle.
+//! Whom a session watches is not kept. How a value becomes bytes is the business of the storage.
 
 use std::fmt;
 
 use agenc_relay_types::{
     AccountId, AccountLabel, ChannelInstanceId, ChannelName, ControlPolicy, DeviceId, DeviceList,
-    DisplayName, EntryId, Generation, InviteId, MaskSubject, MessageId, MonotonicTick, Nickname,
-    PublicCloak, Revision, ServerId, SessionId, TypedMask, UserId, UtcSecond,
+    DisplayName, EntryId, Generation, InviteId, MessageId, MonotonicTick, Nickname, PublicCloak,
+    Revision, ServerId, SessionId, TypedMask, UserId, UtcSecond,
 };
 
 use crate::decision::INVITE_LIFETIME_SECONDS;
@@ -21,34 +18,34 @@ use crate::model::{
     PresencePolicy, Principal, Role, SessionState, TopicText, Visibility,
 };
 
-/// The persisted value of one account.
+/// An account as it is stored.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DurableAccount {
-    /// Immutable account authority.
+    /// The ID of the account.
     pub account_id: AccountId,
-    /// Fingerprint of the root key, which signs the list of devices.
+    /// The fingerprint of the root key, which signs the list of devices.
     pub root: [u8; 32],
-    /// Number of the newest accepted list of devices, 0 before the first.
+    /// The number of the newest accepted list of devices, 0 before the first.
     pub roster_number: u64,
-    /// Devices of the account.
+    /// The devices of the account.
     pub devices: DeviceList,
-    /// Optional public label.
+    /// The name that others see, if it has one.
     pub label: Option<AccountLabel>,
-    /// Account-wide presence policy.
+    /// Who can see that its owner is there.
     pub presence: PresencePolicy,
-    /// Guest direct-message policy.
+    /// Whether guests can write to it.
     pub guest_direct_messages: GuestDirectMessagePolicy,
-    /// Authenticated direct-message policy.
+    /// Which accounts can write to it.
     pub direct_messages: DirectMessagePolicy,
-    /// Unilateral contacts in ascending Account ID order without duplicates.
+    /// Its contacts in the order of their IDs, each once.
     pub contacts: Vec<AccountId>,
-    /// Reserved nicknames in canonical order without duplicates.
+    /// The nicknames that it reserves in their order, each once.
     pub reserved_nicknames: Vec<Nickname>,
-    /// Account-session fence.
+    /// The number of its password: 1 at first, and one more with each change.
     pub session_generation: Generation,
-    /// Revision of the last persisted change to this account.
+    /// The revision of the last change that was stored.
     pub revision: Revision,
-    /// Optional bounded administrative suspension that survives audit retention.
+    /// Until when an operator has suspended it. The value stays when the suspension has run out.
     pub admin_suspension_expires_at: Option<UtcSecond>,
 }
 
@@ -92,59 +89,47 @@ impl DurableAccount {
         })
     }
 
-    /// Compares every persisted field except the revision.
+    /// Whether nothing but the revision is different.
     #[must_use]
-    pub fn same_content(&self, other: &Self) -> bool {
-        self.account_id == other.account_id
-            && self.root == other.root
-            && self.roster_number == other.roster_number
-            && self.devices == other.devices
-            && self.label == other.label
-            && self.presence == other.presence
-            && self.guest_direct_messages == other.guest_direct_messages
-            && self.direct_messages == other.direct_messages
-            && self.contacts == other.contacts
-            && self.reserved_nicknames == other.reserved_nicknames
-            && self.session_generation == other.session_generation
-            && self.admin_suspension_expires_at == other.admin_suspension_expires_at
+    pub fn same_content(mut self, other: &Self) -> bool {
+        self.revision = other.revision;
+        self == *other
     }
 }
 
-/// The persisted coordinator-owned portion of one logical session.
-///
-/// Monitor selections are deliberately absent because they are process-local.
+/// A session as it is stored.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DurableSession {
-    /// Immutable accepted session identity and storage key.
+    /// The ID of the session.
     pub session_id: SessionId,
-    /// Immutable per-connection user identity.
+    /// The ID of the person, as long as this session lasts.
     pub user_id: UserId,
-    /// Server that owns the physical connection or suspended origin.
+    /// The relay that holds the connection.
     pub home_server_id: ServerId,
-    /// Optional authenticated account authority.
+    /// The account, unless it is a guest.
     pub account_id: Option<AccountId>,
-    /// Device of the account that logged in, if a device did.
+    /// The device that logged in, if a device did.
     pub device: Option<DeviceId>,
-    /// Account-session fence, zero exactly for guests.
+    /// The session generation of the account at the login, 0 for a guest.
     pub account_session_generation: Generation,
-    /// Current routing nickname.
+    /// The nickname.
     pub nickname: Nickname,
-    /// Current prepared presentation name.
+    /// The display name.
     pub display_name: DisplayName,
-    /// Independently random public cloak.
+    /// What others see instead of the address.
     pub public_cloak: PublicCloak,
-    /// Optional bounded away text.
+    /// Why the person is away, if they are.
     pub away: Option<String>,
-    /// Joined channel identities in ascending order without duplicates.
+    /// The channels that the person is in, in the order of their IDs, each once.
     pub joined_channels: Vec<ChannelInstanceId>,
-    /// Accepted wall-clock creation second.
+    /// When the session began.
     pub created_at_utc: UtcSecond,
-    /// Revision of the last authoritative session change.
+    /// The revision of the last change that was stored.
     pub revision: Revision,
 }
 
 impl DurableSession {
-    /// Captures every persistable field from one validated live session.
+    /// What the database keeps of a session.
     #[must_use]
     pub fn from_state(session: &SessionState) -> Self {
         Self {
@@ -164,7 +149,7 @@ impl DurableSession {
         }
     }
 
-    /// Rebuilds one live session while clearing process-local state.
+    /// The session again. It watches nobody.
     pub fn into_state(self) -> Result<SessionState, DomainError> {
         if !strictly_ascending(&self.joined_channels)
             || self.account_id.is_none() != (self.account_session_generation.get() == 0)
@@ -194,57 +179,25 @@ impl DurableSession {
         })
     }
 
-    /// Compares every persisted field except the revision. Another spelling of the nickname is
-    /// another content, although both name the same user.
+    /// Whether nothing but the revision is different. Another spelling of the nickname is a
+    /// difference, although both name the same person.
     #[must_use]
-    pub fn same_content(&self, other: &Self) -> bool {
-        self.content_key() == other.content_key()
-    }
-
-    fn content_key(&self) -> DurableSessionContentKey<'_> {
-        (
-            (
-                &self.session_id,
-                &self.user_id,
-                &self.home_server_id,
-                &self.account_id,
-                &self.device,
-                &self.account_session_generation,
-                self.nickname.presentation(),
-                &self.display_name,
-                &self.public_cloak,
-            ),
-            (&self.away, &self.joined_channels, &self.created_at_utc),
-        )
+    pub fn same_content(mut self, other: &Self) -> bool {
+        self.revision = other.revision;
+        self.nickname.presentation() == other.nickname.presentation() && self == *other
     }
 }
 
-/// Every durable session field except the revision, borrowed for comparison.
-type DurableSessionContentKey<'a> = (
-    (
-        &'a SessionId,
-        &'a UserId,
-        &'a ServerId,
-        &'a Option<AccountId>,
-        &'a Option<DeviceId>,
-        &'a Generation,
-        &'a str,
-        &'a DisplayName,
-        &'a PublicCloak,
-    ),
-    (&'a Option<String>, &'a [ChannelInstanceId], &'a UtcSecond),
-);
-
-/// The persisted value of one channel topic.
+/// A topic as it is stored.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DurableTopic {
-    /// Validated topic text.
+    /// The text.
     pub text: String,
-    /// Topic assignment identity.
+    /// The ID of the event that set it.
     pub message_id: MessageId,
-    /// Live user that set the topic.
+    /// Who set it.
     pub setter: UserId,
-    /// Authoritative topic second.
+    /// When it was set.
     pub set_at: UtcSecond,
 }
 
@@ -259,7 +212,7 @@ impl DurableTopic {
     }
 
     fn into_state(self) -> Result<ChannelTopic, DomainError> {
-        // A cleared topic is stored as absent, never as empty text.
+        // A channel without a topic is stored without one.
         if self.text.is_empty() {
             return Err(DomainError::InvalidArgument);
         }
@@ -272,33 +225,33 @@ impl DurableTopic {
     }
 }
 
-/// The persisted value of one typed list entry.
+/// An entry in a list of masks as it is stored.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DurableListEntry {
-    /// Entry identity.
+    /// The ID of the entry.
     pub entry_id: EntryId,
-    /// Canonical typed mask text.
+    /// The text of the mask.
     pub mask: String,
-    /// Principal that created the entry.
+    /// Who made it.
     pub setter: Principal,
-    /// Authoritative creation second.
+    /// When it was made.
     pub created_at: UtcSecond,
 }
 
-/// The persisted authority and timing of one live channel membership.
+/// A session in a channel as it is stored.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DurableMembership {
-    /// Live user identity and canonical vector key.
+    /// Who it is.
     pub user_id: UserId,
-    /// Optional authenticated account authority.
+    /// The account, unless it is a guest.
     pub account_id: Option<AccountId>,
-    /// Highest role granted to this live session.
+    /// The role of this session.
     pub session_role: Role,
-    /// Effective role after any durable account grant.
+    /// The role that counts: that of the session or that of its account.
     pub effective_role: Role,
-    /// Channel revision that accepted the membership.
+    /// The revision with which it began.
     pub membership_revision: Revision,
-    /// Accepted wall-clock join second.
+    /// When it began.
     pub joined_at: UtcSecond,
 }
 
@@ -326,18 +279,18 @@ impl DurableMembership {
     }
 }
 
-/// The persisted wall-clock projection of one pending channel invite.
+/// An invitation as it is stored.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DurableInvite {
-    /// Immutable invite identity and canonical vector key.
+    /// The ID of the invitation.
     pub invite_id: InviteId,
-    /// Guest User ID or authenticated Account ID authorized to consume it.
+    /// Whom it is for.
     pub target: Principal,
-    /// Live user that created the invite.
+    /// Who made it.
     pub inviter: UserId,
-    /// Channel revision that created the invite.
+    /// The revision with which it was made.
     pub creation_revision: Revision,
-    /// Absolute expiry used to reconcile the invite after restart.
+    /// When it ends.
     pub expires_at_utc: UtcSecond,
 }
 
@@ -379,7 +332,7 @@ impl DurableListEntry {
     fn from_state(entry: &ListEntry) -> Self {
         Self {
             entry_id: entry.entry_id,
-            mask: typed_mask_text(&entry.mask),
+            mask: entry.mask.to_text(),
             setter: entry.setter,
             created_at: entry.created_at,
         }
@@ -395,51 +348,50 @@ impl DurableListEntry {
     }
 }
 
-/// The complete persisted value of one channel.
+/// A channel as it is stored.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DurableChannel {
-    /// Immutable channel creation identity.
+    /// The ID of the channel.
     pub channel_id: ChannelInstanceId,
-    /// Stable name and display spelling.
+    /// The name, as whoever made the channel wrote it.
     pub name: ChannelName,
-    /// Discovery policy.
+    /// Who can find it.
     pub visibility: Visibility,
-    /// Lifetime policy; an ephemeral channel is stored while it exists.
+    /// How long it stays.
     pub persistence: PersistencePolicy,
-    /// Creator authority.
+    /// Who made it.
     pub creator: Principal,
-    /// Authoritative creation second.
+    /// When it was made.
     pub created_at: UtcSecond,
-    /// Revision of the last persisted change to this channel.
+    /// The revision of the last change that was stored.
     pub revision: Revision,
-    /// Simple channel modes.
+    /// The modes that are on or off.
     pub modes: ChannelModes,
-    /// Optional Argon2id channel-key verifier; raw keys are never persisted.
+    /// What its key is checked with, if it has one. The key itself is not stored.
     pub key_verifier: Option<ChannelKeyVerifier>,
-    /// Optional membership limit.
+    /// How many members its operators allow.
     pub member_limit: Option<u16>,
-    /// Optional topic.
+    /// The topic, if there is one.
     pub topic: Option<DurableTopic>,
-    /// Live memberships in ascending User ID order.
+    /// Its members, in the order of the user IDs.
     pub memberships: Vec<DurableMembership>,
-    /// Durable account role grants in ascending Account ID order.
+    /// The roles of accounts, in the order of their IDs. Only a registered channel has any.
     pub role_grants: Vec<(AccountId, Role)>,
-    /// Ban list in application order.
+    /// The bans, the oldest first.
     pub bans: Vec<DurableListEntry>,
-    /// Exception list in application order.
+    /// The exceptions from bans, the oldest first.
     pub exceptions: Vec<DurableListEntry>,
-    /// Invite-exception list in application order.
+    /// Those who need no invitation, the oldest first.
     pub invite_exceptions: Vec<DurableListEntry>,
-    /// Pending invites in ascending Invite ID order.
+    /// The invitations, in the order of their IDs.
     pub invites: Vec<DurableInvite>,
-    /// Message history policy.
+    /// How long its messages are kept.
     pub history: HistoryPolicy,
-    /// Whether new channel delivery is administratively quarantined.
+    /// Whether an operator has closed it.
     pub admin_quarantined: bool,
 }
 
 impl DurableChannel {
-    /// Projects one channel into its persisted value.
     pub(crate) fn from_state(channel: &ChannelState) -> Self {
         Self {
             channel_id: channel.channel_id,
@@ -550,115 +502,35 @@ impl DurableChannel {
         })
     }
 
-    /// Compares every persisted field except the revision.
+    /// Whether nothing but the revision is different.
     #[must_use]
-    pub fn same_content(&self, other: &Self) -> bool {
-        self.content_key() == other.content_key()
-    }
-
-    fn content_key(&self) -> ChannelContentKey<'_> {
-        (
-            (
-                &self.channel_id,
-                &self.name,
-                &self.visibility,
-                &self.persistence,
-                &self.creator,
-                &self.created_at,
-            ),
-            (
-                (
-                    &self.modes,
-                    &self.key_verifier,
-                    &self.member_limit,
-                    &self.topic,
-                    &self.memberships,
-                    &self.role_grants,
-                ),
-                (
-                    &self.bans,
-                    &self.exceptions,
-                    &self.invite_exceptions,
-                    &self.invites,
-                    &self.history,
-                    &self.admin_quarantined,
-                ),
-            ),
-        )
+    pub fn same_content(mut self, other: &Self) -> bool {
+        self.revision = other.revision;
+        self == *other
     }
 }
 
-/// Every persisted channel field except the revision, borrowed for comparison.
-type ChannelContentKey<'a> = (
-    (
-        &'a ChannelInstanceId,
-        &'a ChannelName,
-        &'a Visibility,
-        &'a PersistencePolicy,
-        &'a Principal,
-        &'a UtcSecond,
-    ),
-    (
-        (
-            &'a ChannelModes,
-            &'a Option<ChannelKeyVerifier>,
-            &'a Option<u16>,
-            &'a Option<DurableTopic>,
-            &'a [DurableMembership],
-            &'a [(AccountId, Role)],
-        ),
-        (
-            &'a [DurableListEntry],
-            &'a [DurableListEntry],
-            &'a [DurableListEntry],
-            &'a [DurableInvite],
-            &'a HistoryPolicy,
-            &'a bool,
-        ),
-    ),
-);
-
-/// One logical persisted write produced by a plan.
+/// What a plan writes.
 #[derive(Clone, Eq, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum DurableWrite {
-    /// Store the complete after-image of one account.
+    /// Store an account.
     PutAccount(DurableAccount),
-    /// Delete the row of a deleted account.
+    /// Delete an account.
     DeleteAccount(AccountId),
-    /// Store the complete after-image of one logical session.
+    /// Store a session.
     PutSession(DurableSession),
-    /// Delete the row of a session that has ended.
+    /// Delete a session that has ended.
     DeleteSession(SessionId),
-    /// Store the complete after-image of one durable channel.
+    /// Store a channel.
     PutChannel(DurableChannel),
-    /// Delete the rows of a channel that has ended.
+    /// Delete a channel that has ended.
     DeleteChannel {
-        /// Channel creation identity.
+        /// The ID of the channel.
         channel_id: ChannelInstanceId,
         /// The name that it had.
         name: ChannelName,
     },
-}
-
-/// Renders the exact canonical text that [`TypedMask::parse`] accepts.
-pub(crate) fn typed_mask_text(mask: &TypedMask) -> String {
-    let subject = match mask.subject() {
-        MaskSubject::Account(random) => format!("$a:{}", random.to_text()),
-        MaskSubject::User(user_id) => format!("$u:{}", user_id.to_base64url()),
-        MaskSubject::Nickname(glob) => format!("$n:{}", glob.pattern()),
-        MaskSubject::Cloak(glob) => format!("$c:{}", glob.pattern()),
-    };
-    if mask.is_quiet() {
-        format!("$q:{subject}")
-    } else {
-        subject
-    }
-}
-
-/// Rebuilds one typed mask from a value produced by [`typed_mask_text`].
-pub(crate) fn duplicate_typed_mask(mask: &TypedMask) -> Result<TypedMask, DomainError> {
-    Ok(TypedMask::parse(&typed_mask_text(mask))?)
 }
 
 fn entries_into_state(entries: Vec<DurableListEntry>) -> Result<Vec<ListEntry>, DomainError> {
@@ -768,10 +640,10 @@ impl fmt::Debug for DurableWrite {
 mod tests {
     use agenc_relay_types::{
         AccountDevice, AccountRandomId, DeviceId, DeviceList, DisplayName, Generation, InviteId,
-        MonotonicTick, Nickname, Revision, ServerId, SessionId, TypedMask, UserId, UtcSecond,
+        MonotonicTick, Nickname, Revision, ServerId, SessionId, UserId, UtcSecond,
     };
 
-    use super::{DurableAccount, DurableInvite, DurableSession, typed_mask_text};
+    use super::{DurableAccount, DurableInvite, DurableSession};
     use crate::{AccountState, DomainError, PresencePolicy, Principal, SessionSeed, SessionState};
 
     fn durable_account() -> Result<DurableAccount, DomainError> {
@@ -819,29 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn typed_mask_text_round_trips_every_subject_and_the_quiet_wrapper()
-    -> Result<(), crate::DomainError> {
-        let user = UserId::from_bytes([7; 16]).to_base64url();
-        let account = AccountRandomId::from_bytes([8; 16]).to_text();
-        for text in [
-            format!("$u:{user}"),
-            format!("$a:{account}"),
-            "$n:spam*".to_owned(),
-            "$c:*.example".to_owned(),
-            format!("$q:$u:{user}"),
-            "$q:$n:lo?d".to_owned(),
-        ] {
-            let mask = TypedMask::parse(&text)?;
-            assert_eq!(typed_mask_text(&mask), text);
-            assert!(TypedMask::parse(&typed_mask_text(&mask))? == mask);
-        }
-        assert_eq!(typed_mask_text(&TypedMask::parse("$n:a**b")?), "$n:a*b");
-        Ok(())
-    }
-
-    #[test]
-    fn durable_invite_rebases_remaining_utc_onto_monotonic_time() -> Result<(), crate::DomainError>
-    {
+    fn an_invitation_ends_at_the_same_time_after_a_restart() -> Result<(), crate::DomainError> {
         let invite = durable_invite(110).into_state(
             MonotonicTick::from_ticks(5_000),
             UtcSecond::from_unix_seconds(100),
@@ -852,7 +702,7 @@ mod tests {
     }
 
     #[test]
-    fn expired_durable_invite_is_non_live_at_restart_time() -> Result<(), crate::DomainError> {
+    fn an_invitation_that_ran_out_before_a_restart_is_over() -> Result<(), crate::DomainError> {
         let now = MonotonicTick::from_ticks(5_000);
         let invite = durable_invite(99).into_state(now, UtcSecond::from_unix_seconds(100))?;
         assert_eq!(invite.expires_at, now);
@@ -872,7 +722,7 @@ mod tests {
         let account = durable_account()?;
         let mut later = account.clone();
         later.revision = Revision::new(9);
-        assert!(account.same_content(&later));
+        assert!(account.clone().same_content(&later));
         assert!(account != later);
         let changes: [fn(&mut DurableAccount); 4] = [
             |account| account.presence = PresencePolicy::Public,
@@ -883,7 +733,7 @@ mod tests {
         for change in changes {
             let mut changed = account.clone();
             change(&mut changed);
-            assert!(!account.same_content(&changed));
+            assert!(!account.clone().same_content(&changed));
         }
         let mut renamed = account.clone();
         renamed.reserved_nicknames = vec![Nickname::parse("alice")?];
@@ -892,10 +742,10 @@ mod tests {
         let session = durable_session()?;
         let mut later = session.clone();
         later.revision = Revision::new(9);
-        assert!(session.same_content(&later));
+        assert!(session.clone().same_content(&later));
         let mut other_device = session.clone();
         other_device.device = None;
-        assert!(!session.same_content(&other_device));
+        assert!(!session.clone().same_content(&other_device));
         let mut other_spelling = session.clone();
         let nickname = session.nickname.presentation().to_ascii_uppercase();
         other_spelling.nickname = Nickname::parse(&nickname)?;
@@ -932,17 +782,6 @@ mod tests {
                 Err(DomainError::InvalidArgument)
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn unsorted_projections_are_rejected_on_restore() -> Result<(), crate::DomainError> {
-        let mut account = durable_account()?;
-        account.reserved_nicknames = vec![Nickname::parse("bob")?, Nickname::parse("alice")?];
-        assert_eq!(
-            account.into_state().map(|_| ()),
-            Err(crate::DomainError::InvalidArgument)
-        );
         Ok(())
     }
 }

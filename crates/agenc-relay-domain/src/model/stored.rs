@@ -1,4 +1,4 @@
-//! The state as the database has it.
+//! The state as the database keeps it.
 
 use agenc_relay_types::{AccountId, ChannelInstanceId, MonotonicTick, Revision, UserId, UtcSecond};
 
@@ -7,10 +7,10 @@ use crate::DomainError;
 use crate::persist::{DurableAccount, DurableChannel};
 
 impl DomainState {
-    /// Rebuilds the complete coordinator authority recovered from live rows.
+    /// Makes the state again of what the database has.
     ///
-    /// Durable invite expiries are rebased from UTC onto this process's
-    /// monotonic clock before the resulting state is validated.
+    /// An invitation is stored with the time at which it ends. From here on it ends by the clock
+    /// that is never set back.
     pub fn restore(
         revision: Revision,
         accounts: Vec<DurableAccount>,
@@ -31,12 +31,7 @@ impl DomainState {
             }
         }
         for channel in channels {
-            let channel = channel.into_state(monotonic_now, utc_now)?;
-            let replaced_name = state
-                .channel_names
-                .insert(channel.name.clone(), channel.channel_id)
-                .is_some();
-            if replaced_name || state.insert_channel(channel).is_some() {
+            if !state.insert_channel(channel.into_state(monotonic_now, utc_now)?) {
                 return Err(DomainError::InvariantViolation);
             }
         }
@@ -44,7 +39,7 @@ impl DomainState {
         Ok(state)
     }
 
-    /// Projects one account into its persisted value.
+    /// An account as it is stored.
     #[must_use]
     pub fn durable_account(&self, account_id: AccountId) -> Option<DurableAccount> {
         self.accounts
@@ -52,7 +47,7 @@ impl DomainState {
             .map(DurableAccount::from_state)
     }
 
-    /// Projects one logical session into its persisted value.
+    /// A session as it is stored.
     #[must_use]
     pub fn durable_session(&self, user_id: UserId) -> Option<crate::DurableSession> {
         self.sessions
@@ -60,7 +55,7 @@ impl DomainState {
             .map(crate::DurableSession::from_state)
     }
 
-    /// Projects one channel into its persisted value.
+    /// A channel as it is stored.
     #[must_use]
     pub fn durable_channel(&self, channel_id: ChannelInstanceId) -> Option<DurableChannel> {
         self.channels
@@ -68,12 +63,12 @@ impl DomainState {
             .map(DurableChannel::from_state)
     }
 
-    /// Iterates every account projection in ascending Account ID order.
+    /// All accounts as they are stored, in the order of their IDs.
     pub fn durable_accounts(&self) -> impl Iterator<Item = DurableAccount> + '_ {
         self.accounts.values().map(DurableAccount::from_state)
     }
 
-    /// Iterates every channel projection in ascending instance order.
+    /// All channels as they are stored, in the order of their IDs.
     pub fn durable_channels(&self) -> impl Iterator<Item = DurableChannel> + '_ {
         self.channels.values().map(DurableChannel::from_state)
     }

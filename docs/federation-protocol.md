@@ -738,14 +738,13 @@ struct {
     uint64 snapshot_state_generation;         // later messages are not in the answer
     uint32 page_sequence;                     // counts from 0
     opaque next_cursor<0..32>;                // empty on the last page
-    FederationHistoryMessage messages<0..100>;
+    FederationHistoryMessage messages<0..7>;
 } HistoryPage;
 ```
 
 The messages are sorted by `channel_event_sequence`. The edge makes the lines for the client from
 them. If the client has left the channel since, or if the channel has no history any more, the edge
-ends the answer there. Such a result has at most 65,536 bytes, too, and cursors work as in section
-8.4.
+ends the answer there. Cursors work as in section 8.4.
 
 The `tags` of a message are its [client-only tags](client-protocol.md#42-tags). Their keys and
 values have at most 1,024 bytes together.
@@ -914,14 +913,14 @@ struct { FederationChannelDetail channel; } ChannelVisible;
 
 struct {
     opaque channel_instance_id[16];
-    uint64 last_revision;
+    uint64 last_revision;                     // that of the change; the channel keeps its own
 } ChannelHidden;
 
 struct { FederationChannelDetail channel; } ChannelPolicyChanged;
 
 struct {
     opaque channel_instance_id[16];
-    uint64 final_revision;
+    uint64 final_revision;                    // that of the change
 } ChannelDestroyed;
 
 struct {
@@ -1028,8 +1027,8 @@ struct { FederationDeliveredMessage message; } MessageDelivered;
 old one counts as `expired`. Once a minute the coordinator removes the invitations whose 10 minutes
 are over. Only the home edges of the invited person get `local_invite_projection`. When an account
 gets its first session at an edge, its earlier invitations come as events, too. Their
-`creation_revision` is lower than `coordinator_state_generation`, and the edge does not tell the
-members of the channel again:
+`creation_revision` is lower than `coordinator_state_generation`, and their `resulting_revision` is
+the one that the channel has already. The edge does not tell the members of the channel again:
 
 ```text
 struct {

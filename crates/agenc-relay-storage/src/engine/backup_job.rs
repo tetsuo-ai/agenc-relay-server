@@ -22,15 +22,14 @@ use std::io::{Seek as _, SeekFrom};
 use agenc_relay_crypto::SigningKey;
 
 use super::StorageEngine;
-use super::scan::{record_references, validate_recovered_domain_record, verify_hashed_key};
-use crate::backup::{
-    BACKUP_FIXED_STREAM_BYTES, BackupRecordVerification, BackupStreamVerifier, backup_record_charge,
-};
+use super::scan::row_references;
+use crate::backup::{BACKUP_FIXED_STREAM_BYTES, BackupRecordVerification, BackupStreamVerifier};
+use crate::integrity::backup_charge;
 use crate::redb_store::{ReferenceScratch, SnapshotScan};
 use crate::{
     BackupDestination, BackupHeader, BackupOutput, BackupReceipt, BackupRecord, BackupStreamWriter,
     BackupTrustKey, NonceReservationState, StateMetaTbs, StorageError, StorageFaultBoundary,
-    StorageFaultSite, StoredKey, TableId,
+    StorageFaultSite, StoredKey, TableId, logical_record_charge,
 };
 
 /// A slice covers this many rows, or as many as reach these bytes.
@@ -245,23 +244,23 @@ impl BackupJob {
             .scan
             .next_all_slice(self.slice_records, self.slice_bytes)?;
         let faults = engine.state_directory.faults();
+        let seal_context = engine.seal_context()?;
         let mut references = state.scratch.begin();
         for (table, key, sealed_record) in slice.rows {
             faults.check(StorageFaultSite::BackupRecord, StorageFaultBoundary::Before)?;
             let record = source_record(table, key, sealed_record)?;
             let plaintext = state.verification.observe(&engine.master_key, &record)?;
             let plaintext = plaintext.expose_for_storage_codec();
-            validate_domain_row(engine, &record, plaintext)?;
+            let targets = row_references(table, record.stored_key(), plaintext, &seal_context)?;
             if table.is_integrity_tracked() {
-                let targets = record_references(table, record.stored_key(), plaintext)?;
                 references.insert(table, record.stored_key(), &targets)?;
             }
             state.stream_bytes = state
                 .stream_bytes
-                .checked_add(backup_record_charge(
+                .checked_add(backup_charge(logical_record_charge(
                     record.stored_key().as_bytes().len(),
                     record.sealed_record().len(),
-                )?)
+                )?)?)
                 .ok_or(StorageError::Overflow)?;
             if state.stream_bytes > self.maximum_bytes {
                 return Err(StorageError::LimitExceeded);
@@ -272,8 +271,7 @@ impl BackupJob {
         if !slice.complete {
             return Ok(BackupPhase::Accounting(state));
         }
-        let (_logical_database_bytes, state_meta) =
-            state.verification.finish(state.stream_bytes)?;
+        let state_meta = state.verification.finish(state.stream_bytes)?;
         if state_meta.tbs() != &self.expected_state_meta {
             return Err(StorageError::StaleState);
         }
@@ -423,21 +421,6 @@ fn source_record(
     let record_schema =
         crate::validate_sealed_record(table, &stored_key, &sealed_record)?.record_schema();
     BackupRecord::new(table, stored_key, record_schema, sealed_record)
-}
-
-/// Checks what a start checks in a row of its own: what it may and must name, and its key if that is
-/// a hash of the content.
-fn validate_domain_row(
-    engine: &StorageEngine,
-    record: &BackupRecord,
-    plaintext: &[u8],
-) -> Result<(), StorageError> {
-    if crate::table_schema(record.table()).codec() != crate::RecordCodecKind::Domain {
-        return Ok(());
-    }
-    let value = crate::PersistentRecordValue::decode(record.table(), plaintext)?;
-    validate_recovered_domain_record(record.table(), &value)?;
-    verify_hashed_key(record.stored_key(), &value, &engine.seal_context()?)
 }
 
 #[cfg(test)]

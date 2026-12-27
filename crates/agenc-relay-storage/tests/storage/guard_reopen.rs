@@ -4,80 +4,14 @@ use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
 
-use agenc_relay_storage::{
-    CommitOutcome, PersistentRecordValue, RecordMutation, StateDirectory, StorageAccountingLimits,
-    StorageError, StorageMutationBatch, StorageMutationHead, StorageOwner, StoragePort, StoredKey,
-    TableId,
-};
-use agenc_relay_types::{AccountRandomId, TransactionId};
+use agenc_relay_storage::{StorageError, StorageOwner};
 
-use crate::support::{
-    InitializedLiveFixture, initialized_live_fixture, live_open_config, test_limits,
-};
+use crate::support::{TestDirectory, commit, new_account, new_database, start};
 
-/// Submits batches of one new account row and carries the numbers every batch must repeat.
-struct CommitDriver {
-    port: StoragePort,
-    commit_sequence: u64,
-    state_generation: u64,
-    logical_database_bytes: u64,
-    backup_stream_bytes: u64,
-}
-
-impl CommitDriver {
-    fn new(port: StoragePort, fixture: &InitializedLiveFixture) -> Self {
-        Self {
-            port,
-            commit_sequence: 0,
-            state_generation: 0,
-            logical_database_bytes: fixture.logical_database_bytes,
-            backup_stream_bytes: fixture.backup_stream_bytes,
-        }
-    }
-
-    fn batch(&self) -> Result<StorageMutationBatch, Box<dyn Error>> {
-        let body = crate::domain_records::live_body(TableId::Account, 1)?;
-        let number = u8::try_from(self.commit_sequence + 1)?;
-        Ok(StorageMutationBatch::new(
-            StorageMutationHead {
-                transaction_id: TransactionId::from_bytes([number; 16]),
-                expected_storage_commit_sequence: self.commit_sequence,
-                expected_state_generation: self.state_generation,
-                advances_state: true,
-            },
-            StorageAccountingLimits {
-                current_logical_database_bytes: self.logical_database_bytes,
-                current_bulk_database_bytes: 0,
-                current_backup_stream_bytes: self.backup_stream_bytes,
-                database_max_bytes: test_limits().database_max_bytes,
-                backup_max_bytes: test_limits().backup_max_bytes,
-            },
-            vec![RecordMutation::put(
-                TableId::Account,
-                StoredKey::new(
-                    AccountRandomId::from_bytes([number; 16])
-                        .to_text()
-                        .into_bytes(),
-                )?,
-                1,
-                None,
-                PersistentRecordValue::new(TableId::Account, 1, 1, 1, None, Vec::new(), body)?
-                    .encode()?,
-            )?],
-            Vec::new(),
-        )?)
-    }
-
-    fn commit(&mut self) -> Result<(), Box<dyn Error>> {
-        let CommitOutcome::Committed(receipt) = self.port.try_commit(self.batch()?)?.wait()? else {
-            return Err("the batch is not stored".into());
-        };
-        self.commit_sequence = receipt.storage_commit_sequence;
-        self.state_generation = receipt.state_generation;
-        self.logical_database_bytes = receipt.logical_database_bytes;
-        self.backup_stream_bytes = receipt.backup_stream_bytes;
-        Ok(())
-    }
+/// Stores a batch with a new account.
+fn commit_one(owner: &StorageOwner, number: u32) -> Result<(), Box<dyn Error>> {
+    commit(&owner.port(), vec![new_account(number)?])?;
+    Ok(())
 }
 
 /// The two files of a database that belong together.
@@ -86,17 +20,17 @@ struct Files {
     guard: Vec<u8>,
 }
 
-fn database_path(fixture: &InitializedLiveFixture) -> PathBuf {
-    fixture.directory.path().join("database.redb")
+fn database_path(fixture: &TestDirectory) -> PathBuf {
+    fixture.path().join("database.redb")
 }
 
-fn guard_path(fixture: &InitializedLiveFixture) -> PathBuf {
-    fixture.directory.path().join("rollback.guard")
+fn guard_path(fixture: &TestDirectory) -> PathBuf {
+    fixture.path().join("rollback.guard")
 }
 
 impl Files {
     /// While a relay uses them, they are as they would be if it was killed now.
-    fn read(fixture: &InitializedLiveFixture) -> Result<Self, Box<dyn Error>> {
+    fn read(fixture: &TestDirectory) -> Result<Self, Box<dyn Error>> {
         Ok(Self {
             database: fs::read(database_path(fixture))?,
             guard: fs::read(guard_path(fixture))?,
@@ -104,15 +38,9 @@ impl Files {
     }
 }
 
-fn start(fixture: &InitializedLiveFixture) -> Result<StorageOwner, StorageError> {
-    StorageOwner::start(live_open_config(StateDirectory::open(
-        fixture.directory.path(),
-    )?))
-}
-
 /// Starts with these files and returns the number of the commits that are there.
 fn start_with(
-    fixture: &InitializedLiveFixture,
+    fixture: &TestDirectory,
     database: &[u8],
     guard: &[u8],
 ) -> Result<u64, Box<dyn Error>> {
@@ -131,15 +59,14 @@ fn assert_older(started: Result<u64, Box<dyn Error>>) {
 
 #[test]
 fn after_an_ordinary_stop_every_older_copy_is_refused() -> Result<(), Box<dyn Error>> {
-    let fixture = initialized_live_fixture()?;
+    let fixture = new_database()?;
     let mut copies = vec![Files::read(&fixture)?];
     let owner = start(&fixture)?;
-    let mut driver = CommitDriver::new(owner.port(), &fixture);
-    for _ in 0..3 {
-        driver.commit()?;
+    for number in 1..=3 {
+        commit_one(&owner, number)?;
         copies.push(Files::read(&fixture)?);
     }
-    driver.commit()?;
+    commit_one(&owner, 4)?;
     owner.shutdown()?;
     let last = Files::read(&fixture)?;
     for older in copies {
@@ -152,12 +79,11 @@ fn after_an_ordinary_stop_every_older_copy_is_refused() -> Result<(), Box<dyn Er
 #[test]
 fn after_a_crash_a_copy_is_refused_if_it_is_older_than_the_last_guard() -> Result<(), Box<dyn Error>>
 {
-    let fixture = initialized_live_fixture()?;
+    let fixture = new_database()?;
     let owner = start(&fixture)?;
-    let mut driver = CommitDriver::new(owner.port(), &fixture);
     let mut copies = Vec::new();
     for commits in 1..=70 {
-        driver.commit()?;
+        commit_one(&owner, commits)?;
         if [61, 62, 63, 69, 70].contains(&commits) {
             copies.push((commits, Files::read(&fixture)?.database));
         }
@@ -170,7 +96,7 @@ fn after_a_crash_a_copy_is_refused_if_it_is_older_than_the_last_guard() -> Resul
         if commits < 63 {
             assert_older(started);
         } else {
-            assert_eq!(started?, commits);
+            assert_eq!(started?, u64::from(commits));
         }
     }
     Ok(())
@@ -179,14 +105,14 @@ fn after_a_crash_a_copy_is_refused_if_it_is_older_than_the_last_guard() -> Resul
 #[test]
 fn a_copy_that_went_on_by_itself_is_refused_at_the_step_of_the_guard() -> Result<(), Box<dyn Error>>
 {
-    let fixture = initialized_live_fixture()?;
+    let fixture = new_database()?;
     let created = Files::read(&fixture)?;
     let mut lives = Vec::new();
     for _ in 0..2 {
         fs::write(database_path(&fixture), &created.database)?;
         fs::write(guard_path(&fixture), &created.guard)?;
         let owner = start(&fixture)?;
-        CommitDriver::new(owner.port(), &fixture).commit()?;
+        commit_one(&owner, 1)?;
         owner.shutdown()?;
         lives.push(Files::read(&fixture)?);
     }

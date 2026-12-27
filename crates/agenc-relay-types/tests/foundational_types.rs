@@ -435,6 +435,26 @@ fn a_server_name_has_short_labels_and_at_most_127_characters() -> Result<(), Val
 }
 
 #[test]
+fn the_text_of_a_mask_is_read_as_the_same_mask() -> Result<(), ValidationError> {
+    let user = UserId::from_bytes([7; 16]).to_base64url();
+    let account = AccountRandomId::from_bytes([8; 16]).to_text();
+    for text in [
+        format!("$u:{user}"),
+        format!("$a:{account}"),
+        "$n:spam*".to_owned(),
+        "$c:*.example".to_owned(),
+        format!("$q:$u:{user}"),
+        "$q:$n:lo?d".to_owned(),
+    ] {
+        assert_eq!(TypedMask::parse(&text)?.to_text(), text);
+    }
+    for (written, text) in [("$n:a**b", "$n:a*b"), ("$n:Spam", "$n:spam")] {
+        assert_eq!(TypedMask::parse(written)?.to_text(), text);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_mask_names_users_by_a_pattern() -> Result<(), ValidationError> {
     let cloak = PublicCloak::parse("abcdefghij", "abcdefghijklmnop")?;
     assert_eq!(cloak.user_component(), b"abcdefghij");

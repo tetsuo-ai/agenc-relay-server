@@ -233,7 +233,6 @@ fn a_damaged_backup_is_called_damaged() -> TestResult {
         bytes
     };
     let incomplete = "it is damaged or incomplete";
-    let too_large = "it is damaged, or storage.backup_max_bytes";
     let wrong = "does not fit or is damaged";
     let cases = [
         (Vec::new(), incomplete),
@@ -241,7 +240,7 @@ fn a_damaged_backup_is_called_damaged() -> TestResult {
         (whole[..whole.len() / 2].to_vec(), incomplete),
         (whole[..whole.len() - 1].to_vec(), incomplete),
         (changed(100), incomplete),
-        ([&whole[..], b"more"].concat(), too_large),
+        ([&whole[..], b"more"].concat(), incomplete),
         (changed(whole.len() / 2), wrong),
         (changed(whole.len() - 1), wrong),
     ];

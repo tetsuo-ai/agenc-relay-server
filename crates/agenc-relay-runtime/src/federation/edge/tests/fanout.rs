@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Shared event frames must preserve every recipient's complete ordered stream.
+//! The lines of events: what several clients read alike is written once, and each client reads all
+//! of its lines in their order.
 
 use super::*;
 use crate::budget::MemoryBudget;
@@ -54,7 +55,7 @@ fn heard(body: &str) -> String {
 }
 
 #[tokio::test]
-async fn a_shared_event_reaches_the_full_channel_recipient_ceiling() -> TestResult {
+async fn a_line_for_as_many_clients_as_possible_is_written_once() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![1; 256])?;
     let context = fixture.context_mut()?;
     let mut collected = EventFanout::default();
@@ -79,7 +80,7 @@ async fn a_shared_event_reaches_the_full_channel_recipient_ceiling() -> TestResu
 }
 
 #[tokio::test]
-async fn shared_frames_preserve_repeated_events_and_each_recipients_order() -> TestResult {
+async fn each_client_reads_all_of_its_lines_in_their_order() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![1; 256])?;
     let context = fixture.context_mut()?;
     let first = open_sink(context, 1)?;
@@ -106,7 +107,7 @@ async fn shared_frames_preserve_repeated_events_and_each_recipients_order() -> T
 }
 
 #[tokio::test]
-async fn shared_frames_keep_recipient_specific_tags_separate() -> TestResult {
+async fn a_client_reads_only_the_tags_that_are_for_it() -> TestResult {
     let mut fixture = StateCoreFixture::new(vec![1; 256])?;
     let context = fixture.context_mut()?;
     let tagged = open_sink(context, 1)?;
@@ -126,11 +127,8 @@ async fn shared_frames_keep_recipient_specific_tags_separate() -> TestResult {
     Ok(())
 }
 
-/// An event's projected source renders as the framed user mask,
-/// here built from the stored components rather than the
-/// formatter, so a remote user is spelled as the coordinator spells it.
 #[test]
-fn a_projected_source_renders_the_framed_public_cloak() -> TestResult {
+fn a_line_comes_from_the_public_cloak_of_a_user_or_from_the_edge() -> TestResult {
     let public_cloak = agenc_relay_testkit::deterministic_cloak(9)?;
     let source = SourceView {
         user_id: UserId::from_bytes([9; 16]),

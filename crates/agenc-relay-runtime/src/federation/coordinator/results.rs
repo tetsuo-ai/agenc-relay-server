@@ -8,8 +8,8 @@
 use agenc_relay_federation_wire::{FederationFrame, OperationDescriptor, federation_object_id};
 use agenc_relay_types::ServerId;
 
+use super::FederationCoordinator;
 use super::outbox::Delivery;
-use super::{FederationCoordinator, send_object};
 use crate::federation::LinkId;
 use crate::state_core::StateCoreContext;
 
@@ -81,12 +81,12 @@ fn send_now(
         ..result.descriptor
     };
     let name = &coordinator.config.server_name;
-    let sent = send_object(&live.handle, name, &result.encoded, |fragment| {
-        FederationFrame::Result {
+    let sent = live
+        .handle
+        .send_in_parts(name, &result.encoded, |fragment| FederationFrame::Result {
             descriptor,
             fragment,
-        }
-    });
+        });
     if let Err(failure) = sent {
         coordinator.send_failed(context, link, peer, failure);
     }

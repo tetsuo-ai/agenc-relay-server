@@ -1,31 +1,29 @@
-//! Typed views and constructors for the top-level base-federation objects.
+//! The objects that lines carry, with types for their fields.
 //!
-//! The generic [`SchemaObject`] codec already enforces every field
-//! grammar and cross-field rule. This module adds the few things a link owner
-//! needs on top of it: exact object identities, the hello exporter context,
-//! typed headers for the object-bearing wire commands, the
-//! closed opcode/result mapping, and the snapshot digest. It never decides
-//! authorization; it only names what a decoded object claims.
+//! A [`SchemaObject`] has the fields of its structure by their names. Here are the types for what
+//! both ends of a link read from requests, results, events, connections of clients and the entries
+//! of a copy, and the hashes over objects.
 
 use agenc_relay_types::{
-    AccountId, ENUM_REGISTRY, EventId, FHELLO_BYTES, FederationEventKind, FederationOpcode,
-    FederationProjectionKind, FederationResultKind, FederationRole, MAPPING_DESCRIPTORS, NetworkId,
-    OriginId, PROFILE_VERSION, RecoveryEpoch, RegistryValueError, RequestId, SNAPSHOT_ENTRIES,
-    ServerId, ServerIncarnation, SessionId, UserId,
+    AccountId, EventId, FHELLO_BYTES, FederationEventKind, FederationOpcode,
+    FederationProjectionKind, FederationResultKind, FederationRole, NetworkId, OriginId,
+    PROFILE_VERSION, RecoveryEpoch, RegistryValueError, RequestId, SNAPSHOT_ENTRIES, ServerId,
+    ServerIncarnation, SessionId, UserId,
 };
 use sha2::{Digest as _, Sha256};
 
-use crate::codec::WireValue;
-use crate::codec::{CanonicalBytes, CanonicalEncode as _, CodecError, DecodeBudget, SchemaObject};
+use crate::codec::{
+    CanonicalBytes, CanonicalEncode as _, CodecError, DecodeBudget, SchemaObject, WireValue, opaque,
+};
 use crate::text::FederationHash32;
 
-/// Domain-separation label for every base-federation object identity.
+/// Stands before an object when its ID is calculated.
 pub const FEDERATION_OBJECT_HASH_LABEL: &[u8] = b"agenc-chat federation object v1";
-/// Domain-separation label for the snapshot digest.
+/// Stands before a copy when its digest is calculated.
 pub const FEDERATION_SNAPSHOT_HASH_LABEL: &[u8] = b"agenc-chat federation snapshot v1";
-/// RFC 9846 exporter label used for the hello channel binding.
+/// The label for the TLS exporter (RFC 8446, section 7.5) that binds a hello to its connection.
 pub const FEDERATION_EXPORTER_LABEL: &[u8] = b"EXPORTER-agenc-chat-federation-v1";
-/// Exact byte length of the exporter context `network_id || min || max`.
+/// How long the context for the TLS exporter is.
 pub const FEDERATION_EXPORTER_CONTEXT_BYTES: usize = 64;
 /// Length of the public key in a hello.
 pub const HELLO_SIGNING_KEY_BYTES: usize = 1_984;
@@ -43,7 +41,7 @@ const PROJECTION_VALUE_SCHEMA: &str = "FederationProjectionValue";
 const REPLY_SCHEMA: &str = "FederationReply";
 const SNAPSHOT_ENTRY_COUNT_PREFIX_BYTES: usize = 3;
 
-/// Computes the identity of one complete encoded object.
+/// The ID of an encoded object.
 #[must_use]
 pub fn federation_object_id(encoded: &[u8]) -> FederationHash32 {
     let mut hasher = Sha256::new();
@@ -52,7 +50,8 @@ pub fn federation_object_id(encoded: &[u8]) -> FederationHash32 {
     FederationHash32::from_bytes(hasher.finalize().into())
 }
 
-/// Builds the exporter context `network_id || min(ServerId) || max(ServerId)`.
+/// The context for the TLS exporter: the network and both relays, the smaller ID first, so that both
+/// ends calculate the same.
 #[must_use]
 pub fn exporter_context(
     network_id: &NetworkId,
@@ -73,10 +72,7 @@ pub fn exporter_context(
     context
 }
 
-/// Computes the snapshot digest over ordered entry object IDs.
-///
-/// The input is hashed incrementally so a maximum snapshot never needs its
-/// 32 MiB identity vector materialized.
+/// The digest of a copy, from the IDs of its entries in their order.
 pub fn snapshot_digest(
     recovery_epoch: &RecoveryEpoch,
     projection_generation: u64,
@@ -103,31 +99,31 @@ pub fn snapshot_digest(
     Ok(FederationHash32::from_bytes(hasher.finalize().into()))
 }
 
-/// The signed hello fields.
+/// What a relay signs in its hello.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HelloTbs {
-    /// Network identity both peers must share.
+    /// The network of the sender.
     pub network_id: NetworkId,
-    /// The sender's permanent Server ID.
+    /// The sender.
     pub sender_server_id: ServerId,
-    /// The Server ID the sender expects to be talking to.
+    /// The relay that the hello is meant for.
     pub expected_peer_server_id: ServerId,
-    /// The sender's current durable incarnation.
+    /// The identity of the database of the sender.
     pub server_incarnation: ServerIncarnation,
-    /// The sender's current recovery epoch.
+    /// The identity of the unbroken history of the sender.
     pub recovery_epoch: RecoveryEpoch,
-    /// The sender's configured role.
+    /// The role of the sender.
     pub role: FederationRole,
-    /// Fresh 32-byte nonce echoed by the peer's FREADY.
+    /// Random and new for each connection. The `FREADY` of the receiver repeats it.
     pub hello_nonce: [u8; 32],
-    /// Hash of the federation registry the sender was built with.
+    /// The hash of the registry that the sender was built with.
     pub profile_hash: [u8; 32],
-    /// RFC 9846 exporter output for this TLS connection.
+    /// What the TLS exporter gives for this connection.
     pub tls_exporter: [u8; 32],
 }
 
 impl HelloTbs {
-    /// Builds the validated `FederationHelloTBS` object.
+    /// The object with these fields.
     pub fn to_object(&self) -> Result<SchemaObject, CodecError> {
         SchemaObject::new(
             HELLO_TBS_SCHEMA,
@@ -146,7 +142,7 @@ impl HelloTbs {
         )
     }
 
-    /// Reads the typed fields of one validated `FederationHelloTBS` object.
+    /// The fields of the object.
     pub fn from_object(object: &SchemaObject) -> Result<Self, CodecError> {
         expect_schema(object, HELLO_TBS_SCHEMA)?;
         Ok(Self {
@@ -166,28 +162,26 @@ impl HelloTbs {
         })
     }
 
-    /// Encodes the exact TBS bytes that precede the signature.
+    /// The bytes that the sender signs.
     pub fn encode(&self) -> Result<CanonicalBytes, CodecError> {
         self.to_object()?.encode_canonical()
     }
 }
 
-/// One complete signed hello.
-///
-/// The hello brings the key that signed it, because a peer is configured with the fingerprint of
-/// this key only.
+/// The hello of a relay. It brings the key that signed it, because a peer is configured with the
+/// fingerprint of this key only.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FederationHello {
     /// The signed fields.
     pub tbs: HelloTbs,
     /// The sender's public signing key.
     pub signing_key: Box<[u8; HELLO_SIGNING_KEY_BYTES]>,
-    /// The signature of the encoded TBS.
+    /// The signature of [`HelloTbs::encode`].
     pub signature: Box<[u8; HELLO_SIGNATURE_BYTES]>,
 }
 
 impl FederationHello {
-    /// Builds the validated `FederationHello` object.
+    /// The object with these fields.
     pub fn to_object(&self) -> Result<SchemaObject, CodecError> {
         SchemaObject::new(
             HELLO_SCHEMA,
@@ -199,7 +193,7 @@ impl FederationHello {
         )
     }
 
-    /// Reads one validated `FederationHello` object.
+    /// The fields of the object.
     pub fn from_object(object: &SchemaObject) -> Result<Self, CodecError> {
         expect_schema(object, HELLO_SCHEMA)?;
         Ok(Self {
@@ -212,7 +206,8 @@ impl FederationHello {
     /// Encodes the hello, which always has the same length.
     pub fn encode(&self) -> Result<CanonicalBytes, CodecError> {
         let bytes = self.to_object()?.encode_canonical()?;
-        if u64::try_from(bytes.len()).map_err(|_| CodecError::Overflow)? != FHELLO_BYTES {
+        if u64::try_from(bytes.as_slice().len()).map_err(|_| CodecError::Overflow)? != FHELLO_BYTES
+        {
             return Err(CodecError::Overflow);
         }
         Ok(bytes)
@@ -229,26 +224,27 @@ impl FederationHello {
     }
 }
 
-/// The complete replay key of one origin operation.
+/// Names an operation of a connection of a client. The coordinator carries out each only once and
+/// gives the same result again.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ReplayKey {
-    /// The edge that owns the origin.
+    /// The edge of the client.
     pub home_server_id: ServerId,
-    /// The edge incarnation that allocated the origin.
+    /// The identity of the database of this edge.
     pub server_incarnation: ServerIncarnation,
-    /// The connection-scoped origin.
+    /// The connection of the client.
     pub origin_id: OriginId,
-    /// The origin generation the operation executes under.
+    /// 0 before the client has a session, 1 with it.
     pub origin_generation: u64,
-    /// The zero-based operation sequence within the generation.
+    /// Counts the operations of the generation from 0.
     pub operation_sequence: u64,
 }
 
 impl ReplayKey {
-    /// Exact byte width of [`Self::to_bytes`].
+    /// The length of [`Self::to_bytes`].
     pub const BYTES: usize = 64;
 
-    /// Serializes the key as `home || incarnation || origin || generation || sequence`.
+    /// All fields in their order. The keys sort like these bytes.
     #[must_use]
     pub fn to_bytes(&self) -> [u8; Self::BYTES] {
         let mut bytes = [0_u8; Self::BYTES];
@@ -264,7 +260,7 @@ impl ReplayKey {
         bytes
     }
 
-    /// The key that [`Self::to_bytes`] serialized.
+    /// Reads [`Self::to_bytes`].
     #[must_use]
     pub fn from_bytes(bytes: [u8; Self::BYTES]) -> Self {
         let mut rest = bytes.into_iter();
@@ -278,30 +274,30 @@ impl ReplayKey {
     }
 }
 
-/// The next field of a key with a fixed width.
+/// The next field of the key.
 fn take<const N: usize>(bytes: &mut impl Iterator<Item = u8>) -> [u8; N] {
     std::array::from_fn(|_| bytes.next().unwrap_or_default())
 }
 
-/// Typed fixed fields of one `FederationRequest`.
+/// A `FederationRequest` without its operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RequestHeader {
-    /// Network identity that must match link configuration.
+    /// The network of both relays.
     pub network_id: NetworkId,
-    /// The complete replay key.
+    /// Which operation this is.
     pub replay_key: ReplayKey,
-    /// The lowest sequence of the origin generation whose result the edge still needs, at most
-    /// that of this request. The coordinator deletes the results of all earlier operations of
-    /// the origin.
+    /// The lowest number of an operation of this generation whose result the edge still needs, at
+    /// most that of this request. The coordinator deletes the results of all earlier operations of
+    /// the connection.
     pub first_unanswered: u64,
-    /// The edge-chosen request identity.
+    /// A random name that the edge has chosen.
     pub request_id: RequestId,
-    /// The closed operation selector.
+    /// The kind of the operation.
     pub opcode: FederationOpcode,
 }
 
 impl RequestHeader {
-    /// Reads the fixed fields of one validated `FederationRequest` object.
+    /// Reads the fields of the object.
     pub fn from_object(object: &SchemaObject) -> Result<Self, CodecError> {
         expect_schema(object, REQUEST_SCHEMA)?;
         Ok(Self {
@@ -314,7 +310,7 @@ impl RequestHeader {
         })
     }
 
-    /// Wraps one validated `operation.<opcode>` object into a complete request.
+    /// The request with this operation.
     pub fn build(&self, operation: &SchemaObject) -> Result<SchemaObject, CodecError> {
         expect_schema(operation, operation_schema_name(self.opcode))?;
         let encoded = operation.encode_canonical()?;
@@ -337,7 +333,7 @@ impl RequestHeader {
     }
 }
 
-/// Decodes the operation arm of one validated request under its opcode schema.
+/// The operation in a request.
 pub fn decode_request_operation(
     request: &SchemaObject,
     budget: &mut DecodeBudget,
@@ -347,23 +343,23 @@ pub fn decode_request_operation(
     SchemaObject::decode_exact(operation_schema_name(header.opcode), encoded, budget)
 }
 
-/// Typed fixed fields of one `FederationResult`.
+/// A `FederationResult` without the result itself and its replies.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResultHeader {
-    /// Network identity that must match link configuration.
+    /// The network of both relays.
     pub network_id: NetworkId,
-    /// The replay key this result answers.
+    /// Which operation this is about.
     pub replay_key: ReplayKey,
-    /// The request identity this result answers.
+    /// The random name that the edge has chosen for the request.
     pub request_id: RequestId,
-    /// The identity of the exact request object.
+    /// The object ID of the request.
     pub request_object_id: FederationHash32,
-    /// The closed result selector.
+    /// The kind of the result.
     pub result_kind: FederationResultKind,
 }
 
 impl ResultHeader {
-    /// Reads the fixed fields of one validated `FederationResult` object.
+    /// Reads the fields of the object.
     pub fn from_object(object: &SchemaObject) -> Result<Self, CodecError> {
         expect_schema(object, RESULT_SCHEMA)?;
         Ok(Self {
@@ -376,7 +372,7 @@ impl ResultHeader {
         })
     }
 
-    /// Wraps one validated `result.<kind>` arm and reply list into a result.
+    /// The result with this content and these replies.
     pub fn build(
         &self,
         result: &SchemaObject,
@@ -407,7 +403,7 @@ impl ResultHeader {
     }
 }
 
-/// Decodes the result arm of one validated result under its kind schema.
+/// The content of a result.
 pub fn decode_result_arm(
     result: &SchemaObject,
     budget: &mut DecodeBudget,
@@ -417,27 +413,27 @@ pub fn decode_result_arm(
     SchemaObject::decode_exact(result_schema_name(header.result_kind), encoded, budget)
 }
 
-/// Typed fixed fields of one `FederationEvent`.
+/// A `FederationEvent` without the event itself.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EventHeader {
-    /// Network identity that must match link configuration.
+    /// The network of both relays.
     pub network_id: NetworkId,
-    /// The edge this copy is addressed to.
+    /// The edge that the event is for.
     pub target_server_id: ServerId,
-    /// The projection generation the delivery stream belongs to.
+    /// The generation of the copy that the event changes.
     pub projection_generation: u64,
-    /// The resulting global state generation that produced the event.
+    /// The state generation of the coordinator for the change.
     pub coordinator_state_generation: u64,
-    /// Contiguous per-generation delivery sequence.
+    /// Counts the events for this copy from 0, without a gap.
     pub delivery_sequence: u64,
-    /// Fresh random identity of this copy.
+    /// A random name, another one for each edge.
     pub event_id: EventId,
-    /// The closed event selector.
+    /// The kind of the event.
     pub event_kind: FederationEventKind,
 }
 
 impl EventHeader {
-    /// Reads the fixed fields of one validated `FederationEvent` object.
+    /// Reads the fields of the object.
     pub fn from_object(object: &SchemaObject) -> Result<Self, CodecError> {
         expect_schema(object, EVENT_SCHEMA)?;
         Ok(Self {
@@ -452,7 +448,7 @@ impl EventHeader {
         })
     }
 
-    /// Wraps one validated `event.<kind>` arm into a complete event.
+    /// The object with this event.
     pub fn build(&self, event: &SchemaObject) -> Result<SchemaObject, CodecError> {
         expect_schema(event, event_schema_name(self.event_kind))?;
         let encoded = event.encode_canonical()?;
@@ -473,7 +469,7 @@ impl EventHeader {
     }
 }
 
-/// Decodes the event arm of one validated event under its kind schema.
+/// The event itself.
 pub fn decode_event_arm(
     event: &SchemaObject,
     budget: &mut DecodeBudget,
@@ -483,45 +479,45 @@ pub fn decode_event_arm(
     SchemaObject::decode_exact(event_schema_name(header.event_kind), encoded, budget)
 }
 
-/// The registered session bound to an origin generation, when any.
+/// The session of a connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OriginSession {
-    /// The authoritative session.
+    /// The session, as only relays know it.
     pub session_id: SessionId,
-    /// The session's routing identity.
+    /// The session, as other clients know it.
     pub user_id: UserId,
 }
 
-/// The authenticated account bound to an origin generation, when any.
+/// The account of a connection.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OriginAccount {
-    /// The account identity.
+    /// The account.
     pub account_id: AccountId,
-    /// The nonzero account-session generation.
+    /// Goes up when the account gets a new password. All its sessions end then.
     pub account_session_generation: u64,
 }
 
-/// One complete typed `FederationOrigin`.
+/// A `FederationOrigin`: a connection of a client to an edge.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct OriginRecord {
-    /// Network identity that must match link configuration.
+    /// The network of both relays.
     pub network_id: NetworkId,
-    /// The edge that owns the origin.
+    /// The edge of the client.
     pub home_server_id: ServerId,
-    /// The edge incarnation that allocated it.
+    /// The identity of the database of this edge.
     pub server_incarnation: ServerIncarnation,
-    /// The connection-scoped origin identity.
+    /// The connection.
     pub origin_id: OriginId,
     /// 0 without a session, 1 with it.
     pub generation: u64,
-    /// Present exactly for a registered session.
+    /// The session of the client, if it has registered.
     pub session: Option<OriginSession>,
-    /// Present exactly for an authenticated session.
+    /// The account of the client, if it has logged in.
     pub account: Option<OriginAccount>,
 }
 
 impl OriginRecord {
-    /// Reads one validated `FederationOrigin` object.
+    /// The fields of the object.
     pub fn from_object(object: &SchemaObject) -> Result<Self, CodecError> {
         expect_schema(object, ORIGIN_SCHEMA)?;
         let session = match (
@@ -554,7 +550,7 @@ impl OriginRecord {
         })
     }
 
-    /// Builds the validated `FederationOrigin` object.
+    /// The object with these fields.
     pub fn to_object(&self) -> Result<SchemaObject, CodecError> {
         let (session_id, user_id) = match &self.session {
             None => (&[][..], &[][..]),
@@ -588,37 +584,32 @@ impl OriginRecord {
     }
 }
 
-/// Typed fixed fields of one `FederationProjectionEntry`.
+/// A `FederationProjectionEntry` without what it says: one entry of a copy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProjectionEntryHeader {
-    /// Network identity that must match link configuration.
+    /// The network of both relays.
     pub network_id: NetworkId,
-    /// The edge the entry is projected to.
+    /// The edge that gets the copy.
     pub target_server_id: ServerId,
-    /// The projection generation the entry belongs to.
+    /// The generation of the copy.
     pub projection_generation: u64,
-    /// The closed projection arm selector.
+    /// What the entry is about.
     pub projection_kind: FederationProjectionKind,
 }
 
 impl ProjectionEntryHeader {
-    /// Reads the fixed fields of one validated `FederationProjectionEntry`.
+    /// Reads the fields of the object.
     pub fn from_object(object: &SchemaObject) -> Result<Self, CodecError> {
         expect_schema(object, PROJECTION_ENTRY_SCHEMA)?;
-        let projection = structure(object, "projection")?;
         Ok(Self {
             network_id: NetworkId::from_bytes(fixed(object, "network_id")?),
             target_server_id: ServerId::from_bytes(fixed(object, "target_server_id")?),
             projection_generation: unsigned(object, "projection_generation")?,
-            projection_kind: FederationProjectionKind::from_wire(unsigned_u16(
-                projection,
-                "projection_kind",
-            )?)
-            .map_err(registry_error)?,
+            projection_kind: projection_kind(structure(object, "projection")?)?,
         })
     }
 
-    /// Wraps one validated projection arm into a complete entry.
+    /// The entry that says this.
     pub fn build(&self, arm: &SchemaObject) -> Result<SchemaObject, CodecError> {
         expect_schema(arm, projection_schema_name(self.projection_kind))?;
         let encoded = arm.encode_canonical()?;
@@ -642,22 +633,29 @@ impl ProjectionEntryHeader {
     }
 }
 
-/// Decodes the projection arm of one validated entry.
+/// What an entry of a copy says.
 pub fn decode_projection_arm(
     entry: &SchemaObject,
     budget: &mut DecodeBudget,
 ) -> Result<SchemaObject, CodecError> {
-    let header = ProjectionEntryHeader::from_object(entry)?;
-    let projection = structure(entry, "projection")?;
-    let encoded = opaque_field(projection, "value")?;
-    SchemaObject::decode_exact(
-        projection_schema_name(header.projection_kind),
-        encoded,
-        budget,
-    )
+    expect_schema(entry, PROJECTION_ENTRY_SCHEMA)?;
+    decode_projection_value(structure(entry, "projection")?, budget)
 }
 
-/// Returns the exact `operation.<name>` schema for one opcode.
+pub(crate) fn decode_projection_value(
+    projection: &SchemaObject,
+    budget: &mut DecodeBudget,
+) -> Result<SchemaObject, CodecError> {
+    let schema_name = projection_schema_name(projection_kind(projection)?);
+    SchemaObject::decode_exact(schema_name, opaque_field(projection, "value")?, budget)
+}
+
+fn projection_kind(projection: &SchemaObject) -> Result<FederationProjectionKind, CodecError> {
+    let kind = unsigned_u16(projection, "projection_kind")?;
+    FederationProjectionKind::from_wire(kind).map_err(registry_error)
+}
+
+/// The structure of an operation.
 #[must_use]
 pub const fn operation_schema_name(opcode: FederationOpcode) -> &'static str {
     match opcode {
@@ -668,7 +666,7 @@ pub const fn operation_schema_name(opcode: FederationOpcode) -> &'static str {
     }
 }
 
-/// Returns the exact `result.<name>` schema for one result kind.
+/// The structure of a result.
 #[must_use]
 pub const fn result_schema_name(kind: FederationResultKind) -> &'static str {
     match kind {
@@ -682,7 +680,7 @@ pub const fn result_schema_name(kind: FederationResultKind) -> &'static str {
     }
 }
 
-/// Returns the exact `event.<name>` schema for one event kind.
+/// The structure of an event.
 #[must_use]
 pub const fn event_schema_name(kind: FederationEventKind) -> &'static str {
     match kind {
@@ -709,7 +707,7 @@ pub const fn event_schema_name(kind: FederationEventKind) -> &'static str {
     }
 }
 
-/// Returns the exact projection arm schema for one projection kind.
+/// The structure of an entry of a copy.
 #[must_use]
 pub const fn projection_schema_name(kind: FederationProjectionKind) -> &'static str {
     match kind {
@@ -721,62 +719,21 @@ pub const fn projection_schema_name(kind: FederationProjectionKind) -> &'static 
     }
 }
 
-/// Returns the closed set of success result kinds for one opcode.
-///
-/// `failed` is permitted for every opcode and is not listed here.
+/// Whether an operation can have a result of this kind.
 #[must_use]
-pub const fn permitted_success_results(
-    opcode: FederationOpcode,
-) -> &'static [FederationResultKind] {
+pub const fn result_kind_permitted(opcode: FederationOpcode, kind: FederationResultKind) -> bool {
     use FederationResultKind::{
-        Answered, HistoryExpired, HistoryPage, LoginAnswered, ReplyPage, SessionRegistered,
+        Answered, Failed, HistoryExpired, HistoryPage, LoginAnswered, ReplyPage, SessionRegistered,
     };
     match opcode {
-        FederationOpcode::SessionOpen => &[SessionRegistered],
-        FederationOpcode::SessionClose => &[Answered],
-        FederationOpcode::Command => &[Answered, ReplyPage, HistoryPage, HistoryExpired],
-        FederationOpcode::Login => &[LoginAnswered],
+        FederationOpcode::SessionOpen => matches!(kind, Failed | SessionRegistered),
+        FederationOpcode::SessionClose => matches!(kind, Failed | Answered),
+        FederationOpcode::Command => matches!(
+            kind,
+            Failed | Answered | ReplyPage | HistoryPage | HistoryExpired
+        ),
+        FederationOpcode::Login => matches!(kind, Failed | LoginAnswered),
     }
-}
-
-/// Reports whether one result kind may answer one opcode.
-#[must_use]
-pub fn result_kind_permitted(opcode: FederationOpcode, kind: FederationResultKind) -> bool {
-    kind == FederationResultKind::Failed || permitted_success_results(opcode).contains(&kind)
-}
-
-/// Returns the registry spelling of one opcode.
-pub fn opcode_registry_name(opcode: FederationOpcode) -> Result<&'static str, CodecError> {
-    enum_entry_name("FederationOpcode", opcode.wire_value())
-}
-
-/// Returns the registry spelling of one result kind.
-pub fn result_kind_registry_name(kind: FederationResultKind) -> Result<&'static str, CodecError> {
-    enum_entry_name("FederationResultKind", kind.wire_value())
-}
-
-/// Returns the `mapping|result.<opcode>` line value for one opcode.
-pub fn result_mapping_value(opcode: FederationOpcode) -> Result<&'static str, CodecError> {
-    let opcode_name = opcode_registry_name(opcode)?;
-    MAPPING_DESCRIPTORS
-        .iter()
-        .find(|descriptor| {
-            descriptor
-                .name
-                .strip_prefix("result.")
-                .is_some_and(|name| name == opcode_name)
-        })
-        .map(|descriptor| descriptor.value)
-        .ok_or(CodecError::UnknownSchema)
-}
-
-fn enum_entry_name(registry: &str, value: u16) -> Result<&'static str, CodecError> {
-    ENUM_REGISTRY
-        .iter()
-        .find(|descriptor| descriptor.name == registry)
-        .and_then(|descriptor| descriptor.entries.iter().find(|entry| entry.value == value))
-        .map(|entry| entry.name)
-        .ok_or(CodecError::UnknownDiscriminant)
 }
 
 fn replay_key(object: &SchemaObject) -> Result<ReplayKey, CodecError> {
@@ -789,21 +746,11 @@ fn replay_key(object: &SchemaObject) -> Result<ReplayKey, CodecError> {
     })
 }
 
-fn registry_error(_: RegistryValueError) -> CodecError {
+pub(crate) fn registry_error(_: RegistryValueError) -> CodecError {
     CodecError::UnknownDiscriminant
 }
 
-/// Copies bytes into one opaque wire value without a peer-sized overshoot.
-pub fn opaque(bytes: &[u8]) -> Result<WireValue, CodecError> {
-    let mut owned = Vec::new();
-    owned
-        .try_reserve_exact(bytes.len())
-        .map_err(|_| CodecError::AllocationFailed)?;
-    owned.extend_from_slice(bytes);
-    Ok(WireValue::Opaque(owned))
-}
-
-/// Requires the object to carry the named schema.
+/// Refuses an object of another structure.
 pub fn expect_schema(object: &SchemaObject, name: &str) -> Result<(), CodecError> {
     if object.schema().name == name {
         return Ok(());
@@ -811,7 +758,7 @@ pub fn expect_schema(object: &SchemaObject, name: &str) -> Result<(), CodecError
     Err(CodecError::SchemaMismatch)
 }
 
-/// Borrows one named field of a validated object.
+/// The field with this name.
 pub fn field<'a>(object: &'a SchemaObject, name: &str) -> Result<&'a WireValue, CodecError> {
     object
         .schema()
@@ -822,7 +769,7 @@ pub fn field<'a>(object: &'a SchemaObject, name: &str) -> Result<&'a WireValue, 
         .ok_or(CodecError::SchemaMismatch)
 }
 
-/// Borrows one named opaque field.
+/// A field with bytes.
 pub fn opaque_field<'a>(object: &'a SchemaObject, name: &str) -> Result<&'a [u8], CodecError> {
     match field(object, name)? {
         WireValue::Opaque(bytes) => Ok(bytes),
@@ -830,7 +777,7 @@ pub fn opaque_field<'a>(object: &'a SchemaObject, name: &str) -> Result<&'a [u8]
     }
 }
 
-/// Borrows one named nested structure.
+/// A field with another structure.
 pub fn structure<'a>(object: &'a SchemaObject, name: &str) -> Result<&'a SchemaObject, CodecError> {
     match field(object, name)? {
         WireValue::Structure(nested) => Ok(nested),
@@ -838,7 +785,7 @@ pub fn structure<'a>(object: &'a SchemaObject, name: &str) -> Result<&'a SchemaO
     }
 }
 
-/// Borrows one named vector of nested structures.
+/// A field with a list.
 pub fn vector<'a>(object: &'a SchemaObject, name: &str) -> Result<&'a [SchemaObject], CodecError> {
     match field(object, name)? {
         WireValue::Vector(items) => Ok(items),
@@ -846,7 +793,7 @@ pub fn vector<'a>(object: &'a SchemaObject, name: &str) -> Result<&'a [SchemaObj
     }
 }
 
-/// Reads one named unsigned or enumeration field.
+/// A field with a number or a value of an enumeration.
 pub fn unsigned(object: &SchemaObject, name: &str) -> Result<u64, CodecError> {
     match field(object, name)? {
         WireValue::Unsigned(value) => Ok(*value),
@@ -854,17 +801,17 @@ pub fn unsigned(object: &SchemaObject, name: &str) -> Result<u64, CodecError> {
     }
 }
 
-/// Reads one named unsigned field that must fit sixteen bits.
+/// A field with a number of 16 bits.
 pub fn unsigned_u16(object: &SchemaObject, name: &str) -> Result<u16, CodecError> {
     u16::try_from(unsigned(object, name)?).map_err(|_| CodecError::IntegerOutOfRange)
 }
 
-/// Reads one named unsigned field that must fit thirty-two bits.
+/// A field with a number of 32 bits.
 pub fn unsigned_u32(object: &SchemaObject, name: &str) -> Result<u32, CodecError> {
     u32::try_from(unsigned(object, name)?).map_err(|_| CodecError::IntegerOutOfRange)
 }
 
-/// Reads one named fixed-length opaque field.
+/// A field that always has this many bytes.
 pub fn fixed<const LENGTH: usize>(
     object: &SchemaObject,
     name: &str,
@@ -874,7 +821,7 @@ pub fn fixed<const LENGTH: usize>(
         .map_err(|_| CodecError::CrossReference)
 }
 
-/// Reads one named opaque field that is empty or exactly `LENGTH` bytes.
+/// A field that has this many bytes or is empty.
 pub fn optional_fixed<const LENGTH: usize>(
     object: &SchemaObject,
     name: &str,
@@ -888,9 +835,9 @@ pub fn optional_fixed<const LENGTH: usize>(
     }
 }
 
-/// Reads one named opaque field as validated UTF-8 text.
+/// A field with a text.
 pub fn text<'a>(object: &'a SchemaObject, name: &str) -> Result<&'a str, CodecError> {
-    std::str::from_utf8(opaque_field(object, name)?).map_err(|_| CodecError::TypeMismatch)
+    std::str::from_utf8(opaque_field(object, name)?).map_err(|_| CodecError::CrossReference)
 }
 
 #[cfg(test)]

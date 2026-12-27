@@ -1,5 +1,5 @@
-//! A committed plan that no longer applies ends the core, and a query snapshot exceeds neither its
-//! reservation nor the limits that all queries share.
+//! The core ends if a stored change does not fit its state. A long answer takes no more than was
+//! prepared for it, and all long answers together have limits.
 #![forbid(unsafe_code)]
 
 use agenc_relay_client_wire::CapabilityState;
@@ -13,7 +13,7 @@ use crate::state_core::{CommandObservation, CorruptionCause, StagedOrigin};
 use crate::test_support::{bind_live_session, seed_session};
 
 #[test]
-fn a_committed_plan_that_went_stale_ends_the_core_and_errors_its_command() -> TestResult {
+fn a_stored_change_that_does_not_fit_the_state_ends_the_core() -> TestResult {
     let mut fixture = StateCoreFixture::with_registration_router(vec![7; 4096])?;
     let observed = observe(fixture.state_mut()?);
     let state = fixture.state_mut()?;
@@ -32,7 +32,7 @@ fn a_committed_plan_that_went_stale_ends_the_core_and_errors_its_command() -> Te
         .as_ref()
         .and_then(|batch| batch.transaction_id())
         .ok_or("no transaction in flight")?;
-    // The revision moves underneath the batch storage already holds.
+    // Something else changes the state while storage has the batch.
     state.context.apply_plan(intruder)?;
     let exit = state.step_completion(StorageCompletionMessage {
         transaction_id,
@@ -47,7 +47,7 @@ fn a_committed_plan_that_went_stale_ends_the_core_and_errors_its_command() -> Te
 }
 
 #[test]
-fn a_query_snapshot_larger_than_its_reservation_is_refused() -> TestResult {
+fn a_long_answer_takes_no_more_than_was_prepared_for_it() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let context = fixture.context_mut()?;
     let identity = seed_session(context, 5, "quill", None)?;

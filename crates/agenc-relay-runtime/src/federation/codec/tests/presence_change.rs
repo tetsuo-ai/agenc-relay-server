@@ -1,6 +1,5 @@
 #![forbid(unsafe_code)]
-//! A presence change keeps its watchers and nicknames on the wire, up to the
-//! largest one the coordinator sends.
+//! Changes of watched nicknames, up to the largest one that the coordinator sends.
 
 use std::error::Error;
 
@@ -38,7 +37,7 @@ fn decode(event: &ProjectedEvent) -> Result<ProjectedEvent, CodecError> {
 }
 
 #[test]
-fn a_presence_change_round_trips_up_to_its_largest_size() -> TestResult {
+fn a_presence_change_of_any_size_is_read_as_it_was_written() -> TestResult {
     let small = PresenceChange {
         watchers: watchers(1),
         offline: vec![Nickname::parse("Alice")?],
@@ -51,7 +50,7 @@ fn a_presence_change_round_trips_up_to_its_largest_size() -> TestResult {
     };
     for change in [small, largest] {
         let event = ProjectedEvent::PresenceChanged(change);
-        assert!(decode(&event)? == event, "the change differs on the wire");
+        assert!(decode(&event)? == event);
     }
     Ok(())
 }

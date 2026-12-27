@@ -148,7 +148,7 @@ fn fixture() -> TestResult<(StateCoreFixture, EdgeFederation, HistoryPage)> {
             generation: GENERATION,
             kind: PendingKind::History { message: line()? },
             header,
-            bytes,
+            bytes: bytes.into(),
             sent: true,
             held: Vec::new(),
         },

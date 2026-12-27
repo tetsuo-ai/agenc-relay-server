@@ -1,10 +1,9 @@
 //! How accounts and sessions begin, change and end.
 //!
-//! A session belongs to a guest, to an account or to one device of an account,
-//! and that never changes while it lives. Whatever takes an authority away
-//! closes the sessions that rested on it in the same plan. Such a plan reports
-//! one `SessionHidden` for each closed session, which also reaches the edge
-//! that holds the connection.
+//! A session belongs to a guest, to an account or to one device of an account, and that never
+//! changes. When a password, a device or an account is no longer valid, the same plan closes the
+//! sessions that began with it. It has one `SessionHidden` for each of them, which also reaches the
+//! edge that holds the connection.
 
 use std::collections::BTreeSet;
 
@@ -37,7 +36,7 @@ pub(super) enum AccountChange {
 }
 
 impl DomainState {
-    /// Plans insertion of one account created by the authentication service.
+    /// Plans a new account.
     pub fn plan_account_created(&self, account: AccountState) -> Result<MutationPlan, DomainError> {
         if self.accounts.contains_key(&account.account_id) {
             return Err(DomainError::BadState);
@@ -475,14 +474,17 @@ impl DomainState {
             }
         }
         for channel in self.channels.values_mut() {
-            let grant_removed = channel.role_grants.remove(&account_id).is_some();
-            let invite_count = channel.invites.len();
-            channel
-                .invites
-                .retain(|_, invite| invite.target != Principal::Account(account_id));
-            if grant_removed || channel.invites.len() != invite_count {
+            if channel.role_grants.remove(&account_id).is_some() {
                 channel.revision = revision;
             }
+        }
+        self.end_invitations_of(Principal::Account(account_id), revision);
+    }
+
+    fn end_invitations_of(&mut self, person: Principal, revision: Revision) {
+        let invitations: Vec<_> = self.invitations_of(person).collect();
+        for (channel_id, invite_id, _) in invitations {
+            self.remove_invites(channel_id, &[invite_id], revision);
         }
     }
 
@@ -492,30 +494,15 @@ impl DomainState {
     }
 
     pub(super) fn apply_close_sessions(&mut self, users: &[UserId], revision: Revision) {
-        let mut guests = BTreeSet::new();
         for user_id in users {
             let Some(session) = self.remove_session(*user_id) else {
                 continue;
             };
-            if session.account_id.is_none() {
-                guests.insert(Principal::Guest(*user_id));
-            }
             for channel_id in session.joined_channels {
                 self.apply_part(channel_id, *user_id, revision);
             }
-        }
-        if guests.is_empty() {
-            return;
-        }
-        // An invitation to a guest ends with the only session it can mean.
-        for channel in self.channels.values_mut() {
-            let invite_count = channel.invites.len();
-            channel
-                .invites
-                .retain(|_, invite| !guests.contains(&invite.target));
-            if channel.invites.len() != invite_count {
-                channel.revision = revision;
-            }
+            // An invitation to a guest ends with the only session that it can mean.
+            self.end_invitations_of(Principal::Guest(*user_id), revision);
         }
     }
 }

@@ -10,7 +10,7 @@ use crate::{CodecError, SchemaObject};
 pub struct HistoryPage(SchemaObject);
 
 impl HistoryPage {
-    /// Takes an object that has been checked. The result around it limits its size.
+    /// Takes a page as an object.
     pub fn new(object: SchemaObject) -> Result<Self, CodecError> {
         expect_schema(&object, "result.history_page")?;
         Ok(Self(object))

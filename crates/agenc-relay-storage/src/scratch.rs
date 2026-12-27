@@ -24,12 +24,9 @@ use crate::{MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH, StorageError};
 pub(crate) const SCRATCH_TRANSACTION_ALLOWANCE: AllocationAllowance =
     AllocationAllowance::new(MAX_STORAGE_TRANSACTION_PHYSICAL_GROWTH);
 
-/// A transaction covers this many rows, or this many bytes of them, at the most.
-///
-/// Every page that a row changes counts, so the longest keys take about fourteen times their bytes.
-/// That is still far less than the allowance.
+/// A transaction covers this many rows at the most. Even if each of them lies on a page of its own,
+/// that takes far less than the allowance.
 pub(crate) const SCRATCH_SLICE_ROWS: usize = 4_096;
-pub(crate) const SCRATCH_SLICE_BYTES: usize = 1_048_576;
 
 const SCRATCH_CACHE_BYTES: usize = 8 * 1_048_576;
 /// The file grows by two regions at the most, which has to be less than a transaction may take.
@@ -309,7 +306,7 @@ mod tests {
     /// Stores rows in one transaction, with keys of this length.
     fn publish_rows(
         scratch: &mut ScratchDatabase<'_>,
-        rows: std::ops::Range<u32>,
+        rows: impl Iterator<Item = u32>,
         key_bytes: usize,
     ) -> Result<(), StorageError> {
         let transaction = scratch.begin()?;
@@ -417,17 +414,23 @@ mod tests {
     }
 
     #[test]
-    fn a_slice_of_the_longest_keys_takes_far_less_than_the_allowance() -> Result<(), StorageError> {
-        let directory = TestDirectory::create("long-keys")?;
+    fn a_slice_whose_rows_all_lie_on_other_pages_takes_far_less_than_the_allowance()
+    -> Result<(), StorageError> {
+        let directory = TestDirectory::create("far-apart")?;
         let mut scratch = directory.scratch(ALWAYS)?;
-        let rows = SCRATCH_SLICE_BYTES / (crate::MAX_STORED_KEY_BYTES + ROW_VALUE.len());
-        let rows = u32::try_from(rows).map_err(|_| StorageError::Overflow)?;
-        publish_rows(&mut scratch, 0..rows, crate::MAX_STORED_KEY_BYTES)?;
+        let key_bytes = 2 + crate::MAX_STORED_KEY_BYTES;
+        let rows = u32::try_from(SCRATCH_SLICE_ROWS).map_err(|_| StorageError::Overflow)?;
+        // So many rows do not fit on one page.
+        let distance = 64;
+        for slice in 0..distance {
+            publish_rows(&mut scratch, slice * rows..(slice + 1) * rows, key_bytes)?;
+        }
+        let far_apart = (0..rows).map(|row| row * distance);
+        publish_rows(&mut scratch, far_apart, key_bytes)?;
         let charged = scratch.charges.last().copied().unwrap_or_default();
-        assert!(
-            charged <= SCRATCH_TRANSACTION_ALLOWANCE.bytes() / 8,
-            "{charged}"
-        );
+        let each_on_its_own_page = u64::from(rows) * 4_096;
+        let expected = each_on_its_own_page..=SCRATCH_TRANSACTION_ALLOWANCE.bytes() / 8;
+        assert!(expected.contains(&charged), "{charged}");
         Ok(())
     }
 }

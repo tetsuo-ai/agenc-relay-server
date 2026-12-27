@@ -1,11 +1,13 @@
 //! Sessions, their nicknames and what is bound to them.
 
 use agenc_relay_domain::{
-    AccountCommand, CanonicalCommand, DomainError, DomainEvent, DurableWrite, PresenceCommand,
-    SessionSeed,
+    AccountCommand, CanonicalCommand, CommandEnvelope, DomainError, DomainEvent, DurableWrite,
+    PresenceCommand, SessionSeed,
 };
-use agenc_relay_testkit::bytes;
-use agenc_relay_types::{DisplayName, Generation, ServerId, SessionId, UserId};
+use agenc_relay_testkit::{bytes, deterministic_cloak};
+use agenc_relay_types::{
+    DisplayName, Generation, PublicCloak, Revision, ServerId, SessionId, UserId,
+};
 
 use crate::commands::nick;
 use crate::world::{NOW, World, reasons};
@@ -64,30 +66,59 @@ fn a_user_can_change_the_letter_case_of_the_own_nickname() {
 }
 
 #[test]
-fn a_public_cloak_can_be_used_again_after_its_session_closes() {
+fn a_session_can_change_its_real_name() {
     let mut world = World::new();
-    let first = world.guest("First");
-    let public_cloak = world.session(first).public_cloak();
-    let seed = |world: &World| SessionSeed {
+    let alice = world.guest("Alice");
+    let name = || DisplayName::prepare("Alice Example").unwrap();
+    let changed = world.run(alice, || CanonicalCommand::setname(name()));
+    let event = DomainEvent::DisplayNameChanged(alice.user_id);
+    assert_eq!(changed.events(), [event]);
+    assert!(*world.session(alice).display_name() == name());
+}
+
+#[test]
+fn nobody_sees_the_modes_of_somebody_else() {
+    let mut world = World::new();
+    let alice = world.person("Alice");
+    world.another_session(alice, "Laptop");
+    let modes_of = |name| move || CanonicalCommand::user_mode_query(nick(name));
+    assert_eq!(world.refused(alice, modes_of("ALICE")), None);
+    for name in ["Laptop", "Nobody"] {
+        let refused = world.refused(alice, modes_of(name));
+        assert_eq!(refused, Some(DomainError::Forbidden), "{name}");
+    }
+}
+
+/// The seed of a guest on another relay.
+fn seed_elsewhere(world: &World, public_cloak: PublicCloak) -> SessionSeed {
+    SessionSeed {
         session_id: SessionId::from_bytes(bytes(100)),
         user_id: UserId::from_bytes(bytes(101)),
         home_server_id: ServerId::from_bytes(bytes(102)),
         account_id: None,
         device: None,
         account_session_generation: Generation::new(0),
-        nickname: nick("Second"),
-        display_name: DisplayName::prepare("Second").unwrap(),
+        nickname: nick("Elsewhere"),
+        display_name: DisplayName::prepare("Elsewhere").unwrap(),
         public_cloak,
         created_at_utc: NOW,
         revision: world.state.revision(),
+    }
+}
+
+#[test]
+fn a_public_cloak_can_be_used_again_after_its_session_closes() {
+    let mut world = World::new();
+    let first = world.guest("First");
+    let public_cloak = world.session(first).public_cloak();
+    let open = |world: &World| {
+        let seed = seed_elsewhere(world, public_cloak);
+        world.state.plan_session_opened(seed)
     };
-    assert_eq!(
-        world.state.plan_session_opened(seed(&world)).err(),
-        Some(DomainError::BadState)
-    );
+    assert_eq!(open(&world).err(), Some(DomainError::BadState));
 
     world.disconnect(first);
-    let plan = world.state.plan_session_opened(seed(&world)).unwrap();
+    let plan = open(&world).unwrap();
     let second = UserId::from_bytes(bytes(101));
     assert_eq!(
         world.apply(plan).events(),
@@ -96,16 +127,75 @@ fn a_public_cloak_can_be_used_again_after_its_session_closes() {
 }
 
 #[test]
-fn a_plan_made_before_another_change_is_refused() {
+fn people_on_a_relay_without_a_link_do_nothing_and_get_no_messages() {
     let mut world = World::new();
     let alice = world.guest("Alice");
-    let late = world.plan(alice, "NICK TooLate");
+    let seed = seed_elsewhere(&world, deterministic_cloak(100).unwrap());
+    let home = seed.home_server_id;
+    let plan = world.state.plan_session_opened(seed).unwrap();
+    world.apply(plan);
+    let other = world.named("Elsewhere");
+    let (to_other, to_alice) = ("PRIVMSG Elsewhere :hello", "PRIVMSG Alice :hello");
+    for (is_linked, answers) in [
+        (true, [None, None]),
+        (
+            false,
+            [Some(DomainError::NotFound), Some(DomainError::ServerBusy)],
+        ),
+        (true, [None, None]),
+    ] {
+        if is_linked {
+            world.state.resume_federation_peer(home);
+        } else {
+            world.state.suspend_federation_peer(home);
+        }
+        assert_eq!(
+            world.state.session_authority_available(other.user_id),
+            is_linked
+        );
+        assert!(world.state.session_authority_available(alice.user_id));
+        assert_eq!(world.refused(alice, to_other), answers[0]);
+        assert_eq!(world.refused(other, to_alice), answers[1]);
+    }
+}
 
+#[test]
+fn a_command_holds_only_for_its_own_session_and_the_present_state() {
+    let mut world = World::new();
+    let alice = world.guest("Alice");
+    let bob = world.guest("Bob");
+    world.disconnect(bob);
+    let revision = world.state.revision();
+    let authorized = |world: &World, session_id, user_id, revision| {
+        let command = CanonicalCommand::part_all();
+        let envelope = CommandEnvelope::new(session_id, user_id, revision, command);
+        world.state.authorize(envelope)
+    };
+    for (session, user, revision, refusal) in [
+        (
+            bob.session_id,
+            alice.user_id,
+            revision,
+            DomainError::StaleGeneration,
+        ),
+        (bob.session_id, bob.user_id, revision, DomainError::NotFound),
+        (
+            alice.session_id,
+            alice.user_id,
+            Revision::new(1),
+            DomainError::StaleRevision,
+        ),
+    ] {
+        let refused = authorized(&world, session, user, revision).err();
+        assert_eq!(refused, Some(refusal));
+    }
+
+    let authorized = authorized(&world, alice.session_id, alice.user_id, revision).unwrap();
+    let late = world.plan(alice, "NICK TooLate");
     world.run(alice, "NICK Winner");
-    assert_eq!(
-        world.state.apply(late).err(),
-        Some(DomainError::StaleRevision)
-    );
+    let stale = Some(DomainError::StaleRevision);
+    assert_eq!(world.state.plan_authorized(authorized, None).err(), stale);
+    assert_eq!(world.state.apply(late).err(), stale);
     assert_eq!(world.session(alice).nickname().presentation(), "Winner");
 }
 
@@ -118,13 +208,13 @@ fn deleting_an_account_removes_its_invitations_and_no_others() {
     world.run(owner, "JOIN #room");
     world.run(owner, "INVITE InvitedAccount #room");
     world.run(owner, "INVITE InvitedGuest #room");
-    assert_eq!(world.channel("#room").pending_invites().count(), 2);
+    assert_eq!(world.invited("#room").len(), 2);
 
     let (account, generation) = world.account(invited);
     let plan = world.state.plan_account_deleted(account, generation);
     world.apply(plan.unwrap());
     assert!(world.state.session(invited.user_id).is_none());
-    assert_eq!(world.channel("#room").pending_invites().count(), 1);
+    assert_eq!(world.invited("#room").len(), 1);
 }
 
 #[test]
@@ -145,10 +235,13 @@ fn a_session_watches_a_hundred_nicknames_and_only_those_with_room_are_added() {
     }
     world.run(user, watch(80..98));
     // 97 is there, 98 and 99 are the last ones for which there is room.
-    let receipt = world.run(user, watch(97..102));
+    let plan = world.plan(user, watch(97..102));
     let no_room = |name: &str| (name.to_owned(), DomainError::LimitExceeded);
     let refused = [no_room("watch100"), no_room("watch101")];
-    assert_eq!(reasons(receipt.failures()), refused);
+    assert_eq!(reasons(plan.failures()), refused);
+    // The list ends with the connection, so nobody stores it.
+    assert!(plan.durable_writes().is_empty());
+    world.apply(plan);
     let watched = |world: &World, name| {
         let mut watched = world.session(user).monitored_nicknames();
         watched.any(|nickname| *nickname == nick(name))
@@ -157,8 +250,7 @@ fn a_session_watches_a_hundred_nicknames_and_only_those_with_room_are_added() {
     assert_eq!(world.session(user).monitored_nicknames().count(), 100);
 
     assert_eq!(world.refused_targets(user, watch(100..102)), refused);
-    let receipt = world.run(user, watch(98..100));
-    assert!(receipt.failures().is_empty());
+    assert!(world.plan(user, watch(98..100)).failures().is_empty());
 
     world.run(user, || {
         let names = vec![nick("watch000"), nick("watch001")];

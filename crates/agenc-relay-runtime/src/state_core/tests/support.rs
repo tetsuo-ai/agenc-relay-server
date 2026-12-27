@@ -1,4 +1,4 @@
-//! Shared observer, plan and fanout helpers for the state-core branch tests.
+//! What several of these tests need.
 #![forbid(unsafe_code)]
 
 use agenc_relay_domain::{
@@ -9,18 +9,21 @@ use agenc_relay_testkit::DomainTestIdentity;
 use agenc_relay_types::{ChannelInstanceId, ChannelName, TransactionId};
 
 use super::*;
-use crate::state_core::inbox::ConnectionClosePort;
-use crate::state_core::{StateCore, StateCoreContext};
-use crate::test_support::{Observed, RunParts, apply_live_plan, observer, plan_live};
+use crate::cancel::CancellationToken;
+use crate::state_core::StateCoreContext;
+use crate::state_core::inbox::{
+    ConnectionClosePort, LifecycleControl, connection_close_channel, lifecycle_channel,
+};
+use crate::test_support::{Observed, RunParts, apply_live_plan, go_through, observer, plan_live};
 
-/// Installs an observer on `state` and returns what it sees.
+/// Lets the test see what the state owner logs and counts.
 pub(super) fn observe(state: &mut StateCore) -> Observed {
     let (observer, observed) = observer();
     state.install_observer(observer);
     observed
 }
 
-/// A durable account-creation plan against the live revision.
+/// A change to be stored: a new account.
 pub(super) fn account_plan(context: &StateCoreContext, seed: u8) -> TestResult<MutationPlan> {
     let account = agenc_relay_domain::AccountState::new(
         agenc_relay_testkit::account_id(seed),
@@ -73,7 +76,7 @@ pub(super) fn first_receipt(transaction_id: TransactionId) -> CommitReceipt {
     }
 }
 
-/// The ends that a test drives a running actor with.
+/// What a test does to a running state owner.
 pub(super) struct Controls {
     pub(super) inbox: mpsc::Sender<StateCoreMessage>,
     pub(super) closes: ConnectionClosePort,
@@ -81,26 +84,12 @@ pub(super) struct Controls {
     pub(super) token: CancellationToken,
 }
 
-/// Runs `fixture` under a root token the driver may cancel and hands the
-/// stopped core back for inspection.
-pub(super) async fn run_fixture<Driver, Output>(
-    fixture: &mut StateCoreFixture,
-    driver: impl FnOnce(Controls) -> Driver,
-) -> TestResult<(StateCoreExit, Output, StateCore)>
-where
-    Driver: Future<Output = TestResult<Output>>,
-{
-    run_parts(fixture.take_run_parts()?, driver).await
-}
-
-/// Runs a core that the test has taken out of its fixture.
-pub(super) async fn run_parts<Driver, Output>(
+/// Runs a state owner and beside it `driver`. Returns why the state owner has ended, what the
+/// driver says, and the state that is left. It also ends when the driver drops the inbox.
+pub(super) async fn run<Output>(
     mut parts: RunParts,
-    driver: impl FnOnce(Controls) -> Driver,
-) -> TestResult<(StateCoreExit, Output, StateCore)>
-where
-    Driver: Future<Output = TestResult<Output>>,
-{
+    driver: impl AsyncFnOnce(Controls) -> TestResult<Output>,
+) -> TestResult<(StateCoreExit, Output, Box<StateCore>)> {
     let (inbox, inbox_receiver) = mpsc::channel(8);
     let (closes, close_inbox) = connection_close_channel();
     let (lifecycle, lifecycle_receiver) = lifecycle_channel();
@@ -121,8 +110,25 @@ where
         parts.crypto,
         token,
     );
-    let (exit, output) = tokio::join!(run, driven);
+    // What the driver sends before it waits for anything is there when the loop begins.
+    let (output, exit) = Box::pin(async { tokio::join!(biased; driven, run) }).await;
     Ok((exit, output?, parts.state))
+}
+
+/// Runs a state owner until `work` is done, and stops it. Returns what `work` says and the state
+/// that is left.
+pub(super) async fn serve<Output>(
+    parts: RunParts,
+    work: impl AsyncFnOnce(&Controls) -> TestResult<Output>,
+) -> TestResult<(Output, Box<StateCore>)> {
+    let (exit, (_controls, output), state) = run(parts, async |controls| {
+        let output = work(&controls).await?;
+        go_through(&controls.lifecycle, &[LifecyclePhase::Stop]).await?;
+        Ok((controls, output))
+    })
+    .await?;
+    assert_eq!(exit, StateCoreExit::Stopped);
+    Ok((output, state))
 }
 
 /// Applies a command of a user that changes something.

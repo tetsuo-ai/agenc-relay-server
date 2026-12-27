@@ -1,4 +1,4 @@
-//! `result.<kind>` arms, whole results and `FederationReply` values.
+//! The results of requests, and the lines for clients in them.
 
 use agenc_relay_client_wire::{WireMessage, numeric_reply};
 use agenc_relay_domain::DomainError;
@@ -20,7 +20,7 @@ use super::{
     account_text, optional_account_id, optional_token, presence, presence_of, unsigned_value,
 };
 
-/// The typed content of one result arm.
+/// What the result of a request says. Its lines are apart.
 #[derive(Eq, PartialEq)]
 pub(crate) enum ResultArm {
     /// `failed`: the coordinator did not carry the request out. What a client is told of a refused
@@ -28,14 +28,14 @@ pub(crate) enum ResultArm {
     Failed(PublicErrorCode),
     /// `answered`: the coordinator has carried the request out, and the replies are for the client.
     Answered,
-    /// `session_registered`.
+    /// `session_registered`: the client has a session.
     SessionRegistered(SessionRegistered),
     /// `login_answered`: the answer to one message of a login. The bytes are for the client.
     LoginAnswered {
         outcome: LoginOutcome,
         answer: Vec<u8>,
     },
-    /// `reply_page`.
+    /// `reply_page`: a part of a long answer. With a cursor there are more.
     ReplyPage {
         snapshot_token: [u8; 32],
         page_sequence: u32,
@@ -47,7 +47,7 @@ pub(crate) enum ResultArm {
     HistoryExpired { original_result_object_id: [u8; 32] },
 }
 
-/// The `session_registered` arm fields.
+/// The session of a client that has registered.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct SessionRegistered {
     pub session_id: SessionId,
@@ -57,7 +57,7 @@ pub(crate) struct SessionRegistered {
 }
 
 impl ResultArm {
-    /// Returns the registered result kind.
+    /// The kind of the result.
     pub(crate) const fn kind(&self) -> FederationResultKind {
         match self {
             Self::Failed(_) => FederationResultKind::Failed,
@@ -70,7 +70,7 @@ impl ResultArm {
         }
     }
 
-    /// Encodes the arm as its `result.<kind>` object.
+    /// The object of the result.
     pub(crate) fn to_object(&self) -> Result<SchemaObject, CodecError> {
         let name = result_schema_name(self.kind());
         match self {
@@ -113,7 +113,7 @@ impl ResultArm {
         }
     }
 
-    /// Decodes one `result.<kind>` object.
+    /// Reads the object of a result of this kind.
     pub(crate) fn from_object(
         kind: FederationResultKind,
         object: &SchemaObject,
@@ -157,12 +157,12 @@ impl ResultArm {
 /// each of five fields and up to 15 parameters.
 const RESULT_VALUES: usize = 1 << 15;
 
-/// The budget that decodes every permitted result.
+/// What is enough to read any result.
 pub(crate) const fn result_budget() -> DecodeBudget {
     DecodeBudget::new(1 << 20, RESULT_VALUES)
 }
 
-/// One decoded `FederationResult`.
+/// A result with its header and its lines.
 pub(crate) struct ResultObject {
     pub(crate) header: ResultHeader,
     object: SchemaObject,
@@ -170,7 +170,7 @@ pub(crate) struct ResultObject {
 }
 
 impl ResultObject {
-    /// Decodes one complete result object.
+    /// Reads a result.
     pub(crate) fn read(bytes: &[u8], budget: &mut DecodeBudget) -> Result<Self, CodecError> {
         let object = SchemaObject::decode_exact("FederationResult", bytes, budget)?;
         let header = ResultHeader::from_object(&object)?;
@@ -182,13 +182,13 @@ impl ResultObject {
         })
     }
 
-    /// The `FederationReply` objects of the result's reply block.
+    /// The lines for the client, as [`reply_line`] reads them.
     pub(crate) fn replies(&self) -> Result<&[SchemaObject], CodecError> {
         vector(&self.object, "replies")
     }
 }
 
-/// Encodes the result of one request, whose opcode fixes the permitted kinds.
+/// Writes the result of a request. Not every operation has every kind of result.
 pub(crate) fn encode_result(
     opcode: FederationOpcode,
     header: &ResultHeader,
@@ -219,8 +219,8 @@ pub(crate) const fn failure_code(error: DomainError) -> PublicErrorCode {
     }
 }
 
-/// Encodes a line that is meant for a client of an edge. The edge puts its own name where the
-/// line comes from `relay`, the name that the client knows it by.
+/// A line for a client of an edge. Where it comes from `relay`, the edge puts its own name, because
+/// that is the relay that the client knows.
 pub(crate) fn reply_object(message: &WireMessage, relay: &str) -> Result<SchemaObject, CodecError> {
     let mut parameters = Vec::new();
     parameters
@@ -246,7 +246,7 @@ pub(crate) fn reply_object(message: &WireMessage, relay: &str) -> Result<SchemaO
     )
 }
 
-/// Decodes one `FederationReply` into the line that the client of `relay` gets.
+/// Reads a line as a client of `relay` gets it.
 pub(crate) fn reply_line(object: &SchemaObject, relay: &str) -> Result<WireMessage, CodecError> {
     expect_schema(object, "FederationReply")?;
     let source = match text(object, "source")? {

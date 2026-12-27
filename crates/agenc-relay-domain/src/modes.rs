@@ -13,7 +13,6 @@ use crate::federation::record::{
     MembershipRecord, MembershipView, ProjectedModeChange, SourceView,
 };
 use crate::model::{ChannelState, DomainState, ListEntry, Membership, Role, Visibility};
-use crate::persist::typed_mask_text;
 
 /// The changes that turn `before` into `after`. `state` knows the members.
 pub(crate) fn mode_changes(
@@ -56,7 +55,7 @@ fn list_changes<'a>(
         .map(move |(direction, entry)| ProjectedModeChange::List {
             direction,
             mode,
-            mask: typed_mask_text(&entry.mask),
+            mask: entry.mask.to_text(),
         })
 }
 

@@ -22,9 +22,8 @@ use crate::{
     CommitOutcome, FilesystemCause, InitialStorageRecord, LIVE_RECORD_KIND, LoginIndexKeyState,
     PersistentRecordValue, ReadPlan, RecordMutation, RecordReference, RollbackGuard,
     SCHEMA_GENERATION, StorageAccountingLimits, StorageFaultBoundary, StorageFaultCase,
-    StorageFaultSite, StorageInitializationConfig, StorageInitializationOutcome,
-    StorageMutationBatch, StorageMutationHead, StorageOwner, StorageSealContext, StoredKey,
-    initialize_storage,
+    StorageFaultSite, StorageInitializationConfig, StorageMutationBatch, StorageMutationHead,
+    StorageOwner, StorageSealContext, StoredKey, initialize_storage,
 };
 
 const NETWORK: [u8; 32] = [1; 32];
@@ -102,7 +101,7 @@ impl Fixture {
         let network_id = NetworkId::from_bytes(NETWORK);
         let login_state =
             LoginIndexKeyState::stable(1, LoginIndexKey::from_bytes(LOGIN_KEY).key_id(network_id))?;
-        let outcome = initialize_storage(StorageInitializationConfig {
+        initialize_storage(StorageInitializationConfig {
             state_directory: StateDirectory::open(&source)?,
             header_tbs: DatabaseHeaderTbs {
                 server_incarnation: ServerIncarnation::from_bytes([9; 16]),
@@ -124,15 +123,8 @@ impl Fixture {
             state_generation: 1,
             limits: limits(),
         })?;
-        let StorageInitializationOutcome::Complete {
-            logical_database_bytes,
-            backup_stream_bytes,
-            ..
-        } = outcome
-        else {
-            return Err(StorageError::Unavailable);
-        };
         let owner = StorageOwner::start(open_config(&source, SOURCE_MASTER, SOURCE_GUARD)?)?;
+        let state = owner.recovered_state();
         let batch = StorageMutationBatch::new(
             StorageMutationHead {
                 transaction_id: agenc_relay_types::TransactionId::from_bytes([12; 16]),
@@ -141,9 +133,9 @@ impl Fixture {
                 advances_state: true,
             },
             StorageAccountingLimits {
-                current_logical_database_bytes: logical_database_bytes,
+                current_logical_database_bytes: state.logical_database_bytes(),
                 current_bulk_database_bytes: 0,
-                current_backup_stream_bytes: backup_stream_bytes,
+                current_backup_stream_bytes: state.backup_stream_bytes(),
                 database_max_bytes: limits().database_max_bytes,
                 backup_max_bytes: limits().backup_max_bytes,
             },

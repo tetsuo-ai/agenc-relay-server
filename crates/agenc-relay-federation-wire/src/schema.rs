@@ -1,20 +1,20 @@
-//! Static federation schema descriptors.
+//! How the structures of the registry are described.
 
-/// Minimal fixed-width prefix used by one bounded vector.
+/// How many bytes the length in front of a value takes: as few as the longest value needs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LengthWidth {
-    /// One-byte unsigned prefix.
+    /// One byte.
     U8,
-    /// Two-byte unsigned prefix.
+    /// Two bytes.
     U16,
-    /// Three-byte unsigned prefix.
+    /// Three bytes.
     U24,
-    /// Four-byte unsigned prefix.
+    /// Four bytes.
     U32,
 }
 
 impl LengthWidth {
-    /// Returns the encoded prefix width in bytes.
+    /// The number of bytes.
     #[must_use]
     pub const fn bytes(self) -> usize {
         match self {
@@ -26,77 +26,73 @@ impl LengthWidth {
     }
 }
 
-/// One static field grammar in a federation schema.
+/// The type of a field.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FieldKind {
-    /// Exact unsigned 8-bit integer.
-    Uint8,
-    /// Exact unsigned 16-bit integer.
+    /// A number of 16 bits.
     Uint16,
-    /// Exact unsigned 24-bit integer.
-    Uint24,
-    /// Exact unsigned 32-bit integer.
+    /// A number of 32 bits.
     Uint32,
-    /// Exact unsigned 64-bit integer.
+    /// A number of 64 bits.
     Uint64,
-    /// Fixed bytes without a length prefix.
+    /// Always the same number of bytes, without a length in front.
     FixedOpaque {
-        /// Exact byte length.
+        /// How many bytes.
         length: usize,
     },
-    /// Bounded opaque bytes with a minimal fixed-width prefix.
+    /// Bytes with their length in front.
     VariableOpaque {
-        /// Inclusive minimum byte length.
+        /// The fewest bytes.
         minimum: usize,
-        /// Inclusive maximum byte length.
+        /// The most bytes.
         maximum: usize,
-        /// Prefix width derived from the maximum.
+        /// How long the length in front is.
         width: LengthWidth,
     },
-    /// A closed `u16` enum registry.
+    /// A number of 16 bits that the registry has a name for.
     Enumeration {
-        /// Registry type name.
+        /// The name of the enumeration.
         registry: &'static str,
     },
-    /// One nested static structure.
+    /// Another structure.
     Structure {
-        /// Required nested schema name.
+        /// Its name.
         schema: &'static str,
     },
-    /// A bounded element-count vector of nested structures.
+    /// A list of structures with their number in front.
     Vector {
-        /// Element schema name.
+        /// The name of the structure.
         schema: &'static str,
-        /// Inclusive minimum element count.
+        /// The fewest elements.
         minimum: usize,
-        /// Inclusive maximum element count.
+        /// The most elements.
         maximum: usize,
-        /// Prefix width derived from the maximum.
+        /// How long the length in front is.
         width: LengthWidth,
     },
 }
 
-/// One named field in a federation structure.
+/// A field of a structure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FieldDescriptor {
-    /// Exact field name from the registry.
+    /// Its name in the registry.
     pub name: &'static str,
-    /// Exact field encoding grammar.
+    /// Its type.
     pub kind: FieldKind,
 }
 
-/// One complete federation structure or registered union arm.
+/// A structure.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SchemaDescriptor {
-    /// Exact schema or arm name.
+    /// Its name in the registry.
     pub name: &'static str,
-    /// Fields in canonical encoding order.
+    /// Its fields in the order in which they are encoded.
     pub fields: &'static [FieldDescriptor],
 }
 
 include!("generated_schema.rs");
 
-/// Finds one schema by its exact registry name.
+/// The structure with this name in the registry.
 #[must_use]
 pub fn schema_by_name(name: &str) -> Option<&'static SchemaDescriptor> {
     SCHEMA_REGISTRY.iter().find(|schema| schema.name == name)

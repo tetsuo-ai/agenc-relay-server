@@ -2,7 +2,7 @@
 //! and only the installation holds the batches back.
 #![forbid(unsafe_code)]
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use agenc_relay_admin::AdminAuditPhase;
 use agenc_relay_storage::{
@@ -12,17 +12,14 @@ use agenc_relay_storage::{
 use agenc_relay_testkit::account_id;
 use agenc_relay_types::Generation;
 
-use super::support::{account_plan, observe, run_parts, submit_audit};
+use super::support::{Controls, account_plan, observe, submit_audit};
 use super::*;
 use crate::state_core::fanout::FanoutRequest;
 use crate::state_core::{
     CommandObservation, CommandRouter, DefaultRouter, RouteOutcome, StateCore, StateCoreContext,
 };
 use crate::test_support::audit::audit_event;
-use crate::test_support::{RunParts, login_rows, varied_entropy};
-
-/// Longer than storage needs on a busy machine, so that a wait without an end fails its test.
-const PATIENCE: Duration = Duration::from_secs(20);
+use crate::test_support::{RunParts, STOP, go_through, login_rows};
 
 /// Storage that reads the rows for a checkpoint when this many batches are stored, but only once
 /// the test releases it.
@@ -229,13 +226,8 @@ async fn a_running_core_installs_checkpoints_between_its_batches() -> TestResult
     });
     let before = state.context.head.storage_commit_sequence;
     stage(&mut state.context, 1)?;
-    let (exit, _inbox, state) = run_parts(fixture.take_run_parts()?, |controls| async move {
-        tokio::time::timeout(PATIENCE, is_done).await??;
-        let _stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
-        Ok(controls.inbox)
-    })
-    .await?;
-    assert_eq!(exit, StateCoreExit::Stopped);
+    let is_done = async |_: &Controls| Ok(tokio::time::timeout(PATIENCE, is_done).await??);
+    let ((), state) = serve(fixture.take_run_parts()?, is_done).await?;
     let stored = state.context.head.storage_commit_sequence - before;
     let checkpoints = stored - u64::from(BATCHES);
     assert!(checkpoints >= 2, "{checkpoints}");
@@ -260,14 +252,11 @@ async fn a_core_without_work_installs_a_checkpoint_before_it_serves_an_operator(
     let event = audit_event(AdminAuditPhase::Observed, "MOTD")?;
     let request = tokio::spawn(async move { operator.commit_audit(event).await });
     tokio::task::yield_now().await;
-    let (exit, _inbox, state) = run_parts(parts, |controls| async move {
+    let ((), state) = serve(parts, async |_controls| {
         assert_eq!(tokio::time::timeout(PATIENCE, request).await??, Ok(()));
-        until(|| Ok(stored_commits(&port)? == before + 2)).await?;
-        let _stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
-        Ok(controls.inbox)
+        until(|| Ok(stored_commits(&port)? == before + 2)).await
     })
     .await?;
-    assert_eq!(exit, StateCoreExit::Stopped);
     assert_eq!(state.context.head.storage_commit_sequence, before + 2);
     assert_eq!(state.checkpoint_pending, None);
     Ok(())
@@ -326,22 +315,10 @@ async fn a_stop_waits_for_no_scan_and_installs_nothing() -> TestResult {
     let storage = held_after(1);
     let mut fixture = fixture_over(&storage, true)?;
     store_early(&mut fixture, 1).await?;
-    let parts = fixture.take_run_parts()?;
-    let (exit, _inbox, state) = run_parts(parts, |controls| async move {
-        for phase in [
-            LifecyclePhase::Quiesce,
-            LifecyclePhase::Drain,
-            LifecyclePhase::Flush,
-            LifecyclePhase::Stop,
-        ] {
-            let ended = tokio::time::timeout(PATIENCE, controls.lifecycle.request(phase)).await?;
-            assert_eq!(ended, Ok(()), "{phase:?}");
-        }
-        Ok(controls.inbox)
+    serve(fixture.take_run_parts()?, async |controls| {
+        go_through(&controls.lifecycle, &STOP[..3]).await
     })
     .await?;
-    assert_eq!(exit, StateCoreExit::Stopped);
-    drop(state);
     assert_stored(fixture, 1..=1)?;
 
     // The same if storage has read the rows already.

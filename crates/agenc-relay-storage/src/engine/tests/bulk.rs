@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::{BulkWrite, FilesystemCause, MAX_BULK_ROWS, MAX_OPAQUE_KEY_BYTES};
+use crate::{BulkWrite, FilesystemCause, MAX_BULK_ROWS, MAX_STORED_KEY_BYTES};
 
 const DATA: TableId = TableId::ConversationData;
 const TABLES: [TableId; 3] = [TableId::ConversationState, DATA, TableId::OneTimeKeyPackage];
@@ -260,8 +260,7 @@ fn a_batch_draws_one_nonce_for_every_row_that_it_seals() -> Result<(), StorageEr
 }
 
 #[test]
-fn a_bulk_write_names_a_bulk_table_a_short_key_and_a_bounded_row() -> Result<(), StorageError> {
-    let long = |bytes| StoredKey::new(vec![1; bytes]);
+fn a_bulk_write_names_a_bulk_table_and_a_row_that_can_be_sealed() -> Result<(), StorageError> {
     for table in TableId::ALL {
         let expected = if table.is_bulk() {
             Ok(())
@@ -271,18 +270,6 @@ fn a_bulk_write_names_a_bulk_table_a_short_key_and_a_bounded_row() -> Result<(),
         assert_eq!(put(table, 1, Vec::new()).map(|_| ()), expected);
         assert_eq!(delete(table, 1).map(|_| ()), expected);
         assert_eq!(delete_range(table, 1, 2, 1).map(|_| ()), expected);
-    }
-    let longest = MAX_OPAQUE_KEY_BYTES;
-    BulkWrite::put(DATA, long(longest)?, Vec::new())?;
-    BulkWrite::delete(DATA, long(longest)?)?;
-    BulkWrite::delete_range(DATA, long(1)?, long(longest)?, 1)?;
-    for refused in [
-        BulkWrite::put(DATA, long(longest + 1)?, Vec::new()),
-        BulkWrite::delete(DATA, long(longest + 1)?),
-        BulkWrite::delete_range(DATA, long(longest + 1)?, key(u32::MAX)?, 1),
-        BulkWrite::delete_range(DATA, long(1)?, long(longest + 1)?, 1),
-    ] {
-        assert_eq!(refused.map(|_| ()), Err(StorageError::InvalidEncoding));
     }
     let largest = agenc_relay_crypto::MAX_STORAGE_PLAINTEXT_BYTES;
     put(DATA, 1, vec![0; largest])?;
@@ -298,7 +285,7 @@ fn a_bulk_write_names_a_bulk_table_a_short_key_and_a_bounded_row() -> Result<(),
 }
 
 #[test]
-fn a_batch_with_bulk_writes_is_bounded_like_every_other() -> Result<(), StorageError> {
+fn a_batch_with_bulk_writes_has_the_same_limits_as_every_other() -> Result<(), StorageError> {
     let mut fixture = EngineFixture::create()?;
     let engine = fixture.engine_mut()?;
     let head = current_head(engine);
@@ -376,7 +363,7 @@ fn the_largest_bulk_batch_fits_the_growth_of_one_transaction() -> Result<(), Sto
     let mut fixture = EngineFixture::create()?;
     let engine = fixture.engine_mut()?;
     let long_key = |number: u32| {
-        let mut bytes = vec![1; MAX_OPAQUE_KEY_BYTES - 4];
+        let mut bytes = vec![1; MAX_STORED_KEY_BYTES - 4];
         bytes.extend_from_slice(&number.to_be_bytes());
         StoredKey::new(bytes)
     };
@@ -388,7 +375,7 @@ fn the_largest_bulk_batch_fits_the_growth_of_one_transaction() -> Result<(), Sto
     commit(engine, Vec::new(), large)?;
 
     // 16 MiB of keys and sealed records.
-    let plaintext_bytes = 4_096 - MAX_OPAQUE_KEY_BYTES - crate::MIN_SEALED_RECORD_BYTES;
+    let plaintext_bytes = 4_096 - MAX_STORED_KEY_BYTES - crate::MIN_SEALED_RECORD_BYTES;
     let largest = |last_row_bytes| -> Result<Vec<BulkWrite>, StorageError> {
         (1..=rows)
             .map(|number| {
@@ -562,7 +549,7 @@ fn a_damaged_bulk_row_is_an_error_for_its_reader_only() -> Result<(), StorageErr
             sealed
                 .open(
                     &engine.master_key,
-                    engine.binding,
+                    engine.header.tbs().binding(),
                     DATA,
                     BULK_RECORD_SCHEMA,
                     generation,

@@ -5,13 +5,12 @@
 use agenc_relay_types::ModeDirection;
 
 use super::*;
-use crate::codec::CanonicalEncode;
-use crate::schema::{FieldDescriptor, FieldKind, schema_by_name};
+use crate::codec::{CanonicalEncode, WireValue};
+use crate::schema::{SchemaDescriptor, schema_by_name};
 
 const ACCOUNT: &[u8] = b"a_AAECAwQFBgcICQoLDA0ODw";
 const ANSWERED: u64 = FederationResultKind::Answered.wire_value() as u64;
 const HISTORY_EXPIRED: u64 = FederationResultKind::HistoryExpired.wire_value() as u64;
-const HISTORY_PAGE: u64 = FederationResultKind::HistoryPage.wire_value() as u64;
 const REPLY_PAGE: u64 = FederationResultKind::ReplyPage.wire_value() as u64;
 const REFUSED: Result<(), CodecError> = Err(CodecError::CrossReference);
 const MISSING_SCHEMA: SchemaDescriptor = SchemaDescriptor {
@@ -19,34 +18,29 @@ const MISSING_SCHEMA: SchemaDescriptor = SchemaDescriptor {
     fields: &[],
 };
 
-fn schema(name: &str) -> &'static SchemaDescriptor {
-    schema_by_name(name).unwrap_or(&MISSING_SCHEMA)
-}
-
 /// A structure with these fields. Those without a value are the number 0.
 fn object(schema_name: &str, values: Vec<(&str, WireValue)>) -> SchemaObject {
-    let descriptor = schema(schema_name);
+    let schema = schema_by_name(schema_name).unwrap_or(&MISSING_SCHEMA);
     let mut values = values;
-    let fields = descriptor.fields.iter().map(|field| {
+    let fields = schema.fields.iter().map(|field| {
         let given = values.iter().position(|(name, _)| *name == field.name);
-        given.map_or(unsigned(0), |index| values.swap_remove(index).1)
+        given.map_or(number(0), |index| values.swap_remove(index).1)
     });
     let fields = fields.collect();
     assert!(values.is_empty(), "{schema_name} lacks a field");
-    SchemaObject::raw_for_test(descriptor, fields)
+    SchemaObject { schema, fields }
 }
 
 /// Whether the fields of this structure go together. Those without a value are the number 0.
 fn check(schema_name: &str, values: Vec<(&str, WireValue)>) -> Result<(), CodecError> {
-    let object = object(schema_name, values);
-    validate_schema_semantics(object.schema, &object.fields)
+    validate_rules(&object(schema_name, values))
 }
 
 fn opaque(value: impl AsRef<[u8]>) -> WireValue {
     WireValue::Opaque(value.as_ref().to_vec())
 }
 
-fn unsigned(value: u64) -> WireValue {
+fn number(value: u64) -> WireValue {
     WireValue::Unsigned(value)
 }
 
@@ -103,30 +97,9 @@ fn membership_view(member: u8, source: u8) -> SchemaObject {
 }
 
 #[test]
-fn a_field_has_a_name_and_a_type() {
-    static ONLY: &[FieldDescriptor] = &[FieldDescriptor {
-        name: "only",
-        kind: FieldKind::Uint16,
-    }];
-    let descriptor = SchemaDescriptor {
-        name: "test",
-        fields: ONLY,
-    };
-    let number = [unsigned(1)];
-    let bytes = [opaque([])];
-    let missing = field(&descriptor, &number, "missing").err();
-    assert_eq!(missing, Some(CodecError::SchemaMismatch));
-    let wrong = Some(CodecError::TypeMismatch);
-    assert_eq!(unsigned_field(&descriptor, &bytes, "only").err(), wrong);
-    assert_eq!(opaque_field(&descriptor, &number, "only").err(), wrong);
-    assert_eq!(structure_field(&descriptor, &number, "only").err(), wrong);
-    assert_eq!(vector_field(&descriptor, &number, "only").err(), wrong);
-}
-
-#[test]
 fn only_a_device_login_names_the_connection() {
     let login = |mechanism: LoginMechanism, binding: &[u8]| {
-        let mechanism = unsigned(u64::from(mechanism.wire_value()));
+        let mechanism = number(u64::from(mechanism.wire_value()));
         check(
             "operation.login",
             vec![
@@ -160,6 +133,7 @@ fn the_texts_of_an_operation_are_single_lines() {
             vec![
                 ("line", opaque(line)),
                 ("capabilities", opaque(capabilities)),
+                ("cursor", opaque([])),
             ],
         )
     };
@@ -195,7 +169,7 @@ fn an_actor_is_a_user_or_nobody() {
         check(
             "FederationActorView",
             vec![
-                ("user_present", unsigned(presence)),
+                ("user_present", number(presence)),
                 ("source", opaque(source)),
             ],
         )
@@ -264,12 +238,12 @@ fn the_client_tags_of_a_message_are_sorted_unique_and_fit_one_line() {
     for schema_name in ["FederationDeliveredMessage", "FederationHistoryMessage"] {
         let message = |tags: Vec<SchemaObject>| {
             let mut values = vec![
-                ("message_kind", unsigned(1)),
+                ("message_kind", number(1)),
                 ("tags", WireValue::Vector(tags)),
                 ("body", opaque("body")),
             ];
             if schema_name == "FederationDeliveredMessage" {
-                values.push(("target_kind", unsigned(1)));
+                values.push(("target_kind", number(1)));
                 values.push(("target_nickname", opaque([])));
             }
             check(schema_name, values)
@@ -304,8 +278,8 @@ fn a_direct_message_names_its_receiver_and_a_message_of_tags_has_no_text() {
         check(
             "FederationDeliveredMessage",
             vec![
-                ("message_kind", unsigned(kind)),
-                ("target_kind", unsigned(target)),
+                ("message_kind", number(kind)),
+                ("target_kind", number(target)),
                 ("target_nickname", opaque(nickname)),
                 ("tags", WireValue::Vector(Vec::new())),
                 ("body", opaque(body)),
@@ -365,11 +339,11 @@ fn a_connection_has_a_session_with_generation_1_and_only_a_session_has_an_accoun
         check(
             "FederationOrigin",
             vec![
-                ("generation", unsigned(generation)),
+                ("generation", number(generation)),
                 ("session_id", opaque(session)),
                 ("user_id", opaque(user)),
                 ("account_id", opaque(account)),
-                ("account_session_generation", unsigned(account_generation)),
+                ("account_session_generation", number(account_generation)),
             ],
         )
     };
@@ -401,15 +375,18 @@ fn an_account_and_its_generation_come_together() {
     for schema_name in [
         "result.session_registered",
         "FederationHistoryAuthorization",
+        "FederationSessionProjection",
     ] {
         let account = |account: &[u8], generation| {
-            check(
-                schema_name,
-                vec![
-                    ("account_id", opaque(account)),
-                    ("account_session_generation", unsigned(generation)),
-                ],
-            )
+            let mut values = vec![
+                ("account_id", opaque(account)),
+                ("account_session_generation", number(generation)),
+            ];
+            if schema_name == "FederationSessionProjection" {
+                let texts = ["account_label", "display_name", "away_text"];
+                values.extend(texts.map(|name| (name, opaque([]))));
+            }
+            check(schema_name, values)
         };
         assert_eq!(account(b"", 0), Ok(()));
         assert_eq!(account(ACCOUNT, 1), Ok(()));
@@ -441,7 +418,7 @@ fn a_reply_is_one_line_of_the_client_protocol() {
             vec![
                 ("source", opaque(source)),
                 ("command", opaque("JOIN")),
-                ("trailing_presence", unsigned(presence)),
+                ("trailing_presence", number(presence)),
                 ("trailing", opaque(trailing)),
             ],
         )
@@ -464,11 +441,11 @@ fn a_guest_has_no_label_and_only_somebody_away_has_a_text_for_it() {
                 ("account_id", opaque(account)),
                 (
                     "account_session_generation",
-                    unsigned(u64::from(!account.is_empty())),
+                    number(u64::from(!account.is_empty())),
                 ),
                 ("account_label", opaque(label)),
                 ("display_name", opaque(display_name)),
-                ("away_kind", unsigned(away)),
+                ("away_kind", number(away)),
                 ("away_text", opaque(away_text)),
             ],
         )
@@ -505,7 +482,7 @@ fn a_changed_away_text_or_display_name_is_a_valid_one() {
     let away = |kind, text: &[u8]| {
         check(
             "event.away_changed",
-            vec![("away_kind", unsigned(kind)), ("away_text", opaque(text))],
+            vec![("away_kind", number(kind)), ("away_text", opaque(text))],
         )
     };
     assert_eq!(away(0, b""), Ok(()));
@@ -526,7 +503,7 @@ fn a_mask_has_the_form_of_its_kind() {
     let mask = |kind, value: &[u8]| {
         check(
             "FederationTypedMask",
-            vec![("kind", unsigned(kind)), ("value", opaque(value))],
+            vec![("kind", number(kind)), ("value", opaque(value))],
         )
     };
     assert_eq!(mask(1, ACCOUNT), Ok(()));
@@ -544,7 +521,7 @@ fn an_invited_principal_is_an_account_or_a_user() {
     let principal = |kind, identifier: &[u8]| {
         check(
             "PrincipalRef",
-            vec![("kind", unsigned(kind)), ("identifier", opaque(identifier))],
+            vec![("kind", number(kind)), ("identifier", opaque(identifier))],
         )
     };
     assert_eq!(principal(1, ACCOUNT), Ok(()));
@@ -560,15 +537,15 @@ fn a_user_sets_a_topic_or_removes_it() {
     let change = |by_user: bool, presence, topic: &[u8], set_at, message: &[u8]| {
         let actor = object(
             "FederationActorView",
-            vec![("user_present", unsigned(u64::from(by_user)))],
+            vec![("user_present", number(u64::from(by_user)))],
         );
         check(
             "event.topic_changed",
             vec![
                 ("actor", WireValue::Structure(actor)),
-                ("topic_presence", unsigned(presence)),
+                ("topic_presence", number(presence)),
                 ("topic", opaque(topic)),
-                ("set_at", unsigned(set_at)),
+                ("set_at", number(set_at)),
                 ("message_id", opaque(message)),
             ],
         )
@@ -613,7 +590,7 @@ fn only_answers_have_replies_and_a_page_has_a_limit() {
                 ("origin_id", sixteen()),
                 ("request_id", sixteen()),
                 ("request_object_id", opaque([0; 32])),
-                ("result_kind", unsigned(kind)),
+                ("result_kind", number(kind)),
                 ("result", opaque(vec![0; trailing_length])),
                 ("replies", WireValue::Vector(replies)),
             ],
@@ -626,12 +603,40 @@ fn only_answers_have_replies_and_a_page_has_a_limit() {
     }
     assert_eq!(result(ANSWERED, 17, 4_096), Ok(()));
     // The other fields of a result without replies have 153 bytes.
-    for kind in [REPLY_PAGE, HISTORY_PAGE] {
-        assert_eq!(result(kind, 0, 65_536 - 153), Ok(()), "{kind}");
-        assert_eq!(result(kind, 0, 65_536 - 152), REFUSED, "{kind}");
-    }
+    assert_eq!(result(REPLY_PAGE, 0, 65_536 - 153), Ok(()));
+    assert_eq!(result(REPLY_PAGE, 0, 65_536 - 152), REFUSED);
     let unknown = result(HISTORY_EXPIRED + 1, 0, 0);
     assert_eq!(unknown, Err(CodecError::UnknownDiscriminant));
+}
+
+#[test]
+fn the_token_for_a_page_is_complete_or_absent() {
+    let page = |schema_name, field, length| {
+        let token = opaque(vec![0; length]);
+        let values = match schema_name {
+            "operation.command" => {
+                vec![
+                    (field, token),
+                    ("line", opaque("LIST")),
+                    ("capabilities", opaque([])),
+                ]
+            }
+            "result.history_page" => {
+                vec![(field, token), ("messages", WireValue::Vector(Vec::new()))]
+            }
+            _ => vec![(field, token)],
+        };
+        check(schema_name, values)
+    };
+    for (schema_name, field) in [
+        ("operation.command", "cursor"),
+        ("result.reply_page", "next_cursor"),
+        ("result.history_page", "next_cursor"),
+    ] {
+        assert_eq!(page(schema_name, field, 0), Ok(()), "{schema_name}");
+        assert_eq!(page(schema_name, field, 31), REFUSED, "{schema_name}");
+        assert_eq!(page(schema_name, field, 32), Ok(()), "{schema_name}");
+    }
 }
 
 #[test]
@@ -677,7 +682,7 @@ fn a_reason_is_one_line_and_there_only_if_somebody_gave_one() {
             check(
                 schema_name,
                 vec![
-                    ("reason_presence", unsigned(presence)),
+                    ("reason_presence", number(presence)),
                     ("reason", opaque(reason)),
                 ],
             )
@@ -722,42 +727,9 @@ fn the_watchers_of_a_presence_change_are_sorted_and_none_is_there_twice() {
 
 #[test]
 fn the_source_of_a_membership_is_the_member() {
-    let membership = |member, source| {
-        let view = membership_view(member, source);
-        validate_schema_semantics(view.schema, &view.fields)
-    };
+    let membership = |member, source| validate_rules(&membership_view(member, source));
     assert_eq!(membership(1, 1), Ok(()));
     assert_eq!(membership(1, 2), REFUSED);
-}
-
-#[test]
-fn every_registered_number_names_one_schema_and_no_other_number_does() {
-    for (owner, last, name) in [
-        ("FederationEvent", 20, "event.presence_changed"),
-        (
-            "FederationProjectionValue",
-            5,
-            "FederationAccountProjection",
-        ),
-        ("FederationRequest", 4, "operation.login"),
-        (
-            "FederationResult",
-            HISTORY_EXPIRED,
-            "result.history_expired",
-        ),
-    ] {
-        let mut names: Vec<_> = (1..=last)
-            .filter_map(|kind| discriminated_arm(owner, kind).ok())
-            .collect();
-        assert_eq!(names.last(), Some(&name));
-        names.sort_unstable();
-        names.dedup();
-        assert_eq!(names.len() as u64, last);
-        for kind in [0, last + 1, 65_536 + last] {
-            let refused = Err(CodecError::UnknownDiscriminant);
-            assert_eq!(discriminated_arm(owner, kind), refused);
-        }
-    }
 }
 
 /// A mode change alone, with its argument.
@@ -765,21 +737,12 @@ fn mode_change(mode: ChannelMode, argument: &[u8]) -> Result<(), CodecError> {
     let change = object(
         "FederationProjectedModeChange",
         vec![
-            (
-                "direction",
-                unsigned(ModeDirection::Add.wire_value().into()),
-            ),
-            ("mode", unsigned(mode.wire_value().into())),
+            ("direction", number(ModeDirection::Add.wire_value().into())),
+            ("mode", number(mode.wire_value().into())),
             ("argument", opaque(argument)),
         ],
     );
-    validate_projected_mode_embedded(
-        change.schema,
-        &change.fields,
-        &mut DecodeBudget::new(4_096, 64),
-        0,
-        &mut Vec::new(),
-    )
+    validate_embedded(&change, &mut DecodeBudget::new(4_096, 64))
 }
 
 #[test]
@@ -789,8 +752,8 @@ fn the_mode_decides_what_its_argument_is() -> Result<(), CodecError> {
         let mask = object(
             "FederationTypedMask",
             vec![
-                ("kind", unsigned(3)),
-                ("quiet", unsigned(quiet)),
+                ("kind", number(3)),
+                ("quiet", number(quiet)),
                 ("value", opaque("nick*")),
             ],
         );

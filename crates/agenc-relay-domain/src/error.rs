@@ -1,54 +1,54 @@
-//! Closed, public-safe domain failures.
+//! The reasons for which something is refused.
 
 use std::error::Error;
 use std::fmt;
 
 use agenc_relay_types::ValidationError;
 
-/// A closed domain rejection that carries no peer-controlled text.
+/// Why something is refused. No text from outside is in it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DomainError {
-    /// A bounded value failed construction.
+    /// A value has a wrong form or length.
     InvalidArgument,
-    /// A command included duplicate canonical targets.
+    /// A command names somebody or something twice.
     DuplicateTarget,
-    /// The referenced session, user, account, or channel does not exist.
+    /// There is no such session, person, account or channel.
     NotFound,
-    /// A secret target is unavailable to this principal.
+    /// There is no such channel, or it is hidden from whoever asks.
     SecretUnavailable,
-    /// The current principal is not allowed to perform the operation.
+    /// Whoever asks may not do this.
     Forbidden,
-    /// The operation requires an authenticated account.
+    /// Only somebody with an account may do this.
     RegistrationRequired,
-    /// The named session or session generation is not the current one.
+    /// The login is from before the last change of the password, or the session has ended.
     StaleGeneration,
-    /// The caller or plan no longer matches the current revision.
+    /// The state has changed in the meantime.
     StaleRevision,
-    /// A resource or protocol collection reached its fixed limit.
+    /// There is no room for one more.
     LimitExceeded,
-    /// Required rate or resource credit is unavailable.
+    /// The relay cannot do this now.
     ServerBusy,
-    /// Current protocol state does not admit this transition.
+    /// The person, account or channel is not in a state in which this can be done.
     BadState,
-    /// A message attempted to carry an unsafe CTCP DCC command.
+    /// The message offers a direct connection (CTCP DCC).
     UnsafeCtcp,
-    /// The relay does not know a requested mode.
+    /// The relay does not know the mode.
     UnknownMode,
-    /// A mode that is always on cannot be removed.
+    /// The mode is always on.
     PermanentMode,
-    /// A mask is malformed or does not belong in the list.
+    /// The mask has a wrong form or does not belong in the list.
     InvalidMask,
-    /// A role to remove is not the member's highest role.
+    /// The role to take away is not the highest one of the member.
     RoleNotHeld,
-    /// A matching ban keeps the requester out of the channel.
+    /// A ban keeps the person out of the channel.
     Banned,
-    /// The channel admits only invited users.
+    /// Only somebody who is invited can join.
     InviteOnly,
-    /// The channel key is absent or wrong.
+    /// The key of the channel is missing or wrong.
     WrongKey,
-    /// The channel has reached its member limit.
+    /// The channel has as many members as it can have.
     ChannelFull,
-    /// The requester has reached its channel limit.
+    /// The person is in as many channels as they can be.
     TooManyChannels,
     /// The account has as many contacts as it can have.
     TooManyContacts,
@@ -56,15 +56,15 @@ pub enum DomainError {
     TooManyNicknames,
     /// An encrypted channel has the name. Plain chat has no such channel.
     EncryptedChannel,
-    /// A required UTC input was unavailable or untrusted.
+    /// The clock cannot be read.
     WallClockUnavailable,
-    /// Explicit external inputs did not match the plan request.
+    /// Something else came back than the plan had asked for.
     ExternalInputMismatch,
-    /// Checked revision, sequence, or accounting arithmetic overflowed.
+    /// A number would become too large.
     Overflow,
-    /// A bounded allocation could not be admitted.
+    /// There is not enough memory.
     AllocationFailed,
-    /// An internal state invariant is inconsistent.
+    /// The state contradicts itself. This is a fault of the relay.
     InvariantViolation,
 }
 

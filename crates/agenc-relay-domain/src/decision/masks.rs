@@ -49,14 +49,6 @@ fn mask_strength(mask: &TypedMask, session: &SessionState) -> Option<u8> {
     }
 }
 
-pub(super) fn mask_list(channel: &crate::ChannelState, list: MaskList) -> &[crate::ListEntry] {
-    match list {
-        MaskList::Ban => &channel.bans,
-        MaskList::Exception => &channel.exceptions,
-        MaskList::InviteException => &channel.invite_exceptions,
-    }
-}
-
 pub(super) fn mask_list_mut(
     channel: &mut crate::ChannelState,
     list: MaskList,

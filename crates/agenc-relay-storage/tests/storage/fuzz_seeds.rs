@@ -1,8 +1,5 @@
-//! The committed `storage_codecs` and `backup_stream` seed corpora were written
-//! once by `examples/storage-seeds.rs`. Every seed must keep the exact outcome the
-//! fuzz oracle expects under the targets' fixed public keys: accepted inputs
-//! re-encode canonically or verify completely, and each rejected variant fails.
-//! The `history_records` seeds must be canonical bodies of the current codecs.
+//! The first inputs of the fuzz targets, which `examples/storage-seeds.rs` writes. They are only
+//! useful while the formats still take the good ones and refuse the bad ones.
 
 use std::error::Error;
 use std::fs;
@@ -65,7 +62,7 @@ fn reencode(arm: u8, encoded: &[u8], keys: &StorageIntegrityKeys) -> Result<Vec<
 }
 
 #[test]
-fn every_storage_codec_seed_keeps_its_oracle_outcome() -> TestResult {
+fn every_seed_of_the_codecs_is_accepted_or_refused_as_intended() -> TestResult {
     let expected = [
         ("header-valid", 0_u8, true),
         ("header-truncated", 0, false),
@@ -129,7 +126,7 @@ fn verify_seed(bytes: &[u8]) -> Result<u64, Box<dyn Error>> {
 }
 
 #[test]
-fn backup_stream_seeds_verify_only_for_the_untouched_signed_stream() -> TestResult {
+fn of_the_seeds_of_backups_only_the_signed_and_unchanged_one_is_accepted() -> TestResult {
     let signed = fs::read(corpus("backup_stream").join("signed-fresh-database"))?;
     assert!(verify_seed(&signed)? > 32);
     for name in [

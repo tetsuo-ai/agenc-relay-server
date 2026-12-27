@@ -1,4 +1,4 @@
-//! Messages that reach StateCore through its bounded inbox.
+//! What reaches the state owner about connections, from the daemon and as time goes by.
 
 use std::io;
 
@@ -13,37 +13,33 @@ use crate::listener::MAX_CLIENT_CONNECTIONS;
 use crate::purpose::ListenerPurpose;
 use crate::sync::Arc;
 
-/// Maintenance ticks have reserved capacity independent of client traffic.
+/// How many minutes and hours can wait to be told.
 pub const MAINTENANCE_EVENT_CAPACITY: usize = 64;
-/// Connection-open/control notices and explicit in-process fixture input.
+/// New connections that wait. Their lines come another way ([`super::client_input`]).
 pub const CLIENT_EVENT_CAPACITY: usize = 64;
-/// Requests for the encrypted chats that wait for StateCore. As many messages
-/// can be stored together.
+/// Requests for the encrypted chats that wait. As many messages can be stored together.
 pub const SERVICE_REQUEST_CAPACITY: usize = 1_024;
-/// Lifecycle commands queued independently of the public protocol inbox.
-///
-/// The dedicated channel remains selectable while a durable batch is in
-/// flight, so shutdown cannot be held behind client work.
+/// The phases of a stop that wait.
 pub const LIFECYCLE_EVENT_CAPACITY: usize = 8;
-/// One reserved physical-close slot for every tracked client connection.
+/// Every connection has a place for the notice that it has ended, so none is lost.
 pub const CONNECTION_CLOSE_CAPACITY: usize = MAX_CLIENT_CONNECTIONS;
 /// The most lines of a connection that can be under way, however it is configured.
 pub(crate) const MAX_REQUESTS_PER_CONNECTION: usize = 128;
 
-/// Sender used only by connection admission leases.
+/// Where a connection gets the place for the notice of its end.
 #[derive(Clone)]
 pub struct ConnectionClosePort {
     sender: mpsc::Sender<PhysicalCloseNotice>,
 }
 
-/// StateCore's sole receiver for physical connection-close notices.
+/// Where the state owner hears that connections have ended.
 pub struct ConnectionCloseInbox {
     receiver: mpsc::Receiver<PhysicalCloseNotice>,
 }
 
 pub(crate) type ConnectionClosePermit = mpsc::OwnedPermit<PhysicalCloseNotice>;
 
-/// Constructs the bounded physical-close channel.
+/// The way of these notices.
 #[must_use]
 pub fn connection_close_channel() -> (ConnectionClosePort, ConnectionCloseInbox) {
     let (sender, receiver) = mpsc::channel(CONNECTION_CLOSE_CAPACITY);
@@ -69,23 +65,26 @@ impl ConnectionCloseInbox {
     }
 }
 
+/// A connection has ended.
 pub(crate) struct PhysicalCloseNotice {
     pub(crate) generation: ConnectionGeneration,
     pub(crate) reason: CloseReason,
+    /// The number of the last line that the client has sent. It may still be on its way.
     pub(crate) final_line_sequence: u64,
     /// The base charge of the connection. The state owner holds it until it has forgotten the
     /// connection.
     pub(crate) state_permit: MemoryPermit,
 }
 
-/// StateCore's closed response to one connection-open request.
+/// What the state owner says to a new connection.
 #[derive(Debug)]
 pub enum ConnectionOpenOutcome {
-    /// The session and its source-prefix state are installed.
+    /// It is accepted, and its lines go where the connection was announced. Only tests do that,
+    /// because they can read the lines there.
     Accepted,
-    /// Session state and an independently bounded reader queue are installed.
+    /// It is accepted, and its lines go here.
     AcceptedInput(super::client_input::ClientInputPort),
-    /// The generation was refused without installing session state.
+    /// The relay cannot take it.
     Refused,
 }
 
@@ -174,8 +173,8 @@ pub enum CloseReason {
     ReadStall,
     /// A write stalled past its 30-second grace.
     WriteStall,
-    /// A registration, handshake, open-acknowledgement, or keepalive
-    /// deadline expired.
+    /// The handshake, the registration or the answer to a `PING` took too long, or the relay itself
+    /// had no time for the new connection.
     Deadline,
     /// The relay has too little memory to keep the connection or to answer it, or its limits
     /// leave no room for the answer.
@@ -223,16 +222,16 @@ impl CloseReason {
     }
 }
 
-/// An ordered phase requested by the daemon shutdown driver.
+/// The phases of a stop, in their order.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum LifecyclePhase {
-    /// Stop accepting work and reject new protocol messages.
+    /// Take nothing new.
     Quiesce,
-    /// Finish every mutation accepted before quiescence.
+    /// Finish what has begun.
     Drain,
     /// Wait until all output is written and the end of every session is stored.
     Flush,
-    /// End the StateCore task.
+    /// End the state owner.
     Stop,
 }
 
@@ -240,7 +239,7 @@ pub enum LifecyclePhase {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LifecycleFailure;
 
-/// Cloneable request handle held by the shutdown driver.
+/// How the daemon asks for the phases.
 #[derive(Clone)]
 pub struct LifecycleControl {
     sender: mpsc::Sender<LifecycleRequest>,
@@ -264,14 +263,14 @@ pub struct LifecycleRequest {
     pub(crate) reply: oneshot::Sender<()>,
 }
 
-/// Constructs the one bounded lifecycle channel for a StateCore owner.
+/// The way of the phases to the state owner.
 #[must_use]
 pub fn lifecycle_channel() -> (LifecycleControl, mpsc::Receiver<LifecycleRequest>) {
     let (sender, receiver) = mpsc::channel(LIFECYCLE_EVENT_CAPACITY);
     (LifecycleControl { sender }, receiver)
 }
 
-/// Maintenance ticks that StateCore coalesces when identical.
+/// What the daemon tells as time goes by.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MaintenanceEvent {
     /// Another minute is over.
@@ -280,29 +279,28 @@ pub enum MaintenanceEvent {
     Hour,
 }
 
-/// One message on the bounded StateCore inbox.
+/// What a connection tells the state owner.
 pub enum StateCoreMessage {
-    /// A connection was admitted and its sink is ready.
+    /// It is new.
     Opened {
-        /// The queue generation of the new connection.
+        /// Its number.
         generation: ConnectionGeneration,
-        /// The listener that accepted it.
+        /// What the listener that has accepted it is for.
         purpose: ListenerPurpose,
-        /// The already-masked rate-prefix or onion key. Raw host keys never
-        /// enter StateCore.
+        /// The network of the client ([`SourceAddressKey::prefix_key`]), never its address.
         source: SourceAddressKey,
-        /// The output owner StateCore reserves against.
+        /// Where to put what is sent to the client.
         sink: Arc<dyn ClientSink>,
-        /// Completed only after StateCore accepts or rejects the generation.
+        /// Whether the state owner takes the connection.
         acknowledgement: oneshot::Sender<ConnectionOpenOutcome>,
     },
-    /// One line of a client.
+    /// The client has sent a line.
     Line {
-        /// The queue generation the line arrived on.
+        /// The number of the connection.
         generation: ConnectionGeneration,
-        /// Per-connection order assigned after the inbox accepts the line.
+        /// The number of the line on this connection, from 1 on.
         sequence: u64,
-        /// The parsed message; boxed to keep the inbox item small.
+        /// What it says.
         message: Box<ParsedMessage>,
         /// Its place among the lines that the reader may have taken, which it
         /// keeps until it is answered. A line that no reader has read has none.

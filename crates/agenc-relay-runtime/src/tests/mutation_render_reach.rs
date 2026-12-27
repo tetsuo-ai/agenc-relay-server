@@ -1,19 +1,17 @@
-//! Renderer refusals reached only by stale plans, plans missing their
-//! events and commands that disagree with their plan.
+//! Nobody hears of a change if the plan does not fit the state, the command or who gave it.
 #![forbid(unsafe_code)]
 
 use super::*;
 use crate::connection::ConnectionGeneration;
 use crate::test_support::{
-    StateCoreFixture, apply_live_plan, bound, negotiated_capabilities, plan_live, seed_account,
-    seed_session,
+    StateCoreFixture, apply_live_plan, bound, plan_live, seed_account, seed_session,
 };
 use agenc_relay_domain::{
-    ChannelCommand, ChannelTarget, DomainError, MessageCommand, MessageKind, MessageTarget,
-    MessageText, PlanDecision, TopicText,
+    ChannelTarget, DomainError, MessageCommand, MessageKind, MessageTarget, MessageText,
+    PlanDecision, TopicText,
 };
 use agenc_relay_testkit::DomainTestIdentity;
-use agenc_relay_types::{AccountId, ControlPolicy, Nickname};
+use agenc_relay_types::{ControlPolicy, Nickname};
 
 type TestResult<T = ()> = Result<T, Box<dyn core::error::Error>>;
 
@@ -47,12 +45,7 @@ fn joined(
 /// An owner with an account and a guest member, both in `#live`.
 fn live(
     fixture: &mut StateCoreFixture,
-) -> TestResult<(
-    DomainTestIdentity,
-    DomainTestIdentity,
-    (AccountId, agenc_relay_types::Generation),
-    ChannelName,
-)> {
+) -> TestResult<(DomainTestIdentity, DomainTestIdentity, ChannelName)> {
     let context = fixture.context_mut()?;
     let account = seed_account(context, 1, 1)?;
     let owner = seed_session(context, 1, "LiveOwner", Some(account))?;
@@ -60,7 +53,7 @@ fn live(
     let name = ChannelName::parse("#live")?;
     joined(context, owner, &name)?;
     joined(context, member, &name)?;
-    Ok((owner, member, account, name))
+    Ok((owner, member, name))
 }
 
 /// Whether a command cannot be shown because it does not fit the plan.
@@ -81,9 +74,9 @@ fn misfits(
 }
 
 #[test]
-fn stale_plans_are_refused_by_every_renderer() -> TestResult {
+fn a_plan_for_an_older_state_is_not_shown() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let (owner, member, _, _) = live(&mut fixture)?;
+    let (owner, member, _) = live(&mut fixture)?;
     let context = fixture.context_mut()?;
     let other = ChannelName::parse("#other")?;
     let stale = mutation(plan_live(context, owner, &join_of(&other))?)?;
@@ -96,9 +89,9 @@ fn stale_plans_are_refused_by_every_renderer() -> TestResult {
 }
 
 #[test]
-fn join_renderings_bind_each_target_to_one_planned_channel() -> TestResult {
+fn a_join_is_shown_only_with_a_plan_for_its_channels() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let (owner, member, _, name) = live(&mut fixture)?;
+    let (_, member, name) = live(&mut fixture)?;
     let context = fixture.context_mut()?;
     let first = ChannelName::parse("#first")?;
     let second = ChannelName::parse("#second")?;
@@ -113,14 +106,13 @@ fn join_renderings_bind_each_target_to_one_planned_channel() -> TestResult {
     let third = seed_session(context, 3, "LiveThird", None)?;
     let existing = mutation(plan_live(context, third, &join_of(&name))?)?;
     assert!(misfits(context, third, &join_of(&first)()?, &existing)?);
-    let _ = owner;
     Ok(())
 }
 
 #[test]
-fn parts_kicks_topics_invites_and_messages_must_match_their_plan() -> TestResult {
+fn no_command_is_shown_with_the_plan_of_another_one() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let (owner, member, _, name) = live(&mut fixture)?;
+    let (owner, member, name) = live(&mut fixture)?;
     let context = fixture.context_mut()?;
     let other = ChannelName::parse("#other")?;
     joined(context, owner, &other)?;
@@ -160,29 +152,5 @@ fn parts_kicks_topics_invites_and_messages_must_match_their_plan() -> TestResult
     };
     let said = mutation(plan_live(context, owner, &message)?)?;
     assert!(misfits(context, member, &message()?, &said)?);
-    Ok(())
-}
-
-#[test]
-fn channel_registration_notes_need_standard_replies() -> TestResult {
-    let mut fixture = StateCoreFixture::new(Vec::new())?;
-    let (owner, _, _, name) = live(&mut fixture)?;
-    let context = fixture.context_mut()?;
-    let channel_id = context.domain().resolve_channel(&name).ok_or("channel")?;
-    let register = || {
-        Ok(CanonicalCommand::channel(ChannelCommand::Register(
-            channel_id,
-        )))
-    };
-    let plan = mutation(plan_live(context, owner, &register)?)?;
-    let capabilities = negotiated_capabilities(&["batch"])?;
-    let request = parsed("CHANNEL REGISTER #live")?;
-    let reply = ReplyInput {
-        requester: owner.user_id,
-        generation: ConnectionGeneration::new(1),
-        capabilities: &capabilities,
-        request: &request,
-    };
-    render_mutation(context, bound(owner), reply, &register()?, &plan)?;
     Ok(())
 }

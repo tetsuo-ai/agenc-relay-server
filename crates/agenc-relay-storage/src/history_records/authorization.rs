@@ -1,29 +1,30 @@
-//! Frozen authorization facts that prevent a later rejoin or policy enable from reviving a page.
+//! By which right a page of the history was given out. If one of these values has changed since, for
+//! example because the member has left and come back, the page is not made again.
 
 use agenc_relay_types::AccountId;
 
 use crate::StorageError;
 use crate::codec::{Decoder, Encoder};
 
-/// Exact principal, membership and history-policy generations used at query acceptance.
+/// The right of a member at the time of the request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HistoryAuthorizationBinding {
-    /// Session authenticated by the original origin.
+    /// The session.
     pub session_id: [u8; 16],
-    /// User represented by that session.
+    /// The user of the session.
     pub user_id: [u8; 16],
-    /// Canonical 24-byte account identity, absent for a permitted guest.
+    /// The account as text. A guest has none.
     pub account_id: Option<[u8; 24]>,
-    /// Zero exactly when no account is bound.
+    /// The generation of the sessions of the account, or zero for a guest.
     pub account_session_generation: u64,
-    /// Original channel-membership revision, distinguishing a later rejoin.
+    /// The revision of the membership. Who leaves and comes back has another one.
     pub membership_revision: u64,
-    /// Original history authority epoch, unchanged by ordinary messages.
+    /// See [`super::HistoryControlRecord::history_authorization_generation`].
     pub history_authorization_generation: u64,
 }
 
 impl HistoryAuthorizationBinding {
-    /// Validates the generation and account-presence invariants.
+    /// Checks that these values are possible together.
     pub fn validate(self) -> Result<(), StorageError> {
         if self.membership_revision == 0
             || self.history_authorization_generation == 0

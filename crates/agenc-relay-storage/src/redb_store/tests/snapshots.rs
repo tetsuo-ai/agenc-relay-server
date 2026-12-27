@@ -4,7 +4,7 @@
 use super::*;
 
 #[test]
-fn snapshot_scans_are_bounded_resettable_and_table_aware() -> Result<(), StorageError> {
+fn a_scan_reads_the_tables_in_slices_and_can_start_again() -> Result<(), StorageError> {
     let (_directory, store) = open_store("snapshot")?;
     let first_key = [1_u8; 32];
     let second_key = [2_u8; 32];
@@ -54,7 +54,7 @@ fn snapshot_scans_are_bounded_resettable_and_table_aware() -> Result<(), Storage
 }
 
 #[test]
-fn snapshot_scans_stop_at_exact_byte_and_next_row_boundaries() -> Result<(), StorageError> {
+fn a_slice_of_a_scan_ends_before_the_row_that_would_be_too_much() -> Result<(), StorageError> {
     let (_directory, store) = open_store("snapshot-byte-boundaries")?;
     let first_key = [1_u8; 32];
     let second_key = [2_u8; 32];
@@ -87,7 +87,7 @@ fn snapshot_scans_stop_at_exact_byte_and_next_row_boundaries() -> Result<(), Sto
 }
 
 #[test]
-fn snapshots_and_store_visitors_enforce_byte_limits_and_errors() -> Result<(), StorageError> {
+fn who_visits_a_table_gets_an_error_at_the_limit_and_can_return_one() -> Result<(), StorageError> {
     let (_directory, store) = open_store("visitors")?;
     let key = [5_u8; 32];
     initialize(

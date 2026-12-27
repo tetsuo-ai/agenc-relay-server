@@ -1,9 +1,10 @@
 //! Joining and leaving, roles, topics and the settings of a channel.
 
 use agenc_relay_domain::{
-    CanonicalCommand, ChannelCommand, DomainError, HistoryPolicy, MAX_CHANNELS_PER_SESSION,
-    PersistencePolicy, Role, Visibility,
+    CanonicalCommand, ChannelCommand, DomainError, DomainEvent, HistoryPolicy,
+    MAX_CHANNELS_PER_SESSION, PersistencePolicy, Role, Visibility,
 };
+use agenc_relay_testkit::DomainTestIdentity;
 
 use crate::commands::channel;
 use crate::world::{World, reasons};
@@ -27,14 +28,22 @@ fn a_channel_ends_with_its_last_member_and_its_name_makes_another_one() {
     let mut world = World::new();
     let owner = world.person("Owner");
     let member = world.guest("Member");
-    world.run(owner, "JOIN #room");
-    world.run(member, "JOIN #room");
+    let made = world.run(owner, "JOIN #room");
+    let first = world.channel_id("#room");
+    let joined = |who: DomainTestIdentity| DomainEvent::Joined(first, who.user_id);
+    let events = [DomainEvent::ChannelCreated(first), joined(owner)];
+    assert_eq!(made.events(), events);
+    let entered = world.run(member, "JOIN #room");
+    assert_eq!(entered.events(), [joined(member)]);
     assert_eq!(world.role("#room", owner), Some(Role::Owner));
     assert_eq!(world.role("#room", member), Some(Role::Member));
-    let first = world.channel_id("#room");
 
-    world.run(owner, "PART #room");
-    world.run(member, "PART #room");
+    let parted = |who: DomainTestIdentity| DomainEvent::Parted(first, who.user_id);
+    let left = world.run(owner, "PART #room");
+    assert_eq!(left.events(), [parted(owner)]);
+    let ended = world.run(member, "PART #room");
+    let events = [parted(member), DomainEvent::ChannelDestroyed(first)];
+    assert_eq!(ended.events(), events);
     assert!(world.state.resolve_channel(&channel("#room")).is_none());
     assert!(world.state.channel(first).is_none());
 
@@ -67,16 +76,38 @@ fn a_name_that_an_encrypted_channel_has_makes_no_other_channel() {
 }
 
 #[test]
+fn a_channel_is_registered_once_and_given_up_once() {
+    let mut world = World::new();
+    let owner = world.person("Owner");
+    world.run(owner, "JOIN #room");
+    let room = world.channel_id("#room");
+    let register = register(&world, "#room");
+    let give_up = || CanonicalCommand::channel(ChannelCommand::Unregister(room));
+    assert_eq!(world.refusal(owner, give_up), DomainError::BadState);
+    let registered = world.run(owner, &register);
+    let (settings, modes) = (
+        DomainEvent::ChannelPolicyChanged(room),
+        DomainEvent::ChannelModesChanged(room),
+    );
+    // All sessions of an account get its highest role, so roles can change.
+    assert_eq!(registered.events(), [settings, modes]);
+    assert_eq!(world.refusal(owner, &register), DomainError::BadState);
+    let given_up = world.run(owner, give_up);
+    assert_eq!(given_up.events(), [settings]);
+    assert_eq!(world.refusal(owner, give_up), DomainError::BadState);
+    world.run(owner, &register);
+}
+
+#[test]
 fn a_registered_channel_stays_without_members() {
     let mut world = World::new();
     let owner = world.person("Owner");
     world.run(owner, "JOIN #room");
     let first = world.channel_id("#room");
-    let command = register(&world, "#room");
-    world.run(owner, &command);
-    assert_eq!(world.refusal(owner, &command), DomainError::BadState);
+    world.register(owner, "#room");
 
-    world.run(owner, "PART #room");
+    let left = world.run(owner, "PART #room");
+    assert_eq!(left.events(), [DomainEvent::Parted(first, owner.user_id)]);
     let room = world.channel("#room");
     assert_eq!(room.channel_id(), first);
     assert_eq!(room.persistence_policy(), PersistencePolicy::Registered);
@@ -87,22 +118,18 @@ fn a_registered_channel_stays_without_members() {
 }
 
 #[test]
-fn a_role_of_an_account_holds_for_every_session_in_a_registered_channel() {
+fn only_the_account_that_made_a_channel_registers_it() {
     let mut world = World::new();
-    let owner = world.person("Owner");
-    let desk = world.person("Desk");
-    let phone = world.another_session(desk, "Phone");
-    for who in [owner, desk, phone] {
+    let maker = world.person("Maker");
+    let other = world.person("Other");
+    for who in [maker, other] {
         world.run(who, "JOIN #room");
     }
     let command = register(&world, "#room");
-    world.run(owner, command);
-    world.run(owner, "MODE #room +o Desk");
-    assert_eq!(world.role("#room", phone), Some(Role::Operator));
-
-    // Taking a role away leaves the next lower one.
-    world.run(desk, "MODE #room -o Phone");
-    assert_eq!(world.role("#room", desk), Some(Role::HalfOperator));
+    assert_eq!(world.refusal(other, &command), DomainError::Forbidden);
+    world.run(maker, "MODE #room +q Other");
+    assert_eq!(world.refusal(other, &command), DomainError::BadState);
+    world.run(maker, &command);
 }
 
 #[test]
@@ -110,20 +137,23 @@ fn history_needs_a_registered_channel_in_the_list() {
     let mut world = World::new();
     let owner = world.person("Owner");
     world.run(owner, "JOIN #room");
-    let command = history(&world, "#room", HistoryPolicy::OneHour);
-    assert_eq!(world.refusal(owner, command), DomainError::BadState);
+    let on = history(&world, "#room", HistoryPolicy::OneHour);
+    let off = history(&world, "#room", HistoryPolicy::Off);
+    assert_eq!(world.refusal(owner, &on), DomainError::BadState);
+    world.run(owner, &off);
 
     let command = register(&world, "#room");
     world.run(owner, command);
-    for policy in [HistoryPolicy::OneHour, HistoryPolicy::Off] {
-        let command = history(&world, "#room", policy);
-        world.run(owner, command);
-        assert_eq!(world.channel("#room").history_policy(), policy);
-    }
-
-    let command = history(&world, "#room", HistoryPolicy::OneHour);
-    world.run(owner, command);
+    world.run(owner, "MODE #room +p");
+    assert_eq!(world.refusal(owner, &on), DomainError::BadState);
+    world.run(owner, &off);
+    world.run(owner, "MODE #room -p");
+    world.run(owner, &on);
+    let policy = world.channel("#room").history_policy();
+    assert_eq!(policy, HistoryPolicy::OneHour);
     assert_eq!(world.refusal(owner, "MODE #room +p"), DomainError::BadState);
+    world.run(owner, &off);
+    world.run(owner, "MODE #room +p");
 }
 
 #[test]
@@ -158,14 +188,15 @@ fn a_kick_takes_out_those_who_are_there_and_names_the_others() {
     for who in [owner, zulu, alpha] {
         world.run(who, "JOIN #room");
     }
-    let receipt = world.run(owner, "KICK #room Zulu,Missing,Alpha,Owner");
+    let plan = world.plan(owner, "KICK #room Zulu,Missing,Alpha,Owner");
     assert_eq!(
-        reasons(receipt.failures()),
+        reasons(plan.failures()),
         [
             ("Missing".to_owned(), DomainError::NotFound),
             ("Owner".to_owned(), DomainError::Forbidden),
         ]
     );
+    world.apply(plan);
     assert_eq!(world.channel("#room").member_count(), 1);
 }
 
@@ -191,19 +222,21 @@ fn a_join_and_a_part_do_what_they_can_and_name_the_rest() {
     let guest = world.guest("Guest");
     world.run(owner, "JOIN #secret");
     world.run(owner, "MODE #secret +s");
-    let receipt = world.run(guest, "JOIN #new,#secret");
+    let plan = world.plan(guest, "JOIN #new,#secret");
     assert_eq!(
-        reasons(receipt.failures()),
+        reasons(plan.failures()),
         [("#secret".to_owned(), DomainError::SecretUnavailable)]
     );
+    world.apply(plan);
     let joined: Vec<_> = world.session(guest).joined_channels().collect();
     assert_eq!(joined, [world.channel_id("#new")]);
 
-    let receipt = world.run(guest, "PART #new,#absent");
+    let plan = world.plan(guest, "PART #new,#absent");
     assert_eq!(
-        reasons(receipt.failures()),
+        reasons(plan.failures()),
         [("#absent".to_owned(), DomainError::SecretUnavailable)]
     );
+    world.apply(plan);
     assert_eq!(world.session(guest).joined_channels().count(), 0);
 }
 
@@ -214,6 +247,50 @@ fn leaving_every_channel_is_one_command() {
     world.run(guest, "JOIN #one,#two");
     world.run(guest, CanonicalCommand::part_all);
     assert_eq!(world.session(guest).joined_channels().count(), 0);
+    assert_eq!(world.state.channel_count(), 0);
+}
+
+/// The person who wants to join gets the reasons one after the other, as each of them is removed.
+#[test]
+fn a_join_is_refused_for_the_first_of_the_documented_reasons() {
+    let mut world = World::new();
+    let owner = world.person("Owner");
+    let person = world.person("Person");
+    world.run(owner, "JOIN #room");
+    world.run(owner, "MODE #room +s +b $n:person +i +k +l 1");
+    world.limit(|limits| limits.channels_per_session = 1);
+    world.run(person, "JOIN #other");
+    world.key_verdict = Some(false);
+    for (reason, who, remedy) in [
+        (DomainError::TooManyChannels, person, "PART #other"),
+        (DomainError::SecretUnavailable, owner, "MODE #room -s"),
+        (DomainError::Banned, owner, "MODE #room -b $n:person"),
+        (DomainError::InviteOnly, owner, "MODE #room -i"),
+        (DomainError::WrongKey, owner, "MODE #room -k"),
+        (DomainError::ChannelFull, owner, "MODE #room -l"),
+    ] {
+        assert_eq!(world.refusal(person, "JOIN #room key"), reason);
+        world.run(who, remedy);
+    }
+    world.run(person, "JOIN #room key");
+    world.limit(|_| ());
+    let again = world.refusal(person, "JOIN #room");
+    assert_eq!(again, DomainError::BadState);
+}
+
+#[test]
+fn the_network_has_a_limited_number_of_channels() {
+    let mut world = World::new();
+    let guest = world.guest("Guest");
+    world.limit(|limits| limits.channels = 2);
+    let plan = world.plan(guest, "JOIN #one,#two,#three");
+    let no_room = |name: &str| [(name.to_owned(), DomainError::LimitExceeded)];
+    assert_eq!(reasons(plan.failures()), no_room("#two"));
+    world.apply(plan);
+    let other = world.guest("Other");
+    let refused = world.refused_targets(other, "JOIN #two");
+    assert_eq!(refused, no_room("#two"));
+    world.run(other, "JOIN #one,#three");
 }
 
 #[test]
@@ -254,21 +331,6 @@ fn a_member_limit_is_set_by_an_operator_and_keeps_the_next_one_out() {
     assert_eq!(world.refusal(third, "JOIN #room"), DomainError::ChannelFull);
     world.run(member, "MODE #room -l");
     world.run(third, "JOIN #room");
-}
-
-#[test]
-fn a_role_change_names_the_nickname_that_is_not_in_the_channel() {
-    let mut world = World::new();
-    let owner = world.person("Owner");
-    world.guest("Elsewhere");
-    world.run(owner, "JOIN #room");
-    for nickname in ["Elsewhere", "Nobody"] {
-        assert_eq!(
-            world.refused_targets(owner, format!("MODE #room +m +v {nickname}").as_str()),
-            [(nickname.to_owned(), DomainError::NotFound)]
-        );
-    }
-    assert!(!world.channel("#room").modes().moderated);
 }
 
 #[test]

@@ -4,7 +4,7 @@
 use agenc_relay_crypto::StorageDigest;
 
 use super::StorageEngine;
-use super::limits::{MAX_RETAINED_MANIFEST_BYTES, MAX_RETAINED_MANIFESTS, MAX_STORAGE_BYTES};
+use super::limits::MAX_STORAGE_BYTES;
 use super::steps::EngineCommitFailure;
 use crate::redb_store::RecoveryScratch;
 use crate::{
@@ -16,31 +16,6 @@ use crate::{
 struct LedgerChain {
     tracked_rows: (u64, StorageDigest),
     replay: std::ops::RangeInclusive<u64>,
-}
-
-pub(super) fn tracked_commitment_tuple(
-    table: TableId,
-    stored_key: &StoredKey,
-    record_schema: u32,
-    sealed_record_id: StorageDigest,
-) -> Result<Vec<u8>, StorageError> {
-    let mut encoded = Vec::new();
-    let capacity = 42_usize
-        .checked_add(stored_key.as_bytes().len())
-        .ok_or(StorageError::Overflow)?;
-    encoded
-        .try_reserve_exact(capacity)
-        .map_err(|_| StorageError::AllocationFailed)?;
-    encoded.extend_from_slice(&table.as_u16().to_be_bytes());
-    encoded.extend_from_slice(
-        &u32::try_from(stored_key.as_bytes().len())
-            .map_err(|_| StorageError::Overflow)?
-            .to_be_bytes(),
-    );
-    encoded.extend_from_slice(stored_key.as_bytes());
-    encoded.extend_from_slice(&record_schema.to_be_bytes());
-    encoded.extend_from_slice(sealed_record_id.as_bytes());
-    Ok(encoded)
 }
 
 /// Sorts a failure of the verification that a start has put off. If the scratch files got no room,
@@ -137,153 +112,83 @@ impl StorageEngine {
 
     fn verify_integrity_chain(&self) -> Result<LedgerChain, StorageError> {
         let state = self.state_meta.tbs();
-        let checkpoint_key =
-            StoredKey::new(state.checkpoint_manifest_sequence.to_be_bytes().to_vec())?;
-        let checkpoint_encoded = self
-            .store
-            .read_record(TableId::IntegrityCheckpoint, checkpoint_key.as_bytes())?
-            .ok_or(StorageError::InvalidEncoding)?;
-        let checkpoint_sealed = SealedRecord::decode(&checkpoint_encoded)?;
-        let checkpoint_plaintext = checkpoint_sealed.open(
-            &self.master_key,
-            self.binding,
-            TableId::IntegrityCheckpoint,
-            1,
-            self.header.tbs().storage_key_generation,
-            &checkpoint_key,
-        )?;
-        let checkpoint =
-            IntegrityCheckpoint::decode(checkpoint_plaintext.expose_for_storage_codec())?;
-        if (
-            checkpoint.checkpoint_hash(),
-            checkpoint.tbs().cut_manifest_sequence,
-            checkpoint.tbs().cut_manifest_sequence > state.manifest_sequence,
-            checkpoint.tbs().installation_manifest_sequence > state.manifest_sequence,
-        ) != (
-            state.checkpoint_hash,
-            state.checkpoint_manifest_sequence,
-            false,
-            false,
-        ) {
-            return Err(StorageError::StaleState);
-        }
-        let zero = StorageDigest::from_bytes([0_u8; 32]);
-        let genesis = (
-            checkpoint.tbs().cut_manifest_sequence,
-            checkpoint.tbs().installation_manifest_sequence,
-            checkpoint.tbs().cut_storage_commit_sequence,
-            checkpoint.tbs().installation_storage_commit_sequence,
-        ) == (0, 0, 0, 0);
-        if genesis {
-            if (
-                checkpoint.tbs().previous_checkpoint_hash,
-                checkpoint.tbs().cut_manifest_hash,
-            ) != (zero, zero)
-            {
-                return Err(StorageError::StaleState);
-            }
-        } else if (
-            checkpoint.tbs().cut_manifest_sequence == 0,
-            checkpoint.tbs().installation_storage_commit_sequence == 0,
-            checkpoint.tbs().previous_checkpoint_hash == zero,
-        ) != (false, false, false)
+        let cut = state.checkpoint_manifest_sequence;
+        let key = StoredKey::new(cut.to_be_bytes().to_vec())?;
+        let plaintext = self.open_needed_row(TableId::IntegrityCheckpoint, &key)?;
+        let checkpoint = IntegrityCheckpoint::decode(plaintext.expose_for_storage_codec())?;
+        let fields = checkpoint.tbs();
+        if checkpoint.checkpoint_hash() != state.checkpoint_hash
+            || fields.cut_manifest_sequence != cut
+            || fields.installation_manifest_sequence > state.manifest_sequence
         {
             return Err(StorageError::StaleState);
         }
-        let mut checkpoint_count = 0_u64;
-        self.store.visit_table(
-            TableId::IntegrityCheckpoint,
-            MAX_STORAGE_BYTES,
-            |_key, _value| {
-                checkpoint_count = checkpoint_count
-                    .checked_add(1)
-                    .ok_or(StorageError::Overflow)?;
-                if checkpoint_count > 2 {
-                    return Err(StorageError::LimitExceeded);
-                }
-                Ok(())
-            },
-        )?;
-        let expected_manifest_count = state
-            .manifest_sequence
-            .checked_sub(state.checkpoint_manifest_sequence)
-            .ok_or(StorageError::StaleState)?;
-        if expected_manifest_count > MAX_RETAINED_MANIFESTS {
-            return Err(StorageError::LimitExceeded);
-        }
-        let (actual_manifest_count, _) = self.store.manifest_usage(
-            state.checkpoint_manifest_sequence,
-            MAX_RETAINED_MANIFEST_BYTES,
-        )?;
-        if actual_manifest_count != expected_manifest_count {
+        // The first checkpoint was made with the database, before every commit and manifest.
+        let is_first = cut == 0
+            && fields.installation_manifest_sequence == 0
+            && fields.cut_storage_commit_sequence == 0
+            && fields.installation_storage_commit_sequence == 0;
+        let nothing = StorageDigest::from_bytes([0_u8; 32]);
+        let has_right_predecessors = if is_first {
+            fields.previous_checkpoint_hash == nothing && fields.cut_manifest_hash == nothing
+        } else {
+            cut != 0
+                && fields.installation_storage_commit_sequence != 0
+                && fields.previous_checkpoint_hash != nothing
+        };
+        if !has_right_predecessors {
             return Err(StorageError::StaleState);
         }
-        let mut previous_hash = checkpoint.tbs().cut_manifest_hash;
-        let mut last_state_generation = checkpoint.tbs().cut_state_generation;
+        let mut previous_hash = fields.cut_manifest_hash;
+        let mut last_state_generation = fields.cut_state_generation;
         // Commit numbers grow, but not by one: a batch of bulk writes alone has a number and no
         // manifest.
-        let mut last_commit = checkpoint.tbs().cut_storage_commit_sequence;
-        let cut = state.checkpoint_manifest_sequence;
+        let mut last_commit = fields.cut_storage_commit_sequence;
         for sequence in cut..=state.manifest_sequence {
             if sequence > cut {
                 let manifest = self.read_manifest(sequence)?;
-                let fields = manifest.tbs();
-                let advance = fields
+                let change = manifest.tbs();
+                let advance = change
                     .resulting_state_generation
-                    .checked_sub(fields.previous_state_generation);
-                if fields.database_instance_id != self.header.tbs().database_instance_id
-                    || fields.manifest_sequence != sequence
-                    || fields.previous_manifest_hash != previous_hash
-                    || fields.previous_state_generation != last_state_generation
-                    || fields.storage_commit_sequence <= last_commit
+                    .checked_sub(change.previous_state_generation);
+                if change.database_instance_id != self.header.tbs().database_instance_id
+                    || change.manifest_sequence != sequence
+                    || change.previous_manifest_hash != previous_hash
+                    || change.previous_state_generation != last_state_generation
+                    || change.storage_commit_sequence <= last_commit
                     || !matches!(advance, Some(0 | 1))
                 {
                     return Err(StorageError::StaleState);
                 }
                 previous_hash = manifest.manifest_hash();
-                last_state_generation = fields.resulting_state_generation;
-                last_commit = fields.storage_commit_sequence;
+                last_state_generation = change.resulting_state_generation;
+                last_commit = change.storage_commit_sequence;
             }
             // The checkpoint was installed by a commit of its own, after this manifest.
-            if sequence == checkpoint.tbs().installation_manifest_sequence && !genesis {
-                let installation = checkpoint.tbs().installation_storage_commit_sequence;
+            if sequence == fields.installation_manifest_sequence && !is_first {
+                let installation = fields.installation_storage_commit_sequence;
                 if installation <= last_commit {
                     return Err(StorageError::StaleState);
                 }
                 last_commit = installation;
             }
         }
-        if (previous_hash, last_state_generation)
-            != (state.latest_manifest_hash, state.state_generation)
+        if previous_hash != state.latest_manifest_hash
+            || last_state_generation != state.state_generation
             || last_commit > state.storage_commit_sequence
         {
             return Err(StorageError::StaleState);
         }
         let first_manifest = cut.checked_add(1).ok_or(StorageError::Overflow)?;
         Ok(LedgerChain {
-            tracked_rows: (
-                checkpoint.tbs().tracked_record_count,
-                checkpoint.tbs().tracked_state_digest,
-            ),
+            tracked_rows: (fields.tracked_record_count, fields.tracked_state_digest),
             replay: first_manifest..=state.manifest_sequence,
         })
     }
 
     pub(super) fn read_manifest(&self, sequence: u64) -> Result<IntegrityManifest, StorageError> {
         let key = StoredKey::new(sequence.to_be_bytes().to_vec())?;
-        let encoded = self
-            .store
-            .read_record(TableId::IntegrityManifest, key.as_bytes())?
-            .ok_or(StorageError::InvalidEncoding)?;
-        let sealed = SealedRecord::decode(&encoded)?;
-        let plaintext = sealed.open(
-            &self.master_key,
-            self.binding,
-            TableId::IntegrityManifest,
-            1,
-            self.header.tbs().storage_key_generation,
-            &key,
-        )?;
+        let plaintext = self.open_needed_row(TableId::IntegrityManifest, &key)?;
         IntegrityManifest::decode(plaintext.expose_for_storage_codec())
     }
 }

@@ -647,9 +647,10 @@ account into `I` before that, with `MODE <channel> +I $a:<account ID>`.
 
 `MODE <channel> +<mode> <nickname>` gives a member at least this role. With `-` it takes away the
 role that the member has, and leaves the next lower one: after `-o` an operator is a half-operator.
-A `-` with another role than the member has is refused as `INVALID_ARGUMENT`. Nobody can give or
-take a role above their own. In a registered channel an account keeps its role when it leaves and
-comes back. In others the role ends when the session leaves.
+A `-` with another role than the member has is refused as `INVALID_ARGUMENT`. It takes a
+half-operator to give or take a role, and nobody can give or take one above their own. In a
+registered channel an account keeps its role when it leaves and comes back. In others the role ends
+when the session leaves.
 
 An entry in a list is a mask of one of these forms. A list has at most 100 entries. Nothing happens
 if a client adds an entry that is there already, or removes one that is not.
@@ -717,6 +718,7 @@ numerics, and [section 10.1](#101-errors-and-notes) the errors that every comman
 - `PART <20 channels> [:<reason>]` leaves channels. The members get `PART <channel> [:<reason>]`.
 - `TOPIC <channel>` shows the topic: `331`, or `332` and `333`. With `TOPIC <channel> :<topic>` a
   member sets it, up to 1,024 bytes, and with an empty text removes it. All members get this line.
+  If the person who set it is no longer in the channel, `333` names the relay instead.
 - `NAMES [<20 channels>]` shows the members of the channels, or of all channels of the client: first
   `353` for all channels, then `366` for each. If one of the channels does not exist or is hidden,
   there is only the error.
@@ -733,8 +735,8 @@ numerics, and [section 10.1](#101-errors-and-notes) the errors that every comman
 - `MODE <channel>` shows the modes of the channel (`324`) and when it was made (`329`).
 - `MODE <channel> b|e|I` shows this list: `367`, `348` or `346`, then `368`, `349` or `347`.
 - `MODE <channel> <changes> [<parameters>]`, for example `+tl-k 20`, makes up to 6 changes, all or
-  none. No change can be there twice. The members get `:<mask> MODE <channel> <changes>`, but
-  nothing if nothing has changed.
+  none. No mode and no role can be set or taken away twice. The members get
+  `:<mask> MODE <channel> <changes>`, but nothing if nothing has changed.
 - `MODE <own nickname>` shows the modes of the person (`221`). The only one is `i`: others see only
   what section 7.3 says. It is always there.
 
@@ -1069,7 +1071,7 @@ Apart from numerics a relay sends `ACCOUNT` (8.6), `ACK` and `BATCH` (4.6), `AUT
 | `324` | `<channel> <modes> [<values>]` | modes of the channel |
 | `329` | `<channel> <time>` | when it was made, in Unix seconds |
 | `331`, `332` | `<channel>`, `<channel> :<topic>` | no topic, the topic |
-| `333` | `<channel> <nickname> <time>` | who set the topic and when; the relay if they have left |
+| `333` | `<channel> <nickname> <time>` | who set the topic (8.2), and when |
 | `341` | `<nickname> <channel>` | the person is invited |
 | `346`, `348` | `<channel> <mask>` | an entry of `I`, of `e` |
 | `347`, `349`, `368` | `<channel>` | the end of `I`, `e`, `b` |

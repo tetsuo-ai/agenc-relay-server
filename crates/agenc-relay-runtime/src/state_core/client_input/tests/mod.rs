@@ -1,4 +1,5 @@
-//! Bounded per-connection delivery, fairness, and reservation ownership.
+//! Each connection has a queue of its own for its lines. It holds up nobody else, and costs memory
+//! only while more than one line waits.
 
 #![forbid(unsafe_code)]
 
@@ -9,8 +10,8 @@ use crate::connection::ReaderLimits;
 use crate::connection::reader::run_reader;
 use crate::purpose::ListenerPurpose;
 use crate::state_core::inbox::{CloseReason, SourceAddressKey};
-use crate::test_support::{FrameSink, TestResult};
-use agenc_relay_client_wire::{FramedLine, MAX_PHYSICAL_LINE_BYTES, parse_message};
+use crate::test_support::{FrameSink, PATIENCE, TestResult, begun, received};
+use agenc_relay_client_wire::MAX_PHYSICAL_LINE_BYTES;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
@@ -33,7 +34,7 @@ fn line(generation: u64, sequence: u64) -> TestResult<StateCoreMessage> {
     Ok(StateCoreMessage::Line {
         generation: ConnectionGeneration::new(generation),
         sequence,
-        message: Box::new(parse_message(FramedLine::new("PING :queued")?)?.ok_or("empty line")?),
+        message: Box::new(received(b"PING :queued")?),
         place: None,
     })
 }
@@ -54,7 +55,7 @@ fn assert_line(message: StateCoreMessage, generation: u64, sequence: u64) -> Tes
 }
 
 #[tokio::test]
-async fn independent_connections_exceed_shared_64_bound_and_dispatch_round_robin() -> TestResult {
+async fn connections_whose_lines_wait_take_turns() -> TestResult {
     let (inputs, budget) = inputs(2)?;
     let a = inputs.open(ConnectionGeneration::new(1))?;
     let b = inputs.open(ConnectionGeneration::new(2))?;
@@ -83,11 +84,11 @@ async fn independent_connections_exceed_shared_64_bound_and_dispatch_round_robin
 }
 
 #[tokio::test]
-async fn producer_drop_keeps_queued_lines_and_slot_reserved_until_drain() -> TestResult {
+async fn a_connection_that_has_ended_keeps_its_place_until_its_last_line_is_taken() -> TestResult {
     let (inputs, budget) = inputs(1)?;
     let baseline = budget.charged();
     let a = inputs.open(ConnectionGeneration::new(1))?;
-    assert_eq!(budget.charged(), baseline, "an idle port holds no charge");
+    assert_eq!(budget.charged(), baseline, "nothing waits");
     a.send(line(1, 1)?)?;
     drop(a);
     assert!(matches!(
@@ -104,8 +105,8 @@ async fn producer_drop_keeps_queued_lines_and_slot_reserved_until_drain() -> Tes
 }
 
 #[tokio::test]
-async fn invalid_authority_and_consumer_close_refuse_publication_and_wake_waiters() -> TestResult {
-    let (inputs, budget) = inputs(1)?;
+async fn a_port_takes_only_the_lines_of_its_connection() -> TestResult {
+    let (inputs, _budget) = inputs(1)?;
     let a = inputs.open(ConnectionGeneration::new(1))?;
     assert!(matches!(a.send(line(2, 1)?), Err(InputRefusal::Closed)));
     let (acknowledgement, _accepted) = tokio::sync::oneshot::channel();
@@ -118,28 +119,27 @@ async fn invalid_authority_and_consumer_close_refuse_publication_and_wake_waiter
     };
     assert!(matches!(a.send(no_line), Err(InputRefusal::Closed)));
     assert_eq!(inputs.len(), 0);
-    a.send(line(1, 1)?)?;
-    {
-        let closed = a.closed();
-        tokio::pin!(closed);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(1), &mut closed)
-                .await
-                .is_err()
-        );
-        drop(inputs);
-        tokio::time::timeout(Duration::from_secs(1), closed).await?;
-    }
-    assert!(lock(&a.queue.state).is_empty());
-    tokio::time::timeout(Duration::from_secs(1), a.closed()).await?;
-    assert!(matches!(a.send(line(1, 2)?), Err(InputRefusal::Closed)));
-    drop(a);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_port_hears_of_the_end_of_the_state_owner() -> TestResult {
+    let (inputs, budget) = inputs(1)?;
+    let port = inputs.open(ConnectionGeneration::new(1))?;
+    port.send(line(1, 1)?)?;
+    let closed = begun(port.closed()).await;
+    drop(inputs);
+    tokio::time::timeout(PATIENCE, closed).await?;
+    assert!(lock(&port.queue.state).is_empty());
+    tokio::time::timeout(PATIENCE, port.closed()).await?;
+    assert!(matches!(port.send(line(1, 2)?), Err(InputRefusal::Closed)));
+    drop(port);
     assert_eq!(budget.charged(), 0);
     Ok(())
 }
 
 #[test]
-fn invalid_capacity_and_unfunded_backing_refuse_without_leaking_reservations() -> TestResult {
+fn there_is_place_for_at_least_one_and_at_most_all_connections() -> TestResult {
     let empty = Arc::new(MemoryBudget::new(0));
     let backing = BackingReservationPort::new(Arc::clone(&empty));
     for capacity in [0, MAX_CLIENT_CONNECTIONS + 1] {
@@ -153,42 +153,45 @@ fn invalid_capacity_and_unfunded_backing_refuse_without_leaking_reservations() -
         Err(RuntimeError::MemoryExhausted)
     ));
     assert_eq!(empty.charged(), 0);
-    let (funded, budget) = inputs(1)?;
-    let exact = Arc::new(MemoryBudget::new(budget.charged()));
-    let unfunded = ClientInputs::new(1, BackingReservationPort::new(Arc::clone(&exact)))?;
-    let port = unfunded.open(ConnectionGeneration::new(1))?;
+    Ok(())
+}
+
+#[test]
+fn a_line_that_has_no_memory_to_wait_comes_back() -> TestResult {
+    // Another one shows how much memory there has to be without a line.
+    let (_other, needed) = inputs(1)?;
+    let exact = Arc::new(MemoryBudget::new(needed.charged()));
+    let inputs = ClientInputs::new(1, BackingReservationPort::new(Arc::clone(&exact)))?;
+    let port = inputs.open(ConnectionGeneration::new(1))?;
     port.send(line(1, 1)?)?;
     for _ in 0..2 {
         let Err(InputRefusal::MemoryExhausted(returned)) = port.send(line(1, 2)?) else {
-            return Err("overflow storage was not refused".into());
+            return Err("there is no memory for a second line".into());
         };
         assert_line(returned, 1, 2)?;
-        assert_eq!(unfunded.len(), 1, "a refused line publishes nothing");
-        assert_eq!(unfunded.slots.available_permits(), 0);
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs.slots.available_permits(), 0);
     }
-    assert_line(unfunded.take().ok_or("queued line")?, 1, 1)?;
-    drop((funded, port, unfunded));
+    assert_line(inputs.take().ok_or("queued line")?, 1, 1)?;
+    drop((port, inputs));
     assert_eq!(exact.charged(), 0);
     Ok(())
 }
 
-/// Exact input permits: idle is free, the second outstanding line brings one
-/// quantum, growth replaces it with the request maximum, and the overflow's
-/// allocation and charge leave together when it drains.
 #[tokio::test]
-async fn input_overflow_is_charged_on_demand_and_released_when_drained() -> TestResult {
+async fn waiting_lines_cost_memory_from_the_second_on_until_all_are_taken() -> TestResult {
     let (inputs, budget) = inputs(1)?;
     let fixed = budget.charged();
     let port = inputs.open(ConnectionGeneration::new(3))?;
     assert_eq!(FIRST_OVERFLOW_SLOTS, 68);
     assert_eq!(MAX_OVERFLOW_SLOTS, 128);
     port.send(line(3, 1)?)?;
-    assert_eq!(budget.charged(), fixed, "one line waits inline");
+    assert_eq!(budget.charged(), fixed, "one line has its place");
     port.send(line(3, 2)?)?;
     assert_eq!(
         budget.charged(),
         fixed + 4_096,
-        "the first overflow is one quantum"
+        "one quantum has room for 68 lines"
     );
     for sequence in 3..=69 {
         port.send(line(3, sequence)?)?;
@@ -196,13 +199,13 @@ async fn input_overflow_is_charged_on_demand_and_released_when_drained() -> Test
     assert_eq!(
         budget.charged(),
         fixed + 4_096,
-        "68 overflow lines fit one quantum"
+        "these are 68 lines behind the first one"
     );
     port.send(line(3, 70)?)?;
     assert_eq!(
         budget.charged(),
         fixed + 8_192,
-        "growth replaced the quantum with the request maximum"
+        "two quanta have room for all 128"
     );
     for sequence in 71..=128 {
         port.send(line(3, sequence)?)?;
@@ -217,26 +220,22 @@ async fn input_overflow_is_charged_on_demand_and_released_when_drained() -> Test
         assert_eq!(
             budget.charged(),
             fixed + 8_192,
-            "partial drain keeps the storage"
+            "the room stays until the queue is empty"
         );
     }
     assert_line(inputs.recv().await, 3, 128)?;
-    assert_eq!(
-        budget.charged(),
-        fixed,
-        "the drained overflow released its charge"
-    );
+    assert_eq!(budget.charged(), fixed);
     port.send(line(3, 129)?)?;
-    assert_eq!(budget.charged(), fixed, "an emptied queue is inline again");
+    assert_eq!(budget.charged(), fixed, "again one line has its place");
     drop((port, inputs));
     assert_eq!(budget.charged(), 0);
     Ok(())
 }
 
-/// Arrival order holds across the inline slot and the overflow: after the
-/// inline line drains, new lines follow the overflow rather than jump ahead.
+/// The first line has a place of its own. A line that comes when this place is free again goes
+/// behind those that wait.
 #[tokio::test]
-async fn inline_and_overflow_lines_keep_arrival_order() -> TestResult {
+async fn the_lines_of_a_connection_keep_their_order() -> TestResult {
     let (inputs, budget) = inputs(1)?;
     let fixed = budget.charged();
     let port = inputs.open(ConnectionGeneration::new(4))?;
@@ -268,12 +267,8 @@ async fn a_full_queue_has_room_for_a_line_whenever_one_was_taken() -> TestResult
     Ok(())
 }
 
-/// A reader whose overflow cannot be charged stays paused, retries, and
-/// delivers once memory returns; a starved reader closes after the stall
-/// budget without publishing a partial line.
 #[tokio::test(start_paused = true)]
-async fn exhausted_input_storage_pauses_the_reader_until_memory_returns_or_the_stall_ends()
--> TestResult {
+async fn a_reader_waits_for_memory_and_ends_if_none_comes() -> TestResult {
     let (inputs, budget) = inputs(2)?;
     let spare = budget.available();
     let hold = BackingReservationPort::new(Arc::clone(&budget))
@@ -293,7 +288,7 @@ async fn exhausted_input_storage_pauses_the_reader_until_memory_returns_or_the_s
     assert_eq!(
         inputs.len(),
         1,
-        "the second line waits for overflow storage"
+        "the second line has no memory to wait in the queue"
     );
     assert!(!task.is_finished());
     drop(hold);
@@ -322,7 +317,7 @@ async fn exhausted_input_storage_pauses_the_reader_until_memory_returns_or_the_s
 }
 
 #[tokio::test(start_paused = true)]
-async fn reader_ledger_stays_charged_after_dequeue_and_close_wakes_paused_reader() -> TestResult {
+async fn a_reader_reads_on_when_its_line_is_done_and_hears_of_the_end() -> TestResult {
     let (inputs, budget) = inputs(1)?;
     let port = inputs.open(ConnectionGeneration::new(7))?;
     let task = tokio::spawn(run_reader(
@@ -379,7 +374,7 @@ async fn a_connection_that_waits_for_room_leaves_the_others_theirs() -> TestResu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn concurrent_producers_and_consumer_preserve_every_line_without_lost_wakes() -> TestResult {
+async fn no_line_is_lost_if_all_send_at_the_same_time() -> TestResult {
     let (inputs, _) = inputs(8)?;
     let mut tasks = Vec::new();
     for generation in 1..=8 {
@@ -395,7 +390,7 @@ async fn concurrent_producers_and_consumer_preserve_every_line_without_lost_wake
     }
     let mut observed = std::collections::BTreeMap::new();
     for _ in 0..1024 {
-        let message = tokio::time::timeout(Duration::from_secs(5), inputs.recv()).await?;
+        let message = tokio::time::timeout(PATIENCE, inputs.recv()).await?;
         let StateCoreMessage::Line {
             generation,
             sequence,
@@ -418,7 +413,7 @@ async fn concurrent_producers_and_consumer_preserve_every_line_without_lost_wake
 }
 
 #[tokio::test]
-async fn continuously_ready_input_yields_to_other_runtime_tasks() -> TestResult {
+async fn a_client_that_always_sends_leaves_other_tasks_their_turn() -> TestResult {
     use std::sync::atomic::{AtomicBool, Ordering};
     let (inputs, _) = inputs(1)?;
     let port = inputs.open(ConnectionGeneration::new(1))?;
@@ -432,20 +427,14 @@ async fn continuously_ready_input_yields_to_other_runtime_tasks() -> TestResult 
         assert_line(inputs.recv().await, 1, sequence)?;
         port.send(line(1, sequence + 1)?)?;
     }
-    assert!(
-        observed.load(Ordering::Acquire),
-        "ready input monopolized the runtime worker"
-    );
+    assert!(observed.load(Ordering::Acquire));
     task.await?;
     Ok(())
 }
 
-/// The queue state's own rules, driven directly: a line arriving after the
-/// consumer drained the queue discards the storage prepared for it, a full
-/// overflow or a missing one refuses a push, and the inline slot returns
-/// after every drain.
+/// A port makes more room while the queue is not locked. Meanwhile the queue can have become empty.
 #[test]
-fn queue_state_discards_unneeded_growth_and_refuses_pushes_without_room() -> TestResult {
+fn more_room_is_kept_only_if_it_is_still_needed() -> TestResult {
     let budget = Arc::new(MemoryBudget::new(16 * 1_048_576));
     let backing = BackingReservationPort::new(Arc::clone(&budget));
     let mut state = QueueState {
@@ -453,40 +442,26 @@ fn queue_state_discards_unneeded_growth_and_refuses_pushes_without_room() -> Tes
         overflow: None,
         scheduled: false,
     };
-    assert_eq!(state.growth(), None, "an empty queue needs no storage");
-    state.push(line(1, 1)?).map_err(|_| "inline push")?;
+    assert_eq!(state.growth(), None, "the first line has its place");
+    state.push(line(1, 1)?).map_err(|_| "no place")?;
     assert_eq!(state.growth(), Some(FIRST_OVERFLOW_SLOTS));
     let prepared = Overflow::reserve(&backing, FIRST_OVERFLOW_SLOTS)?;
     assert_eq!(budget.charged(), 4_096);
-    assert_line(state.pop().ok_or("inline line")?, 1, 1)?;
+    assert_line(state.pop().ok_or("line 1")?, 1, 1)?;
     state.install(prepared);
-    assert!(
-        state.overflow.is_none(),
-        "growth computed before a drain is not installed"
-    );
-    assert_eq!(
-        budget.charged(),
-        0,
-        "the unneeded storage returned its charge"
-    );
+    assert!(state.overflow.is_none());
+    assert_eq!(budget.charged(), 0);
 
-    state.push(line(1, 2)?).map_err(|_| "inline push")?;
-    let refused = state.push(line(1, 3)?).err().ok_or("no overflow refuses")?;
+    state.push(line(1, 2)?).map_err(|_| "no place")?;
+    let refused = state.push(line(1, 3)?).err().ok_or("there is no room")?;
     assert_line(refused, 1, 3)?;
     state.install(Overflow::reserve(&backing, 1)?);
-    state.push(line(1, 3)?).map_err(|_| "overflow push")?;
-    let refused = state
-        .push(line(1, 4)?)
-        .err()
-        .ok_or("a full overflow refuses")?;
+    state.push(line(1, 3)?).map_err(|_| "no room")?;
+    let refused = state.push(line(1, 4)?).err().ok_or("there is no room")?;
     assert_line(refused, 1, 4)?;
     assert_eq!(state.growth(), Some(MAX_OVERFLOW_SLOTS));
     state.install(Overflow::reserve(&backing, MAX_OVERFLOW_SLOTS)?);
-    assert_eq!(
-        budget.charged(),
-        8_192,
-        "the replaced storage returned its charge"
-    );
+    assert_eq!(budget.charged(), 8_192, "the smaller room is given back");
     assert_line(state.pop().ok_or("line 2")?, 1, 2)?;
     assert_line(state.pop().ok_or("line 3")?, 1, 3)?;
     assert!(state.pop().is_none());
@@ -494,10 +469,8 @@ fn queue_state_discards_unneeded_growth_and_refuses_pushes_without_room() -> Tes
     Ok(())
 }
 
-/// The reader inbox reports a closed port at once and keeps retrying a port
-/// whose overflow storage the budget refuses until the line is published.
 #[tokio::test(start_paused = true)]
-async fn reader_inbox_reports_closed_ports_and_retries_exhausted_overflow() -> TestResult {
+async fn a_line_waits_for_memory_and_is_refused_after_the_end() -> TestResult {
     use crate::connection::reader::inbox::ReaderInbox;
     let (inputs, budget) = inputs(1)?;
     let inbox = ReaderInbox::from(inputs.open(ConnectionGeneration::new(9))?);
@@ -511,7 +484,7 @@ async fn reader_inbox_reports_closed_ports_and_retries_exhausted_overflow() -> T
         Ok::<_, String>((inbox, outcome))
     });
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(!retrying.is_finished(), "the exhausted line waits");
+    assert!(!retrying.is_finished(), "there is no memory for it");
     drop(hold);
     let (inbox, outcome) = retrying.await??;
     assert_eq!(outcome, Ok(()));

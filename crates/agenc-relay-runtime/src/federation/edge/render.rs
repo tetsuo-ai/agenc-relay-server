@@ -1,8 +1,7 @@
-//! Client-visible lines rendered from projected events on the edge.
+//! The lines that the clients of an edge read about an event.
 //!
-//! Every event names its local recipients through the replica; each
-//! recipient's own capability set decides the extended forms, exactly as
-//! the coordinator's local renderer does for its own clients.
+//! The copy says who reads an event, and the capabilities of a client say how. The lines are the same
+//! as those of a client that is connected to the coordinator.
 
 use agenc_relay_client_wire::{CapabilityState, WireMessage};
 use agenc_relay_domain::federation::{
@@ -80,8 +79,8 @@ impl EventFanout {
         Ok(Some((index, 0)))
     }
 
-    /// Sharing by position preserves repeated equal frames and every sink's
-    /// ordering, even when other sinks have different capability projections.
+    /// Adds a line as the next one of a client. Clients that read the same line in the same place
+    /// share it, so each of them reads its lines in order, and an equal line as often as it comes.
     fn append_frame(
         &mut self,
         target: usize,
@@ -149,8 +148,7 @@ fn numeric(
         .map_err(|_| RuntimeError::InvalidValue)
 }
 
-/// The visible user mask of an event's source, from the shared
-/// formatter the coordinator's own renderer uses.
+/// The mask of a user, as other clients read it.
 pub(crate) fn prefix(source: &SourceView) -> Result<String, RuntimeError> {
     agenc_relay_client_wire::user_mask(source.nickname.presentation(), &source.public_cloak)
         .map_err(|_| RuntimeError::InvalidValue)
@@ -206,8 +204,7 @@ fn enabled(capabilities: Option<&CapabilityState>, name: &str) -> bool {
     capabilities.is_some_and(|state| state.enabled(name))
 }
 
-/// Whether a member may invite to the channel itself and asked to be told
-/// when others do.
+/// Whether a member may invite to the channel itself and wants to know when others do.
 fn hears_of_invites(
     edge: &EdgeFederation,
     channel_id: ChannelInstanceId,
@@ -221,7 +218,7 @@ fn hears_of_invites(
             .is_some_and(|membership| membership.role >= Role::Operator)
 }
 
-/// The lines one recipient receives for one event.
+/// The lines of an event for one client.
 fn frames_for(
     edge: &EdgeFederation,
     event: &ProjectedEvent,
@@ -400,8 +397,8 @@ fn frames_for(
     Ok(frames)
 }
 
-/// The copies of one message that one client gets: the message itself as its
-/// recipient, and after it the echo as its sender under `echo-message`.
+/// The lines of a message for one client. Its recipient gets the message. Its sender gets the echo,
+/// if it has `echo-message`. Whoever writes to itself gets both, first the message.
 fn message_frames(
     edge: &EdgeFederation,
     record: &DeliveredMessageRecord,

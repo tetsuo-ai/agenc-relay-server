@@ -1,4 +1,4 @@
-//! Retention cutoffs, bounded deletion, and replay-dependent control lifetime.
+//! When messages go, and how many of them at a time.
 #![forbid(unsafe_code)]
 
 use super::super::{CHANNEL_CHARGE, HistoryChannel, HistoryRow, MAX_MESSAGES, MESSAGE_CHARGE};
@@ -61,7 +61,7 @@ fn insert(
 }
 
 #[test]
-fn purge_deletes_at_most_one_thousand_rows_and_preserves_newer_messages() -> TestResult {
+fn a_purge_deletes_at_most_1000_messages_at_a_time_and_none_that_came_later() -> TestResult {
     let (mut history, id) = fixture()?;
     let budget = Arc::clone(&history.budget);
     for sequence in 1..=1_001 {
@@ -75,7 +75,11 @@ fn purge_deletes_at_most_one_thousand_rows_and_preserves_newer_messages() -> Tes
     let (writes, first) = history
         .prepare_cleanup(&domain, 1, 2_001)?
         .ok_or("first batch")?;
-    assert_eq!(writes.len(), 1_001); // 1,000 deletions and the control postimage.
+    assert_eq!(
+        writes.len(),
+        1_001,
+        "the messages and the row of the channel"
+    );
     history.committed(first)?;
     assert_eq!(history.message_count, 2);
     assert!(!history.purge_complete(id));
@@ -104,7 +108,7 @@ fn purge_deletes_at_most_one_thousand_rows_and_preserves_newer_messages() -> Tes
 }
 
 #[test]
-fn expiry_is_inclusive_and_maintenance_continues_with_service_disabled() -> TestResult {
+fn old_messages_go_although_the_history_is_switched_off() -> TestResult {
     let (mut history, id) = fixture()?;
     history.enabled = false;
     insert(&mut history, id, 1, 3_600_001)?;
@@ -141,7 +145,7 @@ fn a_message_goes_when_its_own_time_is_over() -> TestResult {
 }
 
 #[test]
-fn empty_control_waits_for_live_queries_and_nonterminal_results() -> TestResult {
+fn an_empty_channel_is_forgotten_once_nobody_can_ask_for_its_messages() -> TestResult {
     let (mut history, id) = fixture()?;
     let domain = DomainState::new();
     history.queries.store(1, Ordering::Release);

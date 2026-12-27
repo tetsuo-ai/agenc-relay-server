@@ -1,24 +1,22 @@
-//! Constant-memory verification of sorted durable history accounting.
+//! Checks that the messages of each channel are those that its control row counts.
+//!
+//! The rows come in the order of their keys. So the control row of a channel comes first and its
+//! messages follow, and one channel at a time is enough to remember.
 
 use super::{HistoryControlRecord, HistoryMessageRecord};
 use crate::{PersistentRecordValue, StorageError, StoredKey, TableId, logical_record_charge};
 
-const MAX_CONTROLS: u64 = 4_096;
-const MAX_MESSAGES: u64 = 262_144;
-const MAX_LOGICAL_BYTES: u64 = 1_073_741_824;
-
 #[derive(Default)]
 pub(crate) struct HistoryInventory {
-    current: Option<HistoryControlRecord>,
-    count: u64,
+    /// The control row of the present channel. The rest is what its messages are so far.
+    control: Option<HistoryControlRecord>,
+    messages: u64,
     bytes: u64,
     last_sequence: u64,
-    controls: u64,
-    messages: u64,
-    total_bytes: u64,
 }
 
 impl HistoryInventory {
+    /// Takes the next row. Rows of other tables do not matter.
     pub(crate) fn observe(
         &mut self,
         table: TableId,
@@ -33,69 +31,39 @@ impl HistoryInventory {
         super::validate_binding(key, &value)?;
         if value.record_kind() == super::HISTORY_CONTROL_KIND {
             self.finish_channel()?;
-            let control = HistoryControlRecord::decode(value.body())?;
-            if self
-                .current
-                .as_ref()
-                .is_some_and(|last| last.channel_id >= control.channel_id)
-            {
-                return Err(StorageError::StaleState);
-            }
-            self.controls = self.controls.checked_add(1).ok_or(StorageError::Overflow)?;
-            if self.controls > MAX_CONTROLS {
-                return Err(StorageError::LimitExceeded);
-            }
-            self.current = Some(control);
-            self.count = 0;
-            self.bytes = 0;
-            self.last_sequence = 0;
+            *self = Self {
+                control: Some(HistoryControlRecord::decode(value.body())?),
+                ..Self::default()
+            };
             return Ok(());
         }
-        self.observe_message(
-            HistoryMessageRecord::decode(value.body())?,
-            logical_record_charge(key.as_bytes().len(), sealed_bytes)?,
-        )
-    }
-
-    fn observe_message(
-        &mut self,
-        message: HistoryMessageRecord,
-        charge: u64,
-    ) -> Result<(), StorageError> {
-        let control = self.current.as_ref().ok_or(StorageError::StaleState)?;
-        if message.channel_id != control.channel_id
-            || message.channel_sequence <= self.last_sequence
-            || message.channel_sequence > control.high_water_sequence
+        let message = HistoryMessageRecord::decode(value.body())?;
+        let control = self.control.as_ref().ok_or(StorageError::StaleState)?;
+        let expected = self.last_sequence.saturating_add(1)..=control.high_water_sequence;
+        if message.channel_id != control.channel_id || !expected.contains(&message.channel_sequence)
         {
             return Err(StorageError::StaleState);
         }
-        self.count = self.count.checked_add(1).ok_or(StorageError::Overflow)?;
-        self.bytes = self
-            .bytes
-            .checked_add(charge)
-            .ok_or(StorageError::Overflow)?;
-        self.messages = self.messages.checked_add(1).ok_or(StorageError::Overflow)?;
-        self.total_bytes = self
-            .total_bytes
-            .checked_add(charge)
-            .ok_or(StorageError::Overflow)?;
+        let bytes = logical_record_charge(key.as_bytes().len(), sealed_bytes)?;
+        self.messages = self.messages.saturating_add(1);
+        self.bytes = self.bytes.saturating_add(bytes);
         self.last_sequence = message.channel_sequence;
-        if self.messages > MAX_MESSAGES || self.total_bytes > MAX_LOGICAL_BYTES {
-            return Err(StorageError::LimitExceeded);
-        }
         Ok(())
     }
 
     fn finish_channel(&self) -> Result<(), StorageError> {
-        if self.current.as_ref().is_some_and(|control| {
-            control.retained_message_count != self.count
-                || control.retained_logical_bytes != self.bytes
-        }) {
-            return Err(StorageError::StaleState);
+        let is_right = self.control.as_ref().is_none_or(|control| {
+            control.retained_message_count == self.messages
+                && control.retained_logical_bytes == self.bytes
+        });
+        if is_right {
+            Ok(())
+        } else {
+            Err(StorageError::StaleState)
         }
-        Ok(())
     }
 
+    /// Checks the last channel.
     pub(crate) fn finish(self) -> Result<(), StorageError> {
         self.finish_channel()
     }
@@ -157,8 +125,8 @@ mod tests {
     }
 
     #[test]
-    fn inventory_counts_physically_present_expired_rows_and_rejects_orphans_and_missing_rows()
-    -> Result<(), StorageError> {
+    fn the_messages_of_a_channel_are_those_that_its_control_row_counts() -> Result<(), StorageError>
+    {
         let message = message()?;
         let key = super::super::history_message_key(message.channel_id, message.channel_sequence)?;
         let value = PersistentRecordValue::new(
@@ -194,30 +162,6 @@ mod tests {
         observe_control(&mut wrong_count, &control)?;
         wrong_count.observe(TableId::History, &key, sealed_bytes, &value)?;
         assert!(wrong_count.finish().is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn inventory_bounds_empty_controls_without_retaining_all_channel_metadata()
-    -> Result<(), StorageError> {
-        let mut inventory = HistoryInventory::default();
-        for number in 1_u128..=4_096 {
-            observe_control(
-                &mut inventory,
-                &HistoryControlRecord::empty(
-                    ChannelInstanceId::from_bytes(number.to_be_bytes()),
-                    1,
-                )?,
-            )?;
-        }
-        let excess = HistoryControlRecord::empty(
-            ChannelInstanceId::from_bytes(4_097_u128.to_be_bytes()),
-            1,
-        )?;
-        assert_eq!(
-            observe_control(&mut inventory, &excess),
-            Err(StorageError::LimitExceeded)
-        );
         Ok(())
     }
 }

@@ -6,14 +6,14 @@ use std::fs::File;
 
 use agenc_relay_crypto::{DatabaseBinding, RollbackGuardRootKey, SigningKey, StorageMasterKey};
 use agenc_relay_storage::{
-    BULK_RECORD_SCHEMA, BackupDestination, BulkWrite, CommitOutcome, CommitReceipt, ReadPlan,
-    SealedRecord, StateDirectory, StorageAccountingLimits, StorageError, StorageMutationBatch,
-    StorageMutationHead, StorageOwner, StoragePort, StoredKey, TableId, verify_backup,
+    BULK_RECORD_SCHEMA, BackupDestination, BulkWrite, CommitReceipt, ReadPlan, SealedRecord,
+    StorageError, StorageMutationBatch, StorageMutationHead, StoragePort, StoredKey, TableId,
+    verify_backup,
 };
-use agenc_relay_types::{DatabaseId, NetworkId, ServerId, ServerIncarnation, TransactionId};
+use agenc_relay_types::{DatabaseId, NetworkId, ServerId, ServerIncarnation};
 
 use crate::support::{
-    TestDirectory, initialized_live_fixture, live_open_config, test_limits, trusted_signer,
+    TestDirectory, committed, new_database, present_state, start, trusted_signer,
 };
 
 const TABLE: TableId = TableId::ConversationData;
@@ -22,32 +22,15 @@ fn key(number: u16) -> Result<StoredKey, StorageError> {
     StoredKey::new(number.to_be_bytes().to_vec())
 }
 
-/// Commits bulk writes alone, against the present state of the database.
+/// Commits bulk writes alone.
 fn commit(port: &StoragePort, writes: Vec<BulkWrite>) -> Result<CommitReceipt, Box<dyn Error>> {
-    let statistics = port.try_statistics()?.wait()?;
-    let state_generation = statistics.values()[6];
-    let batch = StorageMutationBatch::new(
-        StorageMutationHead {
-            transaction_id: TransactionId::from_bytes([1; 16]),
-            expected_storage_commit_sequence: statistics.values()[8],
-            expected_state_generation: state_generation,
-            advances_state: false,
-        },
-        StorageAccountingLimits {
-            current_logical_database_bytes: statistics.logical_database_bytes(),
-            current_bulk_database_bytes: statistics.bulk_database_bytes(),
-            current_backup_stream_bytes: statistics.backup_stream_bytes(),
-            database_max_bytes: test_limits().database_max_bytes,
-            backup_max_bytes: test_limits().backup_max_bytes,
-        },
-        Vec::new(),
-        writes,
-    )?;
-    match port.try_commit(batch)?.wait()? {
-        CommitOutcome::Committed(receipt) => Ok(receipt),
-        CommitOutcome::Rejected(error) => Err(error.into()),
-        CommitOutcome::Indeterminate => Err("indeterminate commit".into()),
-    }
+    let (head, accounting) = present_state(port)?;
+    let head = StorageMutationHead {
+        advances_state: false,
+        ..head
+    };
+    let batch = StorageMutationBatch::new(head, accounting, Vec::new(), writes)?;
+    committed(port.try_commit(batch)?.wait()?)
 }
 
 /// Reads and opens all rows, `byte_limit` bytes at a time, and returns the length of each and
@@ -87,13 +70,8 @@ fn read_rows(
 #[test]
 fn bulk_rows_are_read_in_steps_survive_a_restart_and_are_not_in_a_backup()
 -> Result<(), Box<dyn Error>> {
-    let fixture = initialized_live_fixture()?;
-    let open = || {
-        StorageOwner::start(live_open_config(StateDirectory::open(
-            fixture.directory.path(),
-        )?))
-    };
-    let owner = open()?;
+    let fixture = new_database()?;
+    let owner = start(&fixture)?;
     let port = owner.port();
     let before = port.try_statistics()?.wait()?;
 
@@ -130,7 +108,7 @@ fn bulk_rows_are_read_in_steps_survive_a_restart_and_are_not_in_a_backup()
     assert_eq!(verified.receipt, backup);
 
     owner.shutdown()?;
-    let owner = open()?;
+    let owner = start(&fixture)?;
     let port = owner.port();
     let recovered = owner.recovered_state().bulk_database_bytes();
     assert_eq!(recovered, receipt.bulk_database_bytes);

@@ -108,7 +108,6 @@ async fn a_session_needs_a_connection_that_the_edge_knows() -> TestResult {
     assert_eq!(asked, Err(Violation::Phase));
     assert_eq!(edge.pending.len(), 0);
     assert_eq!(edge.origins.get(&CONNECTION).ok_or("origin")?.sequence, 0);
-    assert_eq!(edge.counters.requests_sent, 0);
     Ok(())
 }
 

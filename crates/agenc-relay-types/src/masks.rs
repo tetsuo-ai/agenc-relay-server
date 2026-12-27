@@ -14,7 +14,7 @@ enum GlobCase {
 }
 
 /// A pattern with `*` for any characters and `?` for a single one.
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct CompiledGlob {
     pattern: String,
     case: GlobCase,
@@ -112,7 +112,7 @@ impl CompiledGlob {
 }
 
 /// Whom a mask names.
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub enum MaskSubject {
     /// An account.
     Account(AccountRandomId),
@@ -125,7 +125,7 @@ pub enum MaskSubject {
 }
 
 /// A mask.
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct TypedMask {
     quiet: bool,
     subject: MaskSubject,
@@ -164,6 +164,22 @@ impl TypedMask {
             quiet: false,
             subject,
         })
+    }
+
+    /// The mask as [`Self::parse`] reads it.
+    #[must_use]
+    pub fn to_text(&self) -> String {
+        let subject = match &self.subject {
+            MaskSubject::Account(account) => format!("$a:{}", account.to_text()),
+            MaskSubject::User(user_id) => format!("$u:{}", user_id.to_base64url()),
+            MaskSubject::Nickname(glob) => format!("$n:{}", glob.pattern()),
+            MaskSubject::Cloak(glob) => format!("$c:{}", glob.pattern()),
+        };
+        if self.quiet {
+            format!("$q:{subject}")
+        } else {
+            subject
+        }
     }
 
     /// Whether it has `$q:` in front: these users may be in the channel, but not speak.

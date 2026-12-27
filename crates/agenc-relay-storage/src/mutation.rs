@@ -1,4 +1,4 @@
-//! Owned, prevalidated storage-only mutation and read plans.
+//! What the storage is asked for: batches of changes, and reads.
 
 use std::collections::BTreeSet;
 
@@ -6,22 +6,23 @@ use agenc_relay_crypto::{MAX_STORAGE_PLAINTEXT_BYTES, StorageDigest};
 use agenc_relay_types::TransactionId;
 use zeroize::Zeroizing;
 
+use crate::integrity::backup_charge;
 use crate::{
     BulkWrite, BulkWriteKind, MAX_BULK_ROWS, MAX_SEALED_RECORD_BYTES, MAX_STORED_KEY_BYTES,
     MAX_TRACKED_MUTATIONS, MIN_SEALED_RECORD_BYTES, StorageError, StorageFaultSite, StoredKey,
     TableId, logical_record_charge,
 };
 
-/// Greatest number of key and sealed bytes in one batch: of its tracked rows before and after,
+/// Most bytes of keys and sealed records in one batch: of its tracked rows before and after,
 /// and of the bulk rows that it stores. A batch that [nobody can divide](is_indivisible) may have
 /// more.
 const MAX_BATCH_BYTES: usize = 16_777_216;
-/// Greatest rows one consistent range read returns.
+/// Most rows that one read of a range returns.
 const MAX_RANGE_READ_RECORDS: u16 = 4_096;
-/// Greatest number of key and record bytes that one read may ask for.
+/// Most bytes of keys and records that one read may ask for.
 pub const MAX_RANGE_READ_BYTES: usize = 16_777_216;
 
-/// Existing record metadata required to validate replacement/deletion accounting.
+/// A stored record, as a change of its row has to name it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExistingRecord {
     record_schema: u32,
@@ -30,7 +31,7 @@ pub struct ExistingRecord {
 }
 
 impl ExistingRecord {
-    /// Validates a current record descriptor.
+    /// Names a record by its schema, its ID and the length of its sealed bytes.
     pub fn new(
         record_schema: u32,
         sealed_record_id: StorageDigest,
@@ -49,26 +50,26 @@ impl ExistingRecord {
         })
     }
 
-    /// Returns the nonzero record schema.
+    /// Returns the schema of the record, which is not 0.
     #[must_use]
     pub const fn record_schema(self) -> u32 {
         self.record_schema
     }
 
-    /// Returns the complete current envelope identifier.
+    /// Returns the ID of the sealed record.
     #[must_use]
     pub const fn sealed_record_id(self) -> StorageDigest {
         self.sealed_record_id
     }
 
-    /// Returns the complete current envelope length.
+    /// Returns the length of the sealed record.
     #[must_use]
     pub const fn sealed_record_bytes(self) -> u32 {
         self.sealed_record_bytes
     }
 }
 
-/// One complete insertion, replacement, or deletion with no runtime handles.
+/// One tracked row that a batch writes or deletes.
 pub struct RecordMutation {
     table: TableId,
     key: StoredKey,
@@ -87,7 +88,7 @@ enum RecordMutationKind {
 }
 
 impl RecordMutation {
-    /// Creates an insertion or replacement from a bounded canonical plaintext.
+    /// Writes a row. `before` is the record that is replaced, if there is one.
     pub fn put(
         table: TableId,
         key: StoredKey,
@@ -112,7 +113,7 @@ impl RecordMutation {
         })
     }
 
-    /// Creates an exact deletion precondition.
+    /// Deletes a row, which has to hold the record `before`.
     #[must_use]
     pub fn delete(table: TableId, key: StoredKey, before: ExistingRecord) -> Self {
         Self {
@@ -122,13 +123,13 @@ impl RecordMutation {
         }
     }
 
-    /// Returns the touched table.
+    /// Returns the table of the row.
     #[must_use]
     pub const fn table(&self) -> TableId {
         self.table
     }
 
-    /// Borrows the exact touched key.
+    /// Returns the key of the row.
     #[must_use]
     pub const fn key(&self) -> &StoredKey {
         &self.key
@@ -159,7 +160,7 @@ impl RecordMutation {
         }
     }
 
-    /// Returns the nonzero record codec schema required by the mutation.
+    /// Returns the schema of the record that is written or deleted.
     #[must_use]
     pub const fn record_schema(&self) -> u32 {
         match &self.kind {
@@ -168,25 +169,25 @@ impl RecordMutation {
         }
     }
 
-    /// Reports whether this mutation durably removes its exact prior envelope.
+    /// Returns whether the row is deleted.
     #[must_use]
     pub const fn is_deletion(&self) -> bool {
         matches!(self.kind, RecordMutationKind::Delete { .. })
     }
 }
 
-/// Exact prior accounting state and configured ceilings.
+/// What the database holds before a batch, and what the configuration allows.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StorageAccountingLimits {
-    /// Current authenticated logical database bytes.
+    /// Bytes of all records.
     pub current_logical_database_bytes: u64,
-    /// Current authenticated bytes of all bulk rows.
+    /// Bytes of all bulk rows.
     pub current_bulk_database_bytes: u64,
-    /// Current authenticated backup stream bytes.
+    /// Length of a backup.
     pub current_backup_stream_bytes: u64,
-    /// Configured ceiling of the logical database bytes and the bulk bytes together.
+    /// Most bytes of records and bulk rows together.
     pub database_max_bytes: u64,
-    /// Configured exact backup stream ceiling.
+    /// Greatest length of a backup.
     pub backup_max_bytes: u64,
 }
 
@@ -206,10 +207,11 @@ impl StoredBytes {
         }
     }
 
-    fn of_row(key_len: usize, sealed_bytes: usize) -> Result<Self, StorageError> {
+    pub(crate) fn of_row(key_len: usize, sealed_bytes: usize) -> Result<Self, StorageError> {
+        let database = logical_record_charge(key_len, sealed_bytes)?;
         Ok(Self {
-            database: logical_record_charge(key_len, sealed_bytes)?,
-            backup: backup_record_charge(key_len, sealed_bytes)?,
+            database,
+            backup: backup_charge(database)?,
         })
     }
 
@@ -221,7 +223,7 @@ impl StoredBytes {
         })
     }
 
-    fn minus(self, other: Self) -> Result<Self, StorageError> {
+    pub(crate) fn minus(self, other: Self) -> Result<Self, StorageError> {
         let rest = |one: u64, other: u64| one.checked_sub(other).ok_or(StorageError::StaleState);
         Ok(Self {
             database: rest(self.database, other.database)?,
@@ -258,9 +260,17 @@ impl ResultingBytes {
 }
 
 impl StorageAccountingLimits {
-    /// Refuses a batch after which there is more than the ceilings allow, if it makes the limited
+    /// What all records come to.
+    pub(crate) const fn records(&self) -> StoredBytes {
+        StoredBytes {
+            database: self.current_logical_database_bytes,
+            backup: self.current_backup_stream_bytes,
+        }
+    }
+
+    /// Refuses a batch after which there is more than the limits allow, if it makes the limited
     /// rows larger. Any other batch is right even then: otherwise nothing could be deleted once
-    /// there is too much, which also happens when a start lowers a ceiling.
+    /// there is too much, which also happens when a start lowers a limit.
     ///
     /// `bulk` is what the bulk rows come to after the batch.
     pub(crate) fn require_room(
@@ -268,11 +278,8 @@ impl StorageAccountingLimits {
         after: ResultingBytes,
         bulk: StoredBytes,
     ) -> Result<(), StorageError> {
-        let before = StoredBytes {
-            database: self.current_logical_database_bytes,
-            backup: self.current_backup_stream_bytes,
-        }
-        .plus(StoredBytes::of_bulk_rows(self.current_bulk_database_bytes))?;
+        let bulk_before = StoredBytes::of_bulk_rows(self.current_bulk_database_bytes);
+        let before = self.records().plus(bulk_before)?;
         let (all, limited) = (after.all.plus(bulk)?, after.limited.plus(bulk)?);
         let has_room = (all.database <= self.database_max_bytes
             || limited.database <= before.database)
@@ -288,30 +295,28 @@ impl StorageAccountingLimits {
 /// Names a batch, the state of the database on which it builds, and whether it changes that state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct StorageMutationHead {
-    /// One transaction identity bound to the complete batch.
+    /// The ID of the batch.
     pub transaction_id: TransactionId,
-    /// Expected prior storage commit sequence.
+    /// The storage commit sequence before the batch.
     pub expected_storage_commit_sequence: u64,
-    /// Expected prior logical state generation.
+    /// The state generation before the batch.
     pub expected_state_generation: u64,
-    /// Whether the batch raises the logical state generation by one.
+    /// Whether the batch raises the state generation by one.
     pub advances_state: bool,
 }
 
-/// Complete owned mutation handoff accepted by the storage owner.
+/// What one transaction of the storage changes.
 ///
-/// It holds mutations of tracked rows, writes to bulk tables, or both, and all of them take
-/// effect in one transaction. A batch of bulk writes alone leaves the state generation, the
-/// integrity ledger and the backup size as they are.
+/// It holds mutations of tracked rows, writes to bulk tables, or both. A batch of bulk writes
+/// alone leaves the state generation, the manifests and the length of a backup as they are.
 pub struct StorageMutationBatch {
     transaction_id: TransactionId,
     expected_storage_commit_sequence: u64,
     expected_state_generation: u64,
     resulting_state_generation: u64,
     seal_count: u32,
-    expected_logical_database_bytes: u64,
+    expected: StoredBytes,
     expected_bulk_database_bytes: u64,
-    expected_backup_stream_bytes: u64,
     resulting: ResultingBytes,
     mutations: Vec<RecordMutation>,
     bulk_writes: Vec<BulkWrite>,
@@ -319,11 +324,11 @@ pub struct StorageMutationBatch {
 }
 
 impl StorageMutationBatch {
-    /// Recomputes every count and byte bound before accepting an owned batch.
+    /// Puts the mutations in order, counts their bytes and checks them against the limits.
     ///
-    /// How much a bulk write adds or frees depends on the rows that are there. The storage owner
-    /// therefore checks the database ceiling of a batch with bulk writes again and rejects it
-    /// with `LimitExceeded` if the ceiling does not hold.
+    /// How much a bulk write adds or frees depends on the rows that are there. The storage
+    /// therefore checks the limit of the database again for a batch with bulk writes, and refuses
+    /// it with `LimitExceeded` if there would be too much.
     pub fn new(
         head: StorageMutationHead,
         accounting: StorageAccountingLimits,
@@ -339,10 +344,8 @@ impl StorageMutationBatch {
         )
     }
 
-    /// Checks and orders the exact live mutation contents without allocating a
-    /// transaction identity. The final constructor repeats this same validation.
-    /// `LimitExceeded` here denotes only a count, byte, or accounting ceiling;
-    /// malformed contents retain their specific non-resource error.
+    /// Puts mutations in order and checks them as [`Self::new`] does, for a caller that wants to
+    /// know whether they fit before it makes a batch of them.
     pub fn preflight_contents(
         accounting: StorageAccountingLimits,
         mutations: &mut [RecordMutation],
@@ -388,9 +391,8 @@ impl StorageMutationBatch {
             expected_state_generation: head.expected_state_generation,
             resulting_state_generation,
             seal_count: content.seal_count,
-            expected_logical_database_bytes: accounting.current_logical_database_bytes,
+            expected: accounting.records(),
             expected_bulk_database_bytes: accounting.current_bulk_database_bytes,
-            expected_backup_stream_bytes: accounting.current_backup_stream_bytes,
             resulting: content.resulting,
             mutations,
             bulk_writes,
@@ -398,61 +400,50 @@ impl StorageMutationBatch {
         })
     }
 
-    /// Returns the one transaction identity bound to the handoff.
+    /// Returns the ID of the batch.
     #[must_use]
     pub const fn transaction_id(&self) -> TransactionId {
         self.transaction_id
     }
 
-    /// Returns the expected prior commit sequence.
-    #[must_use]
-    pub const fn expected_storage_commit_sequence(&self) -> u64 {
+    pub(crate) const fn expected_storage_commit_sequence(&self) -> u64 {
         self.expected_storage_commit_sequence
     }
 
-    /// Returns the prior logical generation.
+    /// Returns the state generation before the batch.
     #[must_use]
     pub const fn expected_state_generation(&self) -> u64 {
         self.expected_state_generation
     }
 
-    /// Returns the logical generation after the batch.
+    /// Returns the state generation after the batch.
     #[must_use]
     pub const fn resulting_state_generation(&self) -> u64 {
         self.resulting_state_generation
     }
 
-    /// Returns the exact reservation length.
+    /// Returns how many records the batch seals, and so how many nonces it needs.
     #[must_use]
     pub const fn seal_count(&self) -> u32 {
         self.seal_count
     }
 
-    /// Returns the authenticated logical charge expected before the batch.
-    #[must_use]
-    pub const fn expected_logical_database_bytes(&self) -> u64 {
-        self.expected_logical_database_bytes
+    /// What all records come to before the batch.
+    pub(crate) const fn expected(&self) -> StoredBytes {
+        self.expected
     }
 
-    /// Returns the authenticated bytes of all bulk rows expected before the batch.
-    #[must_use]
-    pub const fn expected_bulk_database_bytes(&self) -> u64 {
+    pub(crate) const fn expected_bulk_database_bytes(&self) -> u64 {
         self.expected_bulk_database_bytes
     }
 
-    /// Returns the authenticated backup-stream length expected before the batch.
-    #[must_use]
-    pub const fn expected_backup_stream_bytes(&self) -> u64 {
-        self.expected_backup_stream_bytes
-    }
-
-    /// Returns the recomputed successor logical charge.
+    /// Returns the bytes of all records after the batch.
     #[must_use]
     pub const fn resulting_logical_database_bytes(&self) -> u64 {
         self.resulting.all.database
     }
 
-    /// Returns the recomputed successor backup size.
+    /// Returns the length of a backup after the batch.
     #[must_use]
     pub const fn resulting_backup_stream_bytes(&self) -> u64 {
         self.resulting.all.backup
@@ -463,13 +454,13 @@ impl StorageMutationBatch {
         self.resulting
     }
 
-    /// Borrows canonical mutations in table/key order.
+    /// Returns the mutations in the order of table and key.
     #[must_use]
     pub fn mutations(&self) -> &[RecordMutation] {
         &self.mutations
     }
 
-    /// Borrows the bulk writes in the order in which they take effect.
+    /// Returns the bulk writes in the order in which they take effect.
     #[must_use]
     pub fn bulk_writes(&self) -> &[BulkWrite] {
         &self.bulk_writes
@@ -513,10 +504,7 @@ fn mutation_content(
         (left.table(), left.key().as_bytes()).cmp(&(right.table(), right.key().as_bytes()))
     });
     let mut previous = None;
-    let before = StoredBytes {
-        database: accounting.current_logical_database_bytes,
-        backup: accounting.current_backup_stream_bytes,
-    };
+    let before = accounting.records();
     let mut totals = ContentAccounting {
         resulting: ResultingBytes {
             all: before,
@@ -604,9 +592,7 @@ impl ContentAccounting {
         // One seal for StateMeta, and one for the manifest if there are tracked rows.
         let mut seals = self.puts.checked_add(1).ok_or(StorageError::Overflow)?;
         if !mutations.is_empty() {
-            let manifest_bytes = manifest_plaintext_bytes(mutations)?
-                .checked_add(MIN_SEALED_RECORD_BYTES)
-                .ok_or(StorageError::Overflow)?;
+            let manifest_bytes = manifest_plaintext_bytes(mutations) + MIN_SEALED_RECORD_BYTES;
             self.resulting
                 .add(StoredBytes::of_row(8, manifest_bytes)?, false)?;
             seals = seals.checked_add(1).ok_or(StorageError::Overflow)?;
@@ -636,7 +622,7 @@ enum MutationScope {
     Restore,
 }
 
-/// Whether the ceilings can refuse a row of this table.
+/// Whether the limits can refuse a row of this table.
 ///
 /// They stop what people store. What the relay writes down about its own work goes on, because
 /// without it nothing can end or be deleted: the manifest of a batch, the audit log, and what
@@ -669,45 +655,25 @@ fn is_indivisible(mutations: &[RecordMutation]) -> bool {
     mutations.iter().any(changes_account) || mutations.iter().filter(ends_session).count() == 1
 }
 
-fn manifest_plaintext_bytes(mutations: &[RecordMutation]) -> Result<usize, StorageError> {
-    let mut bytes = 118_usize;
-    for mutation in mutations {
-        let before_identifier = if mutation.before().is_some() { 32 } else { 0 };
-        let after_identifier = if mutation.plaintext().is_some() {
-            32
-        } else {
-            0
-        };
-        bytes = bytes
-            .checked_add(26)
-            .and_then(|value| value.checked_add(mutation.key().as_bytes().len()))
-            .and_then(|value| value.checked_add(before_identifier))
-            .and_then(|value| value.checked_add(after_identifier))
-            .ok_or(StorageError::Overflow)?;
-    }
-    if bytes > crate::MAX_INTEGRITY_PLAINTEXT_BYTES {
-        return Err(StorageError::LimitExceeded);
-    }
-    Ok(bytes)
+/// The bytes of the manifest of a batch without its rows, and of one row without its key and hashes.
+const MANIFEST_FIXED_BYTES: usize = 118;
+const MANIFEST_ROW_FIXED_BYTES: usize = 26;
+const _: () = {
+    let largest_row = MANIFEST_ROW_FIXED_BYTES + MAX_STORED_KEY_BYTES + 32 + 32;
+    let largest = MANIFEST_FIXED_BYTES + MAX_TRACKED_MUTATIONS * largest_row;
+    assert!(largest <= MAX_STORAGE_PLAINTEXT_BYTES);
+};
+
+fn manifest_plaintext_bytes(mutations: &[RecordMutation]) -> usize {
+    let row_bytes = |mutation: &RecordMutation| {
+        let versions = [mutation.before().is_some(), mutation.plaintext().is_some()];
+        let hashes = versions.into_iter().filter(|exists| *exists).count() * 32;
+        MANIFEST_ROW_FIXED_BYTES + mutation.key().as_bytes().len() + hashes
+    };
+    MANIFEST_FIXED_BYTES + mutations.iter().map(row_bytes).sum::<usize>()
 }
 
-fn backup_record_charge(key_bytes: usize, sealed_record_bytes: usize) -> Result<u64, StorageError> {
-    if (
-        key_bytes == 0,
-        key_bytes > MAX_STORED_KEY_BYTES,
-        !(MIN_SEALED_RECORD_BYTES..=MAX_SEALED_RECORD_BYTES).contains(&sealed_record_bytes),
-    ) != (false, false, false)
-    {
-        return Err(StorageError::LimitExceeded);
-    }
-    let bytes = 18_usize
-        .checked_add(key_bytes)
-        .and_then(|value| value.checked_add(sealed_record_bytes))
-        .ok_or(StorageError::Overflow)?;
-    u64::try_from(bytes).map_err(|_| StorageError::Overflow)
-}
-
-/// Bounded consistent read request.
+/// Which rows to read. All of them come from the same state of the database.
 #[derive(Clone)]
 pub struct ReadPlan {
     kind: ReadPlanKind,
@@ -733,9 +699,10 @@ pub(crate) enum ReadPlanKind {
 }
 
 impl ReadPlan {
-    /// Reads 1..100 unique keys in one consistent transaction, preserving input order.
-    /// Missing rows are omitted. The caller must verify its expected identities before use.
-    /// Unlike range reads, exceeding the aggregate byte ceiling fails the whole read.
+    /// Reads the rows of 1 to 100 different keys and returns them in the same order.
+    ///
+    /// Rows that are not there are left out, so a caller has to compare the keys of the result.
+    /// If the rows together exceed [`MAX_RANGE_READ_BYTES`], the read is refused.
     pub fn exact_keys(table: TableId, keys: Vec<StoredKey>) -> Result<Self, StorageError> {
         if keys.is_empty() || keys.len() > crate::history_records::MAX_HISTORY_QUERY_MESSAGES {
             return Err(StorageError::LimitExceeded);
@@ -752,7 +719,7 @@ impl ReadPlan {
         })
     }
 
-    /// Creates one exact read request.
+    /// Reads one row.
     #[must_use]
     pub fn exact(table: TableId, key: StoredKey) -> Self {
         Self {
@@ -795,21 +762,21 @@ impl ReadPlan {
     }
 }
 
-/// One raw sealed row returned from a consistent read transaction.
+/// One row that was read. Its record is still sealed.
 pub struct ReadRecord {
-    /// Registered table.
+    /// Table of the row.
     pub table: TableId,
-    /// Exact stored key.
+    /// Key of the row.
     pub key: StoredKey,
-    /// Complete canonical SealedRecord bytes.
+    /// The sealed record.
     pub sealed_record: Vec<u8>,
 }
 
-/// Complete bounded consistent-read result.
+/// What a read has found.
 pub struct ReadResult {
-    /// Commit sequence observed by the immutable read transaction.
+    /// The storage commit sequence of the state that was read.
     pub storage_commit_sequence: u64,
-    /// Rows in canonical table/key order.
+    /// The rows, in the order of their keys or in the one that the plan names.
     pub records: Vec<ReadRecord>,
     /// Whether more rows of the requested range follow the last returned one: the row limit or
     /// the byte limit ended the read. A caller goes on after the last returned key.
@@ -831,11 +798,11 @@ pub struct CommittedRecord {
 /// What a batch that is on the disk has led to.
 #[derive(Clone, Eq, PartialEq)]
 pub struct CommitReceipt {
-    /// Matching submitted transaction.
+    /// The ID of the batch.
     pub transaction_id: TransactionId,
-    /// Successive authenticated storage commit sequence.
+    /// The storage commit sequence after the batch.
     pub storage_commit_sequence: u64,
-    /// Resulting logical state generation.
+    /// The state generation after the batch.
     pub state_generation: u64,
     /// Bytes of all records after the commit, as the next batch has to expect them.
     pub logical_database_bytes: u64,
@@ -851,74 +818,19 @@ pub struct CommitReceipt {
     pub range_deletions: Vec<u16>,
 }
 
-/// Closed storage outcome; uncertainty is never represented as rejection.
+/// What has become of a batch.
 pub enum CommitOutcome {
     /// The batch is on the disk.
     Committed(CommitReceipt),
-    /// The irreversible commit was proven not to have begun.
+    /// Nothing of the batch is stored, and the storage goes on.
     Rejected(StorageError),
-    /// Persistence may have occurred; the owner is permanently closed.
+    /// Nobody knows whether the batch is stored. Only a new start of the storage finds out.
     Indeterminate,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PersistentRecordValue;
-
-    #[test]
-    fn manifest_and_backup_charge_helpers_reject_their_exact_ceilings() -> Result<(), StorageError>
-    {
-        assert_eq!(
-            backup_record_charge(0, MIN_SEALED_RECORD_BYTES),
-            Err(StorageError::LimitExceeded),
-        );
-        assert_eq!(
-            backup_record_charge(MAX_STORED_KEY_BYTES + 1, MIN_SEALED_RECORD_BYTES),
-            Err(StorageError::LimitExceeded),
-        );
-        assert_eq!(
-            backup_record_charge(1, MIN_SEALED_RECORD_BYTES - 1),
-            Err(StorageError::LimitExceeded),
-        );
-        assert_eq!(
-            backup_record_charge(1, MAX_SEALED_RECORD_BYTES + 1),
-            Err(StorageError::LimitExceeded),
-        );
-
-        let plaintext = PersistentRecordValue::new(
-            TableId::EdgeOutbox,
-            1,
-            1,
-            0,
-            None,
-            Vec::new(),
-            crate::ProtocolRecordBody::new(TableId::EdgeOutbox, 1, 1, vec![1])?.encode()?,
-        )?
-        .encode()?;
-        let mut mutations = Vec::new();
-        mutations
-            .try_reserve_exact(4_100)
-            .map_err(|_| StorageError::AllocationFailed)?;
-        for index in 0_u64..4_100 {
-            let mut key = vec![0_u8; MAX_STORED_KEY_BYTES];
-            key.get_mut(..8)
-                .ok_or(StorageError::InvalidEncoding)?
-                .copy_from_slice(&index.to_be_bytes());
-            mutations.push(RecordMutation::put(
-                TableId::EdgeOutbox,
-                StoredKey::new(key)?,
-                1,
-                None,
-                plaintext.clone(),
-            )?);
-        }
-        assert_eq!(
-            manifest_plaintext_bytes(&mutations),
-            Err(StorageError::LimitExceeded),
-        );
-        Ok(())
-    }
 
     #[test]
     fn only_the_end_of_one_session_or_a_change_of_an_account_may_be_larger_than_a_batch()
@@ -967,116 +879,72 @@ mod tests {
         Ok(())
     }
 
-    fn preflight_row(before: Option<ExistingRecord>) -> Result<RecordMutation, StorageError> {
-        RecordMutation::put(
-            TableId::Conversation,
-            StoredKey::new(vec![1; 18])?,
-            1,
-            before,
-            vec![7; 64],
-        )
+    const EMPTY: StorageAccountingLimits = StorageAccountingLimits {
+        current_logical_database_bytes: 0,
+        current_bulk_database_bytes: 0,
+        current_backup_stream_bytes: 0,
+        database_max_bytes: u64::MAX,
+        backup_max_bytes: u64::MAX,
+    };
+
+    fn row(before: Option<ExistingRecord>) -> Result<RecordMutation, StorageError> {
+        let key = StoredKey::new(vec![1; 18])?;
+        RecordMutation::put(TableId::Conversation, key, 1, before, vec![7; 64])
     }
 
-    fn preflight_head() -> StorageMutationHead {
-        StorageMutationHead {
+    fn batch_of(
+        limits: StorageAccountingLimits,
+        mutations: Vec<RecordMutation>,
+    ) -> Result<StorageMutationBatch, StorageError> {
+        let head = StorageMutationHead {
             transaction_id: TransactionId::from_bytes([8; 16]),
             expected_storage_commit_sequence: 0,
             expected_state_generation: 0,
             advances_state: true,
-        }
+        };
+        StorageMutationBatch::new(head, limits, mutations, Vec::new())
     }
 
     #[test]
-    fn exact_preflight_and_constructor_share_logical_and_backup_boundaries()
-    -> Result<(), StorageError> {
-        let generous = StorageAccountingLimits {
-            current_logical_database_bytes: 0,
-            current_bulk_database_bytes: 0,
-            current_backup_stream_bytes: 0,
-            database_max_bytes: u64::MAX,
-            backup_max_bytes: u64::MAX,
+    fn a_batch_may_fill_both_limits_to_the_last_byte() -> Result<(), StorageError> {
+        let batch = batch_of(EMPTY, vec![row(None)?])?;
+        let full = StorageAccountingLimits {
+            database_max_bytes: batch.resulting_logical_database_bytes(),
+            backup_max_bytes: batch.resulting_backup_stream_bytes(),
+            ..EMPTY
         };
-        let measured = StorageMutationBatch::new(
-            preflight_head(),
-            generous,
-            vec![preflight_row(None)?],
-            Vec::new(),
-        )?;
-        let exact = StorageAccountingLimits {
-            database_max_bytes: measured.resulting_logical_database_bytes(),
-            backup_max_bytes: measured.resulting_backup_stream_bytes(),
-            ..generous
+        let small_database = StorageAccountingLimits {
+            database_max_bytes: full.database_max_bytes - 1,
+            ..full
         };
-        for (limits, accepted) in [
-            (exact, true),
-            (
-                StorageAccountingLimits {
-                    database_max_bytes: exact
-                        .database_max_bytes
-                        .checked_sub(1)
-                        .ok_or(StorageError::Overflow)?,
-                    ..exact
-                },
-                false,
-            ),
-            (
-                StorageAccountingLimits {
-                    backup_max_bytes: exact
-                        .backup_max_bytes
-                        .checked_sub(1)
-                        .ok_or(StorageError::Overflow)?,
-                    ..exact
-                },
-                false,
-            ),
+        let small_backup = StorageAccountingLimits {
+            backup_max_bytes: full.backup_max_bytes - 1,
+            ..full
+        };
+        let refused = Err(StorageError::LimitExceeded);
+        for (limits, expected) in [
+            (full, Ok(())),
+            (small_database, refused),
+            (small_backup, refused),
         ] {
-            let preflight =
-                StorageMutationBatch::preflight_contents(limits, &mut [preflight_row(None)?], &[]);
-            let actual = StorageMutationBatch::new(
-                preflight_head(),
-                limits,
-                vec![preflight_row(None)?],
-                Vec::new(),
-            );
-            assert_eq!(preflight.is_ok(), accepted);
-            assert_eq!(actual.is_ok(), accepted);
-            if !accepted {
-                assert_eq!(preflight, Err(StorageError::LimitExceeded));
-                assert_eq!(actual.err(), Some(StorageError::LimitExceeded));
-            }
+            assert_eq!(batch_of(limits, vec![row(None)?]).map(|_| ()), expected);
+            let checked = StorageMutationBatch::preflight_contents(limits, &mut [row(None)?], &[]);
+            assert_eq!(checked, expected);
         }
         Ok(())
     }
 
     #[test]
-    fn exact_preflight_preserves_malformed_identity_and_before_image_errors()
-    -> Result<(), StorageError> {
-        let limits = StorageAccountingLimits {
-            current_logical_database_bytes: 0,
-            current_bulk_database_bytes: 0,
-            current_backup_stream_bytes: 0,
-            database_max_bytes: u64::MAX,
-            backup_max_bytes: u64::MAX,
-        };
-        let mut duplicate = vec![preflight_row(None)?, preflight_row(None)?];
-        assert_eq!(
-            StorageMutationBatch::preflight_contents(limits, &mut duplicate, &[]),
-            Err(StorageError::InvalidEncoding)
-        );
-        assert_eq!(
-            StorageMutationBatch::new(preflight_head(), limits, duplicate, Vec::new()).err(),
-            Some(StorageError::InvalidEncoding)
-        );
+    fn a_batch_names_each_row_once_and_only_rows_that_were_counted() -> Result<(), StorageError> {
         let before = ExistingRecord::new(1, StorageDigest::from_bytes([4; 32]), 256)?;
-        let mut invalid_before = vec![preflight_row(Some(before))?];
-        assert_eq!(
-            StorageMutationBatch::preflight_contents(limits, &mut invalid_before, &[]),
-            Err(StorageError::StaleState)
-        );
-        assert_eq!(
-            StorageMutationBatch::new(preflight_head(), limits, invalid_before, Vec::new()).err(),
-            Some(StorageError::StaleState)
-        );
+        for (mut mutations, error) in [
+            (vec![row(None)?, row(None)?], StorageError::InvalidEncoding),
+            (vec![row(Some(before))?], StorageError::StaleState),
+        ] {
+            let checked = StorageMutationBatch::preflight_contents(EMPTY, &mut mutations, &[]);
+            assert_eq!(checked, Err(error));
+            assert_eq!(batch_of(EMPTY, mutations).map(|_| ()), Err(error));
+        }
         Ok(())
     }
 }

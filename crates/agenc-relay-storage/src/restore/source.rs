@@ -74,12 +74,7 @@ impl<R: Read + Seek> RestoreSource<R> {
         Ok(Self {
             input,
             master_key,
-            binding: DatabaseBinding::new(
-                header.network_id,
-                header.server_id,
-                header.server_incarnation,
-                header.database_instance_id,
-            ),
+            binding: header.binding(),
             key_generation: header.storage_key_generation,
             verified,
             rows_end,

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Base event output must remain behind the durable batch.
+//! Clients hear of an event when it is stored, and not before.
 
 use agenc_relay_client_wire::CapabilityState;
 use agenc_relay_domain::federation::{DeliveredMessageRecord, DeliveryTarget, ProjectionRecord};
@@ -60,12 +60,9 @@ fn take_up_event(
     descriptor: agenc_relay_federation_wire::EventDescriptor,
     object: &AssembledObject,
 ) -> TestResult<bool> {
-    let violations = edge.counters.violations;
     events::receive(edge, descriptor, object, None).map_err(|error| format!("{error:?}"))?;
     assert!(edge.continue_work(context).is_empty());
-    let is_refused = edge.counters.violations > violations;
-    assert_eq!(edge.commit.is_none(), is_refused);
-    Ok(!is_refused)
+    Ok(edge.commit.is_some())
 }
 
 async fn delivery_before_commit(quiesce: bool) -> TestResult {
@@ -111,21 +108,14 @@ async fn delivery_before_commit(quiesce: bool) -> TestResult {
     assert!(edge.continue_work(fixture.context_mut()?).is_empty());
     assert_eq!(edge.commit.is_none(), quiesce);
     assert!(!edge.has_work());
-    assert_eq!(edge.counters.violations, 0);
-    assert!(
-        sink.lines().is_empty(),
-        "client output escaped before durable acceptance"
-    );
+    assert!(sink.lines().is_empty());
     drop(fixture);
-    assert!(
-        sink.lines().is_empty(),
-        "cancelled storage work delivered client output"
-    );
+    assert!(sink.lines().is_empty());
     Ok(())
 }
 
 #[tokio::test]
-async fn an_event_waits_for_storage_and_cancellation_discards_its_output() -> TestResult {
+async fn nobody_hears_of_an_event_that_is_not_stored() -> TestResult {
     delivery_before_commit(false).await
 }
 
@@ -191,12 +181,10 @@ fn assert_original_projection(edge: &EdgeFederation) -> TestResult {
     let original = edge_with_projection()?;
     assert!(
         edge.replica.entries().collect::<Vec<_>>()
-            == original.replica.entries().collect::<Vec<_>>(),
-        "refused event changed the committed projection"
+            == original.replica.entries().collect::<Vec<_>>()
     );
     assert_eq!(edge.replica.projection_generation(), 1);
     assert_eq!(edge.cursor, None);
-    assert_eq!(edge.counters.events_applied, 0);
     assert!(edge.commit.is_none());
     Ok(())
 }
@@ -215,17 +203,11 @@ fn accept_and_complete_event(
         &object
     )?);
     let applied = edge.replica.entries().collect::<Vec<_>>();
-    assert!(
-        applied != original,
-        "accepted event did not change the projection"
-    );
+    assert!(applied != original);
     assert_eq!(edge.cursor, None);
-    assert_eq!(edge.counters.events_applied, 0);
-    // Model the storage owner's committed-batch callback.
     assert!(edge.batch_applied(fixture.context_mut()?).is_empty());
     assert!(edge.replica.entries().collect::<Vec<_>>() == applied);
     assert_eq!(edge.cursor, Some((0, descriptor.event_id)));
-    assert_eq!(edge.counters.events_applied, 1);
     assert!(edge.commit.is_none());
     edge.replica.take_back();
     assert!(edge.replica.entries().collect::<Vec<_>>() == applied);
@@ -233,7 +215,7 @@ fn accept_and_complete_event(
 }
 
 #[tokio::test]
-async fn rejected_event_batch_restores_projection_and_accepts_retry() -> TestResult {
+async fn an_event_that_is_not_stored_leaves_the_copy_as_it_was_and_can_come_again() -> TestResult {
     for event in projection_changes()? {
         let mut fixture = StateCoreFixture::new(varied_entropy())?;
         let mut edge = edge_with_projection()?;

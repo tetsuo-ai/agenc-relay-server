@@ -5,11 +5,13 @@
 use agenc_relay_storage::StorageError;
 
 use super::settled_batches::listen;
-use super::support::{account_plan, run_fixture};
+use super::support::account_plan;
 use super::*;
 use crate::state_core::fanout::FanoutRequest;
-use crate::state_core::{CommandObservation, CommandRouter, RouteOutcome, StateCoreContext};
-use crate::test_support::{SteppedClock, varied_entropy};
+use crate::state_core::{
+    CommandObservation, CommandRouter, DefaultRouter, RouteOutcome, StateCoreContext,
+};
+use crate::test_support::SteppedClock;
 
 const LINES: u64 = 4;
 /// More than fits between two lines, so that a relay without a pause shows.
@@ -106,7 +108,7 @@ impl CommandRouter for Tidy {
         observation: CommandObservation,
     ) -> RouteOutcome {
         let _sent = self.noted.try_send(self.tries);
-        super::super::DefaultRouter.route(context, generation, message, observation)
+        DefaultRouter.route(context, generation, message, observation)
     }
 
     fn batch_settled(&mut self, context: &mut StateCoreContext) {
@@ -118,7 +120,6 @@ impl CommandRouter for Tidy {
 
 #[tokio::test]
 async fn a_client_is_served_while_the_database_is_full() -> TestResult {
-    let generation = ConnectionGeneration::new(1);
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let state = fixture.state_mut()?;
     let clock = SteppedClock::start();
@@ -128,33 +129,17 @@ async fn a_client_is_served_while_the_database_is_full() -> TestResult {
     let (noted, mut notes) = mpsc::channel(8);
     state.router = Box::new(Tidy { tries: 0, noted });
     state.router.batch_settled(&mut state.context);
-    let (exit, tries, _state) = run_fixture(&mut fixture, |controls| async move {
-        let (acknowledgement, _accepted) = oneshot::channel();
-        let opened = StateCoreMessage::Opened {
-            generation,
-            purpose: ListenerPurpose::ClientOnion,
-            source: SourceAddressKey::onion_listener(),
-            sink: FrameSink::new(generation, true),
-            acknowledgement,
-        };
-        controls.inbox.send(opened).await.map_err(|_| "open")?;
+    let (tries, _state) = serve(fixture.take_run_parts()?, async |controls| {
+        open_connections(&controls.inbox, &connections(1)).await?;
         let mut tries = Vec::new();
         for sequence in 1..=LINES {
-            let line = parse_message(FramedLine::new("PING :busy")?)?.ok_or("line")?;
-            let line = StateCoreMessage::Line {
-                generation,
-                sequence,
-                message: Box::new(line),
-                place: None,
-            };
-            controls.inbox.send(line).await.map_err(|_| "line")?;
+            let line = line(ConnectionGeneration::new(1), sequence, "PING :busy")?;
+            send(&controls.inbox, line).await?;
             tries.push(notes.recv().await.ok_or("no note")?);
         }
-        let _stopped = controls.lifecycle.request(LifecyclePhase::Stop).await;
         Ok(tries)
     })
     .await?;
-    assert!(matches!(exit, StateCoreExit::Stopped), "{exit:?}");
     assert_eq!(tries, [1; 4]);
     Ok(())
 }

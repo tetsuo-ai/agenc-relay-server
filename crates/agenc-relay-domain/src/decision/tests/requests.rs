@@ -1,152 +1,89 @@
 //! What a plan asks for from outside, and what it does not take.
 #![forbid(unsafe_code)]
 
+use super::super::requests::{contains_duplicate, validate_external_inputs};
 use super::*;
 
-#[test]
-fn external_input_validation_covers_every_shape_and_clock_combination() {
+/// One request of each kind, with what fits them.
+fn everything() -> (Vec<ExternalInputRequest>, ExternalInputs) {
     let requests = vec![
-        ExternalInputRequest::UtcNow {
-            request_sequence: 0,
-        },
-        ExternalInputRequest::MonotonicNow {
-            request_sequence: 1,
-        },
-        ExternalInputRequest::Entropy {
-            request_sequence: 2,
-            purpose: EntropyPurpose::ChannelInstance(0),
-            bytes: 16,
-        },
-        ExternalInputRequest::Entropy {
-            request_sequence: 3,
-            purpose: EntropyPurpose::Message(0),
-            bytes: 16,
-        },
-        ExternalInputRequest::Entropy {
-            request_sequence: 4,
-            purpose: EntropyPurpose::Invite,
-            bytes: 16,
-        },
-        ExternalInputRequest::Entropy {
-            request_sequence: 5,
-            purpose: EntropyPurpose::MaskEntry(0),
-            bytes: 16,
-        },
-        ExternalInputRequest::ChannelKeyVerification {
-            request_sequence: 6,
-            target_index: 0,
-        },
-        ExternalInputRequest::ChannelKeyConstruction {
-            request_sequence: 7,
-            change_index: 0,
-        },
+        ExternalInputRequest::UtcNow,
+        ExternalInputRequest::MonotonicNow,
+        ExternalInputRequest::Entropy(EntropyPurpose::ChannelInstance),
+        ExternalInputRequest::Entropy(EntropyPurpose::Message),
+        ExternalInputRequest::Entropy(EntropyPurpose::Invite),
+        ExternalInputRequest::Entropy(EntropyPurpose::MaskEntry),
+        ExternalInputRequest::ChannelKeyVerification(0),
+        ExternalInputRequest::ChannelKeyConstruction(0),
     ];
-    let valid = complete_external_inputs();
-    assert_eq!(validate_external_inputs(&requests, &valid), Ok(()));
-    let mut invalid = complete_external_inputs();
-    invalid.channel_ids.clear();
+    let inputs = ExternalInputs {
+        utc_now: Some(UtcMillisecond::from_unix_milliseconds(1_000)),
+        monotonic_now: Some(MonotonicTick::from_ticks(1)),
+        channel_ids: vec![ChannelInstanceId::from_bytes(bytes(1))],
+        message_ids: vec![MessageId::from_bytes(bytes(2))],
+        invite_ids: vec![InviteId::from_bytes(bytes(3))],
+        entry_ids: vec![EntryId::from_bytes(bytes(4))],
+        key_verdicts: BTreeMap::from([(0, true)]),
+        key_verifiers: vec![crate::ChannelKeyVerifier::new(bytes(6), [7; 32])],
+        ..ExternalInputs::default()
+    };
+    (requests, inputs)
+}
+
+#[test]
+fn a_plan_takes_what_it_asked_for() {
+    let (requests, mut inputs) = everything();
+    assert_eq!(validate_external_inputs(&requests, &inputs), Ok(()));
+    // A key without a verdict was not tried.
+    inputs.key_verdicts.clear();
+    assert_eq!(validate_external_inputs(&requests, &inputs), Ok(()));
     assert_eq!(
-        validate_external_inputs(&requests, &invalid),
-        Err(DomainError::ExternalInputMismatch)
-    );
-    let mut invalid = complete_external_inputs();
-    invalid.key_verifiers.clear();
-    assert_eq!(
-        validate_external_inputs(&requests, &invalid),
-        Err(DomainError::ExternalInputMismatch)
-    );
-    let mut invalid = complete_external_inputs();
-    invalid.message_ids.clear();
-    assert_eq!(
-        validate_external_inputs(&requests, &invalid),
-        Err(DomainError::ExternalInputMismatch)
-    );
-    let mut invalid = complete_external_inputs();
-    invalid.invite_ids.clear();
-    assert_eq!(
-        validate_external_inputs(&requests, &invalid),
-        Err(DomainError::ExternalInputMismatch)
-    );
-    let mut invalid = complete_external_inputs();
-    invalid.entry_ids.clear();
-    assert_eq!(
-        validate_external_inputs(&requests, &invalid),
-        Err(DomainError::ExternalInputMismatch)
-    );
-    // A key without a verdict was not tried, but none can be tried that nobody asked for.
-    let mut untried = complete_external_inputs();
-    untried.key_verdicts.clear();
-    assert_eq!(validate_external_inputs(&requests, &untried), Ok(()));
-    let mut invalid = complete_external_inputs();
-    invalid.key_verdicts.insert(1, true);
-    assert_eq!(
-        validate_external_inputs(&requests, &invalid),
-        Err(DomainError::ExternalInputMismatch)
-    );
-    assert_eq!(
-        validate_requested_clocks(false, false, &ExternalInputs::default()),
+        validate_external_inputs(&[], &ExternalInputs::default()),
         Ok(())
     );
+}
+
+#[test]
+fn a_plan_does_not_go_on_without_something_that_it_asked_for() {
+    let without: [fn(&mut ExternalInputs); 7] = [
+        |inputs| inputs.utc_now = None,
+        |inputs| inputs.monotonic_now = None,
+        |inputs| inputs.channel_ids.clear(),
+        |inputs| inputs.message_ids.clear(),
+        |inputs| inputs.invite_ids.clear(),
+        |inputs| inputs.entry_ids.clear(),
+        |inputs| inputs.key_verifiers.clear(),
+    ];
+    for (index, take_away) in without.into_iter().enumerate() {
+        let (requests, mut inputs) = everything();
+        take_away(&mut inputs);
+        let refused = validate_external_inputs(&requests, &inputs);
+        assert_eq!(refused, Err(DomainError::ExternalInputMismatch), "{index}");
+    }
+}
+
+#[test]
+fn a_plan_does_not_take_what_nobody_asked_for() {
+    let kinds = everything().0.len();
+    for index in 0..kinds {
+        let (mut requests, inputs) = everything();
+        requests.remove(index);
+        let refused = validate_external_inputs(&requests, &inputs);
+        assert_eq!(refused, Err(DomainError::ExternalInputMismatch), "{index}");
+    }
+    let (requests, mut inputs) = everything();
+    inputs.key_verdicts.insert(1, true);
     assert_eq!(
-        validate_requested_clocks(
-            true,
-            false,
-            &ExternalInputs {
-                wall_clock_unavailable: true,
-                ..ExternalInputs::default()
-            },
-        ),
-        Err(DomainError::WallClockUnavailable)
-    );
-    assert_eq!(
-        validate_requested_clocks(
-            false,
-            false,
-            &ExternalInputs {
-                wall_clock_unavailable: true,
-                ..ExternalInputs::default()
-            },
-        ),
+        validate_external_inputs(&requests, &inputs),
         Err(DomainError::ExternalInputMismatch)
     );
-    assert_eq!(
-        validate_requested_clocks(
-            true,
-            false,
-            &ExternalInputs {
-                wall_clock_unavailable: true,
-                utc_now: Some(UtcMillisecond::from_unix_milliseconds(1_000)),
-                ..ExternalInputs::default()
-            },
-        ),
-        Err(DomainError::ExternalInputMismatch)
-    );
-    assert_eq!(
-        validate_requested_clocks(true, false, &ExternalInputs::default()),
-        Err(DomainError::ExternalInputMismatch)
-    );
-    assert_eq!(
-        validate_requested_clocks(false, true, &ExternalInputs::default()),
-        Err(DomainError::ExternalInputMismatch)
-    );
-    assert_eq!(
-        validate_requested_clocks(
-            true,
-            true,
-            &ExternalInputs {
-                utc_now: Some(UtcMillisecond::from_unix_milliseconds(1_000)),
-                ..ExternalInputs::default()
-            },
-        ),
-        Err(DomainError::ExternalInputMismatch)
-    );
-    assert_eq!(
-        take_one::<u8>(&mut Vec::new()),
-        Err(DomainError::ExternalInputMismatch)
-    );
-    assert_eq!(
-        take_one(&mut vec![1_u8, 2]),
-        Err(DomainError::ExternalInputMismatch)
-    );
-    assert_eq!(take_one(&mut vec![7_u8]), Ok(7));
+}
+
+#[test]
+fn an_identifier_that_comes_twice_is_found_at_every_place() {
+    assert!(!contains_duplicate::<u8>(&[]));
+    assert!(!contains_duplicate(&[1, 2, 3]));
+    for values in [[1, 1, 2], [1, 2, 1], [2, 1, 1]] {
+        assert!(contains_duplicate(&values), "{values:?}");
+    }
 }

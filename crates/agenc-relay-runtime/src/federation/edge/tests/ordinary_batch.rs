@@ -165,7 +165,6 @@ impl PrefixFixture {
 
     /// The link has ended because of what the coordinator sent, and nothing waits to be stored.
     fn assert_link_failed(&mut self) -> TestResult {
-        assert_eq!(self.edge.counters.violations, 1);
         assert_eq!(self.edge.phase, Phase::Down);
         assert!(self.edge.live.is_none());
         assert!(self.edge.commit.is_none());
@@ -204,7 +203,7 @@ fn ordinary_message(
         target_revision: Revision::new(1),
         received_unix_milliseconds: 1_000,
         tags: Vec::new(),
-        body: format!("ordinary prefix event {sequence}"),
+        body: format!("message {sequence}"),
     });
     let generation = sequence.checked_add(10).ok_or("generation overflow")?;
     event_object(sequence, generation, &projected)
@@ -246,23 +245,17 @@ pub(super) fn event_object(
 
 fn assert_outputs(sink: &FrameSink, expected: usize) {
     let lines = sink.lines();
-    assert_eq!(
-        lines.len(),
-        expected,
-        "one committed prefix must publish every selected event exactly once"
-    );
+    assert_eq!(lines.len(), expected, "{lines:?}");
     for (sequence, line) in lines.iter().enumerate() {
         assert!(line.starts_with(":sender!"));
-        assert!(line.ends_with(&format!(
-            " PRIVMSG recipient :ordinary prefix event {sequence}"
-        )));
+        assert!(line.ends_with(&format!(" PRIVMSG recipient :message {sequence}")));
     }
 }
 
 async fn assert_next_ack(queue: &mut LinkQueue, sequence: u64) -> TestResult {
     let line = tokio::time::timeout(std::time::Duration::from_secs(1), queue.recv())
         .await?
-        .ok_or("expected a committed FACK")?;
+        .ok_or("expected an acknowledgement")?;
     let frame = parse_frame(line.as_str().trim_end_matches("\r\n"), EDGE_NAME)
         .map_err(|error| format!("acknowledgement grammar: {error:?}"))?;
     let FederationFrame::Ack {
@@ -274,7 +267,7 @@ async fn assert_next_ack(queue: &mut LinkQueue, sequence: u64) -> TestResult {
         return Err("expected an acknowledgement".into());
     };
     assert_eq!(coordinator_server_id, COORDINATOR);
-    assert_eq!(delivery_sequence, sequence, "FACK order changed");
+    assert_eq!(delivery_sequence, sequence);
     assert_eq!(event_id, event_identity(sequence)?);
     Ok(())
 }
@@ -302,7 +295,6 @@ async fn events_that_arrived_together_are_stored_in_one_batch_and_then_shown() -
     assert_next_ack(&mut fixture.queue, 2).await?;
     assert_eq!(fixture.handle.queued_bytes(), 0, "it covers all three");
     assert_eq!(fixture.edge.cursor, Some((2, event_identity(2)?)));
-    assert_eq!(fixture.edge.counters.events_applied, 3);
     assert!(fixture.edge.commit.is_none());
     assert!(!fixture.edge.has_work());
     assert!(!fixture.core.context_mut()?.is_storing());
@@ -338,7 +330,7 @@ async fn assert_no_ack(queue: &mut LinkQueue) -> TestResult {
         tokio::time::timeout(std::time::Duration::from_millis(2), queue.recv())
             .await
             .is_err(),
-        "an acknowledgment became visible before its receipt"
+        "nothing is acknowledged before it is stored"
     );
     Ok(())
 }
@@ -351,7 +343,7 @@ async fn queued_prefix() -> TestResult<PrefixFixture> {
 }
 
 #[tokio::test]
-async fn rejected_ordinary_prefix_publishes_nothing_and_replays_exactly() -> TestResult {
+async fn events_that_are_not_stored_are_not_shown_and_can_come_again() -> TestResult {
     let mut fixture = queued_prefix().await?;
     let mut before = fixture.edge.replica.clone();
     before.take_back();
@@ -403,7 +395,6 @@ async fn a_checkpoint_between_staging_and_storing_does_not_end_the_link() -> Tes
     fixture.core.commit_staged_batch().await?;
     fixture.settle_edge()?;
     assert_eq!(fixture.head()?, head + 2);
-    assert_eq!(fixture.edge.counters.violations, 0);
     assert_eq!(fixture.edge.cursor, Some((2, event_identity(2)?)));
     assert_next_ack(&mut fixture.queue, 2).await?;
     assert_outputs(&fixture.sink, 3);
@@ -431,9 +422,9 @@ async fn a_full_queue_of_events_is_one_batch_with_one_acknowledgement() -> TestR
     }
     fixture.take_up()?;
     let Some(PendingCommit::OrdinaryBatch(pending)) = &fixture.edge.commit else {
-        return Err("full prefix was not batched".into());
+        return Err("expected one batch".into());
     };
-    assert_eq!(pending.events, 256);
+    assert_eq!(pending.cursor.0, 255, "the last event is in it");
     fixture.core.commit_staged_batch().await?;
     fixture.settle_edge()?;
     assert_eq!(fixture.head()?, initial_head.checked_add(1).ok_or("head")?);
@@ -445,7 +436,7 @@ async fn a_full_queue_of_events_is_one_batch_with_one_acknowledgement() -> TestR
 }
 
 #[tokio::test]
-async fn an_event_that_skips_the_next_sequence_ends_the_link() -> TestResult {
+async fn an_event_that_skips_one_behind_others_ends_the_link() -> TestResult {
     let mut fixture = PrefixFixture::new()?;
     fixture.receive(0)?;
     fixture.receive(2)?;

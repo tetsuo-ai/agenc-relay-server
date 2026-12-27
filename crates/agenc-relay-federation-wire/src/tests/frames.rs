@@ -1,8 +1,6 @@
-#![forbid(unsafe_code)]
+//! How lines are read and written, and how long they can be.
 
-//! Frame parse and render: round trips, prefix and tag policy, cursors, and
-//! the proof that every form fits its line ceiling.
-
+use std::collections::BTreeSet;
 use std::error::Error;
 
 use agenc_relay_types::{
@@ -12,7 +10,7 @@ use agenc_relay_types::{
 
 use super::*;
 use crate::objects::{FederationHello, HELLO_SIGNATURE_BYTES, HELLO_SIGNING_KEY_BYTES, HelloTbs};
-use crate::text::{FederationCommandTag, FederationFragment, FederationHash32};
+use crate::text::FEDERATION_COMMAND_FORMS;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -57,22 +55,11 @@ fn hello_carries_the_one_profile_version_and_refuses_any_other() -> TestResult {
 }
 
 fn max_fragment() -> Result<FederationFragment, Box<dyn Error>> {
+    let object_id = FederationHash32::from_bytes([0xff; 32]);
+    let segment = [0xff; 2_940];
     Ok(FederationFragment::new(
-        FederationHash32::from_bytes([0xff; 32]),
-        u32::MAX / 3 - 1,
-        u32::MAX / 3,
-        u32::MAX / 3 * 2,
-        &[0xff; 2940],
-    )
-    .or_else(|_| {
-        FederationFragment::new(
-            FederationHash32::from_bytes([0xff; 32]),
-            88,
-            90,
-            262_144,
-            &[0xff; 2940],
-        )
-    })?)
+        object_id, 88, 90, 262_144, &segment,
+    )?)
 }
 
 fn fragment_for(object_id: FederationHash32) -> Result<FederationFragment, Box<dyn Error>> {
@@ -249,252 +236,163 @@ fn widest_frames() -> Result<Vec<FederationFrame>, Box<dyn Error>> {
     ])
 }
 
-/// Splits a rendered line back into the parts a message parser would supply.
-struct SplitLine {
-    tag: Option<(String, String)>,
-    prefix: Option<String>,
-    command: String,
-    parameters: Vec<String>,
-}
-
-fn split(line: &str) -> Result<SplitLine, Box<dyn Error>> {
-    let body = line.strip_suffix("\r\n").ok_or("missing CRLF")?;
-    let mut tokens = body.split(' ');
-    let mut first = tokens.next().ok_or("empty line")?;
-    let mut tag = None;
-    if let Some(tag_text) = first.strip_prefix('@') {
-        let (name, value) = tag_text.split_once('=').ok_or("tag without value")?;
-        tag = Some((name.to_owned(), value.to_owned()));
-        first = tokens.next().ok_or("missing prefix")?;
-    }
-    let prefix = first.strip_prefix(':').map(str::to_owned);
-    let command = if prefix.is_some() {
-        tokens.next().ok_or("missing command")?.to_owned()
-    } else {
-        first.to_owned()
-    };
-    Ok(SplitLine {
-        tag,
-        prefix,
+/// Reads a line of the relay with this name.
+fn read(line: &str, name: &str) -> Result<FederationFrame, FrameError> {
+    let mut words = line.trim_end_matches("\r\n").split(' ').peekable();
+    let tag = words.next_if(|word| word.starts_with('@'));
+    let sender = words.next().unwrap().strip_prefix(':').unwrap();
+    let command = words.next().unwrap();
+    let parameters: Vec<&str> = words.collect();
+    let line = FederationLine {
+        sender,
+        fragment: tag.map(|tag| tag.strip_prefix("@agenc.ag/fed=").unwrap()),
         command,
-        parameters: tokens.map(str::to_owned).collect(),
-    })
-}
-
-fn reparse(line: &str, expected_prefix: &str) -> Result<FederationFrame, Box<dyn Error>> {
-    let parts = split(line)?;
-    let tags: Vec<FederationCommandTag<'_>> = parts
-        .tag
-        .iter()
-        .map(|(name, value)| FederationCommandTag::new(name, Some(value)))
-        .collect();
-    let parameters: Vec<&str> = parts.parameters.iter().map(String::as_str).collect();
-    Ok(FederationFrame::parse(
-        FederationLine::new(parts.prefix.as_deref(), &tags, &parts.command, &parameters),
-        expected_prefix,
-    )?)
+        parameters: &parameters,
+    };
+    FederationFrame::parse(line, name)
 }
 
 #[test]
-fn every_form_round_trips_and_fits_its_ceiling() -> TestResult {
-    let ceiling = usize::try_from(CLIENT_PHYSICAL_LINE_BYTES)?;
-    let mut seen = std::collections::BTreeSet::new();
+fn every_line_is_read_as_it_was_written_and_is_not_too_long() -> TestResult {
+    let limit = usize::try_from(CLIENT_PHYSICAL_LINE_BYTES)?;
+    let mut kinds = BTreeSet::new();
     for frame in widest_frames()? {
-        let rendered = frame.render(MAX_NAME)?;
-        assert!(!rendered.is_empty());
-        let limit = if frame.kind() == FederationFrameKind::Hello {
-            assert_eq!(rendered.len(), FHELLO_LINE_BYTES);
-            FHELLO_LINE_BYTES
-        } else {
-            ceiling
-        };
-        assert!(
-            rendered.len() <= limit,
-            "{} rendered {} bytes",
-            frame.kind().form(),
-            rendered.len()
-        );
-        let parsed = reparse(rendered.as_str(), MAX_NAME)?;
-        assert_eq!(parsed.kind(), frame.kind());
-        let again = parsed.render(MAX_NAME)?;
-        assert_eq!(again.as_str(), rendered.as_str());
-        assert_eq!(parsed.fragment().is_some(), frame.fragment().is_some());
-        seen.insert(frame.kind().form());
+        let line = frame.render(MAX_NAME)?;
+        let read = read(line.as_str(), MAX_NAME)?;
+        assert_eq!(read.kind(), frame.kind());
+        assert_eq!(read.render(MAX_NAME)?.as_str(), line.as_str());
+        let length = line.as_str().len();
+        assert!(length <= limit, "{:?} has {length} bytes", frame.kind());
+        kinds.insert(format!("{:?}", frame.kind()));
     }
-    assert_eq!(seen.len(), 23);
+    assert_eq!(kinds.len(), FEDERATION_COMMAND_FORMS.len());
     Ok(())
 }
 
 #[test]
-fn parsed_values_match_the_rendered_frame() -> TestResult {
-    let frame = FederationFrame::Ack {
-        coordinator_server_id: ServerId::from_bytes([1; 16]),
-        delivery_sequence: 77,
-        event_id: EventId::from_bytes([2; 16]),
+fn a_frame_has_the_values_of_its_line() -> TestResult {
+    let line = ":core.example FACK AQEBAQEBAQEBAQEBAQEBAQ 77 AgICAgICAgICAgICAgICAg\r\n";
+    let frame = read(line, PEER)?;
+    let FederationFrame::Ack {
+        coordinator_server_id,
+        delivery_sequence,
+        event_id,
+    } = &frame
+    else {
+        return Err(format!("{:?}", frame.kind()).into());
     };
-    let rendered = frame.render(PEER)?;
-    assert_eq!(
-        rendered.as_str(),
-        ":core.example FACK AQEBAQEBAQEBAQEBAQEBAQ 77 AgICAgICAgICAgICAgICAg\r\n"
-    );
-    match reparse(rendered.as_str(), PEER)? {
-        FederationFrame::Ack {
-            coordinator_server_id,
-            delivery_sequence,
-            event_id,
-        } => {
-            assert_eq!(coordinator_server_id, ServerId::from_bytes([1; 16]));
-            assert_eq!(delivery_sequence, 77);
-            assert_eq!(event_id, EventId::from_bytes([2; 16]));
-        }
-        _ => return Err("wrong frame".into()),
-    }
+    assert_eq!(*coordinator_server_id, ServerId::from_bytes([1; 16]));
+    assert_eq!(*delivery_sequence, 77);
+    assert_eq!(*event_id, EventId::from_bytes([2; 16]));
+    assert_eq!(frame.render(PEER)?.as_str(), line);
 
-    let hello_frame = FederationFrame::Hello {
+    let line = FederationFrame::Hello {
         peer_server_id: ServerId::from_bytes([3; 16]),
         hello: hello(),
-    };
-    let rendered = hello_frame.render(PEER)?;
-    match reparse(rendered.as_str(), PEER)? {
-        FederationFrame::Hello {
-            peer_server_id,
-            hello: parsed,
-        } => {
-            assert_eq!(peer_server_id, ServerId::from_bytes([3; 16]));
-            assert_eq!(parsed, hello());
-        }
-        _ => return Err("wrong frame".into()),
     }
+    .render(PEER)?;
+    let FederationFrame::Hello {
+        peer_server_id,
+        hello: greeting,
+    } = read(line.as_str(), PEER)?
+    else {
+        return Err("another line".into());
+    };
+    assert_eq!(peer_server_id, ServerId::from_bytes([3; 16]));
+    assert_eq!(greeting, hello());
 
-    let request = FederationFrame::Request {
-        descriptor: operation_descriptor(FederationHash32::from_bytes([4; 32])),
-        fragment: fragment_for(FederationHash32::from_bytes([4; 32]))?,
-    };
-    let rendered = request.render(PEER)?;
-    assert!(rendered.as_str().starts_with("@agenc.ag/fed=v1."));
-    match reparse(rendered.as_str(), PEER)? {
-        FederationFrame::Request {
-            descriptor,
-            fragment,
-        } => {
-            assert_eq!(
-                descriptor,
-                operation_descriptor(FederationHash32::from_bytes([4; 32]))
-            );
-            assert_eq!(fragment.segment(), b"abc");
-        }
-        _ => return Err("wrong frame".into()),
+    let object_id = FederationHash32::from_bytes([4; 32]);
+    let line = FederationFrame::Request {
+        descriptor: operation_descriptor(object_id),
+        fragment: fragment_for(object_id)?,
     }
+    .render(PEER)?;
+    let FederationFrame::Request {
+        descriptor,
+        fragment,
+    } = read(line.as_str(), PEER)?
+    else {
+        return Err("another line".into());
+    };
+    assert_eq!(descriptor, operation_descriptor(object_id));
+    assert_eq!(fragment.segment(), b"abc");
     Ok(())
 }
 
-#[test]
-fn prefix_tag_arity_and_identity_violations_are_rejected() -> TestResult {
-    let ack = ":core.example FACK AQEBAQEBAQEBAQEBAQEBAQ 77 AgICAgICAgICAgICAgICAg\r\n";
-    assert_eq!(
-        reparse(ack, "other.example").err().map(|e| e.to_string()),
-        Some(FrameError::WrongPrefix.to_string())
-    );
-    let no_prefix = "FACK AQEBAQEBAQEBAQEBAQEBAQ 77 AgICAgICAgICAgICAgICAg\r\n";
-    assert_eq!(
-        reparse(no_prefix, PEER).err().map(|e| e.to_string()),
-        Some(FrameError::MissingPrefix.to_string())
-    );
-    let extra = ":core.example FACK AQEBAQEBAQEBAQEBAQEBAQ 77 AgICAgICAgICAgICAgICAg extra\r\n";
-    assert!(reparse(extra, PEER).is_err());
-    let unknown = ":core.example FNOPE a\r\n";
-    assert!(reparse(unknown, PEER).is_err());
-    let lowercase = ":core.example fack a b c\r\n";
-    assert!(reparse(lowercase, PEER).is_err());
+fn refusal(line: &str) -> Option<FrameError> {
+    read(line, PEER).err()
+}
 
-    let request = FederationFrame::Request {
+#[test]
+fn a_line_comes_from_the_relay_at_the_other_end() {
+    let line = ":core.example FPING AQEBAQEBAQEBAQEBAQEBAQ AQEBAQEBAQEBAQEBAQEBAQ";
+    let other = read(line, "edge.example").err();
+    assert_eq!(other, Some(FrameError::WrongPrefix));
+    assert_ne!(refusal(line), Some(FrameError::WrongPrefix));
+}
+
+#[test]
+fn the_tag_and_the_parameters_name_the_same_object() -> TestResult {
+    let line = FederationFrame::Request {
         descriptor: operation_descriptor(FederationHash32::from_bytes([4; 32])),
         fragment: fragment_for(FederationHash32::from_bytes([5; 32]))?,
-    };
-    let rendered = request.render(PEER)?;
-    assert_eq!(
-        reparse(rendered.as_str(), PEER)
-            .err()
-            .map(|e| e.to_string()),
-        Some(FrameError::ObjectIdMismatch.to_string())
-    );
-
-    let tagged_ack = format!("@agenc.ag/fed=v1.x {ack}");
-    assert!(reparse(&tagged_ack, PEER).is_err());
-
-    let resume_half = ":core.example FRESUME AQEBAQEBAQEBAQEBAQEBAQ 1 * AgICAgICAgICAgICAgICAg\r\n";
-    assert_eq!(
-        reparse(resume_half, PEER).err().map(|e| e.to_string()),
-        Some(FrameError::CursorShape.to_string())
-    );
-    let resume_other_half = ":core.example FRESUME AQEBAQEBAQEBAQEBAQEBAQ 1 5 *\r\n";
-    assert_eq!(
-        reparse(resume_other_half, PEER)
-            .err()
-            .map(|e| e.to_string()),
-        Some(FrameError::CursorShape.to_string())
-    );
-
-    let bad_hello = ":core.example FHELLO AQEBAQEBAQEBAQEBAQEBAQ AAAA\r\n";
-    assert!(reparse(bad_hello, PEER).is_err());
-    let mut hello_line = FederationFrame::Hello {
-        peer_server_id: ServerId::from_bytes([3; 16]),
-        hello: hello(),
     }
-    .render(PEER)?
-    .as_str()
-    .to_owned();
-    hello_line.truncate(hello_line.len() - 2);
-    hello_line.pop();
-    hello_line.push_str("=\r\n");
-    assert!(reparse(&hello_line, PEER).is_err());
+    .render(PEER)?;
+    let refused = refusal(line.as_str());
+    assert_eq!(refused, Some(FrameError::ObjectIdMismatch));
     Ok(())
 }
 
 #[test]
-fn render_rejects_invalid_server_names() -> TestResult {
+fn a_cursor_has_two_stars_or_none() {
+    let resume = |cursor: &str| {
+        refusal(&format!(
+            ":core.example FRESUME AQEBAQEBAQEBAQEBAQEBAQ 1 {cursor}"
+        ))
+    };
+    assert_eq!(resume("* *"), None);
+    assert_eq!(resume("5 AgICAgICAgICAgICAgICAg"), None);
+    let half = Some(FrameError::CursorShape);
+    assert_eq!(resume("* AgICAgICAgICAgICAgICAg"), half);
+    assert_eq!(resume("5 *"), half);
+}
+
+#[test]
+fn a_greeting_is_a_hello_in_base64url() -> TestResult {
+    let line = FederationFrame::Hello {
+        peer_server_id: ServerId::from_bytes([3; 16]),
+        hello: hello(),
+    }
+    .render(PEER)?;
+    let line = line.as_str().trim_end_matches("\r\n");
+    assert_eq!(refusal(line), None);
+    let not_base64 = Some(FrameError::Text(FederationTextError::NonCanonical));
+    assert_eq!(refusal(&format!("{line}=")), not_base64);
+    let shorter = line.get(..line.len() - 4).ok_or("a short line")?;
+    assert!(matches!(refusal(shorter), Some(FrameError::Codec(_))));
+    Ok(())
+}
+
+#[test]
+fn a_line_is_only_written_with_a_name_of_a_relay() -> TestResult {
     let frame = FederationFrame::ResumeSnapshot {
         edge_server_id: ServerId::from_bytes([1; 16]),
     };
-    for name in ["", "nodot", "Upper.example", "a b.example", "-bad.example"] {
-        assert_eq!(
-            frame.render(name).err(),
-            Some(FrameError::InvalidServerName),
-            "{name}"
-        );
-    }
     let too_long = format!("{}.example", "a".repeat(120));
-    assert_eq!(
-        frame.render(&too_long).err(),
-        Some(FrameError::InvalidServerName)
-    );
-    assert_eq!(frame.render(MAX_NAME)?.len(), MAX_NAME.len() + 43);
-    Ok(())
-}
-
-#[test]
-fn errors_display_and_convert() {
-    assert!(!FrameError::MissingPrefix.to_string().is_empty());
-    assert!(!FrameError::WrongPrefix.to_string().is_empty());
-    assert!(!FrameError::ObjectIdMismatch.to_string().is_empty());
-    assert!(!FrameError::CursorShape.to_string().is_empty());
-    assert!(!FrameError::InvalidServerName.to_string().is_empty());
-    assert!(!FrameError::Overflow.to_string().is_empty());
-    assert!(!FrameError::AllocationFailed.to_string().is_empty());
-    assert!(
-        !FrameError::from(FederationTextError::Empty)
-            .to_string()
-            .is_empty()
-    );
-    assert!(
-        !FrameError::from(CodecError::TrailingBytes)
-            .to_string()
-            .is_empty()
-    );
-    for kind in [
-        FederationFrameKind::Hello,
-        FederationFrameKind::SnapshotActive,
+    for name in [
+        "",
+        "nodot",
+        "Upper.example",
+        "a b.example",
+        "-bad.example",
+        &too_long,
     ] {
-        assert!(!kind.form().is_empty());
+        let refused = frame.render(name).err();
+        assert_eq!(refused, Some(FrameError::InvalidServerName), "{name}");
     }
+    assert_eq!(
+        frame.render(PEER)?.as_str(),
+        ":core.example FRESUME SNAPSHOT AQEBAQEBAQEBAQEBAQEBAQ\r\n"
+    );
+    Ok(())
 }

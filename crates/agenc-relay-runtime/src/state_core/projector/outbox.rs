@@ -1,4 +1,5 @@
-//! Per-generation retention limits enforced inside the projecting transaction.
+//! How many events are kept for an edge that does not take them. If they become too many, it gets no
+//! more, and a snapshot of the network when it is back.
 
 #[cfg(test)]
 mod tests;
@@ -12,7 +13,7 @@ use agenc_relay_types::ServerId;
 use super::{EdgeDelivery, FederationProjector, OutboundEvent, ProjectedOutput, row_write};
 use crate::RuntimeError;
 
-/// Current peer checkpoint and committed usage supplied by the link owner.
+/// What is kept for an edge now, and how much it may be.
 pub(crate) struct OutboxBudget {
     pub(crate) peer: FederationPeerRecord,
     pub(crate) objects: u64,
@@ -26,13 +27,15 @@ impl FederationProjector {
         self.outbox_budgets.insert(peer, budget);
     }
 
-    /// Takes only fences whose containing domain mutation has committed.
+    /// The edges for which it has become too much since the last call.
     pub(crate) fn take_outbox_fences(&mut self) -> Vec<ServerId> {
         std::mem::take(&mut self.committed_fences)
             .into_iter()
             .collect()
     }
 
+    /// Whether these events can be kept as well. If not, the row of the edge says from now on that it
+    /// needs a snapshot.
     pub(super) fn fit_outbox(
         &self,
         peer: ServerId,

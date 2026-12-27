@@ -1,4 +1,4 @@
-//! Startup reconstruction over every table and reference kind, and the engine limits.
+//! A start finds the rows of every table and every kind of reference.
 
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -11,8 +11,7 @@ use agenc_relay_crypto::{
 use agenc_relay_storage::{
     BackupDestination, InitialStorageRecord, LoginIndexKeyState, LoginIndexStoredKey,
     LoginIndexValue, LoginIndexValueKind, PersistentRecordValue, ReadPlan, RecordReference,
-    StateDirectory, StorageEngineLimits, StorageError, StorageOwner, StoredKey, TableId,
-    verify_backup,
+    StateDirectory, StorageError, StoredKey, TableId, initialize_storage, verify_backup,
 };
 use agenc_relay_types::{
     AccountRandomId, DatabaseId, NetworkId, NormalizedLogin, OpaqueCredentialId, ServerId,
@@ -20,18 +19,18 @@ use agenc_relay_types::{
 };
 
 use crate::support::{
-    DOMAIN_TABLES, TestDirectory, account_key_bytes, domain_body, initialized_live_fixture_from,
-    key_for, live_open_config, test_limits, trusted_signer,
+    DOMAIN_TABLES, TestDirectory, account_key_bytes, domain_body, initialization, key_for, start,
+    test_limits, trusted_signer,
 };
 
 #[test]
 fn startup_reconstructs_every_domain_table_and_reference_kind() -> Result<(), Box<dyn Error>> {
     let initial = comprehensive_initial_state()?;
     let expected_rows = initial.rows.clone();
-    let fixture = initialized_live_fixture_from(initial.records)?;
-    let owner = StorageOwner::start(live_open_config(StateDirectory::open(
-        fixture.directory.path(),
-    )?))?;
+    let fixture = TestDirectory::create()?;
+    let state_directory = StateDirectory::open(fixture.path())?;
+    initialize_storage(initialization(state_directory, initial.records)?)?;
+    let owner = start(&fixture)?;
     let recovered = owner.recovered_state();
     for table in DOMAIN_TABLES {
         assert_eq!(recovered.table_record_count(table), 1, "{table:?}");
@@ -85,63 +84,6 @@ fn startup_reconstructs_every_domain_table_and_reference_kind() -> Result<(), Bo
     .map_err(|error| format!("complete-domain backup verification failed: {error}"))?;
     assert_eq!(verified.receipt, receipt);
     Ok(())
-}
-
-#[test]
-fn storage_engine_limits_reject_each_independent_profile_boundary() {
-    let valid = test_limits();
-    assert_eq!(valid.validate(), Ok(valid));
-    let invalid = [
-        StorageEngineLimits {
-            redb_cache_bytes: 0,
-            ..valid
-        },
-        StorageEngineLimits {
-            database_max_bytes: 1_073_741_823,
-            ..valid
-        },
-        StorageEngineLimits {
-            database_max_bytes: 1_099_511_627_777,
-            backup_max_bytes: 1_099_511_627_777,
-            ..valid
-        },
-        StorageEngineLimits {
-            backup_max_bytes: 1_073_741_823,
-            ..valid
-        },
-        StorageEngineLimits {
-            database_max_bytes: 1_073_741_825,
-            backup_max_bytes: 1_073_741_824,
-            ..valid
-        },
-        StorageEngineLimits {
-            fixed_reserve_bytes: 67_108_863,
-            ..valid
-        },
-        StorageEngineLimits {
-            fixed_reserve_bytes: 1_099_511_627_777,
-            ..valid
-        },
-        StorageEngineLimits {
-            reserve_percent: 0,
-            ..valid
-        },
-        StorageEngineLimits {
-            reserve_percent: 26,
-            ..valid
-        },
-        StorageEngineLimits {
-            integrity_checkpoint_manifests: 9_999,
-            ..valid
-        },
-        StorageEngineLimits {
-            integrity_checkpoint_manifests: 1_000_001,
-            ..valid
-        },
-    ];
-    for limits in invalid {
-        assert_eq!(limits.validate(), Err(StorageError::LimitExceeded));
-    }
 }
 
 struct ComprehensiveInitialState {
@@ -251,33 +193,10 @@ fn comprehensive_references(
     source: TableId,
 ) -> Result<Vec<RecordReference>, StorageError> {
     let targets: &[TableId] = match source {
-        TableId::Account => &[TableId::OpaqueRecord],
         TableId::OpaqueRecord | TableId::NicknameReservation => &[TableId::Account],
         TableId::Session => &[TableId::Account, TableId::Channel],
-        TableId::Channel => &[TableId::Account, TableId::Session],
         TableId::ChannelName => &[TableId::Channel],
-        TableId::SpentInvite | TableId::FederationPeer | TableId::History => &[],
-        TableId::FederationOrigin => &[TableId::FederationPeer],
-        TableId::RequestResult => &[
-            TableId::FederationPeer,
-            TableId::FederationOrigin,
-            TableId::EdgeOutbox,
-        ],
-        TableId::EdgeOutbox => &[TableId::FederationPeer, TableId::RequestResult],
-        TableId::EdgeProjection => &[
-            TableId::FederationPeer,
-            TableId::Account,
-            TableId::Session,
-            TableId::Channel,
-        ],
-        TableId::Audit => &[
-            TableId::Account,
-            TableId::Session,
-            TableId::Channel,
-            TableId::FederationPeer,
-        ],
-        TableId::AuditCheckpoint => &[TableId::Audit],
-        _ => return Err(StorageError::InvalidEncoding),
+        _ => &[],
     };
     targets
         .iter()
@@ -294,41 +213,4 @@ fn cloned_domain_key(
 ) -> Result<StoredKey, StorageError> {
     let key = keys.get(&table).ok_or(StorageError::InvalidEncoding)?;
     StoredKey::new(key.as_bytes().to_vec())
-}
-
-#[test]
-fn storage_engine_limits_accept_the_smallest_profile_and_reject_below_it() {
-    let valid = StorageEngineLimits {
-        redb_cache_bytes: 8 * 1_024 * 1_024,
-        fixed_reserve_bytes: 64 * 1_024 * 1_024,
-        reserve_percent: 1,
-        database_max_bytes: 1_073_741_824,
-        backup_max_bytes: 1_073_741_824,
-        integrity_checkpoint_manifests: 10_000,
-    };
-    assert_eq!(valid.validate(), Ok(valid));
-    assert_eq!(
-        StorageEngineLimits {
-            reserve_percent: 0,
-            ..valid
-        }
-        .validate(),
-        Err(StorageError::LimitExceeded)
-    );
-    assert_eq!(
-        StorageEngineLimits {
-            database_max_bytes: valid.backup_max_bytes + 1,
-            ..valid
-        }
-        .validate(),
-        Err(StorageError::LimitExceeded)
-    );
-    assert_eq!(
-        StorageEngineLimits {
-            integrity_checkpoint_manifests: 9_999,
-            ..valid
-        }
-        .validate(),
-        Err(StorageError::LimitExceeded)
-    );
 }

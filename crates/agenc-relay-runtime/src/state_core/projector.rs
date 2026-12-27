@@ -1,10 +1,8 @@
-//! Coordinator-side projection of every staged mutation into durable outbox
-//! events and standing projection rows.
+//! What the coordinator tells its edges about a change.
 //!
-//! The projector lives inside the state owner so that a mutation from a
-//! local client, an administrator, or a federated request all produce their
-//! edge events inside the same storage batch as the mutation. The router
-//! that owns the links takes the encoded events after the commit.
+//! Every change is stored together with its events for the edges and with what each edge knows of the
+//! network afterwards, whoever has asked for the change. The links send the events once they are
+//! stored.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,42 +29,44 @@ use crate::federation::codec::events::event_arm_object;
 use crate::federation::codec::projection::{projection_arm_object, projection_kind};
 use crate::state_core::durable::{DurableIndex, RecordWrite};
 
-/// One encoded event reserved in the outbox for a target edge.
+/// An event for an edge, as it is sent.
 pub struct OutboundEvent {
-    /// The target edge.
+    /// The edge.
     pub target: ServerId,
-    /// The projection generation the event belongs to.
+    /// Which snapshot of the network the event follows on.
     pub projection_generation: u64,
-    /// The delivery sequence within the generation.
+    /// The number of the event since that snapshot.
     pub delivery_sequence: u64,
-    /// The fresh event identity.
+    /// The identifier of the event.
     pub event_id: EventId,
-    /// The object identity of the encoded event.
+    /// The hash of `encoded`.
     pub object_id: FederationHash32,
-    /// The complete canonical `FederationEvent` bytes.
+    /// The event in the format of the links.
     pub encoded: Vec<u8>,
 }
 
-/// The per-edge delivery position.
+/// How far the events for an edge have come.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct EdgeDelivery {
-    /// The active projection generation.
+    /// The last snapshot that the edge got, or gets now.
     pub projection_generation: u64,
-    /// The next delivery sequence to reserve.
+    /// The number of the next event.
     pub next_delivery_sequence: u64,
 }
 
-/// The rows and events accumulated while projecting one plan.
+/// What the edges hear of one plan, while it is being put together.
 struct ProjectedOutput {
     writes: Vec<RecordWrite>,
     events: Vec<OutboundEvent>,
+    /// The number of the next event of each edge.
     advances: BTreeMap<ServerId, u64>,
     revision: u64,
     state_generation: u64,
+    /// The edges for which this is too much.
     fences: Vec<ServerId>,
 }
 
-/// The delivery position one event is reserved at.
+/// Where an event belongs.
 struct EventSlot {
     target: ServerId,
     projection_generation: u64,
@@ -74,7 +74,7 @@ struct EventSlot {
     state_generation: u64,
 }
 
-/// What one staged plan projected, held until its batch commits.
+/// What the edges hear of a plan as soon as it is stored.
 pub struct PendingProjection {
     fences: Vec<ServerId>,
     events: Vec<OutboundEvent>,
@@ -82,18 +82,20 @@ pub struct PendingProjection {
     advances: BTreeMap<ServerId, u64>,
 }
 
-/// The coordinator's standing projection plus outbox sequencing.
+/// What each edge knows of the network, and how far its events have come.
 pub struct FederationProjector {
     network_id: NetworkId,
     index: CoordinatorProjection,
     edges: BTreeMap<ServerId, EdgeDelivery>,
+    /// The edges that get no events before their next snapshot.
     snapshot_required: BTreeSet<ServerId>,
     outbox_budgets: BTreeMap<ServerId, OutboxBudget>,
+    /// Those for which the last changes were too much.
     committed_fences: BTreeSet<ServerId>,
 }
 
 impl FederationProjector {
-    /// Creates a projector for a coordinator with no known edges.
+    /// The coordinator `server_id`, which knows no edges yet.
     #[must_use]
     pub fn new(network_id: NetworkId, server_id: ServerId) -> Self {
         Self {
@@ -106,7 +108,7 @@ impl FederationProjector {
         }
     }
 
-    /// Declares or repositions one edge's delivery cursor.
+    /// The events for an edge go on from here. After a new snapshot it can get events again.
     pub fn set_edge(&mut self, edge: ServerId, delivery: EdgeDelivery) {
         if self
             .edges
@@ -118,36 +120,35 @@ impl FederationProjector {
         self.edges.insert(edge, delivery);
     }
 
-    /// Fences ordinary delivery reservations until a successor snapshot opens.
+    /// The edge gets no events before its next snapshot.
     pub(crate) fn require_snapshot(&mut self, edge: ServerId) {
         self.snapshot_required.insert(edge);
     }
 
-    /// Returns one edge's delivery position.
+    /// How far the events for an edge have come.
     #[must_use]
     pub fn edge(&self, edge: ServerId) -> Option<EdgeDelivery> {
         self.edges.get(&edge).copied()
     }
 
-    /// Borrows the standing index.
+    /// What each edge knows.
     #[must_use]
     pub const fn index(&self) -> &CoordinatorProjection {
         &self.index
     }
 
-    /// Restores one standing entry read back from storage at startup.
+    /// An edge knows this, as storage says at the start.
     pub fn restore_key(&mut self, edge: ServerId, record: &ProjectionRecord) {
         self.index.restore_key(edge, record);
     }
 
-    /// Replaces one edge's standing with a snapshot cut.
+    /// An edge gets a snapshot with these entries, and knows nothing else then.
     pub fn install_edge(&mut self, edge: ServerId, records: &[ProjectionRecord]) {
         self.index.install_edge(edge, records);
     }
 
-    /// Derives the events and rows one plan commits alongside its writes.
-    /// Returns `None` when nothing projects, so callers can skip the batch.
-    /// The limit is exceeded if an edge cannot take what the plan adds.
+    /// What the edges hear of a plan, and the rows for it. `None` means that it is nothing. The limit
+    /// is exceeded if an edge cannot take what the plan adds.
     pub(crate) fn project(
         &self,
         domain: &DomainState,
@@ -242,11 +243,8 @@ impl FederationProjector {
                 key.kind(),
                 &key.primary(),
             )?;
-            // A snapshot cut installs the edge's standing under its new
-            // generation before the cut rows are written, and a
-            // refused cut batch leaves keys standing with no row at all. A
-            // key removed while its row does not exist needs no delete: the
-            // standing drops it on commit and the cut skips it.
+            // While an edge gets a snapshot, it counts as known although its rows are not all
+            // stored yet.
             if !index.holds(TableId::EdgeProjection, &stored) {
                 continue;
             }
@@ -336,7 +334,7 @@ impl FederationProjector {
         )
     }
 
-    /// Applies one committed projection and returns its events for delivery.
+    /// The plan is stored. Returns the events that the links can send now.
     pub fn committed(&mut self, pending: PendingProjection) -> Vec<OutboundEvent> {
         self.index.apply(&pending.projection);
         for peer in pending.fences {

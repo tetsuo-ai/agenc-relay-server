@@ -96,19 +96,13 @@ fn restored_channel(key: &StoredKey, plaintext: &[u8]) -> Result<Option<Vec<u8>>
     channel.revision = Revision::new(revision);
     channel.memberships.clear();
     channel.invites.clear();
-    let references = value
-        .references()
-        .iter()
-        .filter(|reference| reference.table() != TableId::Session)
-        .cloned()
-        .collect();
     PersistentRecordValue::new(
         TableId::Channel,
         LIVE_RECORD_KIND,
         revision,
         value.generation(),
         value.expires_at(),
-        references,
+        value.references().to_vec(),
         ChannelRecordBody::encode(&channel)?,
     )?
     .encode()

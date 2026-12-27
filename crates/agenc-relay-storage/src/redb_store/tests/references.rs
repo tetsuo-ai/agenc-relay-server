@@ -3,7 +3,7 @@
 
 use super::*;
 
-const TABLE: TableId = TableId::RequestResult;
+const TABLE: TableId = TableId::EdgeOutbox;
 
 fn key(number: u32) -> Result<StoredKey, StorageError> {
     StoredKey::new(number.to_be_bytes().repeat(8))

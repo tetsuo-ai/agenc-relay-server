@@ -74,7 +74,7 @@ fn constrain_sink(fixture: &mut PrefixFixture) -> TestResult<Arc<OneFrameSink>> 
 }
 
 #[tokio::test]
-async fn an_oversized_aggregate_shrinks_without_closing_its_healthy_recipient() -> TestResult {
+async fn events_are_stored_one_by_one_if_a_client_has_no_room_for_all_of_them() -> TestResult {
     let mut fixture = PrefixFixture::new()?;
     let sink = constrain_sink(&mut fixture)?;
     fixture.receive(0)?;

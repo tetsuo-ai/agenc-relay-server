@@ -239,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn whowas_old_nickname_requires_its_original_cloak_and_current_visibility() -> TestResult {
+    fn an_old_nickname_leads_to_the_one_who_had_it_for_those_who_see_them_now() -> TestResult {
         let mut fixture = StateCoreFixture::new(Vec::new())?;
         let context = fixture.context_mut()?;
         let owner = seed_session(context, 1, "Before", None)?;
@@ -306,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn whowas_deadline_wakes_the_actor_and_releases_all_history_memory() -> TestResult {
+    fn an_old_nickname_is_forgotten_after_15_minutes() -> TestResult {
         let mut fixture = StateCoreFixture::new(Vec::new())?;
         let state = fixture.state_mut()?;
         let owner = seed_session(&mut state.context, 5, "Before", None)?;
@@ -337,7 +337,7 @@ mod tests {
     }
 
     #[test]
-    fn whowas_configured_cap_evicts_oldest_and_reload_disables_edge_history() -> TestResult {
+    fn the_oldest_nickname_goes_first_and_an_edge_keeps_none() -> TestResult {
         let mut fixture = StateCoreFixture::new(Vec::new())?;
         let context = fixture.context_mut()?;
         let owner = seed_session(context, 6, "First", None)?;
@@ -369,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn whowas_failed_mutation_and_budget_refusal_never_corrupt_committed_state() -> TestResult {
+    fn a_nickname_can_be_given_up_although_there_is_no_memory_to_remember_it() -> TestResult {
         let mut fixture = StateCoreFixture::new(Vec::new())?;
         let context = fixture.context_mut()?;
         let owner = seed_session(context, 7, "Before", None)?;
@@ -410,8 +410,9 @@ mod tests {
         assert_eq!(codes(&query(context, owner, "Before", 1)?), ["406", "369"]);
         Ok(())
     }
+
     #[test]
-    fn whowas_count_and_rows_contain_only_retired_public_facts() -> TestResult {
+    fn the_answer_tells_the_newest_first_and_only_what_everybody_may_know() -> TestResult {
         let mut fixture = StateCoreFixture::new(Vec::new())?;
         let context = fixture.context_mut()?;
         let account = crate::test_support::seed_account(context, 9, 1)?;
@@ -438,7 +439,6 @@ mod tests {
             .session(owner.user_id)
             .ok_or("session")?
             .public_cloak();
-        // The retained cloak renders in its user-mask framing.
         assert_eq!(
             row.middle(),
             &[

@@ -1,5 +1,4 @@
-//! A query renders only for the requester it was planned for and at the
-//! domain revision it was planned against.
+//! An answer is for whoever asked, and from the state for which it was planned.
 #![forbid(unsafe_code)]
 
 use agenc_relay_client_wire::{FramedLine, parse_message};
@@ -13,7 +12,7 @@ use crate::test_support::{
 };
 
 #[test]
-fn a_query_plan_renders_only_for_its_requester_at_its_revision() -> TestResult {
+fn a_question_is_answered_only_to_who_asked_and_from_the_same_state() -> TestResult {
     let mut fixture = StateCoreFixture::new(Vec::new())?;
     let context = fixture.context_mut()?;
     let owner = seed_session(context, 1, "Asker", None)?;
@@ -32,10 +31,9 @@ fn a_query_plan_renders_only_for_its_requester_at_its_revision() -> TestResult {
     };
     assert!(
         render_query(context, reply, &plan).is_err(),
-        "another requester cannot render the plan"
+        "somebody else gets the answer"
     );
 
-    // A mutation advances the revision the plan was bound to.
     let room = ChannelName::parse("#advance")?;
     let join = || CanonicalCommand::join(vec![ChannelTarget::new(room.clone(), false)]);
     let PlanDecision::Mutation(mutation) = plan_live(context, owner, &join)? else {
@@ -50,7 +48,7 @@ fn a_query_plan_renders_only_for_its_requester_at_its_revision() -> TestResult {
     };
     assert!(
         render_query(context, reply, &plan).is_err(),
-        "a stale plan cannot render"
+        "the state has changed"
     );
     Ok(())
 }

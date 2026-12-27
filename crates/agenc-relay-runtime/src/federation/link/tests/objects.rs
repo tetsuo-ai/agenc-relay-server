@@ -203,8 +203,8 @@ async fn frames_and_the_lines_of_objects_take_turns() -> TestResult {
     end.handle.send_object(Kind::Call, 1, object(3 * LINE));
     end.handle.send_object(Kind::Call, 2, object(3 * LINE));
     for sequence in 1..=4 {
-        let frame = acknowledgement(sequence).render("edge.example")?;
-        end.handle.try_send(frame)?;
+        let sent = end.handle.send("edge.example", &acknowledgement(sequence));
+        assert_eq!(sent, Ok(()));
     }
     let mut heard = Vec::new();
     for _ in 0..10 {

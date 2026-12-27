@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! The `ERROR` line of a client that is closed because too much waits for it or
 //! from it.
 //!

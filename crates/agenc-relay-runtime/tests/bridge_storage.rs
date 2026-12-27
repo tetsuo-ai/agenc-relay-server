@@ -20,8 +20,8 @@ use agenc_relay_storage::{
     LOGIN_INDEX_KEY_STATE_KEY, LoginIndexKeyState, PersistentRecordValue, ReadPlan, RecordMutation,
     SCHEMA_GENERATION, StateDirectory, StorageAccountingLimits, StorageEngineLimits, StorageError,
     StorageFaultBoundary, StorageFaultCase, StorageFaultInjector, StorageFaultSite,
-    StorageInitializationConfig, StorageInitializationOutcome, StorageMutationBatch,
-    StorageMutationHead, StorageOpenConfig, StorageOwner, StoredKey, TableId, initialize_storage,
+    StorageInitializationConfig, StorageMutationBatch, StorageMutationHead, StorageOpenConfig,
+    StorageOwner, StoredKey, TableId, initialize_storage,
 };
 use agenc_relay_types::{
     AccountRandomId, DatabaseId, DeviceList, Generation, NetworkId, RecoveryEpoch, Revision,
@@ -76,13 +76,18 @@ impl Database {
             },
         };
         database.initialize()?;
+        let owner = database.open(StorageFaultInjector::disabled())?;
+        let state = owner.recovered_state();
+        database.accounting.current_logical_database_bytes = state.logical_database_bytes();
+        database.accounting.current_backup_stream_bytes = state.backup_stream_bytes();
+        owner.shutdown()?;
         Ok(database)
     }
 
-    fn initialize(&mut self) -> TestResult {
+    fn initialize(&self) -> TestResult {
         let login_index = LoginIndexKey::from_bytes([15; 32]);
         let key_state = LoginIndexKeyState::stable(1, login_index.key_id(NETWORK))?;
-        let outcome = initialize_storage(StorageInitializationConfig {
+        initialize_storage(StorageInitializationConfig {
             state_directory: StateDirectory::open(&self.directory)?,
             header_tbs: DatabaseHeaderTbs::new(
                 NETWORK,
@@ -104,16 +109,6 @@ impl Database {
             state_generation: 0,
             limits: LIMITS,
         })?;
-        let StorageInitializationOutcome::Complete {
-            logical_database_bytes,
-            backup_stream_bytes,
-            ..
-        } = outcome
-        else {
-            return Err("the end of the initialization is unknown".into());
-        };
-        self.accounting.current_logical_database_bytes = logical_database_bytes;
-        self.accounting.current_backup_stream_bytes = backup_stream_bytes;
         Ok(())
     }
 

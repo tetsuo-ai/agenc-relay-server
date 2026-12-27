@@ -1,4 +1,5 @@
-//! Ordered tentative application and exact final checkpoint assembly.
+//! Makes a batch of several events: one after the other changes the copy, and then the rows of all
+//! that has changed are stored once. If one event does not fit, the copy is as it was before.
 
 use super::super::arrivals::{Arrival, Arrivals};
 use super::super::{
@@ -19,6 +20,7 @@ struct Draft {
     /// How many arrivals are used up with the last event: the events and the results between them.
     taken: usize,
     writes: Vec<RecordWrite>,
+    /// The entries that have changed, and whether they are there afterwards.
     keys: BTreeMap<ProjectionKey, bool>,
     /// The users whose clients get an answer after this batch.
     answered: BTreeSet<UserId>,
@@ -31,9 +33,6 @@ pub(super) fn stage(
     context: &mut StateCoreContext,
     count: usize,
 ) -> Result<(), Refused> {
-    if context.is_storing() || edge.commit.is_some() {
-        return Err(Refused::Busy);
-    }
     let permit = backing::reserve(edge, context, count)?;
     let mut arrivals = std::mem::take(&mut edge.arrivals);
     let result = prepare_and_stage(edge, context, &arrivals, count);
@@ -51,7 +50,6 @@ pub(super) fn stage(
     };
     edge.commit = Some(PendingCommit::OrdinaryBatch(Box::new(Pending {
         cursor: draft.cursor.ok_or(Violation::Consistency)?,
-        events: draft.events,
         following,
         held: draft.fanout.held,
         _backing: permit,
@@ -111,9 +109,7 @@ impl Draft {
         } = event;
         let previous = self.cursor.or(edge.cursor);
         let expected = previous.map_or(Some(0), |(sequence, _)| sequence.checked_add(1));
-        if Some(header.delivery_sequence) != expected
-            || header.projection_generation != edge.replica.projection_generation()
-        {
+        if Some(header.delivery_sequence) != expected {
             return Err(Violation::Consistency.into());
         }
         let outcome = edge

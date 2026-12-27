@@ -5,7 +5,7 @@
 //! that are kept and the time that a start takes. It is made in two parts:
 //!
 //! 1. The scan reads the tracked rows of the cut in one redb snapshot, opens each of them and
-//!    hashes them, one bounded slice at a time. The storage owner serves everything else between
+//!    hashes them, one slice after the other. The storage owner serves everything else between
 //!    two slices. A batch that is stored meanwhile changes rows, but not the snapshot.
 //! 2. The installation stores the checkpoint and the state that names it in one transaction, as
 //!    fast as a small batch whatever the size of the database. It advances the head like a batch,
@@ -15,21 +15,21 @@
 //! and a start and a backup pass over them. The installation deletes the first of them, and every
 //! batch behind it deletes some more.
 
-use agenc_relay_crypto::{
-    DatabaseBinding, StorageDigest, StorageMasterKey, TrackedStateHasher, tracked_record_commitment,
-};
+use agenc_relay_crypto::{DatabaseBinding, StorageDigest, StorageMasterKey, TrackedStateHasher};
 
-use super::commit::{PreparedState, backup_charge, meta_records_charge, row_charges};
+use super::StorageEngine;
+use super::commit::{PreparedState, row_charges};
 use super::figures::{CheckpointOutcome, CheckpointReceipt};
-use super::ledger::{tracked_commitment_tuple, verification_failure};
+use super::ledger::verification_failure;
 use super::limits::{MAX_STORAGE_BYTES, MIN_CHECKPOINT_MANIFESTS};
 use super::steps::{EngineCommitFailure, indeterminate, rejected};
-use super::{STATE_META_KEY, StorageEngine};
 use crate::bounded::OperationAllowance;
-use crate::redb_store::{RedbWrite, SnapshotScan};
+use crate::integrity::{backup_charge, tracked_row_hash};
+use crate::redb_store::{META_ROWS_CHARGE, RedbWrite, SnapshotScan};
 use crate::{
-    IntegrityCheckpoint, IntegrityCheckpointTbs, SealedRecord, StateMetaTbs, StorageError,
-    StorageFaultBoundary, StorageFaultSite, StoredKey, TableId, logical_record_charge,
+    IntegrityCheckpoint, IntegrityCheckpointTbs, STATE_META_STORED_KEY, SealedRecord, StateMetaTbs,
+    StorageError, StorageFaultBoundary, StorageFaultSite, StoredKey, TableId,
+    logical_record_charge,
 };
 
 /// Rows and bytes of one slice of the scan. A request waits for one slice at the most, which takes
@@ -183,7 +183,7 @@ impl StorageEngine {
         self.state_meta
             .tbs()
             .logical_database_bytes
-            .checked_sub(meta_records_charge()?)
+            .checked_sub(META_ROWS_CHARGE)
             .and_then(|charge| charge.checked_sub(control_rows))
             .ok_or(StorageError::StaleState)
     }
@@ -202,7 +202,11 @@ impl StorageEngine {
             return;
         }
         let scanned = faults.run(StorageFaultSite::CheckpointScan, || {
-            scan.read_slice(&self.master_key, self.binding, key_generation)
+            scan.read_slice(
+                &self.master_key,
+                self.header.tbs().binding(),
+                key_generation,
+            )
         });
         if let Some(scanned) = scanned.transpose() {
             job.stage = CheckpointStage::Scanned(scanned);
@@ -445,7 +449,7 @@ impl StorageEngine {
             transaction.delete_replaced_manifests(cut.state.manifest_sequence)?;
         transaction.write(&[RedbWrite {
             table: TableId::StateMeta,
-            key: STATE_META_KEY,
+            key: STATE_META_STORED_KEY,
             value: Some(&next.record),
         }])?;
         let charged = transaction.commit(&next.reservation.encode().map_err(rejected)?)?;
@@ -514,8 +518,8 @@ impl CheckpointScan {
                 schema,
                 plaintext.expose_for_storage_codec(),
             )?;
-            let tuple = tracked_commitment_tuple(table, &key, schema, sealed.record_id()?)?;
-            self.hasher.update(tracked_record_commitment(&tuple)?)?;
+            let hash = tracked_row_hash(table, &key, schema, sealed.record_id()?)?;
+            self.hasher.update(hash)?;
             self.charge = self
                 .charge
                 .checked_add(logical_record_charge(key.as_bytes().len(), encoded.len())?)

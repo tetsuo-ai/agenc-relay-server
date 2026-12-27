@@ -96,7 +96,7 @@ fn message_command(kind: MessageKind, to: &str, text: Option<&str>) -> Canonical
 }
 
 /// The mode changes of words such as `+i +l 10 -o Bob +b $n:spam`.
-fn mode_changes(words: &[&str]) -> Vec<ModeChange> {
+pub(crate) fn mode_changes(words: &[&str]) -> Vec<ModeChange> {
     let mut words = words.iter().copied();
     let mut changes = Vec::new();
     while let Some(word) = words.next() {

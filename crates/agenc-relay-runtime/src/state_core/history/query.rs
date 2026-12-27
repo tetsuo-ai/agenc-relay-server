@@ -1,11 +1,12 @@
-//! Every history read remains bound to current authority and the original row identities.
+//! Answers questions about old messages. An answer has the messages that were there when it was asked
+//! for, and it ends if one of them goes or if the client may not read them any more.
 
 use std::collections::btree_map;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agenc_relay_domain::{
-    AccountState, ChannelState, HistoryError, HistoryPolicy, HistoryPosition, HistoryQuery,
-    HistorySelection, PersistencePolicy, Visibility, select_history,
+    AccountState, HistoryError, HistoryPolicy, HistoryPosition, HistoryQuery, HistorySelection,
+    select_history,
 };
 use agenc_relay_storage::history_records::{
     HISTORY_MESSAGE_KIND, HistoryAuthorizationBinding, HistoryMessageRecord, HistoryRowReference,
@@ -25,12 +26,16 @@ use crate::sync::Arc;
 
 use super::{HistoryRow, corrupt};
 
-/// Seven maximum-sized IRC lines leave room for both batch boundaries within 64 KiB.
+/// The messages of a page. Seven of the longest lines and those around the batch have 64 KiB.
 pub(crate) const HISTORY_PAGE_MESSAGES: usize = 7;
+/// The memory for what an answer has to know.
 const SNAPSHOT_CHARGE: u64 = 16_384;
+/// The memory for the messages of one page.
 const PAGE_WORKING_CHARGE: u64 = 2_097_152;
+/// How many questions are answered at a time.
 const MAX_QUERIES: usize = 256;
 
+/// An answer that has begun: which messages belong to it, and with which right the client reads.
 pub(crate) struct HistorySnapshot {
     pub(crate) authorization: HistoryAuthorizationBinding,
     pub(crate) selection: HistorySelection,
@@ -48,6 +53,7 @@ impl HistorySnapshot {
     }
 }
 
+/// The messages of a page.
 pub(crate) struct HistoryMaterialized {
     messages: Vec<HistoryMessageRecord>,
     _permit: MemoryPermit,
@@ -77,6 +83,7 @@ struct SnapshotRequest {
     snapshot_state_generation: u64,
 }
 
+/// An answer counts until this is dropped.
 struct QueryLease(Arc<AtomicUsize>);
 
 impl QueryLease {
@@ -92,14 +99,11 @@ impl QueryLease {
 
 impl Drop for QueryLease {
     fn drop(&mut self) {
-        let _released = self
-            .0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                count.checked_sub(1)
-            });
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
+/// The messages of a channel that can be read.
 #[derive(Clone)]
 struct EligiblePositions<'a> {
     rows: btree_map::Values<'a, u64, HistoryRow>,
@@ -116,7 +120,6 @@ impl Iterator for EligiblePositions<'_> {
                 && row.reference.channel_sequence > self.cutoff
             {
                 self.remaining = self.remaining.saturating_sub(1);
-                // Metadata positions were validated before index insertion.
                 return row.position().ok();
             }
         }
@@ -139,6 +142,7 @@ impl StateCoreContext {
             .map_or(HistoryPolicy::TwentyFourHours, |history| history.default)
     }
 
+    /// Begins an answer.
     pub(crate) fn history_select(
         &self,
         bound: BoundSession,
@@ -189,6 +193,7 @@ impl StateCoreContext {
         )
     }
 
+    /// Goes on with an answer that an edge asks for again.
     pub(crate) fn history_restore_selection(
         &self,
         bound: BoundSession,
@@ -271,6 +276,7 @@ impl StateCoreContext {
         })
     }
 
+    /// Has storage read the messages of a page.
     pub(crate) fn history_read(
         &mut self,
         snapshot: &HistorySnapshot,
@@ -296,6 +302,7 @@ impl StateCoreContext {
             .map_err(Into::into)
     }
 
+    /// Opens the messages of a page that storage has read.
     pub(crate) fn history_materialize(
         &self,
         snapshot: &HistorySnapshot,
@@ -324,7 +331,6 @@ impl StateCoreContext {
             previous = Some(message.channel_sequence);
             messages.push(message);
         }
-        self.history_recheck(snapshot)?;
         Ok(HistoryMaterialized {
             messages,
             _permit: permit,
@@ -368,6 +374,7 @@ impl StateCoreContext {
         Ok(message)
     }
 
+    /// Whether the client may still read, and all messages of the answer are still there.
     pub(crate) fn history_recheck(&self, snapshot: &HistorySnapshot) -> Result<(), RuntimeError> {
         let bound = BoundSession {
             session_id: SessionId::from_bytes(snapshot.authorization.session_id),
@@ -406,13 +413,13 @@ impl StateCoreContext {
             return Err(RuntimeError::InvalidValue);
         }
         let session = self.domain.session(bound.user_id).ok_or_else(corrupt)?;
-        if session.session_id() != bound.session_id
-            || self.domain.channel_is_quarantined(channel_id)
-        {
+        if session.session_id() != bound.session_id {
             return Err(corrupt());
         }
+        self.domain
+            .authorize_history(session, channel_id)
+            .map_err(|_| RuntimeError::InvalidValue)?;
         let channel = self.domain.channel(channel_id).ok_or_else(corrupt)?;
-        authorize_channel(channel)?;
         let membership = channel.membership(bound.user_id).ok_or_else(corrupt)?;
         let control = &history
             .channels
@@ -461,16 +468,6 @@ impl StateCoreContext {
         let wall = self.utc_milliseconds();
         Ok(wall.map_err(|_| RuntimeError::InvalidValue)?.get())
     }
-}
-
-fn authorize_channel(channel: &ChannelState) -> Result<(), RuntimeError> {
-    if channel.visibility() != Visibility::Listed
-        || channel.persistence_policy() != PersistencePolicy::Registered
-        || channel.history_policy() == HistoryPolicy::Off
-    {
-        return Err(RuntimeError::InvalidValue);
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -7,10 +7,11 @@ use agenc_relay_client_wire::{LoginAnswer, ParsedMessage, WireMessage};
 use agenc_relay_domain::DomainError;
 use agenc_relay_domain::federation::SessionHideKind;
 use agenc_relay_federation_wire::{
-    CanonicalEncode, CodecError, FederationFrame, OperationDescriptor, ReplayKey, RequestHeader,
+    CanonicalEncode, FederationFrame, OperationDescriptor, ReplayKey, RequestHeader,
     federation_object_id,
 };
-use agenc_relay_types::{DisplayName, FederationOpcode, Nickname, RequestId, SessionId, UserId};
+use agenc_relay_types::{DisplayName, Nickname, RequestId, SessionId, UserId};
+use zeroize::Zeroizing;
 
 use super::echo::HeldLine;
 use super::indexed::Entry;
@@ -43,22 +44,22 @@ pub enum EdgeCompletion {
         /// The answer for the client.
         answer: LoginAnswer,
     },
-    /// The coordinator registered the session: bind it and run the welcome.
+    /// The client has a session. It gets the welcome.
     SessionRegistered {
         /// The client connection.
         generation: ConnectionGeneration,
-        /// The accepted session identity.
+        /// The session.
         session_id: SessionId,
-        /// The per-connection user identity.
+        /// The user ID of the session.
         user_id: UserId,
-        /// The registration event generation the state machine expects.
+        /// Which of the client's attempts this is about.
         event_generation: u64,
     },
     /// The client gets no session.
     RegistrationRefused {
         /// The client connection.
         generation: ConnectionGeneration,
-        /// The registration event generation the state machine expects.
+        /// Which of the client's attempts this is about.
         event_generation: u64,
         /// Why not.
         why: NoSession,
@@ -93,7 +94,7 @@ pub enum EdgeCompletion {
         /// The client connection.
         generation: ConnectionGeneration,
     },
-    /// The link lost synchronization; the registered client must reconnect.
+    /// The edge got a new copy, and the session of this client may be gone. It has to connect again.
     Resync {
         /// The client connection.
         generation: ConnectionGeneration,
@@ -147,7 +148,8 @@ pub(super) struct PendingRequest {
     pub(super) generation: ConnectionGeneration,
     pub(super) kind: PendingKind,
     pub(super) header: RequestHeader,
-    pub(super) bytes: Vec<u8>,
+    /// The encoded request. The line of a client in it can have the key of a channel.
+    pub(super) bytes: Zeroizing<Vec<u8>>,
     pub(super) sent: bool,
     /// What events have told about it so far.
     pub(super) held: Vec<HeldLine>,
@@ -185,27 +187,13 @@ impl PendingRequest {
     }
 }
 
-/// Encodes one request for the connection's origin, consuming the next
-/// operation sequence.
+/// Writes a request with the next number of its connection.
 pub(super) fn prepare_request(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,
     generation: ConnectionGeneration,
     operation: &FederatedOperation,
-) -> Result<(RequestId, RequestHeader, Vec<u8>), Violation> {
-    prepare_encoded(edge, context, generation, operation.opcode(), |header| {
-        let arm = operation.to_object()?;
-        Ok(header.build(&arm)?.encode_canonical()?.as_slice().to_vec())
-    })
-}
-
-pub(super) fn prepare_encoded(
-    edge: &mut EdgeFederation,
-    context: &mut StateCoreContext,
-    generation: ConnectionGeneration,
-    opcode: FederationOpcode,
-    encode: impl FnOnce(&RequestHeader) -> Result<Vec<u8>, CodecError>,
-) -> Result<(RequestId, RequestHeader, Vec<u8>), Violation> {
+) -> Result<(RequestId, RequestHeader, Zeroizing<Vec<u8>>), Violation> {
     let random = context.random()?;
     let link = edge.link();
     let unanswered = edge.pending.with(generation);
@@ -228,19 +216,22 @@ pub(super) fn prepare_encoded(
         },
         first_unanswered: first_unanswered.unwrap_or(origin.sequence),
         request_id,
-        opcode,
+        opcode: operation.opcode(),
     };
-    let bytes = encode(&header).map_err(|_| Violation::Codec)?;
+    let object = operation.to_object().and_then(|arm| header.build(&arm));
+    let bytes = object.and_then(|object| object.encode_canonical());
+    let bytes = bytes.map_err(|_| Violation::Codec)?;
+    let bytes = Zeroizing::new(bytes.as_slice().to_vec());
     origin.sequence = origin.sequence.checked_add(1).ok_or(Violation::Ceiling)?;
     Ok((request_id, header, bytes))
 }
 
-/// Registers a prepared request as pending and transmits it.
+/// Keeps a request until its result is there, and sends it when the link has room.
 pub(super) fn register_request(
     edge: &mut EdgeFederation,
     context: &StateCoreContext,
     generation: ConnectionGeneration,
-    prepared: (RequestId, RequestHeader, Vec<u8>),
+    prepared: (RequestId, RequestHeader, Zeroizing<Vec<u8>>),
     kind: PendingKind,
 ) {
     let (request_id, header, bytes) = prepared;
@@ -264,12 +255,11 @@ pub(super) fn register_request(
         held: Vec::new(),
     };
     edge.pending.insert(request_id, request);
-    edge.counters.requests_sent = edge.counters.requests_sent.saturating_add(1);
     outgoing::send_requests(edge, [request_id]);
 }
 
-/// Transmits one pending request, unless it was sent or the coordinator has
-/// yet to hear of its connection.
+/// Sends a request, unless this link has it already or the coordinator does not know its connection
+/// yet.
 pub(super) fn transmit(edge: &mut EdgeFederation, request_id: RequestId) {
     let Some(pending) = edge
         .pending
@@ -352,7 +342,7 @@ pub(super) fn answered_user(edge: &EdgeFederation, result: &ResultObject) -> Opt
     session.map(|(_, user_id)| user_id)
 }
 
-/// Requests a session for a connection that completed local registration.
+/// Asks for a session for a client that has said its name.
 pub(super) fn send_session_open(
     edge: &mut EdgeFederation,
     context: &mut StateCoreContext,

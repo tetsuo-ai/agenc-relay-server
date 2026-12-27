@@ -3,8 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use agenc_relay_domain::{
-    ApplyReceipt, ChannelKeyVerifier, ChannelState, DomainError, DomainState, EntropyPurpose,
-    ExternalInputRequest, ExternalInputs, MutationPlan, PlanDecision, Role, SessionState,
+    ApplyReceipt, CanonicalCommand, ChannelCommand, ChannelKeyVerifier, ChannelState, DomainError,
+    DomainState, EntropyPurpose, ExternalInputRequest, ExternalInputs, MutationPlan,
+    OperationalLimitValues, OperationalLimits, PlanDecision, Principal, Role, SessionState,
     TargetFailure,
 };
 use agenc_relay_testkit::{DomainTestIdentity, apply_plan, create_account, open_session, plan};
@@ -113,17 +114,33 @@ impl World {
         self.apply(plan)
     }
 
+    /// Registers the channel that somebody has made.
+    pub(crate) fn register(&mut self, owner: DomainTestIdentity, name: &str) {
+        let channel = self.channel_id(name);
+        self.run(owner, || {
+            CanonicalCommand::channel(ChannelCommand::Register(channel))
+        });
+    }
+
+    /// Sets the limits of the relay, of which a test changes some.
+    pub(crate) fn limit(&mut self, change: impl FnOnce(&mut OperationalLimitValues)) {
+        let mut limits = OperationalLimits::HARD_MAX.values();
+        change(&mut limits);
+        let limits = OperationalLimits::new(limits).unwrap();
+        self.state.set_operational_limits(limits);
+    }
+
     /// Ends the session of somebody whose connection is gone.
     pub(crate) fn disconnect(&mut self, who: DomainTestIdentity) {
         let plan = self.state.plan_session_disconnected(who.user_id).unwrap();
         self.apply(plan);
     }
 
-    /// Carries out a plan, and checks that its writes bring the stored rows up to date and
-    /// that a restart makes the same state of them.
+    /// Carries out a plan, and checks that the state still fits together, that the writes bring
+    /// the stored rows up to date and that a restart makes the same state of them.
     pub(crate) fn apply(&mut self, plan: MutationPlan) -> ApplyReceipt {
         let mut rows = Rows::of(&self.state);
-        rows.write(plan.durable_writes());
+        rows.write(plan.durable_writes(), plan.resulting_revision());
         let receipt = apply_plan(&mut self.state, plan).unwrap();
         assert!(rows == Rows::of(&self.state), "a change is not stored");
         let restored = rows.restore(self.state.revision()).unwrap();
@@ -139,15 +156,24 @@ impl World {
         who: DomainTestIdentity,
         command: impl Command,
     ) -> DomainError {
+        self.refused(who, command).expect("a refusal")
+    }
+
+    /// The same for a command that may be allowed.
+    pub(crate) fn refused(
+        &mut self,
+        who: DomainTestIdentity,
+        command: impl Command,
+    ) -> Option<DomainError> {
         match self.decide(who, command) {
-            Err(error) => error,
+            Err(error) => Some(error),
             Ok(PlanDecision::Rejected(plan)) => {
                 let [failure] = plan.failures() else {
                     panic!("more than one refusal: {:?}", reasons(plan.failures()));
                 };
-                failure.error()
+                Some(failure.error())
             }
-            Ok(_) => panic!("not refused"),
+            Ok(_) => None,
         }
     }
 
@@ -169,6 +195,15 @@ impl World {
 
     pub(crate) fn channel(&self, name: &str) -> &ChannelState {
         self.state.channel(self.channel_id(name)).unwrap()
+    }
+
+    /// The people who are invited into a channel, with the identifiers of the invitations.
+    pub(crate) fn invited(&self, name: &str) -> Vec<(InviteId, Principal)> {
+        let channel = self.state.durable_channel(self.channel_id(name)).unwrap();
+        let invites = channel.invites.into_iter();
+        invites
+            .map(|invite| (invite.invite_id, invite.target))
+            .collect()
     }
 
     /// The role of a member, or none for somebody who is not in the channel.
@@ -198,7 +233,8 @@ impl World {
         (account, generation)
     }
 
-    fn answers(&mut self, requests: &[ExternalInputRequest]) -> ExternalInputs {
+    /// What the runtime would bring back for these requests.
+    pub(crate) fn answers(&mut self, requests: &[ExternalInputRequest]) -> ExternalInputs {
         let mut answers = ExternalInputs {
             encrypted_channels: self.encrypted_channels.clone(),
             last_messages: self.last_messages.clone(),
@@ -206,21 +242,21 @@ impl World {
         };
         for request in requests {
             match request {
-                ExternalInputRequest::UtcNow { .. } => answers.utc_now = Some(MILLISECOND),
-                ExternalInputRequest::MonotonicNow { .. } => {
+                ExternalInputRequest::UtcNow => answers.utc_now = Some(MILLISECOND),
+                ExternalInputRequest::MonotonicNow => {
                     answers.monotonic_now = Some(MonotonicTick::from_ticks(self.tick));
                 }
-                ExternalInputRequest::Entropy { purpose, .. } => {
+                ExternalInputRequest::Entropy(purpose) => {
                     self.last_identifier += 1;
                     let mut identifier = [0; 16];
                     identifier[..2].copy_from_slice(&self.last_identifier.to_be_bytes());
                     add_identifier(&mut answers, *purpose, identifier);
                 }
-                ExternalInputRequest::ChannelKeyVerification { target_index, .. } => {
-                    let verdict = self.key_verdict.map(|verdict| (*target_index, verdict));
+                ExternalInputRequest::ChannelKeyVerification(place) => {
+                    let verdict = self.key_verdict.map(|verdict| (*place, verdict));
                     answers.key_verdicts.extend(verdict);
                 }
-                ExternalInputRequest::ChannelKeyConstruction { .. } => {
+                ExternalInputRequest::ChannelKeyConstruction(_) => {
                     answers.key_verifiers.push(KEY_VERIFIER);
                 }
             }
@@ -231,14 +267,14 @@ impl World {
 
 fn add_identifier(answers: &mut ExternalInputs, purpose: EntropyPurpose, bytes: [u8; 16]) {
     match purpose {
-        EntropyPurpose::ChannelInstance(_) => {
+        EntropyPurpose::ChannelInstance => {
             answers
                 .channel_ids
                 .push(ChannelInstanceId::from_bytes(bytes));
         }
-        EntropyPurpose::Message(_) => answers.message_ids.push(MessageId::from_bytes(bytes)),
+        EntropyPurpose::Message => answers.message_ids.push(MessageId::from_bytes(bytes)),
         EntropyPurpose::Invite => answers.invite_ids.push(InviteId::from_bytes(bytes)),
-        EntropyPurpose::MaskEntry(_) => answers.entry_ids.push(EntryId::from_bytes(bytes)),
+        EntropyPurpose::MaskEntry => answers.entry_ids.push(EntryId::from_bytes(bytes)),
     }
 }
 

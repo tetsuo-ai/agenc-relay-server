@@ -1,10 +1,8 @@
-//! Least-information projection records and event values.
+//! The entries of an edge's copy, and the events that change it.
 //!
-//! These are pure domain values. They name exactly the fields the coordinator
-//! may disclose to one target edge and nothing else: no login identifier,
-//! source address, join key, admin evidence, or remote account state. The
-//! runtime maps them onto the federation wire objects; this module never
-//! encodes bytes.
+//! They have only what the coordinator may tell an edge: no login names, addresses or keys of
+//! channels, nothing that only operators may know, and nothing about an account that has no session
+//! at the edge. The runtime writes them as the objects that go over a link.
 
 /// Why an edge loses its copy of an invitation.
 pub use agenc_relay_types::FederationInviteRemovalKind as InviteRemovalKind;
@@ -47,46 +45,46 @@ pub const fn generic_reason(kind: SessionHideKind) -> &'static str {
     }
 }
 
-/// The complete event-scoped pseudonymous identity of one live session.
+/// What others see of a user.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SourceView {
-    /// The routing identity.
+    /// The user ID.
     pub user_id: UserId,
-    /// The nickname at event acceptance.
+    /// The nickname.
     pub nickname: Nickname,
-    /// The public cloak at event acceptance.
+    /// The public cloak.
     pub public_cloak: PublicCloak,
-    /// The public account label, if any.
+    /// The label of the account, if it has one.
     pub account_label: Option<AccountLabel>,
 }
 
-/// The standing session projection held only by the session's home edge.
+/// A session. Only the edge to which its client is connected has it.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SessionRecord {
-    /// The authoritative session identity.
+    /// The session ID.
     pub session_id: SessionId,
-    /// The routing identity.
+    /// The user ID.
     pub user_id: UserId,
-    /// The edge that owns the connection.
+    /// The edge to which the client is connected.
     pub home_server_id: ServerId,
-    /// The state revision of the last session change.
+    /// The revision of the last change.
     pub session_revision: Revision,
-    /// The account and its session generation for an authenticated session.
+    /// The account and its session generation, if the client has logged in.
     pub account: Option<(AccountId, Generation)>,
-    /// The current nickname.
+    /// The nickname.
     pub nickname: Nickname,
-    /// The prepared display name.
+    /// The display name.
     pub display_name: DisplayName,
     /// The public cloak.
     pub public_cloak: PublicCloak,
-    /// The public account label, if any.
+    /// The label of the account, if it has one.
     pub account_label: Option<AccountLabel>,
-    /// The away text when the session is away.
+    /// The away text, if the user is away.
     pub away: Option<String>,
 }
 
 impl SessionRecord {
-    /// Derives the event-scoped source view of this session.
+    /// What others see of the user.
     #[must_use]
     pub fn source_view(&self) -> SourceView {
         SourceView {
@@ -98,80 +96,80 @@ impl SessionRecord {
     }
 }
 
-/// The standing channel detail held by every entitled edge.
+/// A channel. The edges of its members and of those who are invited have it.
 #[derive(Clone, Eq, PartialEq)]
 pub struct ChannelDetailRecord {
-    /// The immutable channel creation identity.
+    /// The channel ID.
     pub channel_id: ChannelInstanceId,
-    /// The canonical and display name.
+    /// The name.
     pub name: ChannelName,
-    /// The state revision of the last channel change.
+    /// The revision of the last change.
     pub channel_revision: Revision,
-    /// Discovery policy.
+    /// Who can find it.
     pub visibility: Visibility,
-    /// Lifetime policy.
+    /// Whether it stays without members.
     pub persistence: PersistencePolicy,
-    /// Bits 0..5 for `i,m,n,p,s,t`; bit 2 always set.
+    /// Bits 0 to 5 for the modes `i,m,n,p,s,t`. Bit 2 is always set.
     pub simple_mode_bits: u16,
-    /// Message history policy.
+    /// How long it keeps messages.
     pub history: HistoryPolicy,
 }
 
-/// One local membership held by the member's home edge.
+/// A membership. Only the edge of the member has it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MembershipRecord {
     /// The channel.
     pub channel_id: ChannelInstanceId,
     /// The member.
     pub user_id: UserId,
-    /// The effective role.
+    /// The role.
     pub role: Role,
     /// The state revision with which the user joined. Another role does not change it.
     pub membership_revision: Revision,
-    /// The accepted join second.
+    /// When the user joined.
     pub joined_at: UtcSecond,
 }
 
-/// One standing invite copy held by an edge hosting its target.
+/// An invitation. Only the edges of the invited person have it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct InviteRecord {
     /// The channel.
     pub channel_id: ChannelInstanceId,
-    /// The invite identity.
+    /// The invitation ID.
     pub invite_id: InviteId,
-    /// The invited principal.
+    /// Who is invited.
     pub target: Principal,
-    /// The inviting user.
+    /// Who has invited.
     pub inviter_user_id: UserId,
-    /// The state revision that created the invite.
+    /// The state revision with which it was made.
     pub creation_revision: Revision,
-    /// The absolute expiry.
+    /// When it ends.
     pub expires_at: UtcSecond,
 }
 
-/// The standing account projection held while an edge hosts the account.
+/// An account. The edges with a session of the account have it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AccountRecord {
-    /// The account identity.
+    /// The account ID.
     pub account_id: AccountId,
-    /// The current account-session generation.
+    /// The session generation. All open sessions of the account have it.
     pub account_session_generation: Generation,
-    /// The state revision of the last account change.
+    /// The revision of the last change.
     pub account_revision: Revision,
 }
 
-/// One standing projection entry.
+/// An entry of a copy.
 #[derive(Clone, Eq, PartialEq)]
 pub enum ProjectionRecord {
-    /// A home-edge session projection.
+    /// A session.
     Session(SessionRecord),
-    /// An entitled-edge channel detail.
+    /// A channel.
     ChannelDetail(ChannelDetailRecord),
-    /// A home-edge membership.
+    /// A membership.
     Membership(MembershipRecord),
-    /// A target-edge invite copy.
+    /// An invitation.
     Invite(InviteRecord),
-    /// A hosting-edge account projection.
+    /// An account.
     Account(AccountRecord),
 }
 
@@ -219,7 +217,7 @@ impl ProjectionKey {
 }
 
 impl ProjectionRecord {
-    /// Returns the unique ordering key of this entry.
+    /// What tells this entry apart from all others.
     #[must_use]
     pub fn key(&self) -> ProjectionKey {
         match self {
@@ -241,24 +239,24 @@ pub struct ActorView(pub Option<SourceView>);
 /// A session as one edge learns of its change.
 #[derive(Clone, Eq, PartialEq)]
 pub struct SessionEventView {
-    /// The event-scoped identity.
+    /// What others see of the user.
     pub source: SourceView,
-    /// The complete session projection on the home edge only.
+    /// The session itself, if this is its edge.
     pub home_projection: Option<SessionRecord>,
     /// The session's channels with a member on that edge, in ascending order.
     pub channels: Vec<ChannelInstanceId>,
 }
 
-/// A membership plus the member's source view for rendering.
+/// A membership, with what others see of the member.
 #[derive(Clone, Eq, PartialEq)]
 pub struct MembershipView {
     /// The membership.
     pub membership: MembershipRecord,
-    /// The member's identity at acceptance.
+    /// The member.
     pub source: SourceView,
 }
 
-/// One projected mode change with request-only secrets redacted.
+/// A change of a mode, as an edge learns of it.
 #[derive(Clone, Eq, PartialEq)]
 pub enum ProjectedModeChange {
     /// A mask was added to a list, or removed from it.
@@ -267,21 +265,21 @@ pub enum ProjectedModeChange {
         direction: ModeDirection,
         /// The list.
         mode: ChannelMode,
-        /// The canonical text of the mask.
+        /// The mask.
         mask: String,
     },
-    /// The join key changed; the key itself is never projected.
+    /// The key was set or removed. No edge learns the key itself.
     Key {
         /// The direction.
         direction: ModeDirection,
-        /// Whether a key is set afterwards.
+        /// Whether the channel has a key now.
         present: bool,
     },
-    /// The member limit changed; zero means absent.
+    /// The member limit was set or removed.
     Limit {
         /// The direction.
         direction: ModeDirection,
-        /// The resulting limit.
+        /// The limit now, or 0 for none.
         limit: u32,
     },
     /// A mode without an argument changed.
@@ -297,13 +295,13 @@ pub enum ProjectedModeChange {
         direction: ModeDirection,
         /// The role that was given or taken.
         mode: ChannelMode,
-        /// The resulting membership view.
+        /// The member with the new role.
         view: MembershipView,
     },
 }
 
 impl ProjectedModeChange {
-    /// Returns the mode that changed.
+    /// The mode that has changed.
     #[must_use]
     pub const fn mode(&self) -> ChannelMode {
         match self {
@@ -315,7 +313,7 @@ impl ProjectedModeChange {
         }
     }
 
-    /// Returns the direction of this change.
+    /// Whether the mode was set or removed.
     #[must_use]
     pub const fn direction(&self) -> ModeDirection {
         match self {
@@ -328,187 +326,186 @@ impl ProjectedModeChange {
     }
 }
 
-/// The delivery target of one projected message.
+/// Where a message goes.
 #[derive(Clone, Eq, PartialEq)]
 pub enum DeliveryTarget {
-    /// A channel target.
+    /// To a channel.
     Channel(ChannelInstanceId),
-    /// A direct user target with its nickname at acceptance: the sender's edge
-    /// may not know the user, but its echo names it.
+    /// To a user. The edge of the sender may not know the user, but the echo has the nickname.
     User(UserId, Nickname),
 }
 
-/// One delivered message with the sender's exact source view.
+/// A message, as an edge gets it for its clients.
 #[derive(Clone, Eq, PartialEq)]
 pub struct DeliveredMessageRecord {
-    /// The immutable message identity.
+    /// The message ID.
     pub message_id: MessageId,
-    /// PRIVMSG, NOTICE, or TAGMSG.
+    /// Whether it is a `PRIVMSG`, a `NOTICE` or a `TAGMSG`.
     pub kind: MessageKind,
-    /// The target.
+    /// Where it goes.
     pub target: DeliveryTarget,
-    /// The sender at acceptance.
+    /// Who has sent it.
     pub sender: SourceView,
-    /// The revision of the channel, or of the session that a direct message
-    /// goes to.
+    /// The revision of the channel, or of the session that a direct message goes to.
     pub target_revision: Revision,
-    /// The acceptance time in UTC milliseconds.
+    /// When the coordinator took it, in milliseconds since 1970.
     pub received_unix_milliseconds: u64,
-    /// Sorted validated client-only tags.
+    /// The client-only tags, sorted.
     pub tags: Vec<(String, String)>,
-    /// The body; empty for TAGMSG.
+    /// The text. A `TAGMSG` has none.
     pub body: String,
 }
 
-/// One projected event addressed to one target edge.
+/// An event, as one edge gets it.
 #[derive(Clone, Eq, PartialEq)]
 pub enum ProjectedEvent {
-    /// A session became visible.
+    /// A session has begun.
     SessionVisible(SessionEventView),
-    /// A session disappeared.
+    /// A session has ended.
     SessionHidden {
-        /// The final accepted pseudonym.
+        /// Whose session.
         source: SourceView,
-        /// The last session revision.
+        /// The revision of the session before it ended.
         last_revision: Revision,
-        /// Why it disappeared.
+        /// Why it has ended.
         kind: SessionHideKind,
-        /// Departed channels visible to this edge with their resulting revisions.
+        /// The channels of the user with a member on this edge, and their new revisions.
         channels: Vec<(ChannelInstanceId, Revision)>,
-        /// The client reason or the registered generic reason.
+        /// What others read as the reason.
         reason: String,
     },
-    /// A nickname changed.
+    /// A user has another nickname.
     NicknameChanged {
-        /// The previous nickname.
+        /// The one before.
         old_nickname: Nickname,
         /// The session after the change.
         view: SessionEventView,
     },
-    /// A channel detail entered the edge's projection.
+    /// The edge gets its first member or invitation of a channel.
     ChannelVisible(ChannelDetailRecord),
-    /// A channel detail left the edge's projection.
+    /// The edge has lost the last one.
     ChannelHidden {
         /// The channel.
         channel_id: ChannelInstanceId,
-        /// The last visible revision.
+        /// The revision of the change. The channel keeps its own.
         last_revision: Revision,
     },
-    /// A member joined.
+    /// Somebody has joined a channel.
     MemberJoined {
-        /// The resulting membership.
+        /// The new membership.
         view: MembershipView,
-        /// The resulting home-session revision on the home edge only.
+        /// The new revision of the session, if this is its edge.
         home_session_revision: Option<Revision>,
-        /// The display name for `extended-join`.
+        /// The display name, for `extended-join`.
         display_name: DisplayName,
     },
-    /// A member parted while the session stays live.
+    /// Somebody has left a channel.
     MemberParted {
         /// The channel.
         channel_id: ChannelInstanceId,
-        /// The departing member.
+        /// Who has left.
         source: SourceView,
-        /// The resulting channel revision.
+        /// The new revision of the channel.
         resulting_revision: Revision,
-        /// The resulting home-session revision on the home edge only.
+        /// The new revision of the session, if this is its edge.
         home_session_revision: Option<Revision>,
         /// The reason, if the member gave one.
         reason: Option<String>,
     },
-    /// Channel modes changed.
+    /// Modes of a channel have changed.
     ChannelModesChanged {
         /// The channel.
         channel_id: ChannelInstanceId,
-        /// The resulting channel revision.
+        /// The new revision of the channel.
         resulting_revision: Revision,
-        /// The actor.
+        /// Who did it.
         actor: ActorView,
-        /// The projected changes in client order.
+        /// The changes, in the order of the command.
         changes: Vec<ProjectedModeChange>,
     },
-    /// The topic changed.
+    /// A channel has another topic, or none any more.
     TopicChanged {
         /// The channel.
         channel_id: ChannelInstanceId,
-        /// The resulting channel revision.
+        /// The new revision of the channel.
         resulting_revision: Revision,
-        /// The actor, always present.
+        /// Who did it.
         actor: SourceView,
-        /// The new topic text, set time, and message identity, or cleared.
+        /// The text, with the time and the ID of the change.
         topic: Option<(String, UtcSecond, MessageId)>,
     },
-    /// An invite was created or reprojected.
+    /// Somebody was invited, or somebody with an invitation has the first session on this edge.
     Invited {
         /// The channel.
         channel_id: ChannelInstanceId,
-        /// The invite.
+        /// The invitation.
         invite_id: InviteId,
-        /// The resulting channel revision.
+        /// The new revision of the channel. An earlier invitation has not changed it.
         resulting_revision: Revision,
-        /// The standing copy on a target-hosting edge only.
+        /// The invitation itself, if this is an edge of the invited person.
         local_projection: Option<InviteRecord>,
-        /// The inviter, absent if the session that invited has ended.
+        /// Who has invited. An earlier invitation can be from somebody who has gone.
         inviter: ActorView,
-        /// The named target.
+        /// Who is invited.
         named_target: SourceView,
     },
-    /// An invite copy was removed.
+    /// An invitation is gone from the copy.
     InviteRemoved {
         /// The channel.
         channel_id: ChannelInstanceId,
-        /// The invite.
+        /// The invitation.
         invite_id: InviteId,
-        /// The resulting channel revision.
+        /// The revision of the change. The channel keeps its own if the invitation stays on the
+        /// coordinator.
         resulting_revision: Revision,
-        /// The removal kind.
+        /// Why it is gone.
         kind: InviteRemovalKind,
     },
-    /// A member was kicked.
+    /// Somebody was thrown out of a channel.
     Kicked {
         /// The channel.
         channel_id: ChannelInstanceId,
-        /// The actor, absent only for a server enforcement path.
+        /// Who did it.
         actor: ActorView,
-        /// The removed member.
+        /// Who was thrown out.
         target: SourceView,
-        /// The resulting channel revision.
+        /// The new revision of the channel.
         resulting_revision: Revision,
-        /// The target's resulting home-session revision on its home edge only.
+        /// The new revision of the session, if this is its edge.
         target_home_session_revision: Option<Revision>,
-        /// The reason, if the actor gave one.
+        /// The reason, if there is one.
         reason: Option<String>,
     },
-    /// Away state changed.
+    /// Somebody is away, or back.
     AwayChanged {
         /// The session after the change.
         view: SessionEventView,
-        /// The away text, or not away.
+        /// The away text, or nothing for somebody who is back.
         away: Option<String>,
     },
-    /// The display name changed.
+    /// A user has another display name.
     DisplayNameChanged {
         /// The session after the change.
         view: SessionEventView,
         /// The new display name.
         display_name: DisplayName,
     },
-    /// A message was delivered.
+    /// Somebody has sent a message.
     MessageDelivered(DeliveredMessageRecord),
-    /// A channel was destroyed.
+    /// A channel is gone, with its members and invitations.
     ChannelDestroyed {
         /// The channel.
         channel_id: ChannelInstanceId,
-        /// The final revision.
+        /// The revision of the change.
         final_revision: Revision,
     },
-    /// The account label changed.
+    /// The account of a user has another label, or none any more.
     AccountLabelChanged(SessionEventView),
-    /// Channel policy changed.
+    /// The entry of a channel has changed.
     ChannelPolicyChanged(ChannelDetailRecord),
-    /// The account projection was replaced.
+    /// The entry of an account has changed.
     AccountStateChanged(AccountRecord),
-    /// Sessions of this edge learn who came online or went offline.
+    /// Nicknames that clients of this edge watch are in use now, or no longer.
     PresenceChanged(PresenceChange),
 }
 
@@ -527,7 +524,7 @@ pub(crate) enum EventPhase {
 }
 
 impl ProjectedEvent {
-    /// Returns the registered event kind.
+    /// The kind of the event.
     #[must_use]
     pub const fn kind(&self) -> FederationEventKind {
         match self {

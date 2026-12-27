@@ -3,80 +3,68 @@
 use std::cell::Cell;
 
 use agenc_relay_crypto::{
-    DatabaseBinding, LoginIndexKey, RollbackGuardRootKey, StorageDigest, StorageIntegrityContext,
-    StorageIntegrityKeys, StorageMasterKey, derive_storage_integrity_keys,
+    LoginIndexKey, RollbackGuardRootKey, StorageDigest, StorageIntegrityKeys, StorageMasterKey,
 };
 use agenc_relay_types::{NetworkId, ServerId};
 
+use super::StorageEngine;
 use super::directory::EngineStateDirectory;
 use super::figures::RecoveredStorageState;
 use super::limits::{
     EngineControl, MAX_RETAINED_MANIFEST_BYTES, MAX_RETAINED_MANIFESTS, StorageEngineLimits,
     StorageRuntimeLimits,
 };
-use super::{KEY_CHECK_KEY, STATE_META_KEY, StorageEngine};
 use crate::redb_store::{HEADER_META_KEY, RESERVATION_META_KEY, RedbStore};
 use crate::{
-    DatabaseHeader, InspectionStateDirectory, NonceReservationState, ROLLBACK_GUARD_BYTES,
-    ReadPlan, ReadResult, RecoveryDisposition, RollbackGuard, SealedRecord, StateDirectory,
-    StateMeta, StorageError, StoredKey, TableId, classify_recovery_state,
+    DatabaseHeader, InspectionStateDirectory, KEY_CHECK_STORED_KEY, NonceReservationState,
+    ROLLBACK_GUARD_BYTES, ReadPlan, ReadResult, RecoveryDisposition, RollbackGuard,
+    STATE_META_STORED_KEY, SealedRecord, StateDirectory, StateMeta, StorageError, StoredKey,
+    TableId, classify_recovery_state,
 };
 
-/// Secret-bearing startup inputs moved directly onto the storage thread.
-pub struct StorageOpenConfig {
-    /// Expected permanent network identity from validated configuration.
+/// What the opening of a database needs. `D` is the directory, opened to write or only to read.
+pub struct StorageOpenConfig<D = StateDirectory> {
+    /// The network to which the database has to belong.
     pub expected_network_id: NetworkId,
-    /// Expected permanent server identity from validated configuration.
+    /// The server to which it has to belong.
     pub expected_server_id: ServerId,
-    /// Validated state-directory authority and writer lock.
-    pub state_directory: StateDirectory,
-    /// Active external storage master key.
+    /// Where the database is.
+    pub state_directory: D,
+    /// The key that seals the records.
     pub storage_master_key: StorageMasterKey,
-    /// Independently provisioned rollback-guard root.
+    /// The key behind those that authenticate the guard and the state.
     pub rollback_guard_root_key: RollbackGuardRootKey,
-    /// Configured current login-index key.
+    /// The key of the login index.
     pub login_index_key: LoginIndexKey,
-    /// Configured previous login-index key, present only during a transition.
+    /// The one before it, as long as there are logins under it.
     pub previous_login_index_key: Option<LoginIndexKey>,
-    /// Final storage and filesystem limits.
+    /// The limits of the database.
     pub limits: StorageEngineLimits,
 }
 
-/// Secret-bearing inputs for one non-mutating stopped-daemon inspection.
-pub struct StorageInspectionConfig {
-    /// Expected permanent network identity from validated configuration.
-    pub expected_network_id: NetworkId,
-    /// Expected permanent server identity from validated configuration.
-    pub expected_server_id: ServerId,
-    /// Existing state directory opened without writer authority.
-    pub state_directory: InspectionStateDirectory,
-    /// Active external storage master key.
-    pub storage_master_key: StorageMasterKey,
-    /// Independently provisioned rollback-guard root.
-    pub rollback_guard_root_key: RollbackGuardRootKey,
-    /// Configured current login-index key.
-    pub login_index_key: LoginIndexKey,
-    /// Configured previous login-index key, present only during a transition.
-    pub previous_login_index_key: Option<LoginIndexKey>,
-    /// Final storage and filesystem limits.
-    pub limits: StorageEngineLimits,
-}
+/// What a look at the database of a stopped relay needs.
+pub type StorageInspectionConfig = StorageOpenConfig<InspectionStateDirectory>;
 
-struct EngineOpenConfig {
-    expected_network_id: NetworkId,
-    expected_server_id: ServerId,
-    state_directory: EngineStateDirectory,
-    storage_master_key: StorageMasterKey,
-    rollback_guard_root_key: RollbackGuardRootKey,
-    login_index_key: LoginIndexKey,
-    previous_login_index_key: Option<LoginIndexKey>,
-    limits: StorageEngineLimits,
+type EngineOpenConfig = StorageOpenConfig<EngineStateDirectory>;
+
+impl<D> StorageOpenConfig<D> {
+    fn for_engine(self, directory: impl FnOnce(D) -> EngineStateDirectory) -> EngineOpenConfig {
+        EngineOpenConfig {
+            expected_network_id: self.expected_network_id,
+            expected_server_id: self.expected_server_id,
+            state_directory: directory(self.state_directory),
+            storage_master_key: self.storage_master_key,
+            rollback_guard_root_key: self.rollback_guard_root_key,
+            login_index_key: self.login_index_key,
+            previous_login_index_key: self.previous_login_index_key,
+            limits: self.limits,
+        }
+    }
 }
 
 struct AuthenticatedOpenState {
     integrity_keys: StorageIntegrityKeys,
     header: DatabaseHeader,
-    binding: DatabaseBinding,
     state_meta: StateMeta,
     state_meta_record_id: StorageDigest,
     reservation: NonceReservationState,
@@ -104,8 +92,7 @@ impl InspectedStorage {
     }
 }
 
-/// Authenticates and reconstructs an existing database without taking writer
-/// authority or changing persistent state.
+/// Checks everything in the database of a stopped relay, as a start does, and changes nothing.
 ///
 /// [`StorageError::DatabaseNotClosed`] means that the keys, the files and the free space are right,
 /// and that the next start repairs the database before it reads it.
@@ -128,12 +115,9 @@ fn authenticate_open_state(
     {
         return Err(StorageError::AuthenticationFailed);
     }
-    let context = StorageIntegrityContext::new(
-        header.tbs().network_id,
-        header.tbs().server_id,
-        header.tbs().database_instance_id,
-    );
-    let integrity_keys = derive_storage_integrity_keys(&config.rollback_guard_root_key, context)?;
+    let integrity_keys = header
+        .tbs()
+        .integrity_keys(&config.rollback_guard_root_key)?;
     let reservation = NonceReservationState::decode_and_verify(
         &require_meta(store, RESERVATION_META_KEY)?,
         &integrity_keys,
@@ -142,15 +126,9 @@ fn authenticate_open_state(
         &config.state_directory.read_guard(ROLLBACK_GUARD_BYTES)?,
         &integrity_keys,
     )?;
-    let binding = database_binding(&header);
-    verify_key_check(store, &config.storage_master_key, binding, &header)?;
-    let (state_meta, state_meta_record_id) = read_state_meta(
-        store,
-        &config.storage_master_key,
-        binding,
-        &header,
-        &integrity_keys,
-    )?;
+    verify_key_check(store, &config.storage_master_key, &header)?;
+    let (state_meta, state_meta_record_id) =
+        read_state_meta(store, &config.storage_master_key, &header, &integrity_keys)?;
     let disposition = classify_recovery_state(
         &header,
         &state_meta,
@@ -163,7 +141,6 @@ fn authenticate_open_state(
     Ok(AuthenticatedOpenState {
         integrity_keys,
         header,
-        binding,
         state_meta,
         state_meta_record_id,
         reservation,
@@ -213,22 +190,12 @@ fn require_meta(store: &RedbStore, key: &[u8]) -> Result<Vec<u8>, StorageError> 
     store.read_meta(key)?.ok_or(StorageError::InvalidEncoding)
 }
 
-pub(super) fn database_binding(header: &DatabaseHeader) -> DatabaseBinding {
-    DatabaseBinding::new(
-        header.tbs().network_id,
-        header.tbs().server_id,
-        header.tbs().server_incarnation,
-        header.tbs().database_instance_id,
-    )
-}
-
 fn verify_key_check(
     store: &RedbStore,
     master_key: &StorageMasterKey,
-    binding: DatabaseBinding,
     header: &DatabaseHeader,
 ) -> Result<(), StorageError> {
-    let key = StoredKey::new(KEY_CHECK_KEY.to_vec())?;
+    let key = StoredKey::new(KEY_CHECK_STORED_KEY.to_vec())?;
     let encoded = store
         .read_record(TableId::KeyCheck, key.as_bytes())?
         .ok_or(StorageError::InvalidEncoding)?;
@@ -238,7 +205,7 @@ fn verify_key_check(
     }
     let plaintext = record.open(
         master_key,
-        binding,
+        header.tbs().binding(),
         TableId::KeyCheck,
         1,
         header.tbs().storage_key_generation,
@@ -253,11 +220,10 @@ fn verify_key_check(
 fn read_state_meta(
     store: &RedbStore,
     master_key: &StorageMasterKey,
-    binding: DatabaseBinding,
     header: &DatabaseHeader,
     keys: &StorageIntegrityKeys,
 ) -> Result<(StateMeta, StorageDigest), StorageError> {
-    let key = StoredKey::new(STATE_META_KEY.to_vec())?;
+    let key = StoredKey::new(STATE_META_STORED_KEY.to_vec())?;
     let encoded = store
         .read_record(TableId::StateMeta, key.as_bytes())?
         .ok_or(StorageError::InvalidEncoding)?;
@@ -265,7 +231,7 @@ fn read_state_meta(
     let record_id = sealed.record_id()?;
     let plaintext = sealed.open(
         master_key,
-        binding,
+        header.tbs().binding(),
         TableId::StateMeta,
         1,
         header.tbs().storage_key_generation,
@@ -281,33 +247,18 @@ fn read_state_meta(
 
 impl StorageEngine {
     pub(crate) fn open(config: StorageOpenConfig) -> Result<Self, StorageError> {
-        Self::open_authenticated(EngineOpenConfig {
-            expected_network_id: config.expected_network_id,
-            expected_server_id: config.expected_server_id,
-            state_directory: EngineStateDirectory::Writable(config.state_directory),
-            storage_master_key: config.storage_master_key,
-            rollback_guard_root_key: config.rollback_guard_root_key,
-            login_index_key: config.login_index_key,
-            previous_login_index_key: config.previous_login_index_key,
-            limits: config.limits,
-        })
+        Self::open_authenticated(config.for_engine(EngineStateDirectory::Writable))
     }
 
     pub(super) fn open_inspection(config: StorageInspectionConfig) -> Result<Self, StorageError> {
-        let state_directory = EngineStateDirectory::Inspection(config.state_directory);
+        let config = config.for_engine(EngineStateDirectory::Inspection);
         // The scan of a closed database asks for this room too. A database that was not closed is
         // not scanned.
-        state_directory.capacity(&config.limits)?.require_growth()?;
-        Self::open_authenticated(EngineOpenConfig {
-            expected_network_id: config.expected_network_id,
-            expected_server_id: config.expected_server_id,
-            state_directory,
-            storage_master_key: config.storage_master_key,
-            rollback_guard_root_key: config.rollback_guard_root_key,
-            login_index_key: config.login_index_key,
-            previous_login_index_key: config.previous_login_index_key,
-            limits: config.limits,
-        })
+        config
+            .state_directory
+            .capacity(&config.limits)?
+            .require_growth()?;
+        Self::open_authenticated(config)
     }
 
     fn open_authenticated(config: EngineOpenConfig) -> Result<Self, StorageError> {
@@ -325,7 +276,6 @@ impl StorageEngine {
             previous_login_index_key: config.previous_login_index_key,
             integrity_keys: authenticated.integrity_keys,
             header: authenticated.header,
-            binding: authenticated.binding,
             state_meta: authenticated.state_meta,
             state_meta_record_id: authenticated.state_meta_record_id,
             nonces_drawn: authenticated.reservation.tbs().nonces_reserved,

@@ -1,9 +1,9 @@
-//! Registered command execution through the pure domain authorization and
-//! mutation pipeline.
+//! The commands of registered clients, on the relay that keeps the state.
 //!
-//! This executor owns the complete registered-command path: admission,
-//! authorization, external inputs, bounded channel-key crypto continuations,
-//! commit-coupled rendering, and transport-safe session removal.
+//! The domain decides what a command does. What it needs for that comes from here: the time, random
+//! identifiers and the slow work on channel keys, for which a command waits. What it changes is
+//! stored first, and then everybody hears of it. The clients of edges give their commands in
+//! `remote`.
 
 mod deferred_authority;
 mod history;
@@ -101,8 +101,8 @@ struct PendingCryptoCommand {
     observation: CommandObservation,
 }
 
-/// Bounded registered-command crypto continuations owned by StateCore's
-/// router. The actual worker bridge remains in [`StateCoreContext`].
+/// Carries out the commands, and keeps those that wait for work on channel keys or for history. A
+/// client waits for one at a time.
 pub struct RegisteredCommandExecutor {
     keys: ChannelKeys,
     pending: BTreeMap<CryptoJobId, PendingCryptoCommand>,
@@ -115,8 +115,7 @@ pub struct RegisteredCommandExecutor {
 }
 
 impl RegisteredCommandExecutor {
-    /// Creates an empty continuation owner around the reviewed Argon2 adapter
-    /// and process-local dummy verifier.
+    /// `verifier` compares channel keys, and no key fits `dummy`.
     #[must_use]
     pub fn new(verifier: Arc<dyn ChannelKeyVerifier>, dummy: ChannelKeyVerifierRecord) -> Self {
         Self {
@@ -245,8 +244,7 @@ impl RegisteredCommandExecutor {
         Ok(())
     }
 
-    /// Resumes one matching deferred command; unrelated job IDs are ignored
-    /// for the account-service dispatcher.
+    /// Goes on with the command that waits for this job. Others can have jobs too.
     pub(crate) fn crypto_completed(
         &mut self,
         context: &mut StateCoreContext,
@@ -263,7 +261,7 @@ impl RegisteredCommandExecutor {
         finished.map_err(|error| (generation, error))
     }
 
-    /// Drops one disconnected connection's side-effect-free continuation.
+    /// Gives up what a client waits for whose connection has ended. Nothing has changed yet.
     pub(crate) fn connection_closed(
         &mut self,
         context: &mut StateCoreContext,
@@ -280,7 +278,7 @@ impl RegisteredCommandExecutor {
         }
     }
 
-    /// Applies the fixed pre-commit deadline to one deferred command.
+    /// Refuses a command that has waited too long. The result says whether the timer was for one.
     pub(crate) fn timer_fired(
         &mut self,
         context: &mut StateCoreContext,
@@ -347,8 +345,7 @@ impl RegisteredCommandExecutor {
         handoff: RegisteredCommandHandoff,
         observation: CommandObservation,
     ) -> Result<RouteOutcome, RuntimeError> {
-        // The response floor of a concealed target is measured from here:
-        // the start of one parsed, admitted command's processing.
+        // An answer that hides a channel takes a fixed time from here on.
         context.begin_secret_floor(generation);
         let Some(bound) = bound else {
             context.complete_command_observation(observation, ResultClass::Rejected);
@@ -756,7 +753,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn durable_stage_refusals_are_public_only_when_safe() {
+    fn a_client_does_not_hear_of_a_fault_of_the_relay() {
         for refusal in [StageRefused::Busy, StageRefused::Quiescing] {
             assert!(matches!(
                 durable_stage_refusal_error(refusal),

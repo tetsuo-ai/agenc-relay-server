@@ -1,212 +1,176 @@
-//! Every index has to agree with what it points to.
+//! Every index has to agree with what it points to, and a channel names only people who exist.
 #![forbid(unsafe_code)]
 
 use super::*;
 
+const NO_CHANNEL: ChannelInstanceId = ChannelInstanceId::from_bytes([99; 16]);
+const NOBODY: UserId = UserId::from_bytes([99; 16]);
+
 #[test]
-fn domain_cross_indexes_fail_closed_for_each_mismatch() -> Result<(), DomainError> {
-    let valid_session = session(3, None)?;
-    let user_id = valid_session.user_id;
-    let session_id = valid_session.session_id;
-    let nickname = valid_session.nickname.clone();
-    let public_cloak = valid_session.public_cloak;
-
-    let mut state = DomainState::new();
-    state.sessions.insert(user_id, valid_session);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-    state.session_ids.insert(session_id, user_id);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-    state.nicknames.insert(nickname.clone(), user_id);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-    state.public_cloaks.insert(public_cloak, user_id);
-    assert_eq!(state.validate(), Ok(()));
-    state
-        .session_ids
-        .insert(session_id, UserId::from_bytes(id(99)));
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-    state.session_ids.insert(session_id, user_id);
-    state
-        .nicknames
-        .insert(nickname.clone(), UserId::from_bytes(id(98)));
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-    state.nicknames.insert(nickname, user_id);
-    state
-        .public_cloaks
-        .insert(public_cloak, UserId::from_bytes(id(97)));
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-    let mut state = DomainState::new();
-    let value = channel(4, "#indexed")?;
-    state.insert_channel(value);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-    let mut state = DomainState::new();
-    let value = channel(4, "#indexed")?;
-    state
-        .channel_names
-        .insert(value.name.clone(), ChannelInstanceId::from_bytes(id(99)));
-    state.insert_channel(value);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-    let mut state = DomainState::new();
-    let value = channel(4, "#wrong-channel-key")?;
-    let wrong_id = ChannelInstanceId::from_bytes(id(98));
-    state.channel_names.insert(value.name.clone(), wrong_id);
-    state.index_visibility(value.channel_id, value.visibility);
-    state.channels.insert(wrong_id, value);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-    Ok(())
+fn an_index_that_does_not_fit_is_refused() -> Result<(), DomainError> {
+    each_is_refused(&[
+        ("a missing session ID", |state| {
+            state.session_ids.pop_first().map(|_| ())
+        }),
+        ("the session ID of nobody", |state| {
+            *state.session_ids.values_mut().next()? = NOBODY;
+            Some(())
+        }),
+        ("one session ID too many", |state| {
+            let unused = SessionId::from_bytes([99; 16]);
+            state.session_ids.insert(unused, user(1));
+            Some(())
+        }),
+        ("a missing nickname", |state| {
+            state.nicknames.pop_first().map(|_| ())
+        }),
+        ("the nickname of nobody", |state| {
+            *state.nicknames.values_mut().next()? = NOBODY;
+            Some(())
+        }),
+        ("one nickname too many", |state| {
+            let unused = Nickname::parse("unused").ok()?;
+            state.nicknames.insert(unused, user(1));
+            Some(())
+        }),
+        ("a missing cloak", |state| {
+            state.public_cloaks.pop_first().map(|_| ())
+        }),
+        ("the cloak of nobody", |state| {
+            *state.public_cloaks.values_mut().next()? = NOBODY;
+            Some(())
+        }),
+        ("one cloak too many", |state| {
+            state
+                .public_cloaks
+                .insert(test_public_cloak(99).ok()?, user(1));
+            Some(())
+        }),
+        ("a missing session of an account", |state| {
+            state.account_sessions.get_mut(&account(1))?.pop_first()?;
+            Some(())
+        }),
+        ("one session of an account too many", |state| {
+            state.account_sessions.insert(account(2), [NOBODY].into());
+            Some(())
+        }),
+        ("the sessions of another account", |state| {
+            let sessions = state.account_sessions.remove(&account(1))?;
+            state.account_sessions.insert(account(2), sessions);
+            Some(())
+        }),
+        ("a missing watcher", |state| {
+            let nickname = Nickname::parse("user1").ok()?;
+            state.watchers.remove(&nickname, user(2));
+            Some(())
+        }),
+        ("a watcher who watches nobody", |state| {
+            let nickname = Nickname::parse("user3").ok()?;
+            state.watchers.insert(&nickname, user(1));
+            Some(())
+        }),
+        ("a watcher of another nickname", |state| {
+            let [watched, other] = ["user1", "user3"].map(Nickname::parse);
+            state.watchers.remove(&watched.ok()?, user(2));
+            state.watchers.insert(&other.ok()?, user(2));
+            Some(())
+        }),
+        ("a missing channel name", |state| {
+            state.channel_names.pop_first().map(|_| ())
+        }),
+        ("the name of no channel", |state| {
+            *state.channel_names.values_mut().next()? = NO_CHANNEL;
+            Some(())
+        }),
+        ("a missing listed channel", |state| {
+            state.listed_channels.pop_first().map(|_| ())
+        }),
+        ("a listed channel that does not exist", |state| {
+            state.listed_channels.insert(NO_CHANNEL).then_some(())
+        }),
+        ("a missing invitation", |state| {
+            state.invitations.pop_first().map(|_| ())
+        }),
+        ("an invitation with another end", |state| {
+            *state.invitations.values_mut().next()? = MonotonicTick::from_ticks(99);
+            Some(())
+        }),
+        ("an invitation into no channel", |state| {
+            let ((target, _, invite), end) = state.invitations.first_key_value()?;
+            let key = (*target, NO_CHANNEL, *invite);
+            let end = *end;
+            state.invitations.insert(key, end);
+            Some(())
+        }),
+        ("a missing reserved nickname", |state| {
+            state.reserved_nicknames.pop_first().map(|_| ())
+        }),
+        ("a nickname reserved by another account", |state| {
+            *state.reserved_nicknames.values_mut().next()? = account(2);
+            Some(())
+        }),
+        ("a nickname that nobody reserves", |state| {
+            let nickname = Nickname::parse("nobodys").ok()?;
+            state.reserved_nicknames.insert(nickname, account(1));
+            Some(())
+        }),
+    ])
 }
 
 #[test]
-fn the_listed_channels_are_those_that_are_not_hidden() -> Result<(), DomainError> {
-    let mut owner = session(5, None)?;
-    let value = channel(5, "#listed")?;
-    owner.joined_channels.insert(value.channel_id);
-    let mut state = DomainState::new();
-    state.insert_session(owner);
-    state
-        .channel_names
-        .insert(value.name.clone(), value.channel_id);
-    state.insert_channel(value);
-    assert_eq!(state.validate(), Ok(()));
-    state.listed_channels.clear();
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-    Ok(())
+fn a_value_that_is_stored_under_another_key_is_refused() -> Result<(), DomainError> {
+    each_is_refused(&[
+        ("a session", |state| {
+            let (_, session) = state.sessions.pop_first()?;
+            state.sessions.insert(NOBODY, session);
+            Some(())
+        }),
+        ("an account", |state| {
+            let account = state.accounts.remove(&account(3))?;
+            room(state)?.invites.pop_last()?;
+            state.invitations.pop_last()?;
+            state.accounts.insert(super::account(4), account);
+            Some(())
+        }),
+        ("a channel", |state| {
+            let (_, channel) = state.channels.pop_first()?;
+            state.channels.insert(NO_CHANNEL, channel);
+            Some(())
+        }),
+    ])
 }
 
 #[test]
-fn channel_membership_and_account_indexes_reject_each_corrupt_relation() -> Result<(), DomainError>
-{
-    let mut state = DomainState::new();
-    let value = channel(15, "#missing-role-account")?;
-    let channel_id = value.channel_id;
-    let mut value = value;
-    value.role_grants.insert(account(15), Role::Owner);
-    value.persistence = PersistencePolicy::Registered;
-    state.channel_names.insert(value.name.clone(), channel_id);
-    state.insert_channel(value);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-    let mut state = DomainState::new();
-    let value = channel(16, "#missing-member-session")?;
-    state
-        .channel_names
-        .insert(value.name.clone(), value.channel_id);
-    state.insert_channel(value);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-    let mut state = DomainState::new();
-    let live = session(17, None)?;
-    let live_user = live.user_id;
-    state.insert_session(live);
-    let mut value = channel(18, "#member-key")?;
-    let existing = value
-        .memberships
-        .values()
-        .next()
-        .copied()
-        .ok_or(DomainError::InvariantViolation)?;
-    value.memberships.clear();
-    value.memberships.insert(live_user, existing);
-    state
-        .channel_names
-        .insert(value.name.clone(), value.channel_id);
-    state.insert_channel(value);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-    let account_id = account(19);
-    let mut state = DomainState::new();
-    state.accounts.insert(
-        account_id,
-        AccountState::new(account_id, [1; 32], Generation::new(1), Revision::new(1)),
-    );
-    let live = session(19, Some(account_id))?;
-    let live_user = live.user_id;
-    state.insert_session(live);
-    let mut value = channel(20, "#member-account")?;
-    value.memberships.clear();
-    value
-        .memberships
-        .insert(live_user, Membership::new(live_user, None, Role::Member));
-    state
-        .channel_names
-        .insert(value.name.clone(), value.channel_id);
-    state.insert_channel(value);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-    let mut state = DomainState::new();
-    state.accounts.insert(
-        account_id,
-        AccountState::new(account_id, [1; 32], Generation::new(1), Revision::new(1)),
-    );
-    let live = session(20, Some(account_id))?;
-    let live_user = live.user_id;
-    state.insert_session(live);
-    let mut value = channel(21, "#reverse-membership")?;
-    value.memberships.clear();
-    value.memberships.insert(
-        live_user,
-        Membership::new(live_user, Some(account_id), Role::Member),
-    );
-    state
-        .channel_names
-        .insert(value.name.clone(), value.channel_id);
-    state.insert_channel(value);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-    // An invite whose guest target has no live session dangles.
-    let mut state = DomainState::new();
-    let live = session(23, None)?;
-    let live_user = live.user_id;
-    state.insert_session(live);
-    let mut value = channel(23, "#dangling-invite")?;
-    value.memberships.clear();
-    value
-        .memberships
-        .insert(live_user, Membership::new(live_user, None, Role::Owner));
-    value.invites.insert(
-        InviteId::from_bytes(id(23)),
-        Invite {
-            invite_id: InviteId::from_bytes(id(23)),
-            target: Principal::Guest(UserId::from_bytes(id(98))),
-            inviter: live_user,
-            creation_revision: Revision::new(1),
-            expires_at: MonotonicTick::from_ticks(100),
-            expires_at_utc: UtcSecond::from_unix_seconds(100),
-        },
-    );
-    state
-        .channel_names
-        .insert(value.name.clone(), value.channel_id);
-    state.insert_channel(value);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-
-    // A membership stored under one live user but naming another user is
-    // rejected by the channel-level identity check before the cross-index
-    // relations are examined.
-    let mut state = DomainState::new();
-    let mut owner = session(24, None)?;
-    let owner_user = owner.user_id;
-    let mut member = session(25, None)?;
-    let member_user = member.user_id;
-    let mut value = channel(24, "#member-identity")?;
-    owner.joined_channels.insert(value.channel_id);
-    member.joined_channels.insert(value.channel_id);
-    state.insert_session(owner);
-    state.insert_session(member);
-    value.memberships.clear();
-    value
-        .memberships
-        .insert(owner_user, Membership::new(owner_user, None, Role::Owner));
-    value.memberships.insert(
-        member_user,
-        Membership::new(UserId::from_bytes(id(99)), None, Role::Member),
-    );
-    state
-        .channel_names
-        .insert(value.name.clone(), value.channel_id);
-    state.insert_channel(value);
-    assert_eq!(state.validate(), Err(DomainError::InvariantViolation));
-    Ok(())
+fn a_channel_that_names_somebody_who_does_not_exist_is_refused() -> Result<(), DomainError> {
+    each_is_refused(&[
+        ("a role of no account", |state| {
+            state.accounts.remove(&account(2)).map(|_| ())
+        }),
+        ("an invitation of no account", |state| {
+            state.accounts.remove(&account(3)).map(|_| ())
+        }),
+        ("an invitation of a guest who is gone", |state| {
+            state.remove_session(user(3)).map(|_| ())
+        }),
+        ("a member who is gone", |state| {
+            state.remove_session(user(2)).map(|_| ())
+        }),
+        ("a member with another account", |state| {
+            room(state)?.memberships.get_mut(&user(2))?.account_id = Some(account(3));
+            Some(())
+        }),
+        ("a member who does not know it", |state| {
+            let guest = state.sessions.get_mut(&user(2))?;
+            guest.joined_channels.pop_first().map(|_| ())
+        }),
+        ("somebody who is no member but believes it", |state| {
+            let channel_id = room(state)?.channel_id;
+            let guest = state.sessions.get_mut(&user(3))?;
+            guest.joined_channels.insert(channel_id).then_some(())
+        }),
+        ("somebody in a channel that does not exist", |state| {
+            let guest = state.sessions.get_mut(&user(3))?;
+            guest.joined_channels.insert(NO_CHANNEL).then_some(())
+        }),
+    ])
 }

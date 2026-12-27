@@ -175,7 +175,7 @@ impl Crowd {
                 let (_, key) = carrier_of(&frame).map_err(LinkCloseReason::label)?;
                 match self.edge.assembler.admit(key, fragment, 0)? {
                     AssemblyProgress::Complete(object) => Some(object),
-                    AssemblyProgress::Incomplete { .. } => return Ok(()),
+                    AssemblyProgress::Incomplete => return Ok(()),
                 }
             }
             None => None,

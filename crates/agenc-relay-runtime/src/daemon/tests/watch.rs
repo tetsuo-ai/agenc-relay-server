@@ -23,10 +23,7 @@ use crate::runtime_config::{ReloadControl, ReloadInbox, ReloadRefusal, Reloaded,
 use crate::state_core::{CorruptionCause, StateCoreExit};
 use crate::supervisor::{Part, SIGNAL_EVENT_CAPACITY, SignalEvent};
 use crate::sync::Arc;
-use crate::test_support::begun;
-
-/// Longer than anything here takes, however much the computer has to do.
-const PATIENCE: Duration = Duration::from_secs(120);
+use crate::test_support::{PATIENCE, begun};
 
 /// How the parts of a running daemon reach the one who watches them. The tests play the parts.
 struct Parts {

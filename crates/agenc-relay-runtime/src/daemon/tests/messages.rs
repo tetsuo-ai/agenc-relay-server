@@ -231,8 +231,7 @@ fn an_edge_that_cannot_be_restored_names_the_step_and_a_known_cause() {
             RuntimeError::LimitExceeded
         ),
         "the relay cannot use what its database holds: the copy of an edge, at \
-         edge-projection-rows (active projection over the standing-projection ceiling): a limit \
-         is exceeded"
+         edge-projection-rows (the copy in use is larger than a copy may be): a limit is exceeded"
     );
 }
 

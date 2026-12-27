@@ -10,7 +10,7 @@ use agenc_relay_domain::{
 };
 use agenc_relay_testkit::{account_id, bytes};
 use agenc_relay_types::{
-    AccountId, ChannelInstanceId, EntryId, MonotonicTick, Revision, SessionId,
+    AccountId, AccountRandomId, ChannelInstanceId, EntryId, MonotonicTick, Revision, SessionId,
 };
 
 use crate::commands::nick;
@@ -37,9 +37,17 @@ impl Rows {
         }
     }
 
-    /// Carries out the writes of a plan. None of them may be without effect.
-    pub(crate) fn write(&mut self, writes: &[DurableWrite]) {
+    /// Carries out the writes of a plan, which leads to this revision. None of them may be without
+    /// effect.
+    pub(crate) fn write(&mut self, writes: &[DurableWrite], revision: Revision) {
         for write in writes {
+            let written = match write {
+                DurableWrite::PutAccount(row) => row.revision,
+                DurableWrite::PutSession(row) => row.revision,
+                DurableWrite::PutChannel(row) => row.revision,
+                _ => revision,
+            };
+            assert_eq!(written, revision, "a change keeps an old revision");
             match write.clone() {
                 DurableWrite::PutAccount(row) => {
                     let old = self.accounts.insert(row.account_id, row.clone());
@@ -78,6 +86,24 @@ impl Rows {
             NOW,
         )
     }
+
+    /// Adds accounts with a voice in a channel until this many have a role there.
+    pub(crate) fn fill_with_voices(&mut self, channel: ChannelInstanceId, roles: usize) {
+        let account = self.accounts.values().next().unwrap().clone();
+        let grants = &mut self.channels.get_mut(&channel).unwrap().role_grants;
+        for number in grants.len()..roles {
+            let mut random = [0xff; 16];
+            random[..8].copy_from_slice(&u64::try_from(number).unwrap().to_be_bytes());
+            let account_id = AccountId::from_random(AccountRandomId::from_bytes(random));
+            grants.push((account_id, Role::Voice));
+            let row = DurableAccount {
+                account_id,
+                ..account.clone()
+            };
+            self.accounts.insert(account_id, row);
+        }
+        grants.sort_unstable();
+    }
 }
 
 /// A registered channel `#room` with two members, of which one is an operator.
@@ -87,11 +113,9 @@ fn room() -> (World, ChannelInstanceId) {
     let other = world.person("Other");
     world.run(owner, "JOIN #room");
     world.run(other, "JOIN #room");
-    let room = world.channel_id("#room");
-    world.run(owner, || {
-        CanonicalCommand::channel(ChannelCommand::Register(room))
-    });
+    world.register(owner, "#room");
     world.run(owner, "MODE #room +o Other");
+    let room = world.channel_id("#room");
     (world, room)
 }
 

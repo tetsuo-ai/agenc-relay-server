@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! An incoming event is refused unless the edge is receiving, its header agrees with its carrier
-//! and the replica generation, and it follows the cursor.
+//! Which events an edge refuses.
 
 use super::*;
 
@@ -49,6 +48,23 @@ fn an_event_that_is_not_what_its_line_says_is_followed_by_a_new_copy() -> TestRe
 }
 
 #[test]
+fn an_event_for_another_network_or_edge_is_refused() -> TestResult {
+    type Edit = fn(&mut EdgeConfig);
+    let edits: [Edit; 2] = [
+        |edge| edge.network_id = NetworkId::from_bytes([9; 32]),
+        |edge| edge.server_id = ServerId::from_bytes([9; 16]),
+    ];
+    for edit in edits {
+        let mut fixture = PrefixFixture::new()?;
+        edit(&mut fixture.edge.config);
+        let (descriptor, object) = ordinary_message(fixture.recipient, 0)?;
+        let refused = events::receive(&mut fixture.edge, descriptor, &object, None);
+        assert_eq!(refused, Err(Violation::Misaddressed));
+    }
+    Ok(())
+}
+
+#[test]
 fn an_event_of_another_copy_is_refused() -> TestResult {
     let mut fixture = PrefixFixture::new()?;
     let (descriptor, object) = ordinary_message(fixture.recipient, 0)?;
@@ -59,7 +75,7 @@ fn an_event_of_another_copy_is_refused() -> TestResult {
 }
 
 #[tokio::test]
-async fn an_event_that_skips_the_cursor_ends_the_link() -> TestResult {
+async fn an_event_that_does_not_follow_the_last_one_ends_the_link() -> TestResult {
     let mut fixture = PrefixFixture::new()?;
     fixture.receive(1)?;
     fixture.take_up()?;
