@@ -21,6 +21,7 @@ dependencies = [
  "cipher",
  "cpubits",
  "cpufeatures 0.3.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -35,6 +36,7 @@ dependencies = [
  "ctr",
  "ctutils",
  "ghash",
+ "zeroize",
 ]
 
 [[package]]
@@ -257,10 +259,19 @@ dependencies = [
 name = "agenc-relay-transport"
 version = "1.0.0-rc.3"
 dependencies = [
+ "aes-gcm",
  "agenc-relay-types",
  "aws-lc-rs",
+ "chacha20poly1305",
+ "getrandom 0.4.4",
+ "hmac 0.13.0",
+ "ml-dsa",
+ "ml-kem",
  "rustls",
+ "rustls-pki-types",
+ "sha2 0.11.3",
  "tokio",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -1085,6 +1096,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2eecf2d5dc9b66b732b97707a0210906b1d30523eb773193ab777c0c84b3e8d5"
 dependencies = [
  "polyval",
+ "zeroize",
 ]
 
 [[package]]
@@ -1985,6 +1997,7 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36162dca903ac9162dd359d6683b343373028bdc16a2fff2701ab4b614b207b7"
 dependencies = [
+ "getrandom 0.4.4",
  "log",
  "openmls_serialization_helpers",
  "openmls_traits",
@@ -1993,6 +2006,7 @@ dependencies = [
  "serde_bytes",
  "thiserror",
  "tls_codec",
+ "web-time",
  "zeroize",
 ]
 
@@ -2195,6 +2209,7 @@ dependencies = [
  "cpubits",
  "cpufeatures 0.3.2",
  "universal-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -2516,6 +2531,7 @@ version = "1.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "102f35f7de7b06d8c61f1cff6592f5253e0dea431c74867aad5dfd70f44663fb"
 dependencies = [
+ "web-time",
  "zeroize",
 ]
 
@@ -3045,6 +3061,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "web-time"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
+dependencies = [
+ "js-sys",
+ "serde",
+ "wasm-bindgen",
 ]
 
 [[package]]

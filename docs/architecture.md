@@ -210,7 +210,7 @@ Apart from its tests, a crate uses only crates that stand above it in this table
 | --- | --- | --- |
 | `types` | identifiers, names, masks, numbers of the protocols | none |
 | `transport` | TLS of all connections, the relay's certificates; the way through Tor | `types` |
-| `crypto` | signatures, sealing, stored rows, pool of worker threads | `types` |
+| `crypto` | signatures, sealing, stored rows; for a relay also the pool of worker threads | `types` |
 | `domain` | the rules of plain chat: state, rights, changes, who may see what | `types` |
 | `client-wire` | lines of clients, their grammar, the steps of registration | `types` |
 | `federation-wire` | lines and objects on the link of two relays | `types` |
@@ -239,6 +239,14 @@ Some rules shape all crates:
 - Unsafe code is forbidden. The lints also refuse `unwrap`, `expect`, `panic!`, unchecked indexing
   and message queues without a bound (`Cargo.toml`, `clippy.toml`), and `scripts/check lint`
   refuses `testkit` and `interop` in the dependencies of `arcd`.
+- What a client shares with the relay also builds for a browser (`wasm32-unknown-unknown`), where
+  there is no C library and no thread: `types`, `crypto`, `transport`, `client-wire`,
+  `client-support`, `auth` and `conversations`. There `crypto` is without its feature `server`,
+  which holds the pool of worker threads and the hash of the WebSocket handshake. And `transport`
+  takes the cryptography of TLS from libraries in pure Rust instead of AWS-LC, with the same
+  suites and the same key exchange. Such a client is never a server, and it knows a relay by its
+  key alone, so the only signature that it checks is ML-DSA-65. Tests let the two kinds of
+  cryptography meet (`transport/src/tls.rs`), and `scripts/check browser` builds these crates so.
 
 ### 4.2 Threads
 

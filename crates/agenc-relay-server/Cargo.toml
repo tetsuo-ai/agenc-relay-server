@@ -20,8 +20,8 @@ agenc-relay-storage.workspace = true
 agenc-relay-transport.workspace = true
 agenc-relay-types.workspace = true
 rustix.workspace = true
-rustls.workspace = true
-tokio.workspace = true
+rustls = { workspace = true, features = ["aws_lc_rs"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "time", "signal", "sync", "macros"] }
 zeroize.workspace = true
 
 [dev-dependencies]

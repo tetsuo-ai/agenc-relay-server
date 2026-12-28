@@ -4,8 +4,9 @@ allow-indexing-slicing-in-tests = true
 allow-panic-in-tests = true
 allow-unwrap-in-tests = true
 
+# A crate that builds Tokio without its channels does not have the first one.
 disallowed-methods = [
-    { path = "tokio::sync::mpsc::unbounded_channel", reason = "every queue has a limit" },
+    { path = "tokio::sync::mpsc::unbounded_channel", reason = "every queue has a limit", allow-invalid = true },
     { path = "std::sync::mpsc::channel", reason = "every queue has a limit" },
     { path = "std::process::abort", reason = "the daemon stops in order" },
     { path = "std::panic::panic_any", reason = "return an error" },

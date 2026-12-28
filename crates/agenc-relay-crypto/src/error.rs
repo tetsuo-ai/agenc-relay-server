@@ -37,6 +37,7 @@ impl fmt::Display for CryptoError {
 impl Error for CryptoError {}
 
 /// Why a job has no result, or why there are no workers.
+#[cfg(feature = "server")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CryptoWorkerError {
     /// Too many jobs of this class wait already.
@@ -51,6 +52,7 @@ pub enum CryptoWorkerError {
     WorkerSpawnFailed,
 }
 
+#[cfg(feature = "server")]
 impl fmt::Display for CryptoWorkerError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
@@ -64,4 +66,5 @@ impl fmt::Display for CryptoWorkerError {
     }
 }
 
+#[cfg(feature = "server")]
 impl Error for CryptoWorkerError {}
