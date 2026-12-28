@@ -18,6 +18,10 @@ sha2.workspace = true
 tls_codec.workspace = true
 zeroize.workspace = true
 
+# In a browser OpenMLS takes its random numbers and the time of day from the page.
+[target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
+openmls = { workspace = true, features = ["js"] }
+
 [dev-dependencies]
 openmls_basic_credential.workspace = true
 openmls_rust_crypto.workspace = true

@@ -13,7 +13,9 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{
     CertificateError, ClientConfig, ClientConnection, Connection, ServerConfig, ServerConnection,
 };
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _, ReadBuf};
+#[cfg(not(target_family = "wasm"))]
+use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use crate::TLS_PLAINTEXT_BUFFER_LIMIT_BYTES;
 
@@ -196,8 +198,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
             Some(_) => TlsHandshakeError::AlpnMismatch,
             None => TlsHandshakeError::AlpnMissing,
         };
-        let _ = tokio::time::timeout(CLOSE_NOTIFY_GRACE, stream.shutdown()).await;
+        stream.farewell().await;
         Err(fault)
+    }
+
+    /// Tells the other side that the connection ends, and gives it [`CLOSE_NOTIFY_GRACE`] to hear
+    /// that.
+    #[cfg(not(target_family = "wasm"))]
+    async fn farewell(&mut self) {
+        let _ = tokio::time::timeout(CLOSE_NOTIFY_GRACE, self.shutdown()).await;
+    }
+
+    /// Tells the other side that the connection ends, as far as the stream below takes that at
+    /// once: a page has no clock of Tokio to wait by.
+    #[cfg(target_family = "wasm")]
+    async fn farewell(&mut self) {
+        poll_fn(|context| Poll::Ready(Pin::new(&mut *self).poll_shutdown(context).is_ready()))
+            .await;
     }
 
     /// The certificates of the other side, its own first.

@@ -4,7 +4,7 @@
 #   scripts/check               run all of them
 #   scripts/check lint tests    run the named ones
 #
-# Names: format lint generated tests release docs dependencies deploy fuzz
+# Names: format lint browser generated tests release docs dependencies deploy fuzz
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
@@ -27,6 +27,15 @@ check_lint() {
             return 1
         fi
     done
+}
+
+# What a client shares with the relay has to build where there is no C library and no thread: in a
+# browser. Some lines exist only in that build, so Clippy reads it too.
+check_browser() {
+    cargo clippy --locked --target wasm32-unknown-unknown \
+        -p agenc-relay-types -p agenc-relay-crypto -p agenc-relay-transport \
+        -p agenc-relay-client-wire -p agenc-relay-client-support \
+        -p agenc-relay-auth -p agenc-relay-conversations -- -D warnings
 }
 
 check_generated() {
@@ -87,7 +96,7 @@ check_fuzz() {
 
 checks=("$@")
 if [[ ${#checks[@]} -eq 0 ]]; then
-    checks=(format lint generated tests release docs dependencies deploy fuzz)
+    checks=(format lint browser generated tests release docs dependencies deploy fuzz)
 fi
 for name in "${checks[@]}"; do
     if ! declare -F "check_$name" >/dev/null; then

@@ -2,6 +2,9 @@
 
 //! The cryptography of the relay: which algorithm is used for what, with which label, and the
 //! threads that do the slow part of it. The algorithms themselves come from other libraries.
+//!
+//! What only a relay needs is behind the feature `server`. The rest is what a client shares with
+//! it, and builds for a browser as well.
 
 mod entropy;
 mod error;
@@ -11,11 +14,15 @@ mod secret;
 mod signature;
 mod storage;
 mod storage_integrity;
+#[cfg(feature = "server")]
 mod websocket;
+#[cfg(feature = "server")]
 mod worker;
 
 pub use entropy::OsEntropy;
-pub use error::{CryptoError, CryptoWorkerError};
+pub use error::CryptoError;
+#[cfg(feature = "server")]
+pub use error::CryptoWorkerError;
 pub use hash::{
     Digest32, InvitationKey, LoginIndexDigest, LoginIndexKey, LoginIndexKeyId,
     OpaqueFakeCredentialKey, Sha256Stream, derive_fake_credential_id, derive_login_index,
@@ -43,7 +50,9 @@ pub use storage_integrity::{
     integrity_checkpoint_hash, integrity_manifest_hash, maintenance_audit_event_hash,
     nonce_reservation_hash, sealed_record_id, storage_operation_id, tracked_record_commitment,
 };
+#[cfg(feature = "server")]
 pub use websocket::websocket_accept_digest;
+#[cfg(feature = "server")]
 pub use worker::{
     BoundedCryptoPool, CRYPTO_WORKER_RESERVED_BYTES, CryptoJob, CryptoPoolShutdown,
     CryptoWorkerConfig, JobCancellationToken, JobClass, JobHandle,

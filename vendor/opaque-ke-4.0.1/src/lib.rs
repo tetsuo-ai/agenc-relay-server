@@ -1327,6 +1327,10 @@
 #[cfg(any(feature = "std", test))]
 extern crate std;
 
+// In a browser this dependency only switches on the random numbers of the page.
+#[cfg(all(target_arch = "wasm32", feature = "std"))]
+use getrandom as _;
+
 // Error types
 pub mod errors;
 

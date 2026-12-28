@@ -8,6 +8,7 @@
 | --- | --- |
 | Formatting | `scripts/check format` |
 | Clippy, warnings are errors | `scripts/check lint` |
+| The crates that clients share build for a browser | `scripts/check browser` |
 | Generated code matches `protocol/` | `scripts/check generated` |
 | Tests | `scripts/check tests`, or `cargo nextest run -p <crate>` |
 | The same tests with the optimised build | `scripts/check release` |
